@@ -118,6 +118,11 @@ func holdConformance(t *testing.T, s Store) {
 			t.Fatal(err)
 		}
 	}
+	// Leave no expired HELD hold behind: shared test databases would
+	// otherwise accumulate them past ListExpiredHolds' limit.
+	t.Cleanup(func() {
+		_ = s.DecideHold(context.Background(), h2.ID, model.HoldExpired, "test", "cleanup", now)
+	})
 	g, err := s.GetHoldByTokenHash(ctx, h1.TokenHash)
 	if err != nil || g.ID != h1.ID || g.RcptTo[0] != "x@ext.org" || g.Status != model.HoldHeld {
 		t.Fatalf("hold by token: %+v %v", g, err)
