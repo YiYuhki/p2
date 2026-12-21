@@ -107,6 +107,27 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
+/// The DLP hold reviewer for the portal and the internal API: relays released
+/// holds to the next hop and, with a notifier, tells the sender the outcome.
+fn hold_reviewer(
+    store: &Arc<dyn secmail::store::Store>,
+    storage: &Arc<dyn secmail::storage::Storage>,
+    next_hop: &SmtpOptions,
+    notifier: &Option<Arc<secmail::notify::Notifier>>,
+) -> Arc<dyn secmail::portal::HoldReviewer> {
+    let base: Arc<dyn secmail::portal::HoldReviewer> = Arc::new(
+        secmail::janitor::RelayHoldReviewer::new(store.clone(), storage.clone(), next_hop.clone()),
+    );
+    match notifier {
+        Some(n) => Arc::new(secmail::notify::NotifyingHoldReviewer::new(
+            base,
+            store.clone(),
+            n.clone(),
+        )),
+        None => base,
+    }
+}
+
 /// Display offset (minutes east of UTC) and label for the configured time
 /// zone. Fixed offsets ("+09:00") and a few common zone names are supported.
 fn tz_offset(tz: &str) -> (i32, String) {
@@ -231,6 +252,30 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         }
         _ => None,
     };
+    let (tz_minutes, tz_label) = tz_offset(&cfg.timezone);
+    // DLP notices (detections, hold review links, expiries) only exist with
+    // the outbound listener.
+    let notifier: Option<Arc<secmail::notify::Notifier>> = if cfg.outbound.enabled {
+        secmail::notify::Notifier::smtp(
+            upstream.clone(),
+            secmail::notify::Options {
+                admins: cfg.dlp.admins.clone(),
+                from: cfg.dlp.notify_from.clone(),
+                notify_sender: cfg.dlp.notify_sender,
+                own_domains: if cfg.outbound.sender_domains.is_empty() {
+                    cfg.smtp.accepted_domains.clone()
+                } else {
+                    cfg.outbound.sender_domains.clone()
+                },
+                public_base_url: cfg.portal.public_base_url.clone(),
+                tz_offset_minutes: tz_minutes,
+                tz_label: tz_label.clone(),
+            },
+        )
+        .map(Arc::new)
+    } else {
+        None
+    };
     tokio::spawn(
         secmail::janitor::Janitor {
             store: store.clone(),
@@ -240,6 +285,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             max_attempts: cfg.analysis.max_attempts,
             audit_retention,
             advertise_url: cfg.internal_api.advertise_url.clone(),
+            hold_notifier: notifier.clone(),
         }
         .run(cfg.analysis.janitor_interval, shutdown_rx.clone()),
     );
@@ -403,13 +449,16 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             exempt_recipient_domains: cfg.dlp.exempt_recipient_domains.clone(),
             dry_run: cfg.dlp.dry_run,
         };
-        let out_svc = Arc::new(secmail::outbound::Service::new(
-            scanner,
-            store.clone(),
-            storage.clone(),
-            policy,
-            cfg.dlp.hold_ttl,
-        ));
+        let out_svc = Arc::new(
+            secmail::outbound::Service::new(
+                scanner,
+                store.clone(),
+                storage.clone(),
+                policy,
+                cfg.dlp.hold_ttl,
+            )
+            .with_notifier_opt(notifier.clone()),
+        );
         let obe = Arc::new(Backend::new(
             out_svc,
             BackendOptions {
@@ -441,6 +490,23 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             next_hop.addr
         );
         tokio::spawn(obe.serve(out_l));
+        if cfg.dlp.digest.enabled {
+            match secmail::notify::Digest::smtp(
+                store.clone(),
+                upstream.clone(),
+                &cfg.dlp.notify_from,
+                &cfg.dlp.digest.recipients,
+                &cfg.dlp.admins,
+                tz_minutes,
+            ) {
+                Some(d) => {
+                    tokio::spawn(d.run(cfg.dlp.digest.interval, shutdown_rx.clone()));
+                }
+                None => {
+                    eprintln!("dlp.digest enabled but no notify_from/recipients: digest disabled")
+                }
+            }
+        }
     }
 
     let smtp_listen = bind_addr(&cfg.smtp.listen);
@@ -454,7 +520,6 @@ async fn run(cfg_path: &str) -> Result<(), String> {
     let smtp_task = tokio::spawn(backend.serve(smtp_l));
 
     // ---- recipient portal (downloads, OTP login, DLP review + dashboard) ----
-    let (tz_minutes, tz_label) = tz_offset(&cfg.timezone);
     let mut portal =
         secmail::portal::PortalState::new(store.clone(), storage.clone(), metrics.clone())
             .with_options(secmail::portal::PortalOptions {
@@ -494,11 +559,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         )));
     }
     if cfg.outbound.enabled {
-        portal = portal.with_holds(Arc::new(secmail::janitor::RelayHoldReviewer::new(
-            store.clone(),
-            storage.clone(),
-            next_hop.clone(),
-        )));
+        portal = portal.with_holds(hold_reviewer(&store, &storage, &next_hop, &notifier));
     }
     let portal_listen = bind_addr(&cfg.portal.listen);
     let portal_l = tokio::net::TcpListener::bind(&portal_listen)
@@ -535,11 +596,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         .with_verdicts(verdicts.clone())
         .with_storage(storage.clone());
         if cfg.outbound.enabled {
-            api = api.with_holds(Arc::new(secmail::janitor::RelayHoldReviewer::new(
-                store.clone(),
-                storage.clone(),
-                next_hop.clone(),
-            )));
+            api = api.with_holds(hold_reviewer(&store, &storage, &next_hop, &notifier));
         }
         app = app.merge(secmail::internalapi::router(api));
         eprintln!("internal API mounted (/internal/v1/...)");

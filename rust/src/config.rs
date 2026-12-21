@@ -977,6 +977,12 @@ impl Config {
             if any_hold && self.dlp.admins.is_empty() {
                 errs.push("dlp.admins is required when an action is \"hold\"".into());
             }
+            if any_hold && self.portal.public_base_url.trim().is_empty() {
+                errs.push(
+                    "portal.public_base_url is required when an action is \"hold\" (review links)"
+                        .into(),
+                );
+            }
         }
 
         if self.dkim.sign

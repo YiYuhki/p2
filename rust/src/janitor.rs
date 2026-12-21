@@ -386,6 +386,8 @@ pub struct Janitor {
     pub audit_retention: Option<Duration>,
     /// Internal API base advertised in re-queued jobs (see [`job_for`]).
     pub advertise_url: String,
+    /// Tells the sender/admins when an undecided DLP hold expires.
+    pub hold_notifier: Option<Arc<crate::notify::Notifier>>,
 }
 
 /// Builds the analysis job for an attachment (analyzer contract). With an
@@ -494,6 +496,9 @@ impl Janitor {
                 {
                     let _ = self.storage.delete(&h.storage_key).await;
                     st.holds_expired += 1;
+                    if let Some(n) = &self.hold_notifier {
+                        n.hold_expired(&h);
+                    }
                 }
             }
         }
@@ -782,6 +787,7 @@ mod tests {
             max_attempts: 3,
             audit_retention: None,
             advertise_url: "http://secmail:8081/".into(),
+            hold_notifier: None,
         };
         let st = j.sweep_once(now).await;
         assert_eq!(st.gave_up, 1);
@@ -1017,6 +1023,7 @@ mod tests {
             max_attempts: 3,
             audit_retention: None,
             advertise_url: "http://secmail:8081/".into(),
+            hold_notifier: None,
         };
         let st = j.sweep_once(now).await;
         assert_eq!(st.requeued, 0);
