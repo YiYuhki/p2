@@ -982,6 +982,7 @@ mod r3_tests {
             tls: true,
         };
         for sealer in [None, Some(sealer)] {
+            let sealed = sealer.is_some();
             let p = InboundProcessor::with_options(
                 None,
                 sealer,
@@ -998,7 +999,15 @@ mod r3_tests {
                 b"From: a@x\r\nSubject: hi\r\n",
             ] {
                 let out = p.process(&env, raw).await.unwrap();
-                assert!(out.ends_with(raw), "{:?}", String::from_utf8_lossy(&out));
+                // A seal is computed over the bytes as the wire carries them
+                // (bare CR/LF normalized to CRLF), so sealed output is
+                // normalized; unsealed output stays byte-exact.
+                let want = if sealed {
+                    crate::dkim::crlf(raw)
+                } else {
+                    raw.to_vec()
+                };
+                assert!(out.ends_with(&want), "{:?}", String::from_utf8_lossy(&out));
             }
         }
     }

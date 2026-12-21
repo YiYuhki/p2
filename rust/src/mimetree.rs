@@ -1470,8 +1470,23 @@ fn walk(p: &mut Part, ctx: &mut Ctx) -> Result<bool, ExtractError> {
     }
 
     let mut changed = false;
+    let mixed = p.media_type().0 == "multipart/mixed";
     let kids = std::mem::take(&mut p.children);
-    for c in kids {
+    for (i, c) in kids.into_iter().enumerate() {
+        // A text/html leaf after the first part of multipart/mixed is not the
+        // message body: clients list it as an attachment (ATT00001.htm) and
+        // render it in a browser, so it is quarantined like one (HTML
+        // smuggling).
+        if mixed
+            && i > 0
+            && !c.is_multipart()
+            && c.opaque.is_none()
+            && c.media_type().0 == "text/html"
+        {
+            ctx.push(extract_leaf(&c));
+            changed = true;
+            continue;
+        }
         let (kept, ch) = process_child(c, ctx)?;
         changed |= ch;
         if let Some(k) = kept {
@@ -1705,6 +1720,7 @@ fn ext_for(mt: &str) -> &'static str {
         "image/jpeg" => ".jpg",
         "image/gif" => ".gif",
         "text/calendar" => ".ics",
+        "text/html" => ".html",
         "application/msword" => ".doc",
         "application/pkcs7-mime" | "application/x-pkcs7-mime" => ".p7m",
         _ => ".bin",
@@ -2876,6 +2892,23 @@ mod r3_tests {
         let mut p = parse(raw);
         let r = extract(&mut p, &Options::default()).unwrap();
         assert!(r.attachments.is_empty());
+    }
+
+    #[test]
+    fn trailing_html_part_in_mixed_is_extracted() {
+        let raw = b"From: a@b.c\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhello\r\n--B\r\nContent-Type: text/html\r\n\r\n<script>alert(1)</script>\r\n--B--\r\n";
+        let mut p = parse(raw);
+        let r = extract(&mut p, &Options::default()).unwrap();
+        assert_eq!(r.attachments.len(), 1);
+        assert!(r.attachments[0].filename.ends_with(".html"));
+        assert!(!String::from_utf8_lossy(&p.to_bytes()).contains("<script>"));
+        // The HTML body of an alternative stays.
+        let alt = b"From: a@b.c\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: text/html\r\n\r\n<p>hi</p>\r\n--B--\r\n";
+        let mut p = parse(alt);
+        assert!(extract(&mut p, &Options::default())
+            .unwrap()
+            .attachments
+            .is_empty());
     }
 
     #[test]

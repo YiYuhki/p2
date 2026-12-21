@@ -1782,6 +1782,8 @@ dependencies = [
  "getrandom 0.4.4",
  "hickory-resolver",
  "hmac",
+ "hyper",
+ "hyper-util",
  "mailparse",
  "prometheus",
  "psl",
@@ -1797,6 +1799,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
+ "tower-service",
  "uuid",
  "webpki-roots",
 ]

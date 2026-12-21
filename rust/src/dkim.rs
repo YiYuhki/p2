@@ -69,15 +69,24 @@ pub(crate) struct Field {
 }
 
 /// Normalizes bare LF to CRLF.
+/// Normalizes bare LF and bare CR to CRLF, exactly as the SMTP client does
+/// on the wire (smtpclient::StuffState), so a signature computed here still
+/// verifies on the bytes the next hop receives.
 pub(crate) fn crlf(msg: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(msg.len() + msg.len() / 40);
-    let mut prev = 0u8;
-    for &b in msg {
-        if b == b'\n' && prev != b'\r' {
-            out.push(b'\r');
+    let mut i = 0;
+    while i < msg.len() {
+        match msg[i] {
+            b'\r' => {
+                out.extend_from_slice(b"\r\n");
+                if msg.get(i + 1) == Some(&b'\n') {
+                    i += 1;
+                }
+            }
+            b'\n' => out.extend_from_slice(b"\r\n"),
+            b => out.push(b),
         }
-        out.push(b);
-        prev = b;
+        i += 1;
     }
     out
 }
@@ -745,6 +754,11 @@ mod tests {
     }
 
     const MSG: &[u8] = b"From: Alice <alice@example.com>\r\nTo: bob@example.net\r\nSubject:  Hello   there\r\nDate: Mon, 1 Jan 2024 00:00:00 +0000\r\n\r\nHi Bob,  \r\nthis is a test.\r\n\r\n\r\n";
+
+    #[test]
+    fn crlf_matches_wire_normalization() {
+        assert_eq!(crlf(b"a\rb\nc\r\nd\r"), b"a\r\nb\r\nc\r\nd\r\n");
+    }
 
     #[tokio::test]
     async fn sign_verify_roundtrip() {
