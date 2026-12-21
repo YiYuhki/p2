@@ -1,6 +1,7 @@
 package dlp
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -478,17 +479,25 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 			}
 			bodyN++
 			rep.Findings = append(rep.Findings, s.ScanText(prefix+"본문", text)...)
-		case strings.HasPrefix(mt, "message/"):
-			if depth >= 3 || !s.opts.ScanAttachments {
+		case strings.HasPrefix(mt, "message/") && isMessageData(p.DecodeBody()):
+			if !s.opts.ScanAttachments {
 				return
 			}
 			label := name
 			if label == "" {
 				label = "첨부된 메일"
 			}
+			if depth >= 3 {
+				// Too deep to unpack: scan it as text rather than skip it,
+				// and say it was not fully inspected.
+				rep.Uninspectable = append(rep.Uninspectable, prefix+label+": 첨부 메일 중첩이 너무 깊음 (본문만 텍스트로 검사)")
+				rep.Findings = append(rep.Findings, s.ScanText(prefix+"첨부 "+label, decodeText(p.DecodeBody()))...)
+				return
+			}
 			inner, err := mimeproc.Parse(p.DecodeBody())
 			if err != nil {
 				rep.Uninspectable = append(rep.Uninspectable, prefix+label+": 해석 실패")
+				rep.Findings = append(rep.Findings, s.ScanText(prefix+"첨부 "+label, decodeText(p.DecodeBody()))...)
 				return
 			}
 			s.scanEntity(rep, inner, prefix+"첨부 "+label+" > ", depth+1, images)
@@ -496,12 +505,10 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 			if !s.opts.ScanAttachments {
 				return
 			}
-			if strings.HasPrefix(mt, "video/") || strings.HasPrefix(mt, "audio/") {
-				return
-			}
-			if strings.HasPrefix(mt, "image/") && s.opts.OCR.Engine == nil {
-				return
-			}
+			// The declared type (video/*, audio/*, image/*) is chosen by the
+			// sender and decides nothing: Extract classifies the part by its
+			// magic bytes and filename, and anything it cannot read is
+			// reported as uninspectable instead of being skipped silently.
 			loc := prefix + "첨부 " + name
 			switch {
 			case name == "" && strings.HasPrefix(mt, "image/"):
@@ -509,13 +516,17 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 			case name == "":
 				loc = prefix + "첨부 (이름 없음)"
 			}
-			ex := Extract(loc, name, p.DecodeBody(), s.opts.Limits)
+			data := p.DecodeBody()
+			ex := Extract(loc, name, data, s.opts.Limits)
 			for _, t := range ex.Texts {
 				rep.Findings = append(rep.Findings, s.ScanText(t.Location, t.Content)...)
 			}
 			rep.Uninspectable = append(rep.Uninspectable, ex.Problems...)
 			rep.Encrypted = append(rep.Encrypted, ex.Encrypted...)
 			*images = append(*images, ex.Images...)
+			if ex.Unknown && len(data) > 0 {
+				rep.Uninspectable = append(rep.Uninspectable, loc+": 검사할 수 없는 형식 ("+mt+")")
+			}
 		}
 	}
 	walk(root)
@@ -523,6 +534,23 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 	if bodyN > 1 {
 		rep.Findings = mergeSameLocation(rep.Findings, prefix+"본문")
 	}
+}
+
+// isMessageData reports whether a message/* body actually looks like a
+// message (header lines first). A part merely labelled message/* with other
+// content is treated as a file and classified by its bytes.
+func isMessageData(b []byte) bool {
+	head := b[:min(len(b), 1024)]
+	i := bytes.IndexByte(head, ':')
+	if i <= 0 {
+		return len(b) == 0
+	}
+	for _, c := range head[:i] {
+		if c <= ' ' || c >= 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func mergeSameLocation(fs []Finding, loc string) []Finding {
@@ -571,7 +599,19 @@ func (s *Scanner) ocrImages(ctx context.Context, rep *Report, images []Image) {
 	ctx, cancel := context.WithTimeout(ctx, o.TotalTimeout)
 	defer cancel()
 	images = s.convertImages(ctx, rep, images)
-	if o.Engine == nil || len(images) == 0 {
+	if len(images) == 0 {
+		return
+	}
+	if o.Engine == nil {
+		// OCR is off: an image large enough to hold text is not inspected,
+		// so say so (icons and spacers are skipped as they are with OCR on).
+		for _, im := range images {
+			w, h, err := imageSize(im.Data)
+			if err == nil && (w*h < o.MinPixels || w < 40 || h < 16) {
+				continue
+			}
+			rep.Uninspectable = append(rep.Uninspectable, im.Location+": 이미지 (OCR 비활성화로 검사 불가)")
+		}
 		return
 	}
 	seen := map[[32]byte]bool{}

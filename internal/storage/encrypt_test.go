@@ -119,3 +119,50 @@ func itoa(n int) string {
 	}
 	return string(b)
 }
+
+// Regression: Put must hand the backend the exact ciphertext length (S3 with
+// size -1 allocates a ~537 MiB part buffer per upload). The length must match
+// what the encrypting reader actually produces for every size class.
+func TestCiphertextLenMatchesStream(t *testing.T) {
+	e := encStore(t)
+	for _, n := range []int{0, 1, 100, encChunk - 1, encChunk, encChunk + 1, 2 * encChunk, 3*encChunk + 7} {
+		data := make([]byte, n)
+		er, err := newEncReader(e.aead, bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ct, err := io.ReadAll(er)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := ciphertextLen(int64(n), e.aead.Overhead()); got != int64(len(ct)) {
+			t.Fatalf("size %d: ciphertextLen=%d, stream=%d", n, got, len(ct))
+		}
+	}
+	if ciphertextLen(-1, 16) != -1 {
+		t.Fatal("unknown size must stay unknown")
+	}
+}
+
+type sizeRecorder struct {
+	Storage
+	size int64
+}
+
+func (s *sizeRecorder) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	s.size = size
+	return s.Storage.Put(ctx, key, r, size)
+}
+
+func TestEncryptedPutPassesExactSize(t *testing.T) {
+	fs, _ := NewFS(t.TempDir())
+	rec := &sizeRecorder{Storage: fs}
+	key := make([]byte, 32)
+	e, _ := NewEncrypted(rec, key)
+	if err := e.Put(context.Background(), "k", bytes.NewReader(make([]byte, 70000)), 70000); err != nil {
+		t.Fatal(err)
+	}
+	if rec.size < 0 || rec.size != ciphertextLen(70000, e.aead.Overhead()) {
+		t.Fatalf("backend got size %d", rec.size)
+	}
+}

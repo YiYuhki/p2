@@ -75,3 +75,23 @@ func TestReverseIPv6(t *testing.T) {
 		t.Fatalf("reverse(2001:db8::1) = %q, want %q", got, want)
 	}
 }
+
+// Regression: Spamhaus answers 127.255.255.254 to queries via public resolvers
+// (and other 127.255.255.0/24 codes for errors). Those are not listings; treating
+// any A record as "listed" 554'd every client.
+func TestErrorCodesAreNotListings(t *testing.T) {
+	for _, code := range []string{"127.255.255.254", "127.255.255.252", "127.255.255.255", "127.0.0.1", "10.0.0.2", "garbage"} {
+		r := fakeResolver{listed: map[string][]string{"1.2.0.192.zen.example": {code}}}
+		c := New([]string{"zen.example"}, time.Second, r, nil)
+		if l, _ := c.Listed(context.Background(), netip.MustParseAddr("192.0.2.1")); l {
+			t.Fatalf("answer %s must not count as a listing", code)
+		}
+	}
+	for _, code := range []string{"127.0.0.2", "127.0.0.4", "127.0.0.255"} {
+		r := fakeResolver{listed: map[string][]string{"1.2.0.192.zen.example": {"127.255.255.254", code}}}
+		c := New([]string{"zen.example"}, time.Second, r, nil)
+		if l, _ := c.Listed(context.Background(), netip.MustParseAddr("192.0.2.1")); !l {
+			t.Fatalf("answer %s must count as a listing", code)
+		}
+	}
+}

@@ -24,11 +24,12 @@ submission inet n       -       n       -       -       smtpd
   -o content_filter=scan:[secmail]:10025
 
 # Re-injection hop: secmail delivers DLP-cleared outbound mail here, which then
-# relays it on to the Internet stand-in (mailpit). mynetworks is wide open
-# because this port is demo-internal only.
+# relays it on to the Internet stand-in (mailpit). Only secmail may use it
+# (__SECMAIL_IP__ is substituted by entrypoint.sh): anyone else reaching this
+# port could otherwise send mail to the Internet without DLP inspection.
 10026     inet  n       -       n       -       -       smtpd
   -o syslog_name=postfix/reinject
-  -o mynetworks=0.0.0.0/0
+  -o mynetworks=__SECMAIL_IP__/32
   -o smtpd_client_restrictions=permit_mynetworks,reject
   -o smtpd_recipient_restrictions=permit_mynetworks,reject
   -o smtpd_reject_unlisted_recipient=no

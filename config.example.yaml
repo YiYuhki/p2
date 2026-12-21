@@ -25,6 +25,7 @@ smtp:
   read_timeout: 60s
   max_session_duration: 30m      # hard cap per SMTP connection (slow-loris); 0 = unlimited
   data_timeout: 10m              # max time to transmit one message body
+  max_concurrent_data: 32        # messages processed at once after DATA (inbound: max 8 per client); over it -> 451
   write_timeout: 60s
   tls_cert_file: /etc/secmail/tls.crt   # enables inbound STARTTLS (recommended)
   tls_key_file: /etc/secmail/tls.key
@@ -58,6 +59,8 @@ dkim:
 arc:                             # optional: ARC-seal rewritten inbound mail (RFC 8617)
   sign: false                    # add an ARC set recording the authentication the gateway observed
   # domain/selector/private_key_file default to the dkim.* values above when empty.
+  # The key must be RSA (seals are a=rsa-sha256); an Ed25519 key is refused at startup.
+  # An existing ARC chain is validated (DNS) and continued as i=N+1 with cv=pass|fail.
   # authserv_id: ""              # defaults to smtp.hostname
   # Because the gateway rewrites mail (banner/attachments) it breaks the original DKIM/SPF
   # alignment; an ARC seal lets a downstream ARC-aware receiver still trust what the gateway saw.
@@ -241,7 +244,7 @@ dlp:
 
 webhook:                         # optional: POST security events (DLP decisions, malware verdicts) as JSON
   url: ""                        # e.g. https://siem.internal/secmail ; empty disables
-  secret: ${SECMAIL_WEBHOOK_SECRET}   # optional HMAC-SHA256 signing secret (X-Secmail-Signature header)
+  secret: ${SECMAIL_WEBHOOK_SECRET}   # optional HMAC-SHA256 secret: X-Secmail-Signature: sha256=HMAC("<X-Secmail-Timestamp>.<body>"); reject stale timestamps
   timeout: 5s
   retries: 0                     # extra attempts after the first on a network error or 429/5xx (0 = fire-and-forget)
   backoff: 1s                    # initial retry delay, doubled each attempt

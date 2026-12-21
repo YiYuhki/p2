@@ -440,20 +440,60 @@ func TestDMARCResultInAuthResults(t *testing.T) {
 	}
 }
 
-func TestFromHeaderDomain(t *testing.T) {
-	cases := map[string]string{
-		"user@example.com":             "example.com",
-		"Name <user@example.com>":      "example.com",
-		"\"Display, Name\" <a@ex.org>": "ex.org",
-		"a@ex.org, b@ex.org":           "ex.org", // same domain
-		"ceo@bank.com, x@attacker.com": "",       // ambiguous multi-domain -> none
-		"":                             "",
-		"garbage-no-at":                "",
+func TestFromHeaderDomains(t *testing.T) {
+	cases := map[string][]string{
+		"user@example.com":             {"example.com"},
+		"Name <user@example.com>":      {"example.com"},
+		"\"Display, Name\" <a@ex.org>": {"ex.org"},
+		"a@ex.org, b@ex.org":           {"ex.org"}, // same domain
+		"ceo@bank.com, x@attacker.com": {"bank.com", "attacker.com"},
+		// Encoded-word display name is not decoded into an address.
+		"=?utf-8?q?ceo=40bank.com?= <x@attacker.com>": {"attacker.com"},
+		"=?x-unknown?q?abc?= <x@ext.org>":             {"ext.org"},
+		"":                                            nil,
+		"garbage-no-at":                               nil,
+		"broken <<a@one.org> b@two.org":               {"one.org", "two.org"},
 	}
 	for in, want := range cases {
-		if got := fromHeaderDomain(in); got != want {
-			t.Errorf("fromHeaderDomain(%q) = %q, want %q", in, got, want)
+		if got := fromHeaderDomains([]string{in}); strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Errorf("fromHeaderDomains(%q) = %q, want %q", in, got, want)
 		}
+	}
+	if got := fromHeaderDomains([]string{"a@one.org", "b@two.org"}); strings.Join(got, ",") != "one.org,two.org" {
+		t.Errorf("two From fields: got %q", got)
+	}
+}
+
+// Regression: a multi-domain From used to yield "" (dmarc=none, never
+// enforced), and with two From fields only the first was evaluated. Every
+// domain is now evaluated and the worst verdict wins.
+func TestDMARCMultiFromWorstVerdict(t *testing.T) {
+	res := spfResolver{txt: map[string][]string{
+		"ext.org":         {"v=spf1 ip4:203.0.113.0/24 -all"},
+		"_dmarc.ext.org":  {"v=DMARC1; p=reject"},
+		"_dmarc.bank.com": {"v=DMARC1; p=reject"},
+	}}
+	proc := NewProcessor(stubQ{}, ProcessorOptions{
+		Hostname: "gw.example.com", GatewayID: "test-gw", LinkTTL: time.Hour,
+		VerifySPF: true, VerifyDMARC: true, EnforceDMARC: true,
+		SPF:   spfutil.New(res, 0),
+		DMARC: dmarc.New(res, 0),
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	env := Envelope{MailFrom: "sender@ext.org", RcptTo: []string{"user@example.com"}, RemoteAddr: "203.0.113.9:2500", Helo: "mail.ext.org"}
+	for name, raw := range map[string]string{
+		"one field":  "From: sender@ext.org, ceo@bank.com\r\nTo: user@example.com\r\n\r\nbody\r\n",
+		"two fields": "From: sender@ext.org\r\nFrom: ceo@bank.com\r\nTo: user@example.com\r\n\r\nbody\r\n",
+		"too many":   "From: a@ext.org, b@a.org, c@b.org, d@c.org, e@d.org, f@e.org\r\n\r\nbody\r\n",
+	} {
+		_, err := proc.Process(context.Background(), env, []byte(raw))
+		var se *smtp.SMTPError
+		if !errors.As(err, &se) || se.Code != 550 {
+			t.Errorf("%s: unaligned bank.com under p=reject must 550, got %v", name, err)
+		}
+	}
+	// Aligned single domain still passes.
+	if _, err := proc.Process(context.Background(), env, []byte("From: sender@ext.org\r\n\r\nbody\r\n")); err != nil {
+		t.Fatalf("aligned From must pass: %v", err)
 	}
 }
 
@@ -611,5 +651,144 @@ func TestProcessorArcSeals(t *testing.T) {
 		if !strings.Contains(s, h) {
 			t.Fatalf("output missing %s:\n%s", h, s)
 		}
+	}
+}
+
+// greyOnly defers exactly one recipient.
+type greyOnly struct{ rcpt string }
+
+func (g greyOnly) Allow(_, _, to string) bool { return to != g.rcpt }
+
+// Regression: the greylist ran before the upstream RCPT, so nonexistent users
+// got 451 (retry) instead of the backend's 550, and greylist state was built
+// for them. Now the upstream decides first; a greylisted recipient the
+// upstream already accepted must still not receive the message.
+func TestGreylistAfterUpstreamRcpt(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	up := &upstream{}
+	upAddr := serve(t, up)
+	be := NewBackend(passthroughProc{}, BackendOptions{
+		RecipientDomains: []string{"example.com"},
+		Upstream:         UpstreamOptions{Addr: upAddr, Timeout: 5 * time.Second},
+		Greylist:         greyOnly{rcpt: "grey@example.com"},
+	}, log)
+	c, err := smtp.Dial(serve(t, be))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.Mail("sender@ext.org", nil); err != nil {
+		t.Fatal(err)
+	}
+	var se *smtp.SMTPError
+	if err := c.Rcpt("nouser@example.com", nil); !errors.As(err, &se) || se.Code != 550 {
+		t.Fatalf("nonexistent user: want upstream 550, got %v", err)
+	}
+	if err := c.Rcpt("grey@example.com", nil); !errors.As(err, &se) || se.Code != 451 {
+		t.Fatalf("greylisted: want 451, got %v", err)
+	}
+	if err := c.Rcpt("ok@example.com", nil); err != nil {
+		t.Fatal(err)
+	}
+	w, err := c.Data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.WriteString(w, "Subject: x\r\n\r\nhi\r\n")
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := up.last(t)
+	if strings.Join(got.to, ",") != "ok@example.com" {
+		t.Fatalf("upstream recipients = %v, want only ok@example.com", got.to)
+	}
+}
+
+// blockProc holds every message until released.
+type blockProc struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b blockProc) Process(_ context.Context, _ Envelope, raw []byte) ([]byte, error) {
+	b.started <- struct{}{}
+	<-b.release
+	return raw, nil
+}
+
+// Regression: DATA processing had no concurrency bound; one client could run
+// any number of parses/quarantines at once.
+func TestDataProcessingPerIPCap(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	up := &upstream{}
+	upAddr := serve(t, up)
+	bp := blockProc{started: make(chan struct{}, 4), release: make(chan struct{})}
+	be := NewBackend(bp, BackendOptions{
+		RecipientDomains:       []string{"example.com"},
+		Upstream:               UpstreamOptions{Addr: upAddr, Timeout: 5 * time.Second},
+		MaxConcurrentDataPerIP: 1,
+	}, log)
+	addr := serve(t, be)
+	send := func() error {
+		c, err := smtp.Dial(addr)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		return c.SendMail("s@ext.org", []string{"u@example.com"}, strings.NewReader("Subject: x\r\n\r\nhi\r\n"))
+	}
+	first := make(chan error, 1)
+	go func() { first <- send() }()
+	<-bp.started // first message is being processed
+	err := send()
+	var se *smtp.SMTPError
+	if !errors.As(err, &se) || se.Code != 451 {
+		t.Fatalf("second concurrent DATA from the same client: want 451, got %v", err)
+	}
+	close(bp.release)
+	if err := <-first; err != nil {
+		t.Fatalf("first message: %v", err)
+	}
+	if err := send(); err != nil { // slot freed again
+		t.Fatalf("after release: %v", err)
+	}
+}
+
+// Regression: rate limiting keyed on the full IPv6 address; a /64 owner could
+// rotate addresses to escape it.
+func TestClientKeyStringIPv6Prefix(t *testing.T) {
+	if a, b := clientKeyString("[2001:db8:1:2::1]:25"), clientKeyString("[2001:db8:1:2:ffff::9]:2525"); a != b {
+		t.Fatalf("same /64 must share a key: %q vs %q", a, b)
+	}
+	if clientKeyString("192.0.2.1:25") != "192.0.2.1" {
+		t.Fatal("IPv4 keyed by address")
+	}
+}
+
+type capQ struct{ got *[]*mimeproc.Extracted }
+
+func (q capQ) Quarantine(_ context.Context, _ *model.Message, ex []*mimeproc.Extracted) ([]service.Link, error) {
+	*q.got = append(*q.got, ex...)
+	return nil, nil
+}
+
+// Regression: duplicate top-level Content-* fields were first-wins; a client
+// honouring the last one would show an attachment that was never extracted.
+// The whole message is now quarantined.
+func TestConflictingTopLevelHeadersQuarantineWhole(t *testing.T) {
+	var got []*mimeproc.Extracted
+	proc := NewProcessor(capQ{&got}, ProcessorOptions{Hostname: "gw.example.com", GatewayID: "gw", LinkTTL: time.Hour},
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	raw := "From: a@ext.org\r\nTo: u@example.com\r\nContent-Type: text/plain\r\n" +
+		"Content-Type: application/x-msdownload; name=evil.exe\r\nContent-Transfer-Encoding: base64\r\n\r\nTVqQAAMAAAAEAAAA\r\n"
+	out, err := proc.Process(context.Background(), Envelope{MailFrom: "a@ext.org", RcptTo: []string{"u@example.com"}, RemoteAddr: "192.0.2.1:25"}, []byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "TVqQAAMAAAAEAAAA") {
+		t.Fatal("ambiguous body relayed")
+	}
+	if len(got) != 1 || got[0].Filename != "original-message.eml" {
+		t.Fatalf("whole message must be quarantined, got %d", len(got))
 	}
 }

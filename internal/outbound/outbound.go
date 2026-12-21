@@ -4,16 +4,21 @@
 package outbound
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"mime"
+	netmail "net/mail"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/emersion/go-message/textproto"
 	"github.com/emersion/go-smtp"
 	"github.com/google/uuid"
 
@@ -152,6 +157,34 @@ func addrIn(addr string, list []string) bool {
 	return false
 }
 
+// headerFromMatches reports whether the message has at least one From address
+// and every From address (across all From fields) equals the envelope sender.
+// An exempt envelope sender alone is not enough: MAIL FROM is set by whoever
+// talks SMTP, so a user could otherwise send under an exempt bot's envelope
+// with their own From header and bypass DLP.
+func headerFromMatches(raw []byte, mailFrom string) bool {
+	h, err := textproto.ReadHeader(bufio.NewReader(bytes.NewReader(raw)))
+	if err != nil {
+		return false
+	}
+	n := 0
+	for _, v := range h.Values("From") {
+		addrs, err := (&netmail.AddressParser{WordDecoder: &mime.WordDecoder{
+			CharsetReader: func(_ string, r io.Reader) (io.Reader, error) { return r, nil },
+		}}).ParseList(v)
+		if err != nil {
+			return false
+		}
+		for _, a := range addrs {
+			if !strings.EqualFold(a.Address, mailFrom) {
+				return false
+			}
+			n++
+		}
+	}
+	return n > 0
+}
+
 func domainOf(addr string) string {
 	return strings.ToLower(addr[strings.LastIndexByte(addr, '@')+1:])
 }
@@ -192,7 +225,7 @@ var errTemp = &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 3, 0
 // Process implements gateway.MessageProcessor for the outbound listener.
 func (s *Service) Process(ctx context.Context, env gateway.Envelope, raw []byte) ([]byte, error) {
 	pol := s.dyn.Load()
-	if addrIn(env.MailFrom, pol.ExemptSenders) {
+	if addrIn(env.MailFrom, pol.ExemptSenders) && headerFromMatches(raw, env.MailFrom) {
 		return raw, nil
 	}
 	if !pol.ScanInternal && len(env.RcptTo) > 0 {

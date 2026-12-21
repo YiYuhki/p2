@@ -45,6 +45,7 @@ type extractor struct {
 	images    []Image
 	problems  []string
 	encrypted []string
+	unknown   bool // the top-level file matched no readable format
 }
 
 // Extracted is everything pulled out of one attachment.
@@ -58,13 +59,17 @@ type Extracted struct {
 	// archives, password-protected documents). They are separated from
 	// Problems so the policy can treat them differently.
 	Encrypted []string
+	// Unknown is set when the attachment itself is in no format the
+	// extractor can read (media, executables, unknown binaries): nothing in
+	// it was inspected, so the caller reports it as uninspectable.
+	Unknown bool
 }
 
 // Extract walks an attachment (recursively for archives and documents).
 func Extract(location, filename string, data []byte, lim Limits) Extracted {
 	x := &extractor{lim: lim, budget: lim.MaxInflate}
 	x.file(location, filename, data, 0)
-	return Extracted{Texts: x.texts, Images: x.images, Problems: x.problems, Encrypted: x.encrypted}
+	return Extracted{Texts: x.texts, Images: x.images, Problems: x.problems, Encrypted: x.encrypted, Unknown: x.unknown}
 }
 
 // ExtractText returns the text found in an attachment and a list of parts
@@ -146,7 +151,10 @@ func (x *extractor) file(loc, name string, data []byte, depth int) {
 	case ext == ".eml" || bytes.HasPrefix(data, []byte("From:")) || bytes.HasPrefix(data, []byte("Received:")):
 		x.add(loc, decodeText(data))
 	default:
-		// Images, executables, media: no text to inspect.
+		// Executables, media, unknown binaries: no text to inspect.
+		if depth == 0 {
+			x.unknown = true
+		}
 	}
 }
 

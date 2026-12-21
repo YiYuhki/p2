@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -91,6 +92,9 @@ func fetch(t *testing.T, c *http.Client, method, u string, form url.Values) (*ht
 	if form != nil {
 		req, _ = http.NewRequest(method, u, strings.NewReader(form.Encode()))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		// What a modern browser sends with a form post from the portal's own
+		// page; the DLP endpoints refuse POSTs that carry no origin evidence.
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
 	} else {
 		req, _ = http.NewRequest(method, u, nil)
 	}
@@ -299,5 +303,74 @@ func TestCodeMessage(t *testing.T) {
 		if !strings.Contains(msg, want) {
 			t.Errorf("missing %q", want)
 		}
+	}
+}
+
+// Regression: the DLP admin/hold POSTs relied on SameSite=Lax alone; a POST
+// without origin evidence, or with a foreign/Host-only Origin, is refused.
+func TestStrictOriginForDLPPosts(t *testing.T) {
+	base := "https://portal.example.com"
+	mk := func(h map[string]string) *http.Request {
+		r := httptest.NewRequest("POST", "http://portal.example.com/dlp/admin/auth", nil)
+		for k, v := range h {
+			r.Header.Set(k, v)
+		}
+		return r
+	}
+	for _, c := range []struct {
+		h  map[string]string
+		ok bool
+	}{
+		{map[string]string{}, false},
+		{map[string]string{"Sec-Fetch-Site": "same-origin"}, true},
+		{map[string]string{"Sec-Fetch-Site": "same-site"}, false},
+		{map[string]string{"Sec-Fetch-Site": "cross-site", "Origin": base}, false},
+		{map[string]string{"Origin": base}, true},
+		{map[string]string{"Origin": "http://portal.example.com"}, false}, // scheme differs
+		{map[string]string{"Origin": "https://portal.example.com.evil.net"}, false},
+		{map[string]string{"Origin": "null"}, false},
+	} {
+		if got := strictSameOrigin(mk(c.h), base); got != c.ok {
+			t.Errorf("headers %v: got %v, want %v", c.h, got, c.ok)
+		}
+	}
+	if strictSameOrigin(mk(map[string]string{"Origin": base}), "") {
+		t.Error("no public_base_url: Origin cannot be validated")
+	}
+}
+
+// Regression: resending a code reset the attempt budget, so guesses were
+// unlimited. Failures now persist across resends per (address, client /64)
+// and per address.
+func TestOTPLockoutAcrossResends(t *testing.T) {
+	ctx := context.Background()
+	c := NewMemoryCodes()
+	email := "bob@example.com"
+	// Guesses with no pending code are not counted.
+	for i := 0; i < 20; i++ {
+		c.CheckFrom(ctx, email, "198.51.100.1", "000000", 3)
+	}
+	for i := 0; i < otpLockPerClient; i++ {
+		c.Put(ctx, email, "123456", time.Minute, 0) // fresh code each round
+		c.CheckFrom(ctx, email, "198.51.100.1", "000000", 3)
+	}
+	c.Put(ctx, email, "123456", time.Minute, 0)
+	if ok, _ := c.CheckFrom(ctx, email, "198.51.100.1", "123456", 3); ok {
+		t.Fatal("locked-out client must be refused even with the right code")
+	}
+	if ok, _ := c.CheckFrom(ctx, email, "203.0.113.5", "123456", 3); !ok {
+		t.Fatal("another client is not locked out by the first one's failures")
+	}
+	// Per-address cap across many clients.
+	for i := 0; i < otpLockPerAddress; i++ {
+		c.Put(ctx, email, "123456", time.Minute, 0)
+		c.CheckFrom(ctx, email, clientNet("2001:db8:"+strconv.Itoa(i)+"::1"), "000000", 99)
+	}
+	c.Put(ctx, email, "123456", time.Minute, 0)
+	if ok, _ := c.CheckFrom(ctx, email, "192.0.2.77", "123456", 3); ok {
+		t.Fatal("address-wide lockout must apply to every client")
+	}
+	if clientNet("2001:db8:1:2::1") != clientNet("2001:db8:1:2:ffff::2") {
+		t.Fatal("IPv6 clients are keyed by /64")
 	}
 }

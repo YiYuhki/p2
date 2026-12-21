@@ -251,6 +251,12 @@ func TestAdminEventsAndExport(t *testing.T) {
 	if resp, _ := fetch(t, c, "GET", base+"/dlp/admin/export?kind=bogus", nil); resp.StatusCode != 400 {
 		t.Fatalf("bad kind should 400, got %d", resp.StatusCode)
 	}
+	// Regression: the export was not rate-limited. Two exports were spent
+	// above; the burst allows one more, then 429.
+	fetch(t, c, "GET", base+"/dlp/admin/export?kind=events", nil)
+	if resp, _ := fetch(t, c, "GET", base+"/dlp/admin/export?kind=events", nil); resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("export over the burst should 429, got %d", resp.StatusCode)
+	}
 }
 
 func TestCSVSafe(t *testing.T) {

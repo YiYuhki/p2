@@ -3,7 +3,6 @@
 package smtpclient
 
 import (
-	"bytes"
 	"crypto/tls"
 	"errors"
 	"io"
@@ -114,7 +113,7 @@ func sendMail(c *smtp.Client, from string, to []string, msg []byte) error {
 	}
 	// Until Close sends the terminating "." the server cannot accept the
 	// message, so a write error here is a definite failure.
-	if _, err := io.Copy(w, bytes.NewReader(msg)); err != nil {
+	if _, err := w.Write(NormalizeCRLF(msg)); err != nil {
 		return err
 	}
 	if err := w.Close(); err != nil {
@@ -125,6 +124,40 @@ func sendMail(c *smtp.Client, from string, to []string, msg []byte) error {
 		return &ResultUnknownError{Err: err}
 	}
 	return nil
+}
+
+// NormalizeCRLF turns every bare CR and bare LF into CRLF. The DATA writer
+// dot-stuffs only after a full line break, so a bare CR left in place lets
+// "\r.\r\n" through unstuffed: a next hop that treats a bare CR as a line end
+// would see the end of DATA there and parse the rest as new SMTP commands
+// (SMTP smuggling). Normalising first makes the writer stuff every such dot.
+// The input is returned unchanged (no copy) when it is already clean.
+func NormalizeCRLF(msg []byte) []byte {
+	clean := true
+	for i, c := range msg {
+		if (c == '\r' && (i+1 >= len(msg) || msg[i+1] != '\n')) || (c == '\n' && (i == 0 || msg[i-1] != '\r')) {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return msg
+	}
+	out := make([]byte, 0, len(msg)+len(msg)/64+2)
+	for i := 0; i < len(msg); i++ {
+		switch c := msg[i]; {
+		case c == '\r':
+			out = append(out, '\r', '\n')
+			if i+1 < len(msg) && msg[i+1] == '\n' {
+				i++
+			}
+		case c == '\n':
+			out = append(out, '\r', '\n')
+		default:
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func isASCII(s string) bool {

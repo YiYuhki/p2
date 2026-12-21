@@ -5,14 +5,16 @@
 // the gateway observed and trust that the gateway — not a later hop — vouched
 // for them.
 //
-// Only the sealing side (adding a fresh i=1 … or i=N+1 set) is implemented; the
-// gateway does not currently consume inbound ARC chains, so a received chain is
-// always sealed with cv=none (no prior chain) in this version.
+// The gateway continues an existing chain: it validates the received chain
+// (Validate, against the message as received) and adds instance i=N+1 with the
+// resulting cv (none for no prior chain, pass, or fail). A chain that cannot be
+// validated is sealed with cv=fail, never cv=none, so a downstream verifier
+// cannot be tricked into treating a forged prior chain as absent.
 package arc
 
 import (
+	"context"
 	"crypto"
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -21,12 +23,13 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"time"
 )
 
-// LoadSealer reads a PEM private key (PKCS#1 or PKCS#8 RSA) and returns a
+// LoadSealer reads a PEM RSA private key (PKCS#1 or PKCS#8) and returns a
 // Sealer, or an error. A nil-returning New (empty domain/selector) surfaces as
 // an error here so misconfiguration is caught at startup.
 func LoadSealer(domain, selector, authServ, keyFile string) (*Sealer, error) {
@@ -49,7 +52,9 @@ func LoadSealer(domain, selector, authServ, keyFile string) (*Sealer, error) {
 	return s, nil
 }
 
-func parseKey(der []byte) (crypto.Signer, error) {
+// parseKey accepts only RSA keys: the seal is stamped a=rsa-sha256, so any
+// other key type would produce signatures no verifier accepts.
+func parseKey(der []byte) (*rsa.PrivateKey, error) {
 	if k, err := x509.ParsePKCS1PrivateKey(der); err == nil {
 		return k, nil
 	}
@@ -57,13 +62,10 @@ func parseKey(der []byte) (crypto.Signer, error) {
 	if err != nil {
 		return nil, err
 	}
-	switch k := k.(type) {
-	case *rsa.PrivateKey:
-		return k, nil
-	case ed25519.PrivateKey:
+	if k, ok := k.(*rsa.PrivateKey); ok {
 		return k, nil
 	}
-	return nil, fmt.Errorf("unsupported key type %T", k)
+	return nil, fmt.Errorf("unsupported key type %T (ARC sealing requires an RSA key)", k)
 }
 
 // Sealer adds an ARC set to a message using the gateway's signing key.
@@ -71,20 +73,31 @@ type Sealer struct {
 	domain   string
 	selector string
 	authServ string // authserv-id used in the ARC-Authentication-Results
-	key      crypto.Signer
+	key      *rsa.PrivateKey
 	now      func() time.Time
+	// lookupTXT resolves DKIM key records when validating a received chain.
+	lookupTXT func(ctx context.Context, name string) ([]string, error)
 }
 
-// New returns a Sealer, or nil when any required field is empty (disabled), so
-// callers need not check.
+// New returns a Sealer, or nil when any required field is empty or the key is
+// not RSA (disabled), so callers need not check.
 func New(domain, selector, authServ string, key crypto.Signer) *Sealer {
-	if domain == "" || selector == "" || key == nil {
+	rk, ok := key.(*rsa.PrivateKey)
+	if domain == "" || selector == "" || !ok || rk == nil {
 		return nil
 	}
 	if authServ == "" {
 		authServ = domain
 	}
-	return &Sealer{domain: domain, selector: selector, authServ: authServ, key: key, now: time.Now}
+	return &Sealer{domain: domain, selector: selector, authServ: authServ, key: rk, now: time.Now,
+		lookupTXT: net.DefaultResolver.LookupTXT}
+}
+
+// SetLookupTXT overrides the DNS TXT lookup used by Validate (tests).
+func (s *Sealer) SetLookupTXT(f func(ctx context.Context, name string) ([]string, error)) {
+	if s != nil && f != nil {
+		s.lookupTXT = f
+	}
 }
 
 // amsHeaders is the header set the ARC-Message-Signature covers when present,
@@ -94,11 +107,31 @@ var amsHeaders = []string{
 	"MIME-Version", "Content-Type", "Content-Transfer-Encoding", "Authentication-Results",
 }
 
-// Seal prepends a fresh ARC set (ARC-Authentication-Results, ARC-Message-
-// Signature, ARC-Seal; instance i=1, cv=none) to raw and returns the result. A
-// nil Sealer returns raw unchanged. authResults is the RFC 8601 method list the
-// gateway produced (without the leading authserv-id), e.g. "spf=pass; dkim=fail".
+// Chain validation states (the ARC-Seal cv= values).
+const (
+	CVNone = "none"
+	CVPass = "pass"
+	CVFail = "fail"
+)
+
+// maxInstances is the RFC 8617 §4.2.1 upper bound on ARC set instances.
+const maxInstances = 50
+
+// Seal adds an ARC set to raw without a validation result for the received
+// chain: with no prior chain it seals i=1 cv=none, otherwise i=N+1 cv=fail.
+// Use SealCV with the result of Validate to continue a chain with cv=pass.
 func (s *Sealer) Seal(raw []byte, authResults string) ([]byte, error) {
+	return s.SealCV(raw, authResults, "")
+}
+
+// SealCV prepends ARC set i=N+1 (ARC-Authentication-Results, ARC-Message-
+// Signature, ARC-Seal) to raw, where N is the highest instance already present.
+// cv is the validation result of the received chain (from Validate): it is
+// only honoured as "pass" when the chain is structurally intact; anything else
+// with a prior chain seals cv=fail. A nil Sealer returns raw unchanged.
+// authResults is the RFC 8601 method list the gateway produced (without the
+// leading authserv-id), e.g. "spf=pass; dkim=fail".
+func (s *Sealer) SealCV(raw []byte, authResults, cv string) ([]byte, error) {
 	if s == nil {
 		return raw, nil
 	}
@@ -106,32 +139,52 @@ func (s *Sealer) Seal(raw []byte, authResults string) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("arc: message has no header/body separator")
 	}
+	parsed := parseHeaders(headers)
+	sets, maxI, intact := collectSets(parsed)
+	if maxI >= maxInstances {
+		return nil, fmt.Errorf("arc: chain already has %d instances", maxI)
+	}
+	switch {
+	case maxI == 0:
+		cv = CVNone
+	case !intact || cv != CVPass:
+		cv = CVFail
+	}
+	inst := maxI + 1
 	t := s.now().Unix()
 
-	// ---- ARC-Authentication-Results (i=1) ----
+	// ---- ARC-Authentication-Results ----
 	if authResults == "" {
 		authResults = "none"
 	}
-	aar := fmt.Sprintf("i=1; %s; %s", s.authServ, authResults)
+	aar := fmt.Sprintf("i=%d; %s; %s", inst, s.authServ, authResults)
 
-	// ---- ARC-Message-Signature (i=1) ----
+	// ---- ARC-Message-Signature ----
 	bh := base64.StdEncoding.EncodeToString(sha256Sum(relaxedBody(body)))
-	present := selectHeaders(headers, amsHeaders)
+	present := selectFrom(parsed, amsHeaders)
 	hlist := make([]string, len(present))
 	for i, h := range present {
 		hlist[i] = h.name
 	}
-	amsTags := fmt.Sprintf("i=1; a=rsa-sha256; c=relaxed/relaxed; d=%s; s=%s; t=%d; bh=%s; h=%s; b=",
-		s.domain, s.selector, t, bh, strings.Join(hlist, ":"))
+	amsTags := fmt.Sprintf("i=%d; a=rsa-sha256; c=relaxed/relaxed; d=%s; s=%s; t=%d; bh=%s; h=%s; b=",
+		inst, s.domain, s.selector, t, bh, strings.Join(hlist, ":"))
 	amsSig, err := s.sign(amsSigningInput(present, amsTags))
 	if err != nil {
 		return nil, err
 	}
 	amsFull := amsTags + amsSig
 
-	// ---- ARC-Seal (i=1) ----
-	asTags := fmt.Sprintf("i=1; a=rsa-sha256; cv=none; d=%s; s=%s; t=%d; b=", s.domain, s.selector, t)
-	asSig, err := s.sign(sealSigningInput(aar, amsFull, asTags))
+	// ---- ARC-Seal ----
+	asTags := fmt.Sprintf("i=%d; a=rsa-sha256; cv=%s; d=%s; s=%s; t=%d; b=", inst, cv, s.domain, s.selector, t)
+	var prior strings.Builder
+	if cv == CVPass {
+		// A passing chain is sealed as a whole: every earlier set, in order.
+		for i := 1; i <= maxI; i++ {
+			prior.WriteString(setInput(sets[i], false))
+			prior.WriteString("\r\n")
+		}
+	}
+	asSig, err := s.sign(prior.String() + sealSigningInput(aar, amsFull, asTags))
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +203,7 @@ func (s *Sealer) Seal(raw []byte, authResults string) ([]byte, error) {
 
 func (s *Sealer) sign(input string) (string, error) {
 	sum := sha256.Sum256([]byte(input))
-	sig, err := s.key.Sign(rand.Reader, sum[:], crypto.SHA256)
+	sig, err := rsa.SignPKCS1v15(rand.Reader, s.key, crypto.SHA256, sum[:])
 	if err != nil {
 		return "", fmt.Errorf("arc: sign: %w", err)
 	}
@@ -208,14 +261,21 @@ func toCRLF(s string) string {
 }
 
 // selectHeaders returns, for each wanted name (case-insensitive, in order), the
-// first matching header found in the block; names not present are skipped.
+// bottom-most not yet selected instance in the block; names not present are
+// skipped. This is the RFC 6376 §5.4.2 order verifiers use, so a header added
+// on top of the signed one (e.g. a second From) does not change what verifies.
 func selectHeaders(block string, want []string) []header {
-	parsed := parseHeaders(block)
+	return selectFrom(parseHeaders(block), want)
+}
+
+func selectFrom(parsed []header, want []string) []header {
+	used := make([]bool, len(parsed))
 	var out []header
 	for _, w := range want {
-		for _, h := range parsed {
-			if strings.EqualFold(h.name, w) {
-				out = append(out, h)
+		for i := len(parsed) - 1; i >= 0; i-- {
+			if !used[i] && strings.EqualFold(parsed[i].name, w) {
+				used[i] = true
+				out = append(out, parsed[i])
 				break
 			}
 		}

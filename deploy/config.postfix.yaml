@@ -21,7 +21,12 @@ dkim:
 portal:
   listen: ":8080"
   public_base_url: ${PORTAL_BASE_URL}
-  trust_proxy_headers: true
+  # No reverse proxy in this stack: browsers reach the portal directly, so
+  # X-Forwarded-For must NOT be trusted (with Docker's userland proxy every
+  # published-port client would appear to come from the bridge gateway and
+  # could then pick its own rate-limit key). Put a TLS proxy in front and set
+  # trust_proxy_headers + trusted_proxies (the proxy's address) if you add one.
+  trust_proxy_headers: false
   tls_cert_file: ${SECMAIL_TLS_CERT}   # empty => portal serves plain HTTP
   tls_key_file: ${SECMAIL_TLS_KEY}
   auth:
@@ -56,10 +61,13 @@ analysis:
 # Outgoing mail inspection (DLP). Mail submitted by an internal user to the
 # Postfix submission port (:587) is forced through secmail :10025, scanned, and
 # (if cleared) relayed back to Postfix :10026, which sends it onward.
+# :10025 is not published on the host, and only the "mail" container (fixed
+# address on the compose network, see docker-compose.postfix.yml) may use it:
+# anything else that could reach it would be relaying through the gateway.
 outbound:
   enabled: true
   listen: ":10025"
-  allowed_clients: ["127.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "10.0.0.0/8"]
+  allowed_clients: ["${MAIL_CONTAINER_IP}"]
   next_hop:
     addr: mail:10026
 dlp:

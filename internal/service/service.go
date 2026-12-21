@@ -80,6 +80,14 @@ func (s *Service) SetBlockedExtensions(exts []string) {
 	s.blockedExt.Store(&m)
 }
 
+// IsBlockedFilename reports whether name has a blocked extension. The MIME
+// rewriter uses it to refuse signed/encrypted passthrough for messages that
+// carry a blocked file type.
+func (s *Service) IsBlockedFilename(name string) bool {
+	ext := fileExt(name)
+	return ext != "" && (*s.blockedExt.Load())[ext]
+}
+
 // fileExt returns the lower-cased extension of name without the dot ("" if none).
 // Trailing dots and whitespace are stripped first so a name like "evil.exe."
 // (which Windows and many mail clients save/execute as "evil.exe") is classified

@@ -145,9 +145,13 @@ func NewS3(ctx context.Context, cfg config.S3Config) (*S3, error) {
 }
 
 func (s *S3) Put(ctx context.Context, key string, r io.Reader, size int64) error {
-	_, err := s.client.PutObject(ctx, s.bucket, key, r, size, minio.PutObjectOptions{
-		ContentType: "application/octet-stream",
-	})
+	opts := minio.PutObjectOptions{ContentType: "application/octet-stream"}
+	if size < 0 {
+		// Unknown length: bound the multipart buffer (minio otherwise sizes the
+		// part for a 5 TiB object, ~537 MiB of memory per concurrent upload).
+		opts.PartSize = 16 << 20
+	}
+	_, err := s.client.PutObject(ctx, s.bucket, key, r, size, opts)
 	return err
 }
 

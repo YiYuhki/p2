@@ -106,3 +106,39 @@ func TestRedisCodesAtomic(t *testing.T) {
 		t.Fatal("check recreated a destroyed key")
 	}
 }
+
+// Regression (redis store): the OTP failure lockout persists across resends.
+func TestRedisCodesLockoutAcrossResends(t *testing.T) {
+	addr := os.Getenv("SECMAIL_TEST_REDIS")
+	if addr == "" {
+		t.Skip("SECMAIL_TEST_REDIS not set")
+	}
+	ctx := context.Background()
+	rdb := redis.NewClient(&redis.Options{Addr: addr})
+	defer rdb.Close()
+	codes := NewRedisCodes(rdb, "test-"+uuid.NewString()[:8])
+	email := "lock@example.com"
+	put := func() {
+		t.Helper()
+		for i := 0; i < 50; i++ {
+			if ok, err := codes.Put(ctx, email, "123456", time.Minute, time.Millisecond); err != nil {
+				t.Fatal(err)
+			} else if ok {
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		t.Fatal("could not issue a code")
+	}
+	for i := 0; i < otpLockPerClient; i++ {
+		put()
+		codes.CheckFrom(ctx, email, "198.51.100.1", "000000", 3)
+	}
+	put()
+	if ok, _ := codes.CheckFrom(ctx, email, "198.51.100.1", "123456", 3); ok {
+		t.Fatal("locked-out client accepted")
+	}
+	if ok, _ := codes.CheckFrom(ctx, email, "203.0.113.5", "123456", 3); !ok {
+		t.Fatal("other client must not be locked out")
+	}
+}

@@ -45,6 +45,13 @@ var (
 		Help: "DLP findings, by severity (high/medium/low).",
 	}, []string{"severity"})
 
+	// WebhookDropped counts webhook events dropped because the delivery queue
+	// was full (the endpoint is slow or down and the backlog hit its bound).
+	WebhookDropped = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "secmail_webhook_dropped_total",
+		Help: "Webhook events dropped because the delivery queue was full.",
+	})
+
 	// DLPScanSeconds measures how long a full message scan takes.
 	DLPScanSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
 		Name:    "secmail_dlp_scan_seconds",
@@ -100,7 +107,7 @@ func init() {
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		InboundMessages, Attachments, Verdicts, OutboundMessages,
 		DLPFindings, DLPScanSeconds, ExternalToolSeconds, Holds, PortalRequests, InboundAuth,
-		TLSCertExpiry,
+		TLSCertExpiry, WebhookDropped,
 	)
 }
 

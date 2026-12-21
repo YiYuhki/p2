@@ -108,7 +108,11 @@ func (l *LimitListener) reject(c net.Conn, reason string) {
 // IPv6 address (one subscriber typically owns a whole /64, so per-address
 // keying would let a single host open unlimited connections).
 func clientKey(a net.Addr) string {
-	h := a.String()
+	return clientKeyString(a.String())
+}
+
+// clientKeyString is clientKey for a "host:port" (or bare host) string.
+func clientKeyString(h string) string {
 	if host, _, err := net.SplitHostPort(h); err == nil {
 		h = host
 	}

@@ -8,7 +8,6 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -18,6 +17,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/emersion/go-smtp"
@@ -82,19 +82,75 @@ type BackendOptions struct {
 	// RateLimit, if set, caps the per-client-IP message rate at MAIL. nil
 	// disables it.
 	RateLimit RateLimiter
+	// MaxConcurrentData caps how many messages are processed (parsed,
+	// quarantined, scanned) at once across all connections; default 32.
+	// MaxConcurrentDataPerIP caps it per client (IPv4 address / IPv6 /64);
+	// default 8. Over a cap DATA is tempfailed so the sender retries later.
+	MaxConcurrentData      int
+	MaxConcurrentDataPerIP int
 }
 
 type Backend struct {
 	proc MessageProcessor
 	opts BackendOptions
 	log  *slog.Logger
+
+	dataSem chan struct{}
+	ipMu    sync.Mutex
+	ipData  map[string]int
 }
+
+const (
+	defaultMaxConcurrentData      = 32
+	defaultMaxConcurrentDataPerIP = 8
+	// dataSlotWait is how long a message waits for a free global processing
+	// slot before DATA is tempfailed.
+	dataSlotWait = 30 * time.Second
+)
 
 func NewBackend(proc MessageProcessor, opts BackendOptions, log *slog.Logger) *Backend {
 	if opts.Name == "" {
 		opts.Name = "inbound"
 	}
-	return &Backend{proc: proc, opts: opts, log: log.With("direction", opts.Name)}
+	if opts.MaxConcurrentData <= 0 {
+		opts.MaxConcurrentData = defaultMaxConcurrentData
+	}
+	if opts.MaxConcurrentDataPerIP <= 0 {
+		opts.MaxConcurrentDataPerIP = defaultMaxConcurrentDataPerIP
+	}
+	return &Backend{proc: proc, opts: opts, log: log.With("direction", opts.Name),
+		dataSem: make(chan struct{}, opts.MaxConcurrentData), ipData: map[string]int{}}
+}
+
+var errBusy = &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 3, 2},
+	Message: "Too many messages in progress, please retry later"}
+
+// acquireData reserves a processing slot for one message from client key ip.
+// It returns a release func, or errBusy when a cap is reached.
+func (b *Backend) acquireData(ip string) (func(), error) {
+	b.ipMu.Lock()
+	if b.ipData[ip] >= b.opts.MaxConcurrentDataPerIP {
+		b.ipMu.Unlock()
+		return nil, errBusy
+	}
+	b.ipData[ip]++
+	b.ipMu.Unlock()
+	releaseIP := func() {
+		b.ipMu.Lock()
+		if b.ipData[ip]--; b.ipData[ip] <= 0 {
+			delete(b.ipData, ip)
+		}
+		b.ipMu.Unlock()
+	}
+	t := time.NewTimer(dataSlotWait)
+	defer t.Stop()
+	select {
+	case b.dataSem <- struct{}{}:
+		return func() { <-b.dataSem; releaseIP() }, nil
+	case <-t.C:
+		releaseIP()
+		return nil, errBusy
+	}
 }
 
 var errClientDenied = &smtp.SMTPError{Code: 554, EnhancedCode: smtp.EnhancedCode{5, 7, 1},
@@ -162,9 +218,14 @@ type session struct {
 	conn   *smtp.Conn
 	remote string
 
-	up   *smtp.Client
-	from string
-	rcpt []string
+	up     *smtp.Client
+	from   string
+	upOpts *smtp.MailOptions
+	rcpt   []string
+	// upExtra is set when the upstream accepted a recipient that the client
+	// was then refused (greylisted): the upstream transaction must be rebuilt
+	// with only the accepted recipients before DATA.
+	upExtra bool
 }
 
 var (
@@ -199,7 +260,7 @@ var errSenderDenied = &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode
 func (s *session) Mail(from string, opts *smtp.MailOptions) error {
 	s.resetState()
 	// Per-IP message-rate cap, checked before the upstream is dialled.
-	if s.b.opts.RateLimit != nil && !s.b.opts.RateLimit.Allow(hostOnly(s.remote)) {
+	if s.b.opts.RateLimit != nil && !s.b.opts.RateLimit.Allow(clientKeyString(s.remote)) {
 		return errRateLimited
 	}
 	// Null sender (bounces) is allowed; otherwise enforce SenderDomains.
@@ -224,7 +285,7 @@ func (s *session) Mail(from string, opts *smtp.MailOptions) error {
 	if err := s.up.Mail(from, upOpts); err != nil {
 		return s.upstreamErr(err)
 	}
-	s.from = from
+	s.from, s.upOpts = from, upOpts
 	return nil
 }
 
@@ -235,13 +296,18 @@ func (s *session) Rcpt(to string, _ *smtp.RcptOptions) error {
 	if len(s.b.opts.RecipientDomains) > 0 && !domainIn(to, s.b.opts.RecipientDomains) {
 		return errRelayDenied
 	}
-	// Greylist before forwarding upstream so a deferred recipient is not
-	// accepted by the backend. The null sender (bounces) is never greylisted.
-	if s.b.opts.Greylist != nil && s.from != "" && !s.b.opts.Greylist.Allow(hostOnly(s.remote), s.from, to) {
-		return errGreylisted
-	}
+	// The upstream verdict comes first: a nonexistent user gets the
+	// backend's 550 rather than a 451 that invites retries, and no greylist
+	// state is created for addresses that cannot receive mail.
 	if err := s.up.Rcpt(to, nil); err != nil {
 		return s.upstreamErr(err)
+	}
+	// The null sender (bounces) is never greylisted.
+	if s.b.opts.Greylist != nil && s.from != "" && !s.b.opts.Greylist.Allow(hostOnly(s.remote), s.from, to) {
+		// The upstream now holds a recipient the client was refused; it is
+		// dropped by rebuilding the upstream transaction before DATA.
+		s.upExtra = true
+		return errGreylisted
 	}
 	s.rcpt = append(s.rcpt, to)
 	return nil
@@ -284,6 +350,15 @@ func (s *session) Data(r io.Reader) error {
 		_, env.TLS = s.conn.TLSConnectionState()
 	}
 
+	release, err := s.b.acquireData(clientKeyString(s.remote))
+	if err != nil {
+		s.b.log.Warn("data processing limit reached", "remote", s.remote)
+		s.abortUpstream()
+		s.resetState()
+		return err
+	}
+	defer release()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	out, err := s.b.proc.Process(ctx, env, raw)
@@ -298,11 +373,18 @@ func (s *session) Data(r io.Reader) error {
 		return err
 	}
 
+	if s.upExtra {
+		if err := s.rebuildUpstream(); err != nil {
+			return err
+		}
+	}
 	w, err := s.up.Data()
 	if err != nil {
 		return s.upstreamErr(err)
 	}
-	if _, err := io.Copy(w, bytes.NewReader(out)); err != nil {
+	// Bare CR/LF are normalised so the DATA writer dot-stuffs every line and
+	// no "\r.\r\n" reaches the next hop unstuffed (SMTP smuggling).
+	if _, err := w.Write(smtpclient.NormalizeCRLF(out)); err != nil {
 		w.Close()
 		return s.upstreamErr(err)
 	}
@@ -316,6 +398,29 @@ func (s *session) Data(r io.Reader) error {
 	s.resetState()
 	return nil
 }
+
+// rebuildUpstream replaces the upstream transaction with one that carries
+// only the recipients the client was granted (RSET, MAIL, RCPT...).
+func (s *session) rebuildUpstream() error {
+	if err := s.up.Reset(); err != nil {
+		return s.upstreamErr(err)
+	}
+	if err := s.up.Mail(s.from, s.upOpts); err != nil {
+		return s.upstreamErr(err)
+	}
+	for _, r := range s.rcpt {
+		if err := s.up.Rcpt(r, nil); err != nil {
+			s.abortUpstream()
+			s.b.log.Warn("upstream refused recipient on transaction rebuild", "rcpt", r, "err", err)
+			return errTempFailRebuild
+		}
+	}
+	s.upExtra = false
+	return nil
+}
+
+var errTempFailRebuild = &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 4, 0},
+	Message: "Temporary failure relaying the message, please retry"}
 
 // upstreamErr forwards upstream SMTP replies verbatim and maps transport
 // errors to a temporary failure. On transport errors the connection is
@@ -341,7 +446,9 @@ func (s *session) abortUpstream() {
 
 func (s *session) resetState() {
 	s.from = ""
+	s.upOpts = nil
 	s.rcpt = nil
+	s.upExtra = false
 }
 
 func (s *session) Reset() {

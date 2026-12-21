@@ -5,7 +5,19 @@
 #   MAIL_DOMAIN=acme.co.kr \
 #   MAIL_USERS="ceo:s3cret staff:p4ss security:adminpw" \
 #   PORTAL_BASE_URL=https://sec-mail.acme.co.kr \
+#   SECMAIL_SESSION_SECRET=$(openssl rand -hex 32) \
+#   SECMAIL_INTERNAL_TOKEN=$(openssl rand -hex 32) \
+#   SECMAIL_ADMIN_TOKEN=$(openssl rand -hex 32) \
+#   S3_SECRET_KEY=$(openssl rand -hex 24) \
 #   docker compose -f deploy/docker-compose.postfix.yml up --build
+#
+# The secrets have no defaults: compose refuses to start until they are set.
+#
+# Attachment analysis: no analyzer runs by default, so attachments stay
+# pending until a real analyzer (docs/analyzer-contract.md; see
+# docker-compose.analyzer.yml) consumes the queue. For a quick local demo only,
+# "--profile demo" starts mock-analyzer, which marks EVERY attachment clean
+# (no scanning at all) — never use it with real mail.
 #
 # or put the same variables in a file and use it:
 #   cp deploy/postfix.env.example deploy/postfix.env   # then edit
@@ -43,17 +55,23 @@ services:
       MAIL_TIMEZONE: ${MAIL_TIMEZONE:-Asia/Seoul}
       PORTAL_BASE_URL: ${PORTAL_BASE_URL:-http://localhost:8080}
       TLS_ENABLED: ${TLS_ENABLED:-false}
-      SECMAIL_INTERNAL_TOKEN: ${SECMAIL_INTERNAL_TOKEN:-demo-internal-token-change-me}
-      SECMAIL_ADMIN_TOKEN: ${SECMAIL_ADMIN_TOKEN:-demo-admin-token-change-me}
-      SECMAIL_SESSION_SECRET: ${SECMAIL_SESSION_SECRET:-demo-session-secret-change-me-0123456789}
+      SECMAIL_INTERNAL_TOKEN: ${SECMAIL_INTERNAL_TOKEN:?set SECMAIL_INTERNAL_TOKEN (e.g. openssl rand -hex 32)}
+      SECMAIL_ADMIN_TOKEN: ${SECMAIL_ADMIN_TOKEN:?set SECMAIL_ADMIN_TOKEN (e.g. openssl rand -hex 32)}
+      SECMAIL_SESSION_SECRET: ${SECMAIL_SESSION_SECRET:?set SECMAIL_SESSION_SECRET (e.g. openssl rand -hex 32)}
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:-secmail}
-      S3_SECRET_KEY: ${S3_SECRET_KEY:-secmail-s3-secret}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY (e.g. openssl rand -hex 24)}
+      # The only client allowed on the outbound (DLP) listener :10025.
+      MAIL_CONTAINER_IP: 172.29.0.10
     volumes:
       - ./config.postfix.yaml:/etc/secmail/config.yaml:ro
       - certs:/certs:ro
+    networks:
+      default:
+        ipv4_address: 172.29.0.11
     ports:
       - "25:25"       # SMTP in (from the Internet)
-      - "10025:10025" # SMTP out (from Postfix, DLP-inspected)
+      # :10025 (outbound DLP) is deliberately NOT published: only the "mail"
+      # container reaches it over the compose network.
       - "8080:8080"   # download portal (HTTP, or HTTPS when TLS on)
       - "443:8080"    # portal over HTTPS when TLS on (host 443 -> container 8080)
       - "127.0.0.1:8081:8081"  # internal/admin API — demo only; keep private in production
@@ -74,8 +92,13 @@ services:
       MAIL_DOMAIN: ${MAIL_DOMAIN:-example.com}
       MAIL_USERS: "${MAIL_USERS:-alice:alicepass bob:bobpass security:securitypass}"
       TLS_ENABLED: ${TLS_ENABLED:-false}
+      # Only secmail may relay through Postfix (:25 delivery, :10026 re-injection).
+      SECMAIL_IP: 172.29.0.11
     volumes:
       - certs:/certs:ro
+    networks:
+      default:
+        ipv4_address: 172.29.0.10
     ports:
       - "143:143"     # IMAP + STARTTLS
       - "993:993"     # IMAPS (when TLS on)
@@ -110,13 +133,15 @@ services:
       retries: 60
     restart: unless-stopped
 
-  # Marks attachments clean so downloads are unblocked. Replace with the real
-  # analyzer via -f deploy/docker-compose.analyzer.yml.
+  # DEMO ONLY — INSECURE. Marks every attachment CLEAN without scanning (only
+  # the EICAR test string is flagged). Opt-in with "--profile demo"; use the
+  # real analyzer via -f deploy/docker-compose.analyzer.yml for anything else.
   mock-analyzer:
+    profiles: ["demo"]
     build: ..
     entrypoint: ["/usr/local/bin/mock-analyzer", "-redis", "redis:6379"]
     environment:
-      SECMAIL_INTERNAL_TOKEN: ${SECMAIL_INTERNAL_TOKEN:-demo-internal-token-change-me}
+      SECMAIL_INTERNAL_TOKEN: ${SECMAIL_INTERNAL_TOKEN:?set SECMAIL_INTERNAL_TOKEN}
     depends_on: [redis, secmail]
     restart: unless-stopped
 
@@ -139,7 +164,7 @@ services:
     image: rustfs/rustfs:latest
     environment:
       RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY:-secmail}
-      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY:-secmail-s3-secret}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY}
     volumes: [s3data:/data]
 
   # Internet stand-in: receives DLP-cleared outbound mail re-injected by Postfix.
@@ -147,6 +172,14 @@ services:
   mailpit:
     image: axllent/mailpit:latest
     ports: ["8025:8025"]   # web UI
+
+# Fixed subnet so the outbound listener and Postfix can allow exactly one peer
+# each (secmail 172.29.0.11, mail 172.29.0.10) instead of whole RFC 1918 ranges.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24
 
 volumes:
   pgdata:

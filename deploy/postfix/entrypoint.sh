@@ -8,6 +8,10 @@ set -eu
 DOMAIN="${MAIL_DOMAIN:-example.com}"
 # Space-separated "localpart:password" pairs.
 USERS="${MAIL_USERS:-alice:alicepass bob:bobpass security:securitypass}"
+# The secmail gateway: the only host Postfix relays for (:25 delivery and the
+# :10026 DLP re-injection hop). Never a whole private range: any container or
+# LAN host in it could otherwise relay through this server.
+SECMAIL_IP="${SECMAIL_IP:?set SECMAIL_IP to the secmail container address}"
 
 # ---- generate mailbox maps (single source of truth: $USERS) ----
 : > /etc/postfix/vmailbox
@@ -40,7 +44,7 @@ postconf -e \
   "mydestination=" \
   "inet_interfaces=all" \
   "inet_protocols=ipv4" \
-  "mynetworks=127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16" \
+  "mynetworks=127.0.0.0/8 $SECMAIL_IP/32" \
   "virtual_mailbox_domains=$DOMAIN" \
   "virtual_mailbox_maps=hash:/etc/postfix/vmailbox" \
   "virtual_transport=lmtp:inet:127.0.0.1:24" \
@@ -55,7 +59,7 @@ if ! grep -q "secmail demo" /etc/postfix/master.cf 2>/dev/null; then
   {
     echo ""
     echo "# ---- secmail demo services ----"
-    cat /etc/postfix/master.cf.extra
+    sed "s|__SECMAIL_IP__|$SECMAIL_IP|g" /etc/postfix/master.cf.extra
   } >> /etc/postfix/master.cf
 fi
 

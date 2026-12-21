@@ -452,7 +452,8 @@ func TestExemptions(t *testing.T) {
 	if err := e.send("kim@example.com", []string{"a@payroll-partner.com"}, mail("급여", "900101-1234567")); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.send("hr-bot@example.com", []string{"x@ext.org"}, mail("급여", "900101-1234567")); err != nil {
+	botMail := strings.Replace(mail("급여", "900101-1234567"), "From: kim@example.com", "From: HR Bot <hr-bot@example.com>", 1)
+	if err := e.send("hr-bot@example.com", []string{"x@ext.org"}, botMail); err != nil {
 		t.Fatal(err)
 	}
 	if e.next.count() != 2 {
@@ -565,6 +566,7 @@ func TestReloadPolicyExemptsSender(t *testing.T) {
 		Low: config.ActionAllow, Uninspectable: config.ActionNotify}
 	// Reload adds kim to the exempt senders (keeping the same actions).
 	e.svc.ReloadPolicy(Options{Actions: acts, ExemptSenders: []string{"kim@example.com"}})
+	// The message From is kim@example.com too, so the exemption applies.
 	if err := e.send("kim@example.com", []string{"partner@ext.org"}, mail("x", "주민번호 900101-1234567")); err != nil {
 		t.Fatal(err)
 	}
@@ -576,5 +578,22 @@ func TestReloadPolicyExemptsSender(t *testing.T) {
 	}
 	if _, es, _, _, _ := e.svc.Policy(); len(es) != 1 || es[0] != "kim@example.com" {
 		t.Fatalf("Policy() should reflect reload: %v", es)
+	}
+}
+
+// Regression: ExemptSenders matched only the envelope MAIL FROM, which any
+// internal user can set; the From header must name the exempt sender too.
+func TestExemptSenderRequiresMatchingFromHeader(t *testing.T) {
+	e := setup(t, func(o *Options) { o.ExemptSenders = []string{"hr-bot@example.com"} })
+	// Envelope says hr-bot, header says kim: DLP applies (high -> hold).
+	e.send("hr-bot@example.com", []string{"x@ext.org"}, mail("급여", "주민번호 900101-1234567"))
+	if e.next.count() != 0 {
+		t.Fatal("spoofed exempt envelope must not bypass DLP")
+	}
+	// Second From address that is not the bot: not exempt either.
+	two := strings.Replace(mail("급여", "주민번호 900101-1234567"), "From: kim@example.com", "From: hr-bot@example.com, kim@example.com", 1)
+	e.send("hr-bot@example.com", []string{"x@ext.org"}, two)
+	if e.next.count() != 0 {
+		t.Fatal("mixed From must not be exempt")
 	}
 }

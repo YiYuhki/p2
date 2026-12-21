@@ -141,10 +141,15 @@ func TestOCRLimitsAndTimeouts(t *testing.T) {
 	if !strings.Contains(joined, "2개 중 1개만") || !strings.Contains(joined, "시간 한도 초과") {
 		t.Fatalf("limits not reported: %v", rep.Uninspectable)
 	}
-	// Without an engine, images are ignored entirely.
+	// Without an engine, a text-sized image is not inspected and is reported
+	// as such (it used to be skipped silently); icons are still ignored.
 	s2, _ := NewScanner(Options{ScanAttachments: true})
-	if r := s2.ScanMessage(context.Background(), mimeWithImages(map[string][]byte{"1.png": blank(400, 200, 1)}, nil)); len(r.Uninspectable) != 0 {
-		t.Fatalf("OCR disabled should not report images: %v", r.Uninspectable)
+	if r := s2.ScanMessage(context.Background(), mimeWithImages(map[string][]byte{"1.png": blank(400, 200, 1)}, nil)); len(r.Uninspectable) != 1 ||
+		!strings.Contains(r.Uninspectable[0], "OCR 비활성화") {
+		t.Fatalf("OCR disabled must report the image as uninspectable: %v", r.Uninspectable)
+	}
+	if r := s2.ScanMessage(context.Background(), mimeWithImages(map[string][]byte{"icon.png": blank(16, 16, 1)}, nil)); len(r.Uninspectable) != 0 {
+		t.Fatalf("icons are not worth reporting: %v", r.Uninspectable)
 	}
 }
 
@@ -367,3 +372,60 @@ func TestASCII85ZeroShorthand(t *testing.T) {
 		t.Fatalf("got %v %v", got, err)
 	}
 }
+
+// Regression (review round 1): parts declared video/*, audio/* or image/*
+// (OCR off) were skipped by their declared type, so a CSV of resident numbers
+// labelled video/mp4 was allowed out uninspected. Classification is by the
+// bytes and filename now; whatever cannot be read is uninspectable.
+func TestDeclaredMediaTypeDoesNotSkipScan(t *testing.T) {
+	s, _ := NewScanner(Options{ScanAttachments: true})
+	csv := "이름,주민번호\n홍길동,900101-1234567\n김철수,850505-1234568\n"
+	for _, ct := range []string{"video/mp4", "audio/mpeg", "image/png"} {
+		msg := "From: a@example.com\r\nTo: x@ext.org\r\nSubject: s\r\nMIME-Version: 1.0\r\n" +
+			"Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n" +
+			"--B\r\nContent-Type: " + ct + "; name=leak.csv\r\nContent-Transfer-Encoding: base64\r\n\r\n" +
+			base64.StdEncoding.EncodeToString([]byte(csv)) + "\r\n--B--\r\n"
+		rep := s.ScanMessage(context.Background(), []byte(msg))
+		found := false
+		for _, f := range rep.Findings {
+			if f.Detector == "kr_rrn" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s labelled CSV: resident numbers not found: %+v", ct, rep)
+		}
+	}
+	// A genuine media file cannot be inspected: reported, not skipped.
+	mp4 := append([]byte{0, 0, 0, 0x18}, []byte("ftypmp42\x00\x00\x00\x00mp42isom\x00\x00\x00\x08free")...)
+	msg := "From: a@example.com\r\nTo: x@ext.org\r\nSubject: s\r\nMIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n" +
+		"--B\r\nContent-Type: video/mp4; name=clip.mp4\r\nContent-Transfer-Encoding: base64\r\n\r\n" +
+		base64.StdEncoding.EncodeToString(mp4) + "\r\n--B--\r\n"
+	if rep := s.ScanMessage(context.Background(), []byte(msg)); len(rep.Uninspectable) == 0 {
+		t.Fatal("an unreadable media attachment must be reported as uninspectable")
+	}
+}
+
+// Regression: message/rfc822 nested three or more levels deep was skipped
+// silently. It is now scanned as text and reported as not fully inspected.
+func TestDeeplyNestedMessageNotSkipped(t *testing.T) {
+	s, _ := NewScanner(Options{ScanAttachments: true})
+	inner := "Subject: deep\r\n\r\n주민번호 900101-1234567\r\n"
+	for i := 0; i < 4; i++ {
+		inner = "Subject: level\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=L" + itoa(i) + "\r\n\r\n" +
+			"--L" + itoa(i) + "\r\nContent-Type: message/rfc822\r\n\r\n" + inner + "\r\n--L" + itoa(i) + "--\r\n"
+	}
+	rep := s.ScanMessage(context.Background(), []byte(inner))
+	found := false
+	for _, f := range rep.Findings {
+		if f.Detector == "kr_rrn" {
+			found = true
+		}
+	}
+	if !found || len(rep.Uninspectable) == 0 {
+		t.Fatalf("deeply nested message: findings=%+v uninspectable=%v", rep.Findings, rep.Uninspectable)
+	}
+}
+
+func itoa(i int) string { return string(rune('0' + i)) }

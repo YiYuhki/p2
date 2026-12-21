@@ -5,19 +5,36 @@ import (
 	"errors"
 	"mime"
 	"mime/quotedprintable"
+	"path"
 	"strings"
 )
 
-// Policy mirrors config.Rewrite*.
+// Options mirrors config.Rewrite*.
 type Options struct {
+	// KeepInlineImages keeps genuine raster images referenced by Content-ID
+	// (see keepInlineImage for what counts as genuine).
 	KeepInlineImages bool
-	// SignedPassthrough leaves multipart/signed messages untouched.
+	// SignedPassthrough leaves structurally valid multipart/signed messages
+	// untouched.
 	SignedPassthrough bool
-	// EncryptedReject rejects encrypted messages instead of passing them.
+	// EncryptedReject rejects messages containing an encrypted part, at any
+	// depth, instead of passing them.
 	EncryptedReject bool
+	// Blocked reports whether a filename has a blocked extension. A blocked
+	// name anywhere in a message disables signed/encrypted passthrough, so
+	// those policies can never carry a blocked file type past the gateway.
+	// nil blocks nothing.
+	Blocked func(name string) bool
 }
 
-var ErrEncrypted = errors.New("mimeproc: encrypted message rejected by policy")
+var (
+	ErrEncrypted = errors.New("mimeproc: encrypted message rejected by policy")
+	// ErrConflictingHeaders means the message's own (top-level) entity has
+	// duplicate Content-Type / Content-Transfer-Encoding / Content-Disposition
+	// fields with different values: parsers disagree on which one wins, so
+	// the caller must quarantine the message as a whole.
+	ErrConflictingHeaders = errors.New("mimeproc: conflicting duplicate Content-* header fields")
+)
 
 // Extracted is an attachment removed from the tree.
 type Extracted struct {
@@ -30,7 +47,7 @@ type Extracted struct {
 type Result struct {
 	Attachments []*Extracted
 	// SignatureRemoved is set when a multipart/signed wrapper was dropped
-	// because its content had to be modified.
+	// because its content had to be modified (or it was malformed).
 	SignatureRemoved bool
 	// Skipped is set when the message was left untouched by policy
 	// (signed passthrough / encrypted passthrough).
@@ -40,22 +57,29 @@ type Result struct {
 // Extract removes attachment parts from root in place.
 func Extract(root *Part, opts Options) (*Result, error) {
 	res := &Result{}
-	mt, params := root.MediaType()
-
-	if isEncrypted(mt, params) {
-		if opts.EncryptedReject {
-			return nil, ErrEncrypted
-		}
-		res.Skipped = "encrypted"
-		return res, nil
+	if opts.EncryptedReject && containsEncrypted(root) {
+		return nil, ErrEncrypted
 	}
-	if mt == "multipart/signed" && opts.SignedPassthrough {
-		res.Skipped = "signed"
-		return res, nil
+	if conflictingContentHeaders(root) {
+		return nil, ErrConflictingHeaders
+	}
+	mt, _ := root.MediaType()
+
+	// Passthrough is only for genuine signed/encrypted structures with nothing
+	// suspicious anywhere inside (blocked names, ambiguous headers).
+	if !anyBlockedOrConflicting(root, opts) {
+		if validEncrypted(root) {
+			res.Skipped = "encrypted"
+			return res, nil
+		}
+		if mt == "multipart/signed" && opts.SignedPassthrough && validSigned(root) {
+			res.Skipped = "signed"
+			return res, nil
+		}
 	}
 
 	if !root.IsMultipart() {
-		if isAttachment(root, "", opts) {
+		if isAttachment(root, opts) {
 			res.Attachments = append(res.Attachments, extractLeaf(root))
 			// The whole body was the attachment: turn the message into an
 			// empty multipart/mixed; the banner is added later.
@@ -74,7 +98,9 @@ func Extract(root *Part, opts Options) (*Result, error) {
 	return res, nil
 }
 
-func isEncrypted(mt string, params map[string]string) bool {
+// isEncrypted reports an encrypted (or opaque) container type, whatever its
+// structure: it is what EncryptedReject refuses.
+func isEncrypted(mt string, _ map[string]string) bool {
 	if mt == "multipart/encrypted" {
 		return true
 	}
@@ -86,44 +112,206 @@ func isEncrypted(mt string, params map[string]string) bool {
 	return false
 }
 
+func containsEncrypted(p *Part) bool {
+	if mt, params := p.MediaType(); isEncrypted(mt, params) {
+		return true
+	}
+	for _, c := range p.Children {
+		if containsEncrypted(c) {
+			return true
+		}
+	}
+	return false
+}
+
+// anyBlockedOrConflicting reports a blocked filename or a part with
+// conflicting Content-* headers anywhere in the subtree.
+func anyBlockedOrConflicting(p *Part, opts Options) bool {
+	if conflictingContentHeaders(p) {
+		return true
+	}
+	if !p.IsMultipart() {
+		if n := p.Filename(); n != "" && opts.Blocked != nil && opts.Blocked(n) {
+			return true
+		}
+		return false
+	}
+	for _, c := range p.Children {
+		if anyBlockedOrConflicting(c, opts) {
+			return true
+		}
+	}
+	return false
+}
+
+// conflictingContentHeaders reports duplicate Content-Type,
+// Content-Transfer-Encoding or Content-Disposition fields whose values differ.
+// The parser uses the first; other MUAs use the last, so such a part could
+// look harmless here and carry an attachment to the recipient.
+func conflictingContentHeaders(p *Part) bool {
+	for _, k := range []string{"Content-Type", "Content-Transfer-Encoding", "Content-Disposition"} {
+		vals := p.Header.Values(k)
+		for _, v := range vals[min(1, len(vals)):] {
+			if strings.TrimSpace(v) != strings.TrimSpace(vals[0]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+const maxSignatureBytes = 64 << 10
+
+// validSigned reports whether p is a well-formed multipart/signed: exactly a
+// content part and one genuine detached signature (PGP or CMS), small, with a
+// signature-like name (or none) and an armored / DER body.
+func validSigned(p *Part) bool {
+	if mt, _ := p.MediaType(); mt != "multipart/signed" || len(p.Children) != 2 {
+		return false
+	}
+	sig := p.Children[1]
+	if sig.IsMultipart() || conflictingContentHeaders(sig) || len(sig.Body) > maxSignatureBytes {
+		return false
+	}
+	smt, _ := sig.MediaType()
+	pgp := false
+	switch smt {
+	case "application/pgp-signature":
+		pgp = true
+	case "application/pkcs7-signature", "application/x-pkcs7-signature":
+	default:
+		return false
+	}
+	switch strings.ToLower(sig.Filename()) {
+	case "", "smime.p7s", "signature.asc", "openpgp_signature.asc", "openpgp_signature":
+	default:
+		return false
+	}
+	b := sig.DecodeBody()
+	if pgp {
+		return bytes.HasPrefix(bytes.TrimSpace(b), []byte("-----BEGIN PGP SIGNATURE-----"))
+	}
+	return len(b) > 0 && b[0] == 0x30 // DER SEQUENCE (CMS ContentInfo)
+}
+
+var (
+	oidEnvelopedData     = []byte{0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x03}
+	oidAuthEnvelopedData = []byte{0x06, 0x0B, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x10, 0x01, 0x17}
+)
+
+// validEncrypted reports a structurally valid encrypted entity that may be
+// passed through uninspected: PGP/MIME (RFC 3156: protocol
+// application/pgp-encrypted, a "Version: 1" control part and an armored
+// application/octet-stream) or an S/MIME enveloped-data blob. Anything else
+// labelled encrypted is processed as ordinary parts.
+func validEncrypted(p *Part) bool {
+	mt, params := p.MediaType()
+	switch mt {
+	case "multipart/encrypted":
+		if !strings.EqualFold(strings.TrimSpace(params["protocol"]), "application/pgp-encrypted") || len(p.Children) != 2 {
+			return false
+		}
+		ctl, data := p.Children[0], p.Children[1]
+		if ctl.IsMultipart() || data.IsMultipart() || conflictingContentHeaders(ctl) || conflictingContentHeaders(data) {
+			return false
+		}
+		if cmt, _ := ctl.MediaType(); cmt != "application/pgp-encrypted" {
+			return false
+		}
+		if dmt, _ := data.MediaType(); dmt != "application/octet-stream" {
+			return false
+		}
+		version := false
+		for _, ln := range strings.Split(string(ctl.DecodeBody()), "\n") {
+			if strings.TrimSpace(ln) == "Version: 1" {
+				version = true
+			}
+		}
+		return version && bytes.HasPrefix(bytes.TrimSpace(data.DecodeBody()), []byte("-----BEGIN PGP MESSAGE-----"))
+	case "application/pkcs7-mime", "application/x-pkcs7-mime":
+		switch strings.ToLower(strings.TrimSpace(params["smime-type"])) {
+		case "", "enveloped-data", "authenveloped-data":
+		default:
+			return false // signed-data / certs-only carry readable content
+		}
+		if n := strings.ToLower(p.Filename()); n != "" && !strings.HasSuffix(n, ".p7m") {
+			return false
+		}
+		b := p.DecodeBody()
+		head := b[:min(len(b), 64)]
+		return len(b) > 0 && b[0] == 0x30 &&
+			(bytes.Contains(head, oidEnvelopedData) || bytes.Contains(head, oidAuthEnvelopedData))
+	}
+	return false
+}
+
 // walk processes a multipart node and returns true if anything was removed
 // in its subtree.
 func walk(p *Part, opts Options, res *Result) bool {
-	mt, _ := p.MediaType()
-	changed := false
+	mt, params := p.MediaType()
 
 	if mt == "multipart/signed" {
-		if len(p.Children) == 0 {
-			return false
+		if validSigned(p) {
+			return walkSigned(p, opts, res)
 		}
-		content := p.Children[0]
-		sub := false
-		if content.IsMultipart() {
-			sub = walk(content, opts, res)
-		} else if isAttachment(content, mt, opts) {
-			res.Attachments = append(res.Attachments, extractLeaf(content))
-			content = nil
-			sub = true
-		}
-		if !sub {
-			return false
-		}
-		// Content changed -> signature is now invalid. Unwrap so clients do
-		// not display a "tampered" warning; replace this node with content.
+		// Malformed: the "signature" cannot be relied on to cover anything,
+		// and every child must be inspected. Treat it as multipart/mixed.
 		res.SignatureRemoved = true
-		if content == nil || (content.IsMultipart() && len(content.Children) == 0) {
-			p.Children = nil
-			return true
-		}
-		replaceContent(p, content)
+		p.Header.Set("Content-Type", mime.FormatMediaType("multipart/mixed", map[string]string{"boundary": params["boundary"]}))
+		walkChildren(p, opts, res)
 		return true
 	}
+	return walkChildren(p, opts, res)
+}
 
+// walkSigned handles a valid multipart/signed: only the content part can
+// carry attachments (the signature part was validated by validSigned).
+func walkSigned(p *Part, opts Options, res *Result) bool {
+	content := p.Children[0]
+	sub := false
+	switch {
+	case conflictingContentHeaders(content):
+		res.Attachments = append(res.Attachments, extractRaw(content))
+		content = nil
+		sub = true
+	case content.IsMultipart():
+		cmt, _ := content.MediaType()
+		if isEncrypted(cmt, nil) && validEncrypted(content) && !anyBlockedOrConflicting(content, opts) {
+			return false
+		}
+		sub = walk(content, opts, res)
+	case isAttachment(content, opts):
+		res.Attachments = append(res.Attachments, extractLeaf(content))
+		content = nil
+		sub = true
+	}
+	if !sub {
+		return false
+	}
+	// Content changed -> signature is now invalid. Unwrap so clients do
+	// not display a "tampered" warning; replace this node with content.
+	res.SignatureRemoved = true
+	if content == nil || (content.IsMultipart() && len(content.Children) == 0) {
+		p.Children = nil
+		return true
+	}
+	replaceContent(p, content)
+	return true
+}
+
+func walkChildren(p *Part, opts Options, res *Result) bool {
+	changed := false
 	kept := p.Children[:0]
 	for _, c := range p.Children {
+		if conflictingContentHeaders(c) {
+			// Ambiguous part: quarantine it whole, headers included.
+			res.Attachments = append(res.Attachments, extractRaw(c))
+			changed = true
+			continue
+		}
 		if c.IsMultipart() {
-			cmt, cparams := c.MediaType()
-			if isEncrypted(cmt, cparams) {
+			cmt, _ := c.MediaType()
+			if isEncrypted(cmt, nil) && validEncrypted(c) && !anyBlockedOrConflicting(c, opts) {
 				kept = append(kept, c)
 				continue
 			}
@@ -136,7 +324,7 @@ func walk(p *Part, opts Options, res *Result) bool {
 			kept = append(kept, c)
 			continue
 		}
-		if isAttachment(c, mt, opts) {
+		if isAttachment(c, opts) {
 			res.Attachments = append(res.Attachments, extractLeaf(c))
 			changed = true
 			continue
@@ -145,6 +333,15 @@ func walk(p *Part, opts Options, res *Result) bool {
 	}
 	p.Children = kept
 	return changed
+}
+
+// extractRaw quarantines a part as a whole entity (headers and raw body).
+func extractRaw(p *Part) *Extracted {
+	b, err := p.Bytes()
+	if err != nil {
+		b = p.Body
+	}
+	return &Extracted{Filename: "ambiguous-part.eml", ContentType: "message/rfc822", Data: b}
 }
 
 // replaceContent makes dst carry src's content while keeping dst's
@@ -175,7 +372,7 @@ func clearContentHeaders(p *Part) {
 	}
 }
 
-func isAttachment(p *Part, parentType string, opts Options) bool {
+func isAttachment(p *Part, opts Options) bool {
 	mt, _ := p.MediaType()
 	disp := p.Disposition()
 	name := p.Filename()
@@ -183,27 +380,79 @@ func isAttachment(p *Part, parentType string, opts Options) bool {
 	switch {
 	case disp == "attachment":
 		return true
-	case mt == "message/rfc822" || mt == "message/global":
-		// Forwarded mails may carry their own attachments.
+	case strings.HasPrefix(mt, "message/") && !reportMessageType[mt]:
+		// Forwarded mails carry their own attachments; message/partial and
+		// message/external-body reassemble or fetch content in the client.
 		return true
-	case mt == "application/pgp-signature" || mt == "application/pkcs7-signature" ||
-		mt == "application/x-pkcs7-signature":
-		// Detached signatures of a signed part: only reachable when the
-		// wrapper is being rewritten; they are dropped with the wrapper.
-		return false
 	}
-	if opts.KeepInlineImages && strings.HasPrefix(mt, "image/") && p.Header.Get("Content-Id") != "" {
+	if opts.KeepInlineImages && keepInlineImage(p, mt, name) {
 		return false
 	}
 	if name != "" {
 		return true
 	}
-	if strings.HasPrefix(mt, "text/") || strings.HasPrefix(mt, "message/") {
+	if strings.HasPrefix(mt, "text/") || reportMessageType[mt] {
 		return false
 	}
 	// Nameless non-text leaves (application/octet-stream, etc.).
 	return true
 }
+
+// reportMessageType lists the message/* types that are plain-text reports
+// (DSNs, MDNs, returned headers) and stay in the message.
+var reportMessageType = map[string]bool{
+	"message/delivery-status":                 true,
+	"message/disposition-notification":        true,
+	"message/rfc822-headers":                  true,
+	"message/global-delivery-status":          true,
+	"message/global-disposition-notification": true,
+	"message/global-headers":                  true,
+}
+
+// keepInlineImage reports a genuine inline raster image: referenced by
+// Content-ID, a raster type (never SVG, which is active content), no name or
+// an image extension, and a body whose magic bytes match the declared type.
+func keepInlineImage(p *Part, mt, name string) bool {
+	if p.Header.Get("Content-Id") == "" {
+		return false
+	}
+	magic, ok := rasterMagic[mt]
+	if !ok {
+		return false
+	}
+	if name != "" && !rasterExt[strings.ToLower(path.Ext(name))] {
+		return false
+	}
+	b := p.DecodeBody()
+	for _, m := range magic {
+		if bytes.HasPrefix(b, m) {
+			if mt == "image/webp" {
+				return len(b) >= 12 && string(b[8:12]) == "WEBP"
+			}
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	jpegMagic   = [][]byte{{0xFF, 0xD8, 0xFF}}
+	rasterMagic = map[string][][]byte{
+		"image/png":      {[]byte("\x89PNG\r\n\x1a\n")},
+		"image/x-png":    {[]byte("\x89PNG\r\n\x1a\n")},
+		"image/jpeg":     jpegMagic,
+		"image/jpg":      jpegMagic,
+		"image/pjpeg":    jpegMagic,
+		"image/gif":      {[]byte("GIF87a"), []byte("GIF89a")},
+		"image/bmp":      {[]byte("BM")},
+		"image/x-ms-bmp": {[]byte("BM")},
+		"image/webp":     {[]byte("RIFF")},
+	}
+	rasterExt = map[string]bool{
+		".png": true, ".jpg": true, ".jpeg": true, ".jpe": true, ".jfif": true,
+		".gif": true, ".bmp": true, ".webp": true,
+	}
+)
 
 func extractLeaf(p *Part) *Extracted {
 	mt, _ := p.MediaType()

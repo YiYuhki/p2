@@ -9,16 +9,29 @@
 package greylist
 
 import (
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
 )
 
 type entry struct {
+	net    string    // client network key (see netKey)
 	first  time.Time // when the triplet was first seen
 	last   time.Time // most recent attempt (passed entries only, for expiry)
 	passed bool
 }
+
+const (
+	// DefaultMaxEntries caps the number of tracked triplets. At the cap a
+	// pending (never passed) entry is evicted to make room, so memory stays
+	// bounded under a flood of distinct triplets and the gate never fails open.
+	DefaultMaxEntries = 200000
+	// DefaultMaxPendingPerNet caps the pending triplets of one client network;
+	// the oldest is evicted when a new one arrives, so one source cannot fill
+	// the table and push everyone else's pending entries out.
+	DefaultMaxPendingPerNet = 200
+)
 
 // Greylist tracks triplets. The zero value is not usable; call New.
 type Greylist struct {
@@ -26,8 +39,12 @@ type Greylist struct {
 	expiry time.Duration
 	now    func() time.Time
 
-	mu   sync.Mutex
-	seen map[string]entry
+	maxEntries    int
+	maxPendingNet int
+
+	mu      sync.Mutex
+	seen    map[string]*entry
+	pending map[string][]string // network key -> pending triplet keys, oldest first
 }
 
 // New returns a Greylist. delay is the minimum wait before a retry is accepted
@@ -39,11 +56,30 @@ func New(delay, expiry time.Duration) *Greylist {
 	if expiry <= 0 {
 		expiry = 36 * time.Hour
 	}
-	return &Greylist{delay: delay, expiry: expiry, now: time.Now, seen: make(map[string]entry)}
+	return &Greylist{delay: delay, expiry: expiry, now: time.Now,
+		maxEntries: DefaultMaxEntries, maxPendingNet: DefaultMaxPendingPerNet,
+		seen: make(map[string]*entry), pending: make(map[string][]string)}
 }
 
-func key(ip, from, to string) string {
-	return strings.ToLower(ip + "\x00" + from + "\x00" + to)
+// netKey groups client addresses the way retries arrive: legitimate senders
+// often retry from another host of the same pool, and one subscriber owns a
+// whole IPv6 /64. IPv4 is keyed by /24, IPv6 by /64.
+func netKey(ip string) string {
+	a, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return strings.ToLower(ip)
+	}
+	a = a.Unmap().WithZone("")
+	bits := 24
+	if a.Is6() {
+		bits = 64
+	}
+	p, _ := a.Prefix(bits)
+	return p.String()
+}
+
+func key(network, from, to string) string {
+	return strings.ToLower(network + "\x00" + from + "\x00" + to)
 }
 
 // Allow records a delivery attempt for the triplet and reports whether it may
@@ -52,25 +88,77 @@ func key(ip, from, to string) string {
 // triplet passes and keeps passing until it expires.
 func (g *Greylist) Allow(ip, from, to string) bool {
 	now := g.now()
-	k := key(ip, from, to)
+	nk := netKey(ip)
+	k := key(nk, from, to)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	e, ok := g.seen[k]
 	if !ok {
-		g.seen[k] = entry{first: now, last: now}
+		g.insertPending(k, nk, now)
 		return false
 	}
 	if e.passed {
 		e.last = now
-		g.seen[k] = e
 		return true
 	}
 	if now.Sub(e.first) >= g.delay {
-		g.seen[k] = entry{first: e.first, last: now, passed: true}
+		e.passed, e.last = true, now
+		g.dropPending(nk, k)
 		return true
 	}
 	// Still within the delay window; keep deferring without resetting first.
 	return false
+}
+
+// insertPending adds a new pending triplet, evicting to stay within the caps.
+func (g *Greylist) insertPending(k, nk string, now time.Time) {
+	if q := g.pending[nk]; len(q) >= g.maxPendingNet {
+		delete(g.seen, q[0])
+		g.pending[nk] = q[1:]
+	}
+	if len(g.seen) >= g.maxEntries {
+		g.evictOne()
+	}
+	g.seen[k] = &entry{net: nk, first: now, last: now}
+	g.pending[nk] = append(g.pending[nk], k)
+}
+
+// evictOne removes one entry, preferring the oldest pending entry of a
+// network (map iteration starts at a random point, so this is O(1) and spreads
+// evictions); a passed entry is removed only if nothing is pending.
+func (g *Greylist) evictOne() {
+	for nk, q := range g.pending {
+		if len(q) == 0 {
+			delete(g.pending, nk)
+			continue
+		}
+		delete(g.seen, q[0])
+		if len(q) == 1 {
+			delete(g.pending, nk)
+		} else {
+			g.pending[nk] = q[1:]
+		}
+		return
+	}
+	for k := range g.seen {
+		delete(g.seen, k)
+		return
+	}
+}
+
+func (g *Greylist) dropPending(nk, k string) {
+	q := g.pending[nk]
+	for i, v := range q {
+		if v == k {
+			q = append(q[:i:i], q[i+1:]...)
+			break
+		}
+	}
+	if len(q) == 0 {
+		delete(g.pending, nk)
+	} else {
+		g.pending[nk] = q
+	}
 }
 
 // Sweep drops entries that have aged out: a passed triplet idle for longer than
@@ -86,6 +174,19 @@ func (g *Greylist) Sweep() {
 		}
 		if now.Sub(ref) > g.expiry {
 			delete(g.seen, k)
+		}
+	}
+	for nk, q := range g.pending {
+		kept := q[:0]
+		for _, k := range q {
+			if e, ok := g.seen[k]; ok && !e.passed {
+				kept = append(kept, k)
+			}
+		}
+		if len(kept) == 0 {
+			delete(g.pending, nk)
+		} else {
+			g.pending[nk] = kept
 		}
 	}
 }

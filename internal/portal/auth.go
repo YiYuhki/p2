@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -267,7 +268,7 @@ func (s *Server) otpLogin(w http.ResponseWriter, r *http.Request, g guard) {
 		return
 	}
 
-	valid, err := s.codes.Check(r.Context(), email, code, s.opts.Auth.OTPMaxAttempts)
+	valid, err := s.codes.CheckFrom(r.Context(), email, clientNet(s.limiter.clientIP(r)), code, s.opts.Auth.OTPMaxAttempts)
 	if err != nil {
 		s.log.Error("portal: check otp", "err", err)
 	}
@@ -313,6 +314,35 @@ type CodeStore interface {
 	// Check consumes the code on success. After maxAttempts wrong guesses
 	// the pending code is destroyed.
 	Check(ctx context.Context, email, code string, maxAttempts int) (bool, error)
+	// CheckFrom is Check with a failure lockout that survives resends: wrong
+	// guesses against a pending code are counted per (address, client network)
+	// and per address over otpLockWindow; at otpLockPerClient or
+	// otpLockPerAddress failures every guess (even a correct one) is refused
+	// until the window ends. Without it, requesting a fresh code each time the
+	// attempt budget ran out gave an attacker unlimited guesses.
+	CheckFrom(ctx context.Context, email, client, code string, maxAttempts int) (bool, error)
+}
+
+// OTP failure lockout (see CodeStore.CheckFrom).
+const (
+	otpLockWindow     = time.Hour
+	otpLockPerClient  = 10
+	otpLockPerAddress = 50
+)
+
+// clientNet keys a client for the OTP lockout: the IPv4 address or the IPv6
+// /64 (a single subscriber owns a whole /64).
+func clientNet(ip string) string {
+	a, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return ip
+	}
+	a = a.Unmap().WithZone("")
+	if a.Is6() {
+		p, _ := a.Prefix(64)
+		return p.String()
+	}
+	return a.String()
 }
 
 type RedisCodes struct {
@@ -338,14 +368,25 @@ func (c *RedisCodes) Put(ctx context.Context, email, code string, ttl, resendAft
 	return err == nil, err
 }
 
-// checkCodeScript verifies a code atomically: compare, count the miss, and
+func (c *RedisCodes) Check(ctx context.Context, email, code string, maxAttempts int) (bool, error) {
+	return c.CheckFrom(ctx, email, "", code, maxAttempts)
+}
+
+// checkCodeLockScript verifies a code atomically: compare, count the miss, and
 // destroy the code on success or once the attempt budget is spent. Doing it
 // in one script means parallel guesses cannot each read the same attempt
 // count, and a miss can never recreate a deleted key (HINCRBY on an existing
-// key keeps its TTL; the key is not touched when it is gone).
-// The values compared are SHA-256 hashes, so a non-constant-time compare
-// leaks nothing useful.
-var checkCodeScript = redis.NewScript(`
+// key keeps its TTL; the key is not touched when it is gone). The values
+// compared are SHA-256 hashes, so a non-constant-time compare leaks nothing.
+//
+// It also enforces the failure lockout: KEYS[2] counts failures per (address,
+// client), KEYS[3] per address, each in a fixed window (ARGV[5] seconds)
+// started by its first failure. A guess when no code is pending is not
+// counted.
+var checkCodeLockScript = redis.NewScript(`
+local fc = tonumber(redis.call('GET', KEYS[2]) or '0')
+local fa = tonumber(redis.call('GET', KEYS[3]) or '0')
+if fc >= tonumber(ARGV[3]) or fa >= tonumber(ARGV[4]) then return -1 end
 local stored = redis.call('HGET', KEYS[1], 'code')
 if not stored then return 0 end
 if stored == ARGV[1] then
@@ -354,12 +395,16 @@ if stored == ARGV[1] then
 end
 local n = redis.call('HINCRBY', KEYS[1], 'attempts', 1)
 if n >= tonumber(ARGV[2]) then redis.call('DEL', KEYS[1]) end
+if redis.call('INCR', KEYS[2]) == 1 then redis.call('EXPIRE', KEYS[2], ARGV[5]) end
+if redis.call('INCR', KEYS[3]) == 1 then redis.call('EXPIRE', KEYS[3], ARGV[5]) end
 return 0
 `)
 
-func (c *RedisCodes) Check(ctx context.Context, email, code string, maxAttempts int) (bool, error) {
-	key := c.prefix + hashKey(email)
-	n, err := checkCodeScript.Run(ctx, c.rdb, []string{key}, hashKey(email, code), maxAttempts).Int()
+func (c *RedisCodes) CheckFrom(ctx context.Context, email, client, code string, maxAttempts int) (bool, error) {
+	k := hashKey(email)
+	keys := []string{c.prefix + k, c.prefix + "fc:" + hashKey(email, client), c.prefix + "fa:" + k}
+	n, err := checkCodeLockScript.Run(ctx, c.rdb, keys, hashKey(email, code), maxAttempts,
+		otpLockPerClient, otpLockPerAddress, int(otpLockWindow/time.Second)).Int()
 	if err != nil {
 		return false, err
 	}
@@ -371,8 +416,14 @@ func (c *RedisCodes) Check(ctx context.Context, email, code string, maxAttempts 
 type MemoryCodes struct {
 	mu        sync.Mutex
 	pending   map[string]*memCode
-	sentAt    map[string]time.Time // resend throttle: until when no new code is sent
+	sentAt    map[string]time.Time   // resend throttle: until when no new code is sent
+	fails     map[string]*failWindow // lockout counters, keyed "a:"+email / "c:"+email+client
 	lastSweep time.Time
+}
+
+type failWindow struct {
+	n     int
+	until time.Time
 }
 
 // sweep drops expired codes and throttles. Caller holds c.mu.
@@ -391,6 +442,28 @@ func (c *MemoryCodes) sweep(now time.Time) {
 			delete(c.sentAt, k)
 		}
 	}
+	for k, f := range c.fails {
+		if !now.Before(f.until) {
+			delete(c.fails, k)
+		}
+	}
+}
+
+// failCount returns the live failure count for k. Caller holds c.mu.
+func (c *MemoryCodes) failCount(k string, now time.Time) int {
+	if f, ok := c.fails[k]; ok && now.Before(f.until) {
+		return f.n
+	}
+	return 0
+}
+
+func (c *MemoryCodes) addFail(k string, now time.Time) {
+	f, ok := c.fails[k]
+	if !ok || !now.Before(f.until) {
+		f = &failWindow{until: now.Add(otpLockWindow)}
+		c.fails[k] = f
+	}
+	f.n++
 }
 
 type memCode struct {
@@ -400,7 +473,7 @@ type memCode struct {
 }
 
 func NewMemoryCodes() *MemoryCodes {
-	return &MemoryCodes{pending: map[string]*memCode{}, sentAt: map[string]time.Time{}}
+	return &MemoryCodes{pending: map[string]*memCode{}, sentAt: map[string]time.Time{}, fails: map[string]*failWindow{}}
 }
 
 func (c *MemoryCodes) Put(_ context.Context, email, code string, ttl, resendAfter time.Duration) (bool, error) {
@@ -416,9 +489,18 @@ func (c *MemoryCodes) Put(_ context.Context, email, code string, ttl, resendAfte
 	return true, nil
 }
 
-func (c *MemoryCodes) Check(_ context.Context, email, code string, maxAttempts int) (bool, error) {
+func (c *MemoryCodes) Check(ctx context.Context, email, code string, maxAttempts int) (bool, error) {
+	return c.CheckFrom(ctx, email, "", code, maxAttempts)
+}
+
+func (c *MemoryCodes) CheckFrom(_ context.Context, email, client, code string, maxAttempts int) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := time.Now()
+	ck, ak := "c:"+email+"\x00"+client, "a:"+email
+	if c.failCount(ck, now) >= otpLockPerClient || c.failCount(ak, now) >= otpLockPerAddress {
+		return false, nil
+	}
 	p, ok := c.pending[email]
 	if !ok || time.Now().After(p.exp) {
 		delete(c.pending, email)
@@ -432,5 +514,7 @@ func (c *MemoryCodes) Check(_ context.Context, email, code string, maxAttempts i
 	if p.attempts >= maxAttempts {
 		delete(c.pending, email)
 	}
+	c.addFail(ck, now)
+	c.addFail(ak, now)
 	return false, nil
 }

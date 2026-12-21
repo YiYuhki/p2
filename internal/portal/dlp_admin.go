@@ -258,6 +258,11 @@ func (s *Server) adminExport(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "kind must be holds or events"})
 		return
 	}
+	if !s.exportLim.Allow(user) {
+		w.Header().Set("Retry-After", "30")
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "export rate limit exceeded, retry later"})
+		return
+	}
 	s.recordAdmin(r.Context(), user, "export", kind, kind, "ok")
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="dlp-`+kind+`.csv"`)

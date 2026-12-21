@@ -240,6 +240,10 @@ type SMTPConfig struct {
 	// bucket size. Over the cap, MAIL is tempfailed with 451.
 	RateLimitPerIPRPS   float64 `yaml:"rate_limit_per_ip_rps"`
 	RateLimitPerIPBurst int     `yaml:"rate_limit_per_ip_burst"`
+	// MaxConcurrentData caps how many messages are processed at once after
+	// DATA (default 32); each inbound client (IPv4 address / IPv6 /64) may use
+	// at most 8 of those slots. Over the cap DATA is tempfailed (451).
+	MaxConcurrentData int `yaml:"max_concurrent_data"`
 }
 
 type UpstreamConfig struct {
@@ -464,6 +468,7 @@ func Default() Config {
 			MaxConnectionsPerIP: 50,
 			MaxSessionDuration:  30 * time.Minute,
 			DataTimeout:         10 * time.Minute,
+			MaxConcurrentData:   32,
 		},
 		Upstream: UpstreamConfig{Timeout: 60 * time.Second},
 		Rewrite: RewriteConfig{
@@ -589,6 +594,9 @@ func (c *Config) Validate() error {
 	}
 	if (c.SMTP.TLSCertFile == "") != (c.SMTP.TLSKeyFile == "") {
 		errs = append(errs, errors.New("smtp.tls_cert_file and smtp.tls_key_file must be set together"))
+	}
+	if c.SMTP.MaxConcurrentData < 0 {
+		errs = append(errs, errors.New("smtp.max_concurrent_data must not be negative"))
 	}
 	if (c.Portal.TLSCertFile == "") != (c.Portal.TLSKeyFile == "") {
 		errs = append(errs, errors.New("portal.tls_cert_file and portal.tls_key_file must be set together"))

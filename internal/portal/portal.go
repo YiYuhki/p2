@@ -24,6 +24,7 @@ import (
 
 	"github.com/yiyuhki/p2/internal/metrics"
 	"github.com/yiyuhki/p2/internal/model"
+	"github.com/yiyuhki/p2/internal/ratelimit"
 	"github.com/yiyuhki/p2/internal/storage"
 	"github.com/yiyuhki/p2/internal/store"
 	"github.com/yiyuhki/p2/internal/token"
@@ -84,9 +85,18 @@ type Server struct {
 	mailer  Mailer
 	opts    Options
 	limiter *ipLimiter
-	log     *slog.Logger
-	now     func() time.Time
+	// exportLim throttles the CSV export per admin (each export walks up to
+	// 50k rows of the store).
+	exportLim *ratelimit.Limiter
+	log       *slog.Logger
+	now       func() time.Time
 }
+
+// Export throttle: a burst of exportBurst, then one export per 30 s per admin.
+const (
+	exportRPS   = 1.0 / 30
+	exportBurst = 3
+)
 
 func New(st store.Store, obj storage.Storage, tk Tickets, opts Options, log *slog.Logger) *Server {
 	if opts.Location == nil {
@@ -99,6 +109,7 @@ func New(st store.Store, obj storage.Storage, tk Tickets, opts Options, log *slo
 	return &Server{
 		store: st, storage: obj, tickets: tk, codes: opts.Codes, mailer: opts.Mailer,
 		opts: opts, log: log, now: time.Now,
+		exportLim: ratelimit.New(exportRPS, exportBurst),
 		limiter: newIPLimiterFull(opts.RateLimitRPS, opts.RateLimitBurst,
 			opts.EnumPerIPBurst, opts.EnumGlobalRPS, 0, xffFrom),
 	}
@@ -136,18 +147,54 @@ func (s *Server) Handler() http.Handler {
 // checkOrigin rejects cross-site form posts (CSRF). Modern browsers send
 // Sec-Fetch-Site; older ones are checked via Origin. Requests carrying
 // neither (non-browser clients) are allowed.
+//
+// The DLP endpoints (/dlp/...: hold release/reject, the admin dashboard's
+// decisions, login and logout) change security-relevant state, so they get the
+// strict check instead: the browser must vouch for the request
+// (Sec-Fetch-Site: same-origin) or send an Origin equal to the
+// public_base_url origin. A request with neither header is refused, and there
+// is no fallback to the Host header; SameSite=Lax cookies alone are not
+// relied on.
 func (s *Server) checkOrigin(next http.Handler) http.Handler {
 	allowed := map[string]bool{}
+	baseOrigin := ""
 	if u, err := url.Parse(s.opts.PublicBaseURL); err == nil && u.Host != "" {
 		allowed[strings.ToLower(u.Host)] = true
+		baseOrigin = strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && !s.sameOrigin(r, allowed) {
-			http.Error(w, "cross-origin request rejected", http.StatusForbidden)
-			return
+		if r.Method == http.MethodPost {
+			ok := s.sameOrigin(r, allowed)
+			if strings.HasPrefix(r.URL.Path, "/dlp/") {
+				ok = strictSameOrigin(r, baseOrigin)
+			}
+			if !ok {
+				http.Error(w, "cross-origin request rejected", http.StatusForbidden)
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// strictSameOrigin is the CSRF check for state-changing DLP POSTs.
+func strictSameOrigin(r *http.Request, baseOrigin string) bool {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "same-origin", "none": // "none": user-initiated, cannot be forged cross-site
+		return true
+	case "":
+	default:
+		return false
+	}
+	o := r.Header.Get("Origin")
+	if o == "" || o == "null" || baseOrigin == "" {
+		return false
+	}
+	u, err := url.Parse(o)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return strings.ToLower(u.Scheme)+"://"+strings.ToLower(u.Host) == baseOrigin
 }
 
 func (s *Server) sameOrigin(r *http.Request, allowed map[string]bool) bool {

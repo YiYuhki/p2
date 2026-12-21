@@ -49,13 +49,28 @@ func NewEncrypted(inner Storage, key []byte) (*Encrypted, error) {
 	return &Encrypted{Storage: inner, aead: aead}, nil
 }
 
-func (e *Encrypted) Put(ctx context.Context, key string, r io.Reader, _ int64) error {
+func (e *Encrypted) Put(ctx context.Context, key string, r io.Reader, size int64) error {
 	er, err := newEncReader(e.aead, r)
 	if err != nil {
 		return err
 	}
-	// Size is unknown after framing; pass -1 so the backend streams.
-	return e.Storage.Put(ctx, key, er, -1)
+	// The frame format makes the ciphertext length a function of the plaintext
+	// length, so the backend gets an exact size. Passing -1 instead makes the S3
+	// client assume a 5 TiB object and allocate a ~537 MiB part buffer per upload.
+	return e.Storage.Put(ctx, key, er, ciphertextLen(size, e.aead.Overhead()))
+}
+
+// ciphertextLen returns the exact encrypted length of a size-byte plaintext:
+// the nonce prefix, one full frame per complete encChunk and one final frame
+// holding the remainder (possibly empty). It returns -1 for an unknown size.
+func ciphertextLen(size int64, overhead int) int64 {
+	if size < 0 {
+		return -1
+	}
+	const hdr = 5
+	full := size / encChunk
+	rest := size % encChunk
+	return 8 + full*(hdr+encChunk+int64(overhead)) + hdr + rest + int64(overhead)
 }
 
 func (e *Encrypted) Get(ctx context.Context, key string) (io.ReadCloser, error) {

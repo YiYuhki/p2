@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"mime"
 	"net/mail"
 	"strings"
 	"time"
@@ -113,13 +115,7 @@ func (p *Processor) Process(ctx context.Context, env Envelope, raw []byte) ([]by
 	if err != nil {
 		// Fail closed: anything we cannot parse is quarantined as a whole.
 		log.Warn("unparsable MIME structure, quarantining entire message", "err", err)
-		root, err = p.wholeMessageFallback(raw)
-		if err != nil {
-			return nil, errMalformed
-		}
-		return p.finish(ctx, log, env, queueID, root, []*mimeproc.Extracted{{
-			Filename: "original-message.eml", ContentType: "message/rfc822", Data: raw,
-		}}, "원본 메일의 구조를 해석할 수 없어 메일 전체를 첨부파일로 보관했습니다.", auth.results, true)
+		return p.quarantineWhole(ctx, log, env, queueID, raw, auth)
 	}
 
 	stripGatewayHeaders(&root.Header)
@@ -128,6 +124,12 @@ func (p *Processor) Process(ctx context.Context, env Envelope, raw []byte) ([]by
 	if errors.Is(err, mimeproc.ErrEncrypted) {
 		log.Info("rejected encrypted message by policy")
 		return nil, errEncrypted
+	}
+	if errors.Is(err, mimeproc.ErrConflictingHeaders) {
+		// Clients disagree on which duplicate Content-* field wins: what we
+		// would inspect may not be what the recipient sees.
+		log.Warn("conflicting duplicate Content-* headers, quarantining entire message")
+		return p.quarantineWhole(ctx, log, env, queueID, raw, auth)
 	}
 	if err != nil {
 		log.Error("extract failed", "err", err)
@@ -142,11 +144,23 @@ func (p *Processor) Process(ctx context.Context, env Envelope, raw []byte) ([]by
 		notice = "첨부파일 분리로 인해 원본 메일의 전자서명(S/MIME/PGP)이 제거되었습니다."
 		root.Header.Add("X-SecMail-Notice", "signature-removed")
 	}
-	return p.finish(ctx, log, env, queueID, root, res.Attachments, notice, auth.results, len(res.Attachments) > 0)
+	return p.finish(ctx, log, env, queueID, root, res.Attachments, notice, auth, len(res.Attachments) > 0)
+}
+
+// quarantineWhole stores the original message as one attachment and relays
+// a banner-only message in its place.
+func (p *Processor) quarantineWhole(ctx context.Context, log *slog.Logger, env Envelope, queueID string, raw []byte, auth authResult) ([]byte, error) {
+	root, err := p.wholeMessageFallback(raw)
+	if err != nil {
+		return nil, errMalformed
+	}
+	return p.finish(ctx, log, env, queueID, root, []*mimeproc.Extracted{{
+		Filename: "original-message.eml", ContentType: "message/rfc822", Data: raw,
+	}}, "원본 메일의 구조를 해석할 수 없어 메일 전체를 첨부파일로 보관했습니다.", auth, true)
 }
 
 func (p *Processor) finish(ctx context.Context, log *slog.Logger, env Envelope, queueID string, root *mimeproc.Part,
-	atts []*mimeproc.Extracted, notice, authResults string, modified bool) ([]byte, error) {
+	atts []*mimeproc.Extracted, notice string, auth authResult, modified bool) ([]byte, error) {
 
 	// RFC 8601 §5: strip any inbound Authentication-Results that claim this
 	// gateway's identity, so a sender cannot forge results downstream filters
@@ -181,8 +195,8 @@ func (p *Processor) finish(ctx context.Context, log *slog.Logger, env Envelope, 
 		processed += "; id=" + msgID
 	}
 	root.Header.Add("X-SecMail-Processed", processed)
-	if authResults != "" {
-		root.Header.Add("Authentication-Results", p.opts.Hostname+"; "+authResults)
+	if auth.results != "" {
+		root.Header.Add("Authentication-Results", p.opts.Hostname+"; "+auth.results)
 	}
 	root.Header.Add("Received", p.received(env, queueID))
 
@@ -195,7 +209,7 @@ func (p *Processor) finish(ctx context.Context, log *slog.Logger, env Envelope, 
 	// the gateway added. ARC is advisory, so a sealing error is logged and the
 	// message continues unsealed rather than failing delivery.
 	if p.opts.ArcSealer != nil {
-		if sealed, serr := p.opts.ArcSealer.Seal(out, authResults); serr != nil {
+		if sealed, serr := p.opts.ArcSealer.SealCV(out, auth.results, auth.arcCV); serr != nil {
 			log.Warn("arc seal failed", "err", serr)
 		} else {
 			out = sealed
@@ -221,6 +235,7 @@ func (p *Processor) finish(ctx context.Context, log *slog.Logger, env Envelope, 
 type authResult struct {
 	results      string
 	dmarcRejects bool
+	arcCV        string // cv for the ARC seal (none|pass|fail), "" when not validated
 }
 
 func (p *Processor) authenticate(ctx context.Context, env Envelope, raw []byte) authResult {
@@ -240,60 +255,130 @@ func (p *Processor) authenticate(ctx context.Context, env Envelope, raw []byte) 
 		methods = append(methods, dkimutil.AuthResults(dkim))
 	}
 	if p.opts.VerifyDMARC && p.opts.DMARC != nil && (spfOn || p.opts.VerifyDKIM) {
-		from := fromHeaderDomain(headerFrom(raw))
 		sigs := make([]dmarc.Signature, len(dkim))
 		for i, r := range dkim {
 			sigs[i] = dmarc.Signature{Result: r.Value, Domain: r.Domain}
 		}
-		res := p.opts.DMARC.EvaluateResult(ctx, from, spf.Value, spf.Domain, sigs)
+		res := p.evaluateDMARC(ctx, fromHeaderDomains(headerFroms(raw)), spf, sigs)
 		methods = append(methods, res.AuthResults)
 		// Enforce only an unambiguous fail under a reject policy, so a transient
 		// temperror or a quarantine policy never hard-bounces legitimate mail.
 		rejects = p.opts.EnforceDMARC && res.Verdict == "fail" && res.Policy == "reject"
 	}
 
+	arcCV := ""
+	if p.opts.ArcSealer != nil {
+		// Validate the received ARC chain on the message as received; the
+		// result becomes the cv of the seal added after the rewrite.
+		arcCV = p.opts.ArcSealer.Validate(ctx, raw)
+		methods = append(methods, "arc="+arcCV)
+	}
+
 	joined := strings.Join(methods, "; ")
 	recordAuthMetrics(joined)
-	return authResult{results: joined, dmarcRejects: rejects}
+	return authResult{results: joined, dmarcRejects: rejects, arcCV: arcCV}
 }
 
-// headerFrom reads just the From header from a raw message.
-func headerFrom(raw []byte) string {
+// headerFroms reads every From header field from a raw message (raw values,
+// before any RFC 2047 decoding).
+func headerFroms(raw []byte) []string {
 	h, err := textproto.ReadHeader(bufio.NewReader(bytes.NewReader(raw)))
 	if err != nil {
-		return ""
+		return nil
 	}
-	return h.Get("From")
+	return h.Values("From")
 }
 
-// fromHeaderDomain extracts the domain of the FIRST From-header address (the
-// identity DMARC aligns against). A From with multiple distinct domains is
-// ambiguous and yields "" so DMARC reports "none" rather than trusting an
-// attacker-chosen second address.
-func fromHeaderDomain(from string) string {
-	from = mimeproc.DecodeHeader(from)
-	addrs, err := mail.ParseAddressList(from)
-	if err == nil && len(addrs) > 0 {
-		first := domainPart(addrs[0].Address)
-		for _, a := range addrs[1:] {
-			if domainPart(a.Address) != first {
-				return "" // ambiguous multi-domain From
-			}
+// fromAddrParser parses addr-specs without caring about display-name
+// charsets: an undecodable encoded-word must not make the address unparsable
+// (that would hide the domain from DMARC).
+var fromAddrParser = &mail.AddressParser{WordDecoder: &mime.WordDecoder{
+	CharsetReader: func(_ string, r io.Reader) (io.Reader, error) { return r, nil },
+}}
+
+// maxFromDomains bounds the DMARC lookups one message can trigger; more
+// distinct From domains than this is treated as a DMARC fail.
+const maxFromDomains = 5
+
+// fromHeaderDomains returns every distinct (lower-cased) addr-spec domain
+// across all From header fields, in order of appearance. Each field is parsed
+// as an address list before RFC 2047 decoding, so an encoded-word cannot
+// smuggle an extra address in or hide one; a field that does not parse falls
+// back to every "@domain" it contains. DMARC evaluates all of them and takes
+// the worst verdict, so neither a second From field nor a second address in
+// one field can carry an unauthenticated domain past the check.
+func fromHeaderDomains(froms []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(d string) {
+		d = strings.ToLower(strings.Trim(strings.TrimSpace(d), ".<>[]"))
+		if d != "" && !seen[d] {
+			seen[d] = true
+			out = append(out, d)
 		}
-		return first
 	}
-	// Fallback for a malformed header: take the first '@'.
-	if i := strings.IndexByte(from, '@'); i >= 0 {
-		rest := from[i+1:]
-		for j, r := range rest {
-			if r == '>' || r == ' ' || r == '\t' || r == ')' || r == ',' || r == ';' {
-				rest = rest[:j]
+	for _, from := range froms {
+		addrs, err := fromAddrParser.ParseList(from)
+		if err == nil && len(addrs) > 0 {
+			for _, a := range addrs {
+				add(domainPart(a.Address))
+			}
+			continue
+		}
+		// Malformed: take the domain after every '@'.
+		rest := from
+		for {
+			i := strings.IndexByte(rest, '@')
+			if i < 0 {
 				break
 			}
+			rest = rest[i+1:]
+			end := strings.IndexFunc(rest, func(r rune) bool {
+				return r == '>' || r == ' ' || r == '\t' || r == ')' || r == ',' || r == ';' || r == '"' || r == '@' || r == '\r' || r == '\n'
+			})
+			if end < 0 {
+				end = len(rest)
+			}
+			add(rest[:end])
+			rest = rest[end:]
 		}
-		return strings.ToLower(strings.Trim(strings.TrimSpace(rest), ".<>"))
 	}
-	return ""
+	return out
+}
+
+// verdictRank orders DMARC verdicts from best to worst.
+func verdictRank(v string) int {
+	switch v {
+	case "pass":
+		return 0
+	case "none":
+		return 1
+	case "temperror":
+		return 2
+	case "fail":
+		return 4
+	}
+	return 3 // permerror / unknown
+}
+
+// evaluateDMARC evaluates every From domain and returns the worst result (a
+// reject policy wins a tie, so enforcement sees the strictest outcome).
+func (p *Processor) evaluateDMARC(ctx context.Context, domains []string, spf spfutil.Result, sigs []dmarc.Signature) dmarc.Result {
+	if len(domains) > maxFromDomains {
+		return dmarc.Result{AuthResults: "dmarc=fail (too many From domains)", Verdict: "fail", Policy: "reject"}
+	}
+	if len(domains) == 0 {
+		return p.opts.DMARC.EvaluateResult(ctx, "", spf.Value, spf.Domain, sigs)
+	}
+	var worst dmarc.Result
+	for i, d := range domains {
+		r := p.opts.DMARC.EvaluateResult(ctx, d, spf.Value, spf.Domain, sigs)
+		if i == 0 || verdictRank(r.Verdict) > verdictRank(worst.Verdict) ||
+			(r.Verdict == worst.Verdict && r.Policy == "reject" && worst.Policy != "reject") {
+			worst = r
+		}
+	}
+	return worst
 }
 
 func domainPart(addr string) string {

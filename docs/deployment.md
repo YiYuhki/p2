@@ -132,9 +132,11 @@ portal:
 - 과도하게 긴 SMTP 라인(`smtp.max_line_length`), 메시지 크기(`smtp.max_message_bytes`, SIZE로 광고), 읽기/쓰기 타임아웃(slow-loris 방지)을 적용합니다.
 - MIME 구조 자체도 제한합니다: 중첩 깊이 32단계, 전체 파트 수 10,000개를 넘으면 파싱을 거부하고 메일 전체를 통째로 격리합니다(작은 파트 수백만 개로 메모리를 소진시키는 증폭 공격 방어). 메일은 유실되지 않고 그대로 배달됩니다.
 - 부하가 큰 환경에서는 `smtp.max_connections`를 파일 디스크립터 한도(`ulimit -n`)와 함께 조정하세요.
-- **DNSBL**: `dnsbl.zones`에 블록리스트(zen.spamhaus.org 등)를 지정하면 연결 클라이언트 IP를 조회해 등재된 발신지를 `554`로 즉시 거부합니다(루프백·사설 IP는 조회하지 않음).
-- **그레이리스팅**: `greylist.enabled`로 (클라이언트 IP, 발신자, 수신자) 트리플릿의 첫 시도를 `451`로 유예하고, `delay` 이후 재시도를 수락합니다. 정상 MTA는 재시도하지만 상당수 스팸웨어는 재시도하지 않습니다.
-- **발신 속도 제한**: `smtp.rate_limit_per_ip_rps`/`_burst`로 한 클라이언트 IP의 메시지(MAIL) 속도를 토큰버킷으로 제한합니다(초과 시 `451`).
+- **DNSBL**: `dnsbl.zones`에 블록리스트(zen.spamhaus.org 등)를 지정하면 연결 클라이언트 IP를 조회해 등재된 발신지를 `554`로 즉시 거부합니다(루프백·사설 IP는 조회하지 않음). 등재 코드 `127.0.0.2`–`127.0.0.255`만 등재로 보고, `127.255.255.0/24`(Spamhaus가 공용 리졸버 경유 조회 등에 돌려주는 **오류 코드**)는 무시하고 존별로 한 번 경고 로그를 남깁니다. 공용 리졸버(8.8.8.8 등)를 쓰면 Spamhaus는 항상 오류 코드를 돌려주므로 자체 리졸버를 사용하세요.
+- **그레이리스팅**: `greylist.enabled`로 (클라이언트 네트워크, 발신자, 수신자) 트리플릿의 첫 시도를 `451`로 유예하고, `delay` 이후 재시도를 수락합니다. 클라이언트는 IPv4 `/24`, IPv6 `/64` 단위로 묶습니다(발송 풀의 다른 호스트에서 재시도해도 통과). 수신자는 **업스트림 RCPT가 먼저** 판정하므로 없는 사용자는 `451`이 아니라 업스트림의 `550`을 받습니다. 상태 표는 최대 20만 개, 네트워크별 대기 항목 200개로 제한되며 넘치면 오래된 대기 항목을 지웁니다(통과시키지 않음).
+- **발신 속도 제한**: `smtp.rate_limit_per_ip_rps`/`_burst`로 한 클라이언트(IPv4 주소, IPv6 `/64`)의 메시지(MAIL) 속도를 토큰버킷으로 제한합니다(초과 시 `451`).
+- **동시 처리 제한**: DATA 이후의 메시지 처리(파싱·격리·검사)는 전체 `smtp.max_concurrent_data`(기본 32)개, 수신 리스너에서 클라이언트당 8개까지 동시에 수행합니다. 초과 시 `451`로 재시도를 요청합니다.
+- **SMTP smuggling 방지**: 업스트림으로 중계할 때 단독 CR/LF를 CRLF로 정규화한 뒤 dot-stuffing하므로 `\r.\r\n` 같은 시퀀스가 다음 홉에서 DATA 종료로 해석되지 않습니다.
 
 ### 전송 구간 TLS
 
@@ -145,7 +147,8 @@ portal:
 
 내부 메일 서버가 **외부로 나가는 메일**을 secmail의 outbound 포트(`outbound.listen`, 기본 10025)로 넘기면, secmail이 검사한 뒤 `outbound.next_hop`으로 전달합니다. 정책과 탐지 항목은 [dlp.md](dlp.md)에 있습니다.
 
-- `outbound.allowed_clients`에는 **내부 메일 서버 IP만** 넣으세요. 이 포트는 인증 없이 외부로 릴레이하므로 인터넷에 노출하면 안 됩니다.
+- `outbound.allowed_clients`에는 **내부 메일 서버 IP만** 넣으세요. 이 포트는 인증 없이 외부로 릴레이하므로 인터넷에 노출하면 안 됩니다. 사설 대역 전체(`10.0.0.0/8` 등)나 Docker 브리지 대역을 넣으면 같은 LAN·호스트의 누구나 DLP를 거쳐 외부로 릴레이할 수 있습니다(`deploy/docker-compose.postfix.yml`은 고정 서브넷과 `mail` 컨테이너 고정 IP 하나만 허용하며 10025를 호스트에 공개하지 않습니다).
+- `outbound.exempt_senders`는 봉투 `MAIL FROM`과 **`From` 헤더의 모든 주소가 모두** 그 발신자일 때만 적용됩니다(봉투만 바꿔 DLP를 우회하는 것을 방지).
 - `MAIL FROM` 도메인은 `sender_domains`(기본값 `smtp.accepted_domains`)만 허용합니다.
 - `next_hop`은 인터넷으로 배달할 수 있는 MTA여야 합니다. secmail은 자체 발송 큐를 두지 않고, next hop이 수락해야만 250으로 응답합니다.
 - 발신 메일은 수정하지 않으므로 내부 서버의 DKIM 서명이 그대로 유지됩니다.
@@ -219,6 +222,9 @@ Internal API 리스너(`internal_api.listen`, 기본 8081)에서 다음을 인�
 | `secmail_holds_total{event}` | 보류 생성/승인/반려/만료 |
 | `secmail_portal_requests_total{outcome}` | 포털 토큰 조회 결과(ok/notfound/throttled/denied/error) — notfound·throttled 급증은 토큰 열거 신호 |
 | `secmail_inbound_auth_total{method,result}` | 인바운드 인증 결과(spf/dkim × pass/fail/none/…) — fail·none 급증은 스푸핑 신호 |
+| `secmail_webhook_dropped_total` | 웹훅 전송 큐(기본 1000건, 워커 4개)가 가득 차 버려진 이벤트 수(dead-letter 파일이 있으면 그곳에 기록) |
+
+웹훅 서명: `webhook.secret`을 설정하면 각 요청에 `X-Secmail-Timestamp: <unix 초>`와 `X-Secmail-Signature: sha256=<hex>`가 붙습니다. 서명은 `"<timestamp>.<body>"`의 HMAC-SHA256이므로, 수신 측은 서명을 검증하고 타임스탬프가 오래된(예: 5분 초과) 요청은 재전송 공격으로 보고 거부하세요.
 
 Kubernetes 예: livenessProbe → `/healthz`, readinessProbe → `/readyz`. Prometheus scrape 대상은 `<secmail>:8081/metrics`.
 

@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -94,12 +96,13 @@ func TestSendPostsSignedJSON(t *testing.T) {
 	type got struct {
 		body []byte
 		sig  string
+		ts   string
 		ct   string
 	}
 	ch := make(chan got, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
-		ch <- got{body: b, sig: r.Header.Get("X-Secmail-Signature"), ct: r.Header.Get("Content-Type")}
+		ch <- got{body: b, sig: r.Header.Get("X-Secmail-Signature"), ts: r.Header.Get("X-Secmail-Timestamp"), ct: r.Header.Get("Content-Type")}
 	}))
 	defer srv.Close()
 
@@ -118,7 +121,13 @@ func TestSendPostsSignedJSON(t *testing.T) {
 		if ev.Action != "block" || ev.Severity != "high" || ev.At.IsZero() {
 			t.Fatalf("payload fields: %+v", ev)
 		}
+		// The MAC covers "<timestamp>.<body>" so a captured request cannot be
+		// replayed later with a fresh timestamp.
+		if ts, err := strconv.ParseInt(g.ts, 10, 64); err != nil || time.Since(time.Unix(ts, 0)) > time.Minute {
+			t.Fatalf("missing/stale X-Secmail-Timestamp %q", g.ts)
+		}
 		m := hmac.New(sha256.New, []byte("s3cr3t"))
+		m.Write([]byte(g.ts + "."))
 		m.Write(g.body)
 		if want := "sha256=" + hex.EncodeToString(m.Sum(nil)); g.sig != want {
 			t.Fatalf("signature %q, want %q", g.sig, want)
@@ -144,3 +153,34 @@ func TestSendNoSecretNoSignature(t *testing.T) {
 		t.Fatal("not delivered")
 	}
 }
+
+// Regression: Send spawned one goroutine per event with no bound; a slow
+// endpoint under an event burst piled up goroutines without limit. Events
+// beyond the queue are now dropped (and dead-lettered), never spawned.
+func TestSendBoundedQueue(t *testing.T) {
+	block := make(chan struct{})
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		<-block
+	}))
+	defer srv.Close()
+	defer close(block)
+	dlq := &lockedDLQ{}
+	n := NewWithOptions(srv.URL, "", Options{Timeout: 5 * time.Second, Workers: 1, QueueSize: 2, DeadLetter: dlq}, quiet())
+	for i := 0; i < 20; i++ {
+		n.Send(Event{Type: "t"})
+	}
+	// 1 in flight + 2 queued at most; the rest dropped immediately.
+	if d := dlq.count(); d < 17 {
+		t.Fatalf("dropped %d events, want >= 17", d)
+	}
+}
+
+type lockedDLQ struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (l *lockedDLQ) Fail(Event, []byte, string) { l.mu.Lock(); l.n++; l.mu.Unlock() }
+func (l *lockedDLQ) count() int                 { l.mu.Lock(); defer l.mu.Unlock(); return l.n }

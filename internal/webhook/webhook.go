@@ -12,7 +12,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
+
+	"github.com/yiyuhki/p2/internal/metrics"
 )
 
 // Event is the JSON payload delivered to the webhook. Unset fields are omitted.
@@ -46,6 +49,17 @@ type Options struct {
 	Retries    int           // extra attempts after the first
 	Backoff    time.Duration // initial retry delay, doubled each attempt
 	DeadLetter DeadLetter    // optional sink for permanently-failed events
+	// Workers is the number of concurrent deliveries (default 4) and
+	// QueueSize the backlog bound (default 1000). An event arriving while the
+	// queue is full is dropped and counted (secmail_webhook_dropped_total), so
+	// a slow endpoint cannot make the gateway spawn unbounded goroutines.
+	Workers   int
+	QueueSize int
+}
+
+type job struct {
+	ev   Event
+	body []byte
 }
 
 // Notifier posts events to a configured URL. A nil *Notifier is a no-op, so
@@ -59,12 +73,16 @@ type Notifier struct {
 	backoff time.Duration
 	dlq     DeadLetter
 	sleep   func(time.Duration) // overridable in tests
+	now     func() time.Time
+	queue   chan job
 }
 
 // New returns a Notifier, or nil when url is empty (disabled). timeout defaults
-// to 5s. When secret is non-empty each request carries an
-// X-Secmail-Signature: sha256=<hex> HMAC of the body. It keeps the historical
-// fire-and-forget behaviour (no retries); use NewWithOptions for retries/DLQ.
+// to 5s. When secret is non-empty each request carries
+// X-Secmail-Timestamp: <unix seconds> and X-Secmail-Signature: sha256=<hex>,
+// the HMAC-SHA256 of "<timestamp>.<body>" (receivers should reject stale
+// timestamps to stop replays). It keeps the historical fire-and-forget
+// behaviour (no retries); use NewWithOptions for retries/DLQ.
 func New(url, secret string, timeout time.Duration, log *slog.Logger) *Notifier {
 	return NewWithOptions(url, secret, Options{Timeout: timeout}, log)
 }
@@ -84,9 +102,26 @@ func NewWithOptions(url, secret string, o Options, log *slog.Logger) *Notifier {
 	if o.Retries < 0 {
 		o.Retries = 0
 	}
-	return &Notifier{
+	if o.Workers <= 0 {
+		o.Workers = 4
+	}
+	if o.QueueSize <= 0 {
+		o.QueueSize = 1000
+	}
+	n := &Notifier{
 		url: url, secret: []byte(secret), client: &http.Client{Timeout: o.Timeout}, log: log,
-		retries: o.Retries, backoff: o.Backoff, dlq: o.DeadLetter, sleep: time.Sleep,
+		retries: o.Retries, backoff: o.Backoff, dlq: o.DeadLetter, sleep: time.Sleep, now: time.Now,
+		queue: make(chan job, o.QueueSize),
+	}
+	for range o.Workers {
+		go n.worker()
+	}
+	return n
+}
+
+func (n *Notifier) worker() {
+	for j := range n.queue {
+		n.deliver(j.ev, j.body)
 	}
 }
 
@@ -104,7 +139,15 @@ func (n *Notifier) Send(ev Event) {
 	if err != nil {
 		return
 	}
-	go n.deliver(ev, body)
+	select {
+	case n.queue <- job{ev: ev, body: body}:
+	default:
+		metrics.WebhookDropped.Inc()
+		n.log.Warn("webhook: queue full, event dropped", "type", ev.Type)
+		if n.dlq != nil {
+			n.dlq.Fail(ev, body, "queue full")
+		}
+	}
 }
 
 // deliver attempts the POST up to 1+retries times with exponential backoff,
@@ -133,6 +176,17 @@ func (n *Notifier) deliver(ev Event, body []byte) {
 	n.log.Warn("webhook: giving up", "type", ev.Type, "attempts", n.retries+1, "err", lastErr)
 }
 
+// Sign returns the hex HMAC-SHA256 of "<timestamp>.<body>" under secret: the
+// value of X-Secmail-Signature after "sha256=". Binding the timestamp into the
+// MAC lets a receiver reject a captured request replayed later.
+func Sign(secret []byte, timestamp string, body []byte) string {
+	m := hmac.New(sha256.New, secret)
+	m.Write([]byte(timestamp))
+	m.Write([]byte("."))
+	m.Write(body)
+	return hex.EncodeToString(m.Sum(nil))
+}
+
 // post performs one delivery attempt. It returns (retryable, err): err is nil
 // on a 2xx; retryable is true for a network error or a 429/5xx so the caller
 // backs off and tries again, false for a 4xx (other than 429) which will never
@@ -147,9 +201,9 @@ func (n *Notifier) post(body []byte, kind string) (retryable bool, err error) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "secmail-webhook")
 	if len(n.secret) > 0 {
-		m := hmac.New(sha256.New, n.secret)
-		m.Write(body)
-		req.Header.Set("X-Secmail-Signature", "sha256="+hex.EncodeToString(m.Sum(nil)))
+		ts := strconv.FormatInt(n.now().Unix(), 10)
+		req.Header.Set("X-Secmail-Timestamp", ts)
+		req.Header.Set("X-Secmail-Signature", "sha256="+Sign(n.secret, ts, body))
 	}
 	resp, err := n.client.Do(req)
 	if err != nil {

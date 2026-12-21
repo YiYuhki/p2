@@ -368,6 +368,7 @@ func run(cfgPath, components string, log *slog.Logger) error {
 				KeepInlineImages:  cfg.Rewrite.KeepInlineImages,
 				SignedPassthrough: cfg.Rewrite.SignedPolicy == config.PolicyPassthrough,
 				EncryptedReject:   cfg.Rewrite.EncryptedPolicy == config.PolicyReject,
+				Blocked:           svc.IsBlockedFilename,
 			},
 			LinkTTL:       cfg.Portal.LinkTTL,
 			Location:      loc,
@@ -382,9 +383,10 @@ func run(cfgPath, components string, log *slog.Logger) error {
 			DMARC:         dmarcEval,
 		}, log)
 		beOpts := gateway.BackendOptions{
-			RecipientDomains: cfg.SMTP.AcceptedDomains,
-			Upstream:         upstreamOpts(cfg),
-			DataTimeout:      cfg.SMTP.DataTimeout,
+			RecipientDomains:  cfg.SMTP.AcceptedDomains,
+			Upstream:          upstreamOpts(cfg),
+			DataTimeout:       cfg.SMTP.DataTimeout,
+			MaxConcurrentData: cfg.SMTP.MaxConcurrentData,
 		}
 		if bl := dnsbl.New(cfg.DNSBL.Zones, cfg.DNSBL.Timeout, nil, log); bl != nil {
 			beOpts.ConnGate = dnsblGate{bl: bl}
@@ -439,6 +441,10 @@ func run(cfgPath, components string, log *slog.Logger) error {
 				AllowedClients: clients,
 				Upstream:       nextHopOpts(cfg),
 				DataTimeout:    cfg.SMTP.DataTimeout,
+				// Clients are the few allow-listed internal servers: only the
+				// global processing cap applies, not the per-client one.
+				MaxConcurrentData:      cfg.SMTP.MaxConcurrentData,
+				MaxConcurrentDataPerIP: cfg.SMTP.MaxConcurrentData,
 			}, log)
 			// No per-IP cap: clients are the allow-listed internal servers.
 			shut, err := startSMTP(&wg, errCh, log, smtpParams{
