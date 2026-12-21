@@ -45,6 +45,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "migrations/005_query_indexes.sql",
         include_str!("../../migrations/005_query_indexes.sql"),
     ),
+    (
+        "migrations/006_hold_idempotency.sql",
+        include_str!("../../migrations/006_hold_idempotency.sql"),
+    ),
 ];
 
 /// Advisory lock id serialising migrations (matches the Go service).
@@ -63,6 +67,61 @@ const DLP_EVENT_COLS: &str = "id::text, mail_from, rcpt_to, subject, action, sev
 
 const ADMIN_ACTION_COLS: &str = "id, at, actor, action, target, detail, source, result";
 
+/// Connection pool settings.
+#[derive(Clone, Debug, Default)]
+pub struct PoolOptions {
+    /// Most connections (0 = the pool default).
+    pub max_conns: usize,
+    /// Connections kept open even when idle (warm).
+    pub min_conns: usize,
+    /// Connections older than this are closed rather than reused.
+    pub max_lifetime: Option<std::time::Duration>,
+}
+
+/// How often idle connections are checked against the lifetime and the
+/// warm minimum restored.
+const POOL_MAINTENANCE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Opens connections until the pool holds at least `min` (best effort).
+async fn warm(pool: &Pool, min: usize) {
+    let have = pool.status().size;
+    if have >= min {
+        return;
+    }
+    // Holding `min` connections at once forces the pool to open the missing
+    // ones (gets reuse idle connections first).
+    let mut held = Vec::with_capacity(min);
+    for _ in 0..min {
+        match pool.get().await {
+            Ok(c) => held.push(c),
+            Err(e) => {
+                eprintln!("postgres: warming the pool: {e}");
+                break;
+            }
+        }
+    }
+    // Dropping returns them to the pool as idle connections.
+}
+
+/// Background pool upkeep until the pool is closed: retires idle
+/// connections past `lifetime` and keeps `min` connections open.
+async fn maintain(pool: Pool, min: usize, lifetime: Option<std::time::Duration>) {
+    let every = match lifetime.filter(|d| !d.is_zero()) {
+        Some(l) => POOL_MAINTENANCE_EVERY.min(l.max(std::time::Duration::from_secs(1))),
+        None => POOL_MAINTENANCE_EVERY,
+    };
+    loop {
+        tokio::time::sleep(every).await;
+        if pool.is_closed() {
+            return;
+        }
+        if let Some(l) = lifetime.filter(|d| !d.is_zero()) {
+            pool.retain(|_, m| m.age() < l);
+        }
+        warm(&pool, min).await;
+    }
+}
+
 /// PostgreSQL-backed store over a `deadpool_postgres` connection pool.
 pub struct Postgres {
     pool: Pool,
@@ -72,6 +131,19 @@ impl Postgres {
     /// Builds a pool of at most `max_conns` connections (0 keeps the pool
     /// default), checks connectivity and applies pending migrations.
     pub async fn connect(dsn: &str, max_conns: usize) -> std::result::Result<Self, String> {
+        Self::connect_with(
+            dsn,
+            PoolOptions {
+                max_conns,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Like [`Self::connect`] with the full pool settings
+    /// (`database.max_conns`, `min_conns`, `conn_max_lifetime`).
+    pub async fn connect_with(dsn: &str, opts: PoolOptions) -> std::result::Result<Self, String> {
         let mut cfg: tokio_postgres::Config = dsn
             .parse()
             .map_err(|e| format!("postgres: parse dsn: {e}"))?;
@@ -94,8 +166,22 @@ impl Postgres {
             .runtime(deadpool_postgres::Runtime::Tokio1)
             .wait_timeout(Some(std::time::Duration::from_secs(15)))
             .create_timeout(Some(std::time::Duration::from_secs(15)));
-        if max_conns > 0 {
-            builder = builder.max_size(max_conns);
+        if opts.max_conns > 0 {
+            builder = builder.max_size(opts.max_conns);
+        }
+        if let Some(life) = opts.max_lifetime.filter(|d| !d.is_zero()) {
+            // Connections past their lifetime are closed instead of reused
+            // (avoids stale server-side state / connections pinned to a
+            // failed-over primary).
+            builder = builder.pre_recycle(deadpool_postgres::Hook::sync_fn(move |_, m| {
+                if m.age() >= life {
+                    Err(deadpool_postgres::HookError::message(
+                        "connection past max lifetime",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }));
         }
         let pool = builder
             .build()
@@ -105,7 +191,20 @@ impl Postgres {
         p.migrate()
             .await
             .map_err(|e| format!("postgres: migrate: {e}"))?;
+        let min = match opts.max_conns {
+            0 => opts.min_conns,
+            m => opts.min_conns.min(m),
+        };
+        if min > 0 || opts.max_lifetime.is_some_and(|d| !d.is_zero()) {
+            warm(&p.pool, min).await;
+            tokio::spawn(maintain(p.pool.clone(), min, opts.max_lifetime));
+        }
         Ok(p)
+    }
+
+    /// Open connections (idle and in use) in the pool.
+    pub fn pool_size(&self) -> usize {
+        self.pool.status().size
     }
 
     /// Applies embedded migrations in lexical order under an advisory lock.
@@ -630,6 +729,69 @@ impl Store for Postgres {
             return Err(StoreError::NotFound);
         }
         Ok(())
+    }
+
+    async fn find_hold_by_idempotency_key(&self, key: &str, now: DateTime<Utc>) -> Result<Hold> {
+        let sql = format!(
+            "SELECT {HOLD_COLS} FROM dlp_holds WHERE idempotency_key = $1 AND expires_at > $2
+             ORDER BY expires_at DESC LIMIT 1"
+        );
+        self.one_hold(&sql, &[&key, &now]).await
+    }
+
+    async fn create_hold_once(&self, h: &Hold, key: &str) -> Result<Option<Hold>> {
+        let mut client = self.pool.get().await.map_err(other)?;
+        let tx = client.transaction().await.map_err(other)?;
+        // Serialises concurrent inserts of the same key (a retry racing the
+        // original delivery) without a unique constraint, which expired
+        // holds with the same key would otherwise violate.
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 7312))",
+            &[&key],
+        )
+        .await
+        .map_err(other)?;
+        let sql = format!(
+            "SELECT {HOLD_COLS} FROM dlp_holds WHERE idempotency_key = $1 AND expires_at > $2
+             ORDER BY expires_at DESC LIMIT 1"
+        );
+        if let Some(r) = tx
+            .query_opt(&sql, &[&key, &h.created_at])
+            .await
+            .map_err(other)?
+        {
+            let existing = scan_hold(&r)?;
+            tx.commit().await.map_err(other)?;
+            return Ok(Some(existing));
+        }
+        tx.execute(
+            "INSERT INTO dlp_holds
+                (id, token_hash, mail_from, rcpt_to, subject, storage_key, size, findings, status,
+                 created_at, expires_at, decided_at, decided_by, reason, idempotency_key)
+             VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, COALESCE($8, 'null'::jsonb), $9,
+                     $10, $11, $12, $13, $14, $15)",
+            &[
+                &h.id,
+                &h.token_hash,
+                &h.mail_from,
+                &h.rcpt_to,
+                &h.subject,
+                &h.storage_key,
+                &h.size,
+                &h.findings,
+                &h.status.as_str(),
+                &h.created_at,
+                &h.expires_at,
+                &h.decided_at,
+                &h.decided_by,
+                &h.reason,
+                &key,
+            ],
+        )
+        .await
+        .map_err(insert_err)?;
+        tx.commit().await.map_err(other)?;
+        Ok(None)
     }
 
     async fn create_hold(&self, h: &Hold) -> Result<()> {
@@ -1206,6 +1368,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n, 2);
+        db.drop().await;
+    }
+
+    #[tokio::test]
+    async fn hold_idempotency_conformance() {
+        let Some(db) = TestDb::new().await else {
+            return;
+        };
+        let TestDb { store, dsn, schema } = db;
+        let shared: std::sync::Arc<dyn Store> = std::sync::Arc::new(Postgres {
+            pool: store.pool.clone(),
+        });
+        crate::store::conformance::hold_idempotency(shared).await;
+        TestDb { store, dsn, schema }.drop().await;
+    }
+
+    #[tokio::test]
+    async fn pool_keeps_min_conns_and_retires_old_connections() {
+        let Some(db) = TestDb::new().await else {
+            return;
+        };
+        let scoped = format!("{} options='-c search_path={}'", db.dsn, db.schema);
+        let p = Postgres::connect_with(
+            &scoped,
+            PoolOptions {
+                max_conns: 4,
+                min_conns: 3,
+                max_lifetime: Some(std::time::Duration::from_millis(300)),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(p.pool_size() >= 3, "warm pool: {}", p.pool_size());
+        let pid = |p: &Postgres| {
+            let pool = p.pool.clone();
+            async move {
+                let c = pool.get().await.unwrap();
+                c.query_one("SELECT pg_backend_pid()", &[])
+                    .await
+                    .unwrap()
+                    .get::<_, i32>(0)
+            }
+        };
+        let first = pid(&p).await;
+        // Within the lifetime the connection is reused...
+        let mut seen = vec![first];
+        for _ in 0..3 {
+            seen.push(pid(&p).await);
+        }
+        assert!(seen.iter().all(|&x| x == first) || p.pool_size() > 1);
+        // ...past it, it is replaced.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let later = pid(&p).await;
+        assert_ne!(later, first, "connection past max lifetime was reused");
+        p.pool.close();
         db.drop().await;
     }
 

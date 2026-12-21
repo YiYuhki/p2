@@ -148,7 +148,10 @@ impl Default for Part {
 
 /// Normalizes bare LF and bare CR line breaks to CRLF (what [`parse`] does
 /// before parsing).
-pub fn crlf(msg: &[u8]) -> Vec<u8> {
+pub fn crlf(msg: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if crate::dkim::is_strict_crlf(msg) {
+        return std::borrow::Cow::Borrowed(msg);
+    }
     let mut out = Vec::with_capacity(msg.len() + msg.len() / 40);
     let n = msg.len();
     for i in 0..n {
@@ -161,7 +164,7 @@ pub fn crlf(msg: &[u8]) -> Vec<u8> {
             out.push(b);
         }
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 fn find(h: &[u8], n: &[u8]) -> Option<usize> {
@@ -1639,7 +1642,8 @@ fn is_attachment(p: &Part, ctx: &Ctx) -> bool {
         if !mt.ends_with("-headers") {
             return false;
         }
-        let b = crlf(&p.decode_body());
+        let d = p.decode_body();
+        let b = crlf(&d);
         let b = b.trim_ascii_start();
         match b.windows(4).position(|w| w == b"\r\n\r\n") {
             Some(i) => !b[i + 4..].trim_ascii().is_empty(),

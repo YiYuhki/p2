@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -92,6 +93,66 @@ pub enum ProcessError {
 #[async_trait]
 pub trait MessageProcessor: Send + Sync {
     async fn process(&self, env: &Envelope, raw: &[u8]) -> Result<Vec<u8>, ProcessError>;
+
+    /// Like [`Self::process`] on a shared buffer. The proxy calls this one:
+    /// processors that can pass the DATA bytes through (or hand them to the
+    /// blocking pool) without copying override it. The default copies.
+    async fn process_shared(&self, env: &Envelope, raw: Bytes) -> Result<Bytes, ProcessError> {
+        self.process(env, &raw).await.map(Bytes::from)
+    }
+}
+
+/// Default global budget of DATA bytes being processed at once, all
+/// listeners together (`smtp.max_inflight_bytes`).
+pub const DEFAULT_MAX_INFLIGHT_BYTES: usize = 512 << 20;
+/// How long a received message waits for budget before 452.
+const BUDGET_WAIT: Duration = Duration::from_secs(5);
+
+/// A budget of message bytes in flight (received and being processed or
+/// relayed). Processing makes a few copies of a message (MIME tree, rewritten
+/// output, signature input), so peak memory is a small multiple of this.
+/// Permits are KiB so budgets beyond 4 GiB fit the semaphore's u32 counts.
+#[derive(Clone)]
+pub struct ByteBudget {
+    sem: Arc<Semaphore>,
+    total_kib: u32,
+}
+
+impl ByteBudget {
+    pub fn new(bytes: usize) -> Self {
+        let kib = u32::try_from(bytes.div_ceil(1024))
+            .unwrap_or(u32::MAX)
+            .max(1);
+        ByteBudget {
+            sem: Arc::new(Semaphore::new(kib as usize)),
+            total_kib: kib,
+        }
+    }
+
+    fn kib(&self, bytes: usize) -> u32 {
+        u32::try_from(bytes.div_ceil(1024))
+            .unwrap_or(u32::MAX)
+            .clamp(1, self.total_kib)
+    }
+
+    /// Reserves `bytes`, waiting up to `wait`. A message larger than the
+    /// whole budget reserves all of it (it is still processed, alone).
+    pub async fn acquire(
+        &self,
+        bytes: usize,
+        wait: Duration,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let n = self.kib(bytes);
+        match timeout(wait, self.sem.clone().acquire_many_owned(n)).await {
+            Ok(Ok(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Bytes currently free.
+    pub fn available(&self) -> usize {
+        self.sem.available_permits() * 1024
+    }
 }
 
 /// Consulted at connection time (DNSBL). A `Some` rejects the connection.
@@ -164,6 +225,9 @@ pub struct BackendOptions {
     pub data_timeout: Duration,
     /// Concurrent DATA phases per client IP (0 -> [`DEFAULT_MAX_DATA_PER_IP`]).
     pub max_data_per_ip: usize,
+    /// Message bytes in flight; share one budget between listeners for a
+    /// global cap (None -> a private [`DEFAULT_MAX_INFLIGHT_BYTES`] budget).
+    pub inflight: Option<ByteBudget>,
 }
 
 /// An IP network (address + prefix length) from `allowed_clients`.
@@ -302,6 +366,7 @@ pub struct Backend {
     max_per_ip: usize,
     data_per_ip: ConnCounts,
     max_data_per_ip: usize,
+    inflight: ByteBudget,
 }
 
 fn or_default<T: PartialEq + Default>(v: T, d: T) -> T {
@@ -344,6 +409,10 @@ impl Backend {
         let max_conn = or_default(opts.max_connections, DEFAULT_MAX_CONNECTIONS);
         let max_data = or_default(opts.max_concurrent_data, DEFAULT_MAX_CONCURRENT_DATA);
         let max_per_ip = or_default(opts.max_connections_per_ip, DEFAULT_MAX_CONNECTIONS_PER_IP);
+        let inflight = opts
+            .inflight
+            .clone()
+            .unwrap_or_else(|| ByteBudget::new(DEFAULT_MAX_INFLIGHT_BYTES));
         Backend {
             proc,
             opts,
@@ -355,6 +424,7 @@ impl Backend {
             max_per_ip,
             data_per_ip: Arc::new(Mutex::new(HashMap::new())),
             max_data_per_ip,
+            inflight,
         }
     }
 
@@ -784,7 +854,14 @@ impl Backend {
                     )
                     .await;
                     let raw = match read {
-                        Ok(Ok(b)) => b,
+                        Ok(Ok(mut b)) => {
+                            // The read buffer grew by doubling: return the
+                            // slack before it is held through processing.
+                            if b.capacity() > b.len() + b.len() / 4 + 4096 {
+                                b.shrink_to_fit();
+                            }
+                            Bytes::from(b)
+                        }
                         Ok(Err(DataError::TooLarge)) => {
                             // The rest of the message was drained, so the
                             // session is still in sync.
@@ -820,6 +897,18 @@ impl Backend {
                             break;
                         }
                     };
+                    // Global in-flight budget: the message and the copies
+                    // processing makes of it must fit, or the client retries.
+                    let _budget = match self.inflight.acquire(raw.len(), BUDGET_WAIT).await {
+                        Some(p) => p,
+                        None => {
+                            drop(raw);
+                            txn.abort().await;
+                            conn.reply(452, "4.3.1 Insufficient system resources, please retry")
+                                .await?;
+                            continue;
+                        }
+                    };
                     let env = Envelope {
                         mail_from: txn.from.clone(),
                         rcpt_to: txn.rcpt.clone(),
@@ -838,9 +927,9 @@ impl Backend {
                     // outlives the wait it still counts against capacity.
                     // They come back with the result and are held until the
                     // processed message has been relayed upstream.
-                    let guards = (_data_slot, _data_permit);
+                    let guards = (_data_slot, _data_permit, _budget);
                     let task = tokio::spawn(async move {
-                        let r = proc.process(&env2, &raw).await;
+                        let r = proc.process_shared(&env2, raw).await;
                         (r, guards)
                     });
                     let mut _relay_guards = None;
@@ -1366,6 +1455,59 @@ mod tests {
             hostname: "gw.example.com".into(),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn byte_budget_clamps_and_releases() {
+        let b = ByteBudget::new(10 << 10);
+        assert_eq!(b.available(), 10 << 10);
+        // Larger than the whole budget: takes all of it, never deadlocks.
+        let p = b.acquire(1 << 30, Duration::from_millis(10)).await.unwrap();
+        assert_eq!(b.available(), 0);
+        assert!(b.acquire(1, Duration::from_millis(10)).await.is_none());
+        drop(p);
+        let p1 = b.acquire(3000, Duration::from_millis(10)).await.unwrap();
+        assert_eq!(b.available(), 7 << 10); // rounded up to 3 KiB
+        drop(p1);
+        assert_eq!(b.available(), 10 << 10);
+    }
+
+    #[tokio::test]
+    async fn inflight_budget_exhausted_defers_with_452() {
+        let (up, rec) = fake_upstream().await;
+        let budget = ByteBudget::new(4 << 10);
+        let mut o = inbound(up);
+        o.inflight = Some(budget.clone());
+        let addr = start(o).await;
+        // Another message holds the whole budget.
+        let held = budget
+            .acquire(4 << 10, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let (mut r, mut w) = session(&addr).await;
+        assert_eq!(cmd(&mut r, &mut w, "MAIL FROM:<a@ext.org>").await, 250);
+        assert_eq!(cmd(&mut r, &mut w, "RCPT TO:<user@example.com>").await, 250);
+        assert_eq!(cmd(&mut r, &mut w, "DATA").await, 354);
+        w.write_all(b"Subject: hi\r\n\r\nbody\r\n.\r\n")
+            .await
+            .unwrap();
+        let (code, msg) = read_reply(&mut r).await;
+        assert_eq!(code, 452, "{msg}");
+        assert!(msg.starts_with("4.3.1"), "{msg}");
+        assert!(rec.data.lock().unwrap().is_empty(), "nothing relayed");
+        // The session stays usable; once budget frees up the retry relays.
+        drop(held);
+        assert_eq!(cmd(&mut r, &mut w, "MAIL FROM:<a@ext.org>").await, 250);
+        assert_eq!(cmd(&mut r, &mut w, "RCPT TO:<user@example.com>").await, 250);
+        assert_eq!(cmd(&mut r, &mut w, "DATA").await, 354);
+        w.write_all(b"Subject: hi\r\n\r\nbody\r\n.\r\n")
+            .await
+            .unwrap();
+        assert_eq!(read_reply(&mut r).await.0, 250);
+        assert_eq!(rec.data.lock().unwrap().len(), 1);
+        // The relayed message's reservation is returned.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(budget.available(), 4 << 10);
     }
 
     #[tokio::test]

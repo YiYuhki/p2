@@ -512,6 +512,20 @@ impl Queue for RedisQueue {
             .await
             .map_err(|e| format!("redisq: enqueue: {e}"))
     }
+
+    async fn ping(&self) -> Result<(), String> {
+        let mut conn = self.cmd_conn();
+        let r: redis::RedisResult<String> = redis::cmd("PING").query_async(&mut conn).await;
+        match r {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                if e.is_connection_dropped() || e.is_unrecoverable_error() || e.is_timeout() {
+                    self.reconnect_cmd().await;
+                }
+                Err(format!("redisq: ping: {e}"))
+            }
+        }
+    }
 }
 
 /// True once shutdown was requested or the shutdown sender is gone.
@@ -633,6 +647,13 @@ mod tests {
         assert_eq!(d.jobs_key(Priority::High), "secmail:jobs:high");
         assert_eq!(d.results_key(), "secmail:results");
         assert_eq!(d.dead_key(), "secmail:results:dead");
+    }
+
+    #[tokio::test]
+    async fn ping_reports_reachability() {
+        let Some(q) = setup().await else { return };
+        q.ping().await.expect("redis reachable");
+        cleanup(&q).await;
     }
 
     #[tokio::test]

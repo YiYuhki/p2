@@ -55,9 +55,16 @@ A ground-up Rust reimplementation of the Go `secmail` secure mail gateway
 ### Differences from the Go version
 
 - The portal streams CLEAN files directly from `GET /dl/{token}`; Go's
-  one-time download-ticket step is not ported.
+  one-time download-ticket step is not ported, so `portal.ticket_ttl` is
+  rejected unless it is the Go default (`60s`, accepted with a warning).
 - OTP codes are kept in memory (no Redis code store).
-- The webhook notifier has no production HTTP transport wired in yet.
+- Redis uses one multiplexed command connection: `redis.pool_size` must be 0.
+- `smtp.max_inflight_bytes` (default 512 MiB, Rust only) caps the message
+  bytes received and being processed at once across both listeners; past it
+  DATA is answered `452 4.3.1` and the client retries.
+- Outbound holds carry an idempotency key (SHA-256 of message, sender and
+  recipients): a client retry while the hold is live gets the same answer
+  without a second hold or notice.
 - `timezone` accepts fixed offsets (`+09:00`) and a few common zone names.
 - DKIM verification supports `rsa-sha256` (not `ed25519-sha256`).
 

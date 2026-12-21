@@ -61,6 +61,15 @@ pub mod dur {
         Ok(total)
     }
 
+    /// Like [`de_opt`] but keeps "not set" distinguishable (`None`).
+    pub fn de_some<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
+        let s = Option::<String>::deserialize(d)?;
+        match s {
+            None => Ok(None),
+            Some(s) => parse(&s).map(Some).map_err(serde::de::Error::custom),
+        }
+    }
+
     pub fn de_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
         // Accept a missing/empty value as zero.
         let s = Option::<String>::deserialize(d)?;
@@ -141,6 +150,10 @@ pub struct Smtp {
     pub max_concurrent_data: i32,
     /// Concurrent DATA phases per client IP / IPv6 /64 (0 = 8; inbound only).
     pub max_data_per_ip: i32,
+    /// Message bytes received and being processed at once, inbound and
+    /// outbound listeners together (processing holds a few copies of each
+    /// message, so peak memory is a small multiple). Past it DATA gets 452.
+    pub max_inflight_bytes: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -210,8 +223,10 @@ pub struct Portal {
     pub public_base_url: String,
     #[serde(deserialize_with = "dur::de_opt")]
     pub link_ttl: Duration,
-    #[serde(deserialize_with = "dur::de_opt")]
-    pub ticket_ttl: Duration,
+    /// Go-only (one-time download tickets): the Rust portal serves the file
+    /// from the link itself. Only the Go default (60s) is accepted.
+    #[serde(deserialize_with = "dur::de_some")]
+    pub ticket_ttl: Option<Duration>,
     pub rate_limit_rps: f64,
     pub rate_limit_burst: i32,
     pub tls_cert_file: String,
@@ -610,6 +625,7 @@ impl Default for Smtp {
             data_timeout: Duration::ZERO,
             max_concurrent_data: 0,
             max_data_per_ip: 0,
+            max_inflight_bytes: 512 << 20,
         }
     }
 }
@@ -645,7 +661,7 @@ impl Default for Portal {
             listen: ":8080".into(),
             public_base_url: "http://localhost:8080".into(),
             link_ttl: Duration::from_secs(14 * 24 * 3600),
-            ticket_ttl: Duration::from_secs(60),
+            ticket_ttl: None,
             rate_limit_rps: 5.0,
             rate_limit_burst: 20,
             tls_cert_file: String::new(),
@@ -1088,6 +1104,53 @@ impl Config {
         {
             errs.push("internal_api.admin_token must differ from internal_api.token".into());
         }
+        if self.smtp.max_inflight_bytes <= 0 {
+            errs.push("smtp.max_inflight_bytes must be positive".into());
+        } else {
+            let biggest = if self.outbound.enabled {
+                self.smtp
+                    .max_message_bytes
+                    .max(self.outbound.max_message_bytes)
+            } else {
+                self.smtp.max_message_bytes
+            };
+            if self.smtp.max_inflight_bytes < biggest {
+                errs.push(format!(
+                    "smtp.max_inflight_bytes ({}) must be at least the largest max_message_bytes ({biggest})",
+                    self.smtp.max_inflight_bytes
+                ));
+            }
+        }
+        match self.portal.ticket_ttl {
+            None => {}
+            Some(d) if d == Duration::from_secs(60) => self.warnings.push(
+                "portal.ticket_ttl is ignored by the Rust build: downloads are served from the link itself (no ticket step)".into(),
+            ),
+            Some(_) => errs.push(
+                "portal.ticket_ttl is not supported by the Rust build (downloads are served from the link itself, there is no download ticket); remove it".into(),
+            ),
+        }
+        if self.redis.pool_size != 0 {
+            errs.push(
+                "redis.pool_size is not supported by the Rust build (it uses one multiplexed command connection plus one consumer connection); remove it or set 0".into(),
+            );
+        }
+        if self.database.min_conns < 0 || self.database.max_conns < 0 {
+            errs.push("database.min_conns and database.max_conns must not be negative".into());
+        } else if self.database.max_conns > 0 && self.database.min_conns > self.database.max_conns {
+            errs.push(format!(
+                "database.min_conns ({}) must not exceed database.max_conns ({})",
+                self.database.min_conns, self.database.max_conns
+            ));
+        }
+        if !self.webhook.url.is_empty() {
+            if let Err(e) = crate::webhook::parse_url(&self.webhook.url) {
+                errs.push(format!("webhook.url: {e}"));
+            }
+            if self.webhook.retries < 0 {
+                errs.push("webhook.retries must not be negative".into());
+            }
+        }
         if self.analysis.max_attempts < 1 {
             self.analysis.max_attempts = 1;
         }
@@ -1319,6 +1382,64 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn runtime_keys_are_validated_or_rejected() {
+        // Defaults.
+        let cfg = load_str(BASE).unwrap();
+        assert_eq!(cfg.smtp.max_inflight_bytes, 512 << 20);
+        assert_eq!(cfg.portal.ticket_ttl, None);
+        assert_eq!((cfg.database.min_conns, cfg.database.max_conns), (2, 20));
+        assert_eq!(
+            cfg.analysis.verdict_reuse_window,
+            Duration::from_secs(24 * 3600)
+        );
+
+        let cfg = load_str(&format!(
+            "{BASE}webhook: {{url: 'https://siem.test/hook', secret: s, retries: 2, backoff: 2s, timeout: 3s}}\n\
+             database: {{min_conns: 5, max_conns: 10, conn_max_lifetime: 10m}}\n\
+             analysis: {{verdict_reuse_window: 1h}}\ndlp: {{scan_internal: true}}\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.webhook.retries, 2);
+        assert_eq!(cfg.database.conn_max_lifetime, Duration::from_secs(600));
+        assert_eq!(cfg.analysis.verdict_reuse_window, Duration::from_secs(3600));
+        assert!(cfg.dlp.scan_internal);
+        assert!(crate::webhook::from_config(&cfg.webhook).is_some());
+
+        // The Go default ticket lifetime is accepted (with a warning).
+        let cfg = load_str(&format!("{BASE}portal: {{ticket_ttl: 60s}}\n")).unwrap();
+        assert!(cfg.warnings.iter().any(|w| w.contains("portal.ticket_ttl")));
+
+        for (bad, want) in [
+            ("portal: {ticket_ttl: 5m}", "portal.ticket_ttl is not supported"),
+            ("redis: {pool_size: 20}", "redis.pool_size is not supported"),
+            ("database: {min_conns: 30, max_conns: 10}", "database.min_conns (30) must not exceed"),
+            ("database: {min_conns: -1}", "must not be negative"),
+            ("webhook: {url: 'ftp://x'}", "webhook.url"),
+            ("webhook: {url: 'http://u:p@x/'}", "webhook.url"),
+            ("webhook: {url: 'http://x/', retries: -1}", "webhook.retries"),
+            ("smtp: {accepted_domains: [a.com], max_inflight_bytes: 0}", "smtp.max_inflight_bytes must be positive"),
+            (
+                "smtp: {accepted_domains: [a.com], max_message_bytes: 1000, max_inflight_bytes: 999}",
+                "must be at least the largest max_message_bytes (1000)",
+            ),
+        ] {
+            let body = format!("upstream: {{addr: 'mx:25'}}\ninternal_api: {{listen: ''}}\n{}{bad}\n",
+                if bad.starts_with("smtp:") { "" } else { "smtp: {accepted_domains: [a.com]}\n" });
+            let e = load_str(&body).unwrap_err();
+            assert!(e.contains(want), "{bad}: {e}");
+        }
+        // The outbound limit counts too when the outbound listener is on.
+        let e = load_str(
+            "upstream: {addr: 'mx:25'}\ninternal_api: {listen: ''}\n\
+             smtp: {accepted_domains: [a.com], max_message_bytes: 100, max_inflight_bytes: 1000}\n\
+             dlp: {notify_from: d@a.com, admins: [s@a.com]}\n\
+             outbound: {enabled: true, max_message_bytes: 2000, allowed_clients: [10.0.0.1], next_hop: {addr: 'n:25'}}\n",
+        )
+        .unwrap_err();
+        assert!(e.contains("largest max_message_bytes (2000)"), "{e}");
     }
 
     /// The shipped example configs validate with this build once the Go-only

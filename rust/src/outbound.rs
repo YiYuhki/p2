@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use chrono::Utc;
 
 use crate::config::{ACTION_ALLOW, ACTION_BLOCK, ACTION_HOLD, ACTION_NOTIFY};
@@ -81,6 +82,11 @@ pub struct Service {
     policy: Policy,
     hold_ttl: chrono::Duration,
     notifier: Option<Arc<Notifier>>,
+    webhook: Option<Arc<crate::webhook::Notifier>>,
+    /// Our own domains, and whether mail addressed only to them is scanned
+    /// (`dlp.scan_internal`). Empty domains: everything is scanned.
+    own_domains: Vec<String>,
+    scan_internal: bool,
 }
 
 /// Longest subject kept on holds/events and in notices (bytes).
@@ -104,7 +110,65 @@ impl Service {
             hold_ttl: chrono::Duration::from_std(hold_ttl)
                 .unwrap_or_else(|_| chrono::Duration::hours(72)),
             notifier: None,
+            webhook: None,
+            own_domains: Vec::new(),
+            scan_internal: true,
         }
+    }
+
+    /// Posts a security event for every non-allow decision to `w`.
+    pub fn with_webhook(mut self, w: Option<Arc<crate::webhook::Notifier>>) -> Self {
+        self.webhook = w;
+        self
+    }
+
+    /// Without `scan_internal`, mail whose recipients are all in
+    /// `own_domains` (".sub" suffix entries allowed) is relayed unscanned.
+    pub fn with_internal_domains(mut self, own_domains: &[String], scan_internal: bool) -> Self {
+        self.own_domains = own_domains.iter().map(|d| d.to_lowercase()).collect();
+        self.scan_internal = scan_internal;
+        self
+    }
+
+    fn all_internal(&self, env: &Envelope) -> bool {
+        !self.scan_internal
+            && !self.own_domains.is_empty()
+            && !env.rcpt_to.is_empty()
+            && env.rcpt_to.iter().all(|r| {
+                let dom = r.rsplit('@').next().unwrap_or("").to_lowercase();
+                self.own_domains
+                    .iter()
+                    .any(|d| dom == *d || (d.starts_with('.') && dom.ends_with(d.as_str())))
+            })
+    }
+
+    fn post_webhook(
+        &self,
+        env: &Envelope,
+        subject: &str,
+        action: &str,
+        report: &Report,
+        hold_id: &str,
+    ) {
+        let Some(w) = &self.webhook else {
+            return;
+        };
+        if action == ACTION_ALLOW {
+            return;
+        }
+        w.send(crate::webhook::Event {
+            kind: "dlp_outbound".into(),
+            at: Some(Utc::now()),
+            action: action.to_string(),
+            severity: report.max_severity().as_str().to_string(),
+            mail_from: env.mail_from.clone(),
+            rcpt_to: env.rcpt_to.clone(),
+            subject: subject.to_string(),
+            hold_id: hold_id.to_string(),
+            summary: report.summary(),
+            dry_run: self.policy.dry_run,
+            ..Default::default()
+        });
     }
 
     /// Sends admin review links and sender notices through `n`. Without a
@@ -182,18 +246,21 @@ impl Service {
     }
 
     /// Stores the message and the hold; returns the hold and its review
-    /// token (plaintext, only its hash is stored).
+    /// token (plaintext, only its hash is stored). `None` when a live hold
+    /// with the same idempotency key exists (a client retry of a message
+    /// already held): nothing new is stored.
     async fn create_hold(
         &self,
         env: &Envelope,
         subject: &str,
         report: &Report,
         raw: &[u8],
-    ) -> Result<(Hold, String), ProcessError> {
+        key: &str,
+    ) -> Result<Option<(Hold, String)>, ProcessError> {
         let id = uuid::Uuid::new_v4().to_string();
-        let key = format!("holds/{id}");
+        let key_path = format!("holds/{id}");
         self.storage
-            .put(&key, raw)
+            .put(&key_path, raw)
             .await
             .map_err(|_| ProcessError::TempFail)?;
         let token = random_token();
@@ -204,7 +271,7 @@ impl Service {
             mail_from: env.mail_from.clone(),
             rcpt_to: env.rcpt_to.clone(),
             subject: subject.to_string(),
-            storage_key: key,
+            storage_key: key_path,
             size: raw.len() as i64,
             findings: serde_json::to_value(report).ok(),
             status: HoldStatus::Held,
@@ -214,11 +281,22 @@ impl Service {
             decided_by: String::new(),
             reason: String::new(),
         };
-        if self.store.create_hold(&hold).await.is_err() {
-            let _ = self.storage.delete(&hold.storage_key).await;
-            return Err(ProcessError::TempFail);
+        match self.store.create_hold_once(&hold, key).await {
+            Ok(None) => Ok(Some((hold, token))),
+            Ok(Some(existing)) => {
+                // Lost a race with a concurrent delivery of the same message.
+                let _ = self.storage.delete(&hold.storage_key).await;
+                eprintln!(
+                    "dlp: duplicate delivery of held message (hold {})",
+                    existing.id
+                );
+                Ok(None)
+            }
+            Err(_) => {
+                let _ = self.storage.delete(&hold.storage_key).await;
+                Err(ProcessError::TempFail)
+            }
         }
-        Ok((hold, token))
     }
 
     /// Queues the notices for a flagged message (never blocks the SMTP reply).
@@ -353,21 +431,65 @@ fn sha256_hex(data: &[u8]) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Idempotency key of a hold: SHA-256 over the raw message, the envelope
+/// sender and the sorted, lowercased recipients (length-prefixed so field
+/// boundaries cannot shift).
+pub fn idempotency_key(env: &Envelope, raw: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut rcpt: Vec<String> = env.rcpt_to.iter().map(|r| r.to_lowercase()).collect();
+    rcpt.sort();
+    rcpt.dedup();
+    let mut h = Sha256::new();
+    h.update(Sha256::digest(raw));
+    let mut field = |b: &[u8]| {
+        h.update((b.len() as u64).to_be_bytes());
+        h.update(b);
+    };
+    field(env.mail_from.to_lowercase().as_bytes());
+    for r in &rcpt {
+        field(r.as_bytes());
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[async_trait]
 impl MessageProcessor for Service {
     async fn process(&self, env: &Envelope, raw: &[u8]) -> Result<Vec<u8>, ProcessError> {
-        let hdr = top_headers(raw);
+        self.process_shared(env, Bytes::copy_from_slice(raw))
+            .await
+            .map(Vec::from)
+    }
+
+    /// The DATA buffer is shared with the scanner (MIME parse + extracted
+    /// text are its only copies) and relayed as is: no per-message copy.
+    async fn process_shared(&self, env: &Envelope, raw: Bytes) -> Result<Bytes, ProcessError> {
+        let hdr = top_headers(&raw);
         if self.exempt(env, &hdr) {
             let empty = Report::default();
             self.record_event(env, &hdr.subject, "exempt", &empty, "")
                 .await;
-            return Ok(raw.to_vec());
+            return Ok(raw);
+        }
+        if self.all_internal(env) {
+            return Ok(raw);
+        }
+        // A retry of a message already held (the client timed out waiting
+        // for our reply) gets the same answer, without a second hold, event
+        // or notice.
+        let key = idempotency_key(env, &raw);
+        if let Ok(h) = self
+            .store
+            .find_hold_by_idempotency_key(&key, Utc::now())
+            .await
+        {
+            eprintln!("dlp: repeat delivery of held message (hold {})", h.id);
+            return Err(ProcessError::Held);
         }
         // MIME parsing + regex scanning of up to max_message_bytes is
         // CPU-bound: run it on the blocking pool.
         let scanner = self.scanner.clone();
-        let owned = raw.to_vec();
-        let report = tokio::task::spawn_blocking(move || scanner.scan_message(&owned))
+        let shared = raw.clone();
+        let report = tokio::task::spawn_blocking(move || scanner.scan_message(&shared))
             .await
             .map_err(|_| ProcessError::TempFail)?;
         let action = decide(&report, &self.policy);
@@ -377,11 +499,13 @@ impl MessageProcessor for Service {
             // Would have acted, but dry-run relays regardless (no notices,
             // no hold).
             self.record_event(env, &subject, &action, &report, "").await;
-            return Ok(raw.to_vec());
+            self.post_webhook(env, &subject, &action, &report, "");
+            return Ok(raw);
         }
         match action.as_str() {
             ACTION_BLOCK => {
                 self.record_event(env, &subject, &action, &report, "").await;
+                self.post_webhook(env, &subject, &action, &report, "");
                 self.notify(env, &subject, report, &action, None);
                 Err(ProcessError::Reject(SmtpError::new(
                     550,
@@ -389,20 +513,27 @@ impl MessageProcessor for Service {
                 )))
             }
             ACTION_HOLD => {
-                let (hold, token) = self.create_hold(env, &subject, &report, raw).await?;
+                let Some((hold, token)) =
+                    self.create_hold(env, &subject, &report, &raw, &key).await?
+                else {
+                    return Err(ProcessError::Held);
+                };
+                drop(raw);
                 self.record_event(env, &subject, &action, &report, &hold.id)
                     .await;
+                self.post_webhook(env, &subject, &action, &report, &hold.id);
                 self.notify(env, &subject, report, &action, Some((&hold, &token)));
                 Err(ProcessError::Held)
             }
             ACTION_NOTIFY => {
                 self.record_event(env, &subject, &action, &report, "").await;
+                self.post_webhook(env, &subject, &action, &report, "");
                 self.notify(env, &subject, report, &action, None);
-                Ok(raw.to_vec())
+                Ok(raw)
             }
             _ => {
                 self.record_event(env, &subject, &action, &report, "").await;
-                Ok(raw.to_vec())
+                Ok(raw)
             }
         }
     }
@@ -846,6 +977,253 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(evs[0].action, "hold");
+    }
+
+    #[tokio::test]
+    async fn retried_delivery_reuses_the_hold_without_a_second_notice() {
+        let rec = Arc::new(RecordingSender::new());
+        let (svc, store, _) = notifying_service(policy(ACTION_HOLD), notifier(&rec, true)).await;
+        let e = Envelope {
+            rcpt_to: vec!["b@partner.com".into(), "A@Partner.com".into()],
+            ..env()
+        };
+        assert!(matches!(
+            svc.process(&e, RRN_MSG).await,
+            Err(ProcessError::Held)
+        ));
+        assert_eq!(wait_sent(&rec, 2).await.len(), 2, "admin + sender notice");
+        // The client timed out and retries: same message, same envelope
+        // (recipients in another order / case).
+        let retry = Envelope {
+            rcpt_to: vec!["a@partner.com".into(), "b@partner.com".into()],
+            ..env()
+        };
+        assert!(matches!(
+            svc.process(&retry, RRN_MSG).await,
+            Err(ProcessError::Held)
+        ));
+        let holds = store.list_holds(None, 10, Page::default()).await.unwrap();
+        assert_eq!(holds.len(), 1, "no second hold");
+        let evs = store
+            .list_dlp_events(Default::default(), 10, Page::default())
+            .await
+            .unwrap();
+        assert_eq!(evs.len(), 1, "no second event");
+        assert_eq!(wait_sent(&rec, 3).await.len(), 2, "no second notice");
+
+        // A different recipient set or body is a different message.
+        let other = Envelope {
+            rcpt_to: vec!["c@partner.com".into()],
+            ..env()
+        };
+        assert!(matches!(
+            svc.process(&other, RRN_MSG).await,
+            Err(ProcessError::Held)
+        ));
+        let mut body = RRN_MSG.to_vec();
+        body.extend_from_slice(b"more\r\n");
+        assert!(matches!(
+            svc.process(&e, &body).await,
+            Err(ProcessError::Held)
+        ));
+        assert_eq!(
+            store
+                .list_holds(None, 10, Page::default())
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_duplicate_deliveries_create_one_hold() {
+        let (svc, store) = service(ACTION_HOLD).await;
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let svc = svc.clone();
+                tokio::spawn(async move { svc.process(&env(), RRN_MSG).await })
+            })
+            .collect();
+        for t in tasks {
+            assert!(matches!(t.await.unwrap(), Err(ProcessError::Held)));
+        }
+        assert_eq!(
+            store
+                .list_holds(None, 10, Page::default())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_hold_does_not_swallow_a_resend() {
+        let scanner = Arc::new(Scanner::new(DlpOptions::default()).unwrap());
+        let store: Arc<Memory> = Arc::new(Memory::new());
+        let dir = std::env::temp_dir().join(format!("secmail-out-{}", uuid::Uuid::new_v4()));
+        let storage: Arc<dyn Storage> = Arc::new(Fs::new(dir.to_str().unwrap()).await.unwrap());
+        let svc = Service::new(
+            scanner,
+            store.clone() as Arc<dyn Store>,
+            storage,
+            policy(ACTION_HOLD),
+            std::time::Duration::from_millis(50),
+        );
+        assert!(matches!(
+            svc.process(&env(), RRN_MSG).await,
+            Err(ProcessError::Held)
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(matches!(
+            svc.process(&env(), RRN_MSG).await,
+            Err(ProcessError::Held)
+        ));
+        assert_eq!(
+            store
+                .list_holds(None, 10, Page::default())
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn idempotency_key_covers_message_and_envelope() {
+        let e = env();
+        let k = idempotency_key(&e, b"m");
+        assert_eq!(k.len(), 64);
+        assert_eq!(k, idempotency_key(&e, b"m"));
+        assert_ne!(k, idempotency_key(&e, b"m2"));
+        let other_from = Envelope {
+            mail_from: "boss@corp.com".into(),
+            ..env()
+        };
+        assert_ne!(k, idempotency_key(&other_from, b"m"));
+        // Field boundaries cannot be shifted between sender and recipients.
+        let a = Envelope {
+            mail_from: "ab".into(),
+            rcpt_to: vec!["c".into()],
+            ..Default::default()
+        };
+        let b = Envelope {
+            mail_from: "a".into(),
+            rcpt_to: vec!["bc".into()],
+            ..Default::default()
+        };
+        assert_ne!(idempotency_key(&a, b"m"), idempotency_key(&b, b"m"));
+    }
+
+    #[tokio::test]
+    async fn allowed_mail_is_relayed_without_a_copy() {
+        let (svc, _store) = service(ACTION_HOLD).await;
+        let raw = Bytes::from_static(b"Subject: hi\r\nContent-Type: text/plain\r\n\r\nhello\r\n");
+        let out = svc.process_shared(&env(), raw.clone()).await.unwrap();
+        assert_eq!(out.as_ptr(), raw.as_ptr(), "same buffer");
+    }
+
+    #[tokio::test]
+    async fn internal_mail_is_not_scanned_unless_scan_internal() {
+        let mk = |scan: bool| async move {
+            let (svc, store) = service(ACTION_HOLD).await;
+            let svc = Arc::try_unwrap(svc)
+                .ok()
+                .unwrap()
+                .with_internal_domains(&["corp.com".into(), ".corp.net".into()], scan);
+            (svc, store)
+        };
+        let internal = Envelope {
+            rcpt_to: vec!["boss@corp.com".into(), "x@eu.corp.net".into()],
+            ..env()
+        };
+        let (svc, store) = mk(false).await;
+        assert!(
+            svc.process(&internal, RRN_MSG).await.is_ok(),
+            "internal relayed"
+        );
+        assert!(store
+            .list_holds(None, 10, Page::default())
+            .await
+            .unwrap()
+            .is_empty());
+        // One external recipient: scanned.
+        let mixed = Envelope {
+            rcpt_to: vec!["boss@corp.com".into(), "ext@partner.com".into()],
+            ..env()
+        };
+        assert!(matches!(
+            svc.process(&mixed, RRN_MSG).await,
+            Err(ProcessError::Held)
+        ));
+        // scan_internal: internal mail is scanned too.
+        let (svc, _) = mk(true).await;
+        assert!(matches!(
+            svc.process(&internal, RRN_MSG).await,
+            Err(ProcessError::Held)
+        ));
+    }
+
+    #[derive(Default)]
+    struct CapturePosts(std::sync::Mutex<Vec<serde_json::Value>>);
+    impl crate::webhook::Transport for Arc<CapturePosts> {
+        fn post(
+            &self,
+            _url: &str,
+            body: &[u8],
+            _sig: Option<&crate::webhook::Signature>,
+        ) -> crate::webhook::PostOutcome {
+            self.0
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(body).unwrap());
+            crate::webhook::PostOutcome::Ok
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn webhook_receives_non_allow_decisions() {
+        let cap = Arc::new(CapturePosts::default());
+        let wh = Arc::new(
+            crate::webhook::Notifier::new(
+                "http://siem.test/hook",
+                "",
+                Box::new(cap.clone()),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let (svc, store) = service(ACTION_HOLD).await;
+        let svc = Arc::try_unwrap(svc).ok().unwrap().with_webhook(Some(wh));
+        assert!(svc
+            .process(&env(), b"Subject: hi\r\n\r\nhello\r\n")
+            .await
+            .is_ok());
+        assert!(matches!(
+            svc.process(&env(), RRN_MSG).await,
+            Err(ProcessError::Held)
+        ));
+        // A retry of the held message posts nothing new.
+        assert!(matches!(
+            svc.process(&env(), RRN_MSG).await,
+            Err(ProcessError::Held)
+        ));
+        for _ in 0..100 {
+            if !cap.0.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let posts = cap.0.lock().unwrap().clone();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        let hold = &store.list_holds(None, 1, Page::default()).await.unwrap()[0];
+        assert_eq!(posts[0]["type"], "dlp_outbound");
+        assert_eq!(posts[0]["action"], "hold");
+        assert_eq!(posts[0]["severity"], "high");
+        assert_eq!(posts[0]["hold_id"], hold.id.as_str());
+        assert_eq!(posts[0]["mail_from"], "staff@corp.com");
     }
 
     #[test]

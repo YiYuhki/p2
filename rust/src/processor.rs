@@ -17,6 +17,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 
 use crate::arc::{ChainStatus, Cv, Sealer};
 use crate::dns::Resolver;
@@ -80,7 +81,7 @@ impl InboundProcessor {
         InboundProcessor { service, arc, opts }
     }
 
-    async fn authenticate(&self, env: &Envelope, raw: &[u8]) -> AuthOutcome {
+    async fn authenticate(&self, env: &Envelope, raw: &Bytes) -> AuthOutcome {
         let a = &self.opts.auth;
         let mut methods: Vec<String> = Vec::new();
         let mut spf: Option<crate::spf::Result> = None;
@@ -101,7 +102,7 @@ impl InboundProcessor {
         if let Some(res) = &a.dkim {
             // Canonicalizing and hashing a (up to 50 MB) body is CPU-bound:
             // keep it off the async workers; only the key lookups are async.
-            let owned = raw.to_vec();
+            let owned = raw.clone();
             let prepared = tokio::task::spawn_blocking(move || crate::dkim::prepare(&owned))
                 .await
                 .unwrap_or_else(|_| crate::dkim::prepare(raw));
@@ -113,7 +114,7 @@ impl InboundProcessor {
         // resolver an existing chain cannot pass.
         let mut arc = ChainStatus::NONE;
         if self.arc.is_some() {
-            let owned = raw.to_vec();
+            let owned = raw.clone();
             let prepared =
                 tokio::task::spawn_blocking(move || crate::arc::validate::prepare(&owned))
                     .await
@@ -197,7 +198,20 @@ impl InboundProcessor {
 #[async_trait]
 impl MessageProcessor for InboundProcessor {
     async fn process(&self, env: &Envelope, raw: &[u8]) -> Result<Vec<u8>, ProcessError> {
-        let auth = self.authenticate(env, raw).await;
+        self.process_shared(env, Bytes::copy_from_slice(raw))
+            .await
+            .map(Vec::from)
+    }
+
+    /// Copies a message goes through (n = DATA size): the shared DATA buffer
+    /// (n, also handed to DKIM/ARC verification and the header strip without
+    /// copying), the canonical body is hashed as a stream (no copy), the
+    /// MIME tree and its rewritten output only when attachments are
+    /// quarantined (DKIM renaming happens on that same tree), the output
+    /// with trace headers (n) and the sealed / signed outputs (n each, the
+    /// previous one dropped as soon as the next exists).
+    async fn process_shared(&self, env: &Envelope, raw: Bytes) -> Result<Bytes, ProcessError> {
+        let auth = self.authenticate(env, &raw).await;
         if auth.dmarc_rejects {
             return Err(ProcessError::Reject(SmtpError::new(
                 550,
@@ -208,36 +222,35 @@ impl MessageProcessor for InboundProcessor {
         // Strip forged gateway markers / Authentication-Results claiming our
         // authserv-id before anything else reads the headers.
         let id = self.opts.hostname.to_ascii_lowercase();
-        let owned = raw.to_vec();
-        let cleaned = tokio::task::spawn_blocking(move || {
-            strip_header_fields(&owned, |name, value| {
+        let shared = raw.clone();
+        let stripped = tokio::task::spawn_blocking(move || {
+            strip_header_fields_opt(&shared, |name, value| {
                 name.starts_with("x-secmail-")
                     || (name == "authentication-results" && auth_results_id(value) == id)
             })
         })
         .await
         .map_err(|_| ProcessError::TempFail)?;
-
-        // Quarantine; `modified` tells whether the body changed.
-        let (body, modified) = match &self.service {
-            Some(s) => {
-                let q = s.quarantine(env, &cleaned).await?;
-                let m = q != cleaned;
-                drop(cleaned);
-                (q, m)
-            }
-            None => (cleaned, false),
+        let cleaned = match stripped {
+            Some(v) => Bytes::from(v),
+            None => raw,
         };
-        let body = if modified && self.opts.strip_original_dkim {
-            tokio::task::spawn_blocking(move || {
-                let mut root = crate::mimetree::parse(&body);
-                root.rename_header("DKIM-Signature", "X-SecMail-Original-DKIM-Signature");
-                root.to_bytes()
-            })
-            .await
-            .map_err(|_| ProcessError::TempFail)?
-        } else {
-            body
+
+        // Quarantine (None = the message is relayed unchanged). Original
+        // DKIM signatures of a rewritten message are renamed on the same
+        // MIME tree, before it is serialized.
+        let body = match &self.service {
+            Some(s) => {
+                let rename = self.opts.strip_original_dkim;
+                match s.quarantine_shared(env, cleaned.clone(), rename).await? {
+                    Some(q) => {
+                        drop(cleaned);
+                        Bytes::from(q)
+                    }
+                    None => cleaned,
+                }
+            }
+            None => cleaned,
         };
 
         // Prepend trace headers as raw bytes (no re-parse of the message).
@@ -265,13 +278,12 @@ impl MessageProcessor for InboundProcessor {
             };
             let sealer = sealer.clone();
             let status = auth.arc;
-            let (input, sealed) = tokio::task::spawn_blocking(move || {
-                let r = sealer.seal_with(&out, &ar, &status);
-                (out, r)
+            out = tokio::task::spawn_blocking(move || match sealer.seal_with(&out, &ar, &status) {
+                Ok(sealed) => sealed,
+                Err(_) => out,
             })
             .await
             .map_err(|_| ProcessError::TempFail)?;
-            out = sealed.unwrap_or(input);
         }
         if let Some(signer) = &self.opts.signer {
             let signer = signer.clone();
@@ -280,7 +292,7 @@ impl MessageProcessor for InboundProcessor {
                 .map_err(|_| ProcessError::TempFail)?
                 .map_err(|_| ProcessError::TempFail)?;
         }
-        Ok(out)
+        Ok(Bytes::from(out))
     }
 }
 
@@ -356,7 +368,13 @@ fn sanitize_header_value(s: &str) -> String {
 /// LF or bare CR), so a forged field cannot hide behind a bare CR. Unlike the
 /// MIME tree this has no field limit, so a forged field cannot hide behind
 /// thousands of others either.
+#[cfg(test)]
 fn strip_header_fields(raw: &[u8], drop: impl Fn(&str, &str) -> bool) -> Vec<u8> {
+    strip_header_fields_opt(raw, drop).unwrap_or_else(|| raw.to_vec())
+}
+
+/// [`strip_header_fields`]: None when nothing is dropped (no copy).
+fn strip_header_fields_opt(raw: &[u8], drop: impl Fn(&str, &str) -> bool) -> Option<Vec<u8>> {
     // (start, content end, line end) of each header line, through the first
     // empty line (exclusive).
     let n = raw.len();
@@ -412,7 +430,7 @@ fn strip_header_fields(raw: &[u8], drop: impl Fn(&str, &str) -> bool) -> Vec<u8>
         }
     }
     if dropped.is_empty() {
-        return raw.to_vec();
+        return None;
     }
     let mut out = Vec::with_capacity(n);
     let mut at = 0;
@@ -422,7 +440,7 @@ fn strip_header_fields(raw: &[u8], drop: impl Fn(&str, &str) -> bool) -> Vec<u8>
     }
     out.extend_from_slice(&raw[at..]);
     debug_assert!(at <= head_end);
-    out
+    Some(out)
 }
 
 /// Most distinct From domains evaluated; more is treated as a DMARC failure.
@@ -971,6 +989,68 @@ mod r3_tests {
     }
 
     #[tokio::test]
+    async fn rewritten_message_renames_original_dkim_on_the_same_tree() {
+        let dir = std::env::temp_dir().join(format!("secmail-proc-{}", uuid::Uuid::new_v4()));
+        let svc = Arc::new(Service::new(
+            Arc::new(crate::store::Memory::new()),
+            Arc::new(
+                crate::storage::Fs::new(dir.to_str().unwrap())
+                    .await
+                    .unwrap(),
+            ),
+            Arc::new(crate::queue::Memory::new()),
+            Arc::new(Metrics::new()),
+            "https://sec.test".into(),
+            std::time::Duration::from_secs(3600),
+            "gw".into(),
+            &[],
+        ));
+        let env = Envelope {
+            mail_from: "a@x".into(),
+            rcpt_to: vec!["b@corp.test".into()],
+            remote_addr: "192.0.2.1:1".into(),
+            helo: "h".into(),
+            tls: false,
+        };
+        let dkim = "DKIM-Signature: v=1; a=rsa-sha256; d=x; s=s; h=from; bh=AAAA; b=AAAA\r\n";
+        let with_att = format!(
+            "{dkim}From: a@x\r\nSubject: s\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"B\"\r\n\r\n\
+             --B\r\nContent-Type: text/plain\r\n\r\nsee file\r\n\
+             --B\r\nContent-Type: application/pdf; name=\"a.pdf\"\r\n\
+             Content-Disposition: attachment; filename=\"a.pdf\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--B--\r\n"
+        );
+        let plain = format!("{dkim}From: a@x\r\nSubject: s\r\n\r\nhello\r\n");
+        for strip in [true, false] {
+            let p = InboundProcessor::with_options(
+                Some(svc.clone()),
+                None,
+                Options {
+                    hostname: "gw.corp.test".into(),
+                    strip_original_dkim: strip,
+                    ..Default::default()
+                },
+            );
+            let out =
+                String::from_utf8(p.process(&env, with_att.as_bytes()).await.unwrap()).unwrap();
+            assert!(
+                out.contains("X-SecMail-Processed: gw; attachments=1"),
+                "{out}"
+            );
+            assert_eq!(
+                out.contains("X-SecMail-Original-DKIM-Signature: v=1"),
+                strip,
+                "{out}"
+            );
+            assert_eq!(out.contains("\r\nDKIM-Signature:"), !strip, "{out}");
+            // Unchanged messages keep their signature and bytes either way.
+            let out = p.process(&env, plain.as_bytes()).await.unwrap();
+            assert!(out.ends_with(plain.as_bytes()));
+        }
+    }
+
+    #[tokio::test]
     async fn untouched_messages_are_relayed_byte_exact() {
         let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 1024).unwrap();
         let sealer = Arc::new(Sealer::new("corp.test", "arc", "gw.corp.test", key).unwrap());
@@ -1003,7 +1083,7 @@ mod r3_tests {
                 // (bare CR/LF normalized to CRLF), so sealed output is
                 // normalized; unsealed output stays byte-exact.
                 let want = if sealed {
-                    crate::dkim::crlf(raw)
+                    crate::dkim::crlf(raw).into_owned()
                 } else {
                     raw.to_vec()
                 };

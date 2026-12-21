@@ -41,6 +41,11 @@ pub trait JobHandler: Send + Sync {
 #[async_trait]
 pub trait Queue: Send + Sync {
     async fn enqueue(&self, job: Job, priority: Priority) -> Result<(), String>;
+
+    /// Reports whether the queue backend is reachable (readiness probe).
+    async fn ping(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 const MAX_DELIVER_TRIES: u32 = 4;

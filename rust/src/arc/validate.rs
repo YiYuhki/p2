@@ -227,7 +227,7 @@ fn prepare_checks(fields: &[Field], body: &[u8], sets: &[[usize; 3]]) -> Option<
     };
     let bh = b64d(tag(&tags, "bh")?)?;
     let mut cache = BodyCache::default();
-    if Sha256::digest(cache.get(body, bc)).as_slice() != bh.as_slice() {
+    if cache.get(body, bc).0.as_slice() != bh.as_slice() {
         return None;
     }
     let index = name_index(fields);

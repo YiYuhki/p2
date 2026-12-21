@@ -78,8 +78,9 @@ fn smtp_opts(u: &config::Upstream, default_helo: &str) -> SmtpOptions {
     }
 }
 
-/// Connection/session limits shared by the inbound and outbound listeners.
-fn limits(cfg: &Config) -> BackendOptions {
+/// Connection/session limits shared by the inbound and outbound listeners
+/// (`budget`: the global in-flight message bytes, one for both).
+fn limits(cfg: &Config, budget: &secmail::gateway::ByteBudget) -> BackendOptions {
     let n = |v: i32| usize::try_from(v).unwrap_or(0);
     BackendOptions {
         read_timeout: cfg.smtp.read_timeout,
@@ -92,6 +93,7 @@ fn limits(cfg: &Config) -> BackendOptions {
         data_timeout: cfg.smtp.data_timeout,
         max_concurrent_data: n(cfg.smtp.max_concurrent_data),
         max_data_per_ip: n(cfg.smtp.max_data_per_ip),
+        inflight: Some(budget.clone()),
         ..Default::default()
     }
 }
@@ -193,9 +195,13 @@ async fn run(cfg_path: &str) -> Result<(), String> {
 
     // ---- persistence ----
     let store: Arc<dyn secmail::store::Store> = if cfg.database.kind == "postgres" {
-        let pg = secmail::store::postgres::Postgres::connect(
+        let pg = secmail::store::postgres::Postgres::connect_with(
             &cfg.database.dsn,
-            cfg.database.max_conns.max(1) as usize,
+            secmail::store::postgres::PoolOptions {
+                max_conns: cfg.database.max_conns.max(1) as usize,
+                min_conns: cfg.database.min_conns.max(0) as usize,
+                max_lifetime: Some(cfg.database.conn_max_lifetime),
+            },
         )
         .await?;
         eprintln!("store: postgres (migrations applied)");
@@ -218,18 +224,26 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         eprintln!("attachment at-rest encryption enabled (AES-256-GCM)");
     }
 
+    // ---- security event webhook (MALICIOUS verdicts, DLP decisions) ----
+    let webhook = secmail::webhook::from_config(&cfg.webhook).map(Arc::new);
+    if webhook.is_some() {
+        eprintln!("webhook enabled: {}", cfg.webhook.url);
+    }
+
     // ---- analysis queue ----
     let verdicts = Arc::new(
-        secmail::janitor::VerdictHandler::new(store.clone(), metrics.clone()).with_notifier_opt(
-            cfg.analysis.notify_recipients && !cfg.analysis.notify_from.is_empty(),
-            || {
-                Arc::new(secmail::janitor::SmtpMailer::new(
-                    upstream.clone(),
-                    &cfg.analysis.notify_from,
-                    "보안 메일 게이트웨이",
-                ))
-            },
-        ),
+        secmail::janitor::VerdictHandler::new(store.clone(), metrics.clone())
+            .with_webhook(webhook.clone())
+            .with_notifier_opt(
+                cfg.analysis.notify_recipients && !cfg.analysis.notify_from.is_empty(),
+                || {
+                    Arc::new(secmail::janitor::SmtpMailer::new(
+                        upstream.clone(),
+                        &cfg.analysis.notify_from,
+                        "보안 메일 게이트웨이",
+                    ))
+                },
+            ),
     );
     let queue: Arc<dyn secmail::queue::Queue> = if cfg.queue.kind == "redis" {
         let rq = Arc::new(
@@ -303,6 +317,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             &cfg.rewrite.blocked_extensions,
         )
         .with_advertise_url(&cfg.internal_api.advertise_url)
+        .with_verdict_reuse(cfg.analysis.verdict_reuse_window)
         .with_rewrite(secmail::mimetree::Options {
             keep_inline_images: cfg.rewrite.keep_inline_images,
             signed_passthrough: cfg.rewrite.signed_policy == config::POLICY_PASSTHROUGH,
@@ -417,6 +432,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
     };
 
     // ---- inbound SMTP proxy ----
+    let budget = secmail::gateway::ByteBudget::new(cfg.smtp.max_inflight_bytes as usize);
     let backend = Arc::new(Backend::new(
         processor,
         BackendOptions {
@@ -428,7 +444,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             greylist,
             rate_limit,
             tls: smtp_tls.clone(),
-            ..limits(&cfg)
+            ..limits(&cfg, &budget)
         },
     ));
 
@@ -457,7 +473,9 @@ async fn run(cfg_path: &str) -> Result<(), String> {
                 policy,
                 cfg.dlp.hold_ttl,
             )
-            .with_notifier_opt(notifier.clone()),
+            .with_notifier_opt(notifier.clone())
+            .with_webhook(webhook.clone())
+            .with_internal_domains(&cfg.outbound.sender_domains, cfg.dlp.scan_internal),
         );
         let obe = Arc::new(Backend::new(
             out_svc,
@@ -478,7 +496,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
                 // beyond the global ones.
                 max_connections_per_ip: usize::MAX,
                 max_data_per_ip: usize::MAX,
-                ..limits(&cfg)
+                ..limits(&cfg, &budget)
             },
         ));
         let out_listen = bind_addr(&cfg.outbound.listen);
@@ -586,6 +604,11 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         .map_err(|e| format!("bind ops {ops_listen}: {e}"))?;
     let mut app = ops_router(AppState {
         metrics: metrics.clone(),
+        ready: Some(secmail::http::Readiness {
+            store: store.clone(),
+            storage: storage.clone(),
+            queue: queue.clone(),
+        }),
     });
     if !cfg.internal_api.token.is_empty() {
         let mut api = secmail::internalapi::ApiState {
@@ -604,7 +627,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             eprintln!("internal_api.advertise_url not set: analysis jobs carry no content_url/verdict_url");
         }
     }
-    eprintln!("ops HTTP (/metrics, /healthz) listening on {ops_listen}");
+    eprintln!("ops HTTP (/metrics, /healthz, /readyz) listening on {ops_listen}");
     let http_task = tokio::spawn(secmail::http::serve(ops_l, app));
 
     // Run until Ctrl-C / SIGTERM or a listener fails.

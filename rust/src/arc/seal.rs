@@ -23,7 +23,7 @@ use rsa::{Pkcs1v15Sign, PrivateKey};
 use sha2::{Digest, Sha256};
 
 use super::validate::{self, ChainStatus, Cv, MAX_INSTANCES};
-use crate::dkim::{canon_body, canon_header, crlf, split, Canon, Field};
+use crate::dkim::{canon_header, crlf, split, Canon, Field};
 use crate::dns::Resolver;
 
 /// Header set the ARC-Message-Signature covers when present (mirrors the Go
@@ -165,7 +165,7 @@ impl Sealer {
         };
         let aar = format!("i={i}; {}; {}", self.authserv, auth_results);
 
-        let bh = b64(&Sha256::digest(canon_body(body, Canon::Relaxed)));
+        let bh = b64(&crate::dkim::body_hash(body, Canon::Relaxed).0);
         let (names, mut ams_input) = select_headers(&fields, AMS_HEADERS);
         let ams_tags = format!(
             "i={i}; a=rsa-sha256; c=relaxed/relaxed; d={}; s={}; t={}; bh={}; h={}; b=",
@@ -277,6 +277,7 @@ fn fold(name: &str, value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dkim::canon_body;
     use rsa::pkcs1v15::VerifyingKey;
     use rsa::signature::Verifier;
     use rsa::PublicKey;

@@ -40,6 +40,9 @@ pub struct Service {
     blocked_extensions: std::collections::HashSet<String>,
     rewrite: crate::mimetree::Options,
     advertise_url: String,
+    /// Reuse a CLEAN/MALICIOUS verdict for identical content analyzed within
+    /// this window (`analysis.verdict_reuse_window`; zero disables).
+    verdict_reuse_window: Option<chrono::Duration>,
 }
 
 impl Service {
@@ -73,7 +76,17 @@ impl Service {
                 .collect(),
             rewrite: crate::mimetree::Options::default(),
             advertise_url: String::new(),
+            verdict_reuse_window: None,
         }
+    }
+
+    /// Reuses verdicts of identical attachments (same SHA-256) analyzed
+    /// within `window` instead of queueing them again (zero disables).
+    pub fn with_verdict_reuse(mut self, window: std::time::Duration) -> Self {
+        self.verdict_reuse_window = (!window.is_zero())
+            .then(|| chrono::Duration::from_std(window).ok())
+            .flatten();
+        self
     }
 
     /// Sets the internal API base URL advertised to the analyzer: jobs then
@@ -92,11 +105,27 @@ impl Service {
     /// Quarantines attachments and returns the rewritten message. When the
     /// message has no attachments it is relayed unchanged.
     pub async fn quarantine(&self, env: &Envelope, raw: &[u8]) -> Result<Vec<u8>, ProcessError> {
+        Ok(self
+            .quarantine_shared(env, bytes::Bytes::copy_from_slice(raw), false)
+            .await?
+            .unwrap_or_else(|| raw.to_vec()))
+    }
+
+    /// [`Self::quarantine`] on a shared buffer: `None` when the message is
+    /// relayed unchanged (no copy is made). With `rename_dkim`, the original
+    /// DKIM-Signature fields of a rewritten message are renamed (they no
+    /// longer verify) on the same MIME tree before it is serialized.
+    pub async fn quarantine_shared(
+        &self,
+        env: &Envelope,
+        raw: bytes::Bytes,
+        rename_dkim: bool,
+    ) -> Result<Option<Vec<u8>>, ProcessError> {
         // MIME parsing / extraction (and below, banner insertion) is CPU-bound
         // and proportional to the message: it runs on the blocking pool.
         let set = self.blocked_extensions.clone();
         let opts = self.rewrite.clone();
-        let owned = raw.to_vec();
+        let owned = raw;
         let (mut root, res) = tokio::task::spawn_blocking(move || {
             let mut root = crate::mimetree::parse(&owned);
             // The blocked-extension gate also applies to parts the rewrite
@@ -117,7 +146,7 @@ impl Service {
             }
         };
         if res.attachments.is_empty() {
-            return Ok(raw.to_vec());
+            return Ok(None);
         }
         let subject = crate::mimeproc::subject_of(&root);
         let now = Utc::now();
@@ -131,6 +160,8 @@ impl Service {
             let key = format!("attachments/{}/{}", now.format("%Y/%m/%d"), id);
             let token = random_token();
             let blocked = is_blocked(&self.blocked_extensions, &a.filename);
+            let sha256 = sha256_hex(&a.data);
+            let mut detail = None;
             let (status, threat, analyzed) = if blocked {
                 (
                     Status::Malicious,
@@ -138,7 +169,16 @@ impl Service {
                     Some(now),
                 )
             } else {
-                (Status::Pending, String::new(), None)
+                match self.reusable_verdict(&sha256, now).await {
+                    Some(prev) => {
+                        detail = Some(serde_json::json!({
+                            "reused_from": prev.id,
+                            "original": prev.verdict_detail,
+                        }));
+                        (prev.status, prev.threat_name, Some(now))
+                    }
+                    None => (Status::Pending, String::new(), None),
+                }
             };
 
             if self.storage.put(&key, &a.data).await.is_err() {
@@ -150,12 +190,12 @@ impl Service {
                 filename: a.filename.clone(),
                 content_type: a.content_type.clone(),
                 size: a.data.len() as i64,
-                sha256: sha256_hex(&a.data),
+                sha256,
                 storage_key: key.clone(),
                 token_hash: sha256_hex(token.as_bytes()),
                 status,
                 threat_name: threat,
-                verdict_detail: None,
+                verdict_detail: detail,
                 attempts: 1,
                 created_at: now,
                 updated_at: now,
@@ -181,10 +221,15 @@ impl Service {
                     .attachments
                     .with_label_values(&["pending"])
                     .inc();
-            } else {
+            } else if blocked {
                 self.metrics
                     .attachments
                     .with_label_values(&["blocked"])
+                    .inc();
+            } else {
+                self.metrics
+                    .attachments
+                    .with_label_values(&["reused"])
                     .inc();
             }
             atts.push(att);
@@ -224,10 +269,30 @@ impl Service {
                 root.set_header("MIME-Version", "1.0");
             }
             root.set_header("X-SecMail-Processed", &marker);
-            root.to_bytes()
+            if rename_dkim {
+                root.rename_header("DKIM-Signature", "X-SecMail-Original-DKIM-Signature");
+            }
+            Some(root.to_bytes())
         })
         .await
         .map_err(|_| ProcessError::TempFail)
+    }
+
+    /// A verdict for identical content within the reuse window, if any.
+    async fn reusable_verdict(
+        &self,
+        sha256: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> Option<Attachment> {
+        let window = self.verdict_reuse_window?;
+        match self.store.find_reusable_verdict(sha256, now - window).await {
+            Ok(prev) => Some(prev),
+            Err(crate::store::StoreError::NotFound) => None,
+            Err(e) => {
+                eprintln!("service: verdict reuse lookup failed: {e}");
+                None
+            }
+        }
     }
 }
 
@@ -240,6 +305,19 @@ fn is_blocked(set: &std::collections::HashSet<String>, name: &str) -> bool {
 impl MessageProcessor for Service {
     async fn process(&self, env: &Envelope, raw: &[u8]) -> Result<Vec<u8>, ProcessError> {
         self.quarantine(env, raw).await
+    }
+
+    async fn process_shared(
+        &self,
+        env: &Envelope,
+        raw: bytes::Bytes,
+    ) -> Result<bytes::Bytes, ProcessError> {
+        Ok(
+            match self.quarantine_shared(env, raw.clone(), false).await? {
+                Some(v) => bytes::Bytes::from(v),
+                None => raw,
+            },
+        )
     }
 }
 
@@ -463,6 +541,110 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--B--\r\n";
                 .attachment_count,
             1
         );
+    }
+
+    #[tokio::test]
+    async fn identical_attachment_reuses_recent_verdict() {
+        let env = Envelope {
+            mail_from: "a@ext.org".into(),
+            rcpt_to: vec!["b@example.com".into()],
+            ..Default::default()
+        };
+        let sha = sha256_hex(b"%PDF-1.4\n");
+        // A previous copy, analyzed CLEAN an hour ago.
+        let seed = |store: Arc<Memory>, at: chrono::DateTime<Utc>| async move {
+            let prior = Attachment {
+                id: uuid::Uuid::new_v4().to_string(),
+                message_id: "m0".into(),
+                filename: "old.pdf".into(),
+                content_type: "application/pdf".into(),
+                size: 9,
+                sha256: sha256_hex(b"%PDF-1.4\n"),
+                storage_key: "k0".into(),
+                token_hash: uuid::Uuid::new_v4().to_string(),
+                status: Status::Pending,
+                threat_name: String::new(),
+                verdict_detail: None,
+                attempts: 1,
+                created_at: at,
+                updated_at: at,
+                queued_at: at,
+                analyzed_at: None,
+                expires_at: at + chrono::Duration::days(1),
+                download_count: 0,
+                last_downloaded_at: None,
+            };
+            let m = Message {
+                id: "m0".into(),
+                message_id: String::new(),
+                mail_from: String::new(),
+                rcpt_to: vec![],
+                subject: String::new(),
+                remote_addr: String::new(),
+                received_at: Some(at),
+                attachment_count: 1,
+            };
+            store
+                .create_message(&m, std::slice::from_ref(&prior))
+                .await
+                .unwrap();
+            store
+                .set_verdict(
+                    &prior.id,
+                    Status::Clean,
+                    "",
+                    Some(serde_json::json!({"engine": "x"})),
+                    at,
+                )
+                .await
+                .unwrap();
+            prior.id
+        };
+
+        // Within the window: no new analysis, the verdict is copied.
+        let (s, store, queue) = svc(&[]).await;
+        let s = s.with_verdict_reuse(std::time::Duration::from_secs(24 * 3600));
+        let prior = seed(store.clone(), Utc::now() - chrono::Duration::hours(1)).await;
+        let out = s.quarantine(&env, MSG).await.unwrap();
+        assert!(queue.snapshot().is_empty(), "reused: not queued");
+        assert!(!bodies(&out).is_empty());
+        let now_att = store
+            .find_reusable_verdict(&sha, Utc::now() - chrono::Duration::seconds(30))
+            .await
+            .unwrap();
+        assert_ne!(now_att.id, prior);
+        assert_eq!(now_att.status, Status::Clean);
+        let d = now_att.verdict_detail.unwrap();
+        assert_eq!(d["reused_from"], prior.as_str());
+        assert_eq!(d["original"]["engine"], "x");
+
+        // Outside the window (or disabled) the attachment is analyzed again.
+        let (s, store, queue) = svc(&[]).await;
+        let s = s.with_verdict_reuse(std::time::Duration::from_secs(1800));
+        seed(store.clone(), Utc::now() - chrono::Duration::hours(1)).await;
+        s.quarantine(&env, MSG).await.unwrap();
+        assert_eq!(queue.snapshot().len(), 1);
+        let (s, store, queue) = svc(&[]).await;
+        let s = s.with_verdict_reuse(std::time::Duration::ZERO);
+        seed(store.clone(), Utc::now()).await;
+        s.quarantine(&env, MSG).await.unwrap();
+        assert_eq!(queue.snapshot().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn unchanged_message_is_shared_not_copied() {
+        let (s, _store, _queue) = svc(&[]).await;
+        let raw = bytes::Bytes::from_static(b"From: a@x\r\nSubject: hi\r\n\r\nno attachments\r\n");
+        assert!(s
+            .quarantine_shared(&Envelope::default(), raw.clone(), true)
+            .await
+            .unwrap()
+            .is_none());
+        let out = s
+            .process_shared(&Envelope::default(), raw.clone())
+            .await
+            .unwrap();
+        assert_eq!(out.as_ptr(), raw.as_ptr());
     }
 
     #[tokio::test]

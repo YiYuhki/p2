@@ -19,6 +19,8 @@ struct Inner {
     by_token: HashMap<String, String>,
     downloads: Vec<DownloadEvent>,
     holds: HashMap<String, Hold>,
+    /// Hold ids per idempotency key (newest last).
+    hold_keys: HashMap<String, Vec<String>>,
     dlp_events: Vec<DlpEvent>,
     admin_actions: Vec<AdminAction>,
 }
@@ -204,6 +206,30 @@ impl Store for Memory {
         Ok(())
     }
 
+    async fn find_hold_by_idempotency_key(&self, key: &str, now: DateTime<Utc>) -> Result<Hold> {
+        let g = self.inner.lock().unwrap();
+        live_keyed_hold(&g, key, now).ok_or(StoreError::NotFound)
+    }
+
+    async fn create_hold_once(&self, h: &Hold, key: &str) -> Result<Option<Hold>> {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(existing) = live_keyed_hold(&g, key, h.created_at) {
+            return Ok(Some(existing));
+        }
+        if g.holds.contains_key(&h.id) {
+            return Err(StoreError::Conflict);
+        }
+        g.holds.insert(h.id.clone(), h.clone());
+        let Inner {
+            holds, hold_keys, ..
+        } = &mut *g;
+        let ids = hold_keys.entry(key.to_string()).or_default();
+        // Ids of holds that can no longer match are dropped as we go.
+        ids.retain(|id| holds.get(id).is_some_and(|x| x.expires_at > h.created_at));
+        ids.push(h.id.clone());
+        Ok(None)
+    }
+
     async fn get_hold(&self, id: &str) -> Result<Hold> {
         self.inner
             .lock()
@@ -362,6 +388,18 @@ fn att_list(
     out
 }
 
+/// The live hold (expires after `now`) recorded under `key`, latest expiry
+/// first.
+fn live_keyed_hold(g: &Inner, key: &str, now: DateTime<Utc>) -> Option<Hold> {
+    g.hold_keys
+        .get(key)?
+        .iter()
+        .filter_map(|id| g.holds.get(id))
+        .filter(|h| h.expires_at > now)
+        .max_by_key(|h| h.expires_at)
+        .cloned()
+}
+
 fn hold_list(g: &Inner, limit: usize, keep: impl Fn(&Hold) -> bool) -> Vec<Hold> {
     let mut out: Vec<Hold> = g.holds.values().filter(|h| keep(h)).cloned().collect();
     out.sort_by(|a, b| before_key(a.created_at, &a.id, b.created_at, &b.id));
@@ -500,6 +538,11 @@ mod tests {
             exp.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
             ["x", "y"]
         );
+    }
+
+    #[tokio::test]
+    async fn hold_idempotency_conformance() {
+        crate::store::conformance::hold_idempotency(std::sync::Arc::new(Memory::new())).await;
     }
 
     #[tokio::test]

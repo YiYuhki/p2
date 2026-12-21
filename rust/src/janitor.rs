@@ -166,6 +166,7 @@ pub struct VerdictHandler {
     store: Arc<dyn Store>,
     metrics: Arc<Metrics>,
     notifier: Option<Arc<SmtpMailer>>,
+    webhook: Option<Arc<crate::webhook::Notifier>>,
     window: Duration,
     batches: Arc<std::sync::Mutex<std::collections::HashMap<String, NoticeBatch>>>,
 }
@@ -176,9 +177,16 @@ impl VerdictHandler {
             store,
             metrics,
             notifier: None,
+            webhook: None,
             window: NOTICE_WINDOW,
             batches: Arc::default(),
         }
+    }
+
+    /// Posts an `inbound_verdict` security event for every MALICIOUS verdict.
+    pub fn with_webhook(mut self, w: Option<Arc<crate::webhook::Notifier>>) -> Self {
+        self.webhook = w;
+        self
     }
 
     pub fn with_notifier(mut self, n: Arc<SmtpMailer>) -> Self {
@@ -241,16 +249,39 @@ impl VerdictHandler {
     }
 
     async fn after_verdict(&self, v: &Verdict, threat: &str) {
-        let Some(notifier) = self.notifier.clone() else {
+        let webhook = self
+            .webhook
+            .clone()
+            .filter(|_| v.status == Status::Malicious);
+        if self.notifier.is_none() && webhook.is_none() {
             return;
-        };
+        }
         if !matches!(v.status, Status::Clean | Status::Malicious) {
             return;
         }
-        let Ok(a) = self.store.get_attachment(&v.attachment_id).await else {
+        // One best-effort lookup enriches both the webhook and the notice.
+        let a = self.store.get_attachment(&v.attachment_id).await.ok();
+        let m = match &a {
+            Some(a) => self.store.get_message(&a.message_id).await.ok(),
+            None => None,
+        };
+        if let Some(w) = webhook {
+            w.send(crate::webhook::Event {
+                kind: "inbound_verdict".into(),
+                at: Some(Utc::now()),
+                status: "MALICIOUS".into(),
+                threat: threat.to_string(),
+                attachment: v.attachment_id.clone(),
+                mail_from: m.as_ref().map(|m| m.mail_from.clone()).unwrap_or_default(),
+                rcpt_to: m.as_ref().map(|m| m.rcpt_to.clone()).unwrap_or_default(),
+                subject: m.as_ref().map(|m| m.subject.clone()).unwrap_or_default(),
+                ..Default::default()
+            });
+        }
+        let Some(notifier) = self.notifier.clone() else {
             return;
         };
-        let Ok(m) = self.store.get_message(&a.message_id).await else {
+        let (Some(a), Some(m)) = (a, m) else {
             return;
         };
         if m.rcpt_to.is_empty() {
@@ -759,6 +790,40 @@ mod tests {
             h.apply(&unknown).await,
             Err(HandlerError::Permanent(_))
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn malicious_verdict_posts_webhook_event() {
+        let (store, _s, _q) = deps().await;
+        let (bad, good) = (
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+        );
+        let now = Utc::now();
+        let far = now + chrono::Duration::days(1);
+        store
+            .create_message(&msg(), &[att(&bad, now, 1, far), att(&good, now, 1, far)])
+            .await
+            .unwrap();
+        let cap = Arc::new(crate::webhook::Capture::default());
+        let h = VerdictHandler::new(store.clone(), Arc::new(Metrics::new()))
+            .with_webhook(Some(cap.notifier()));
+        let v = |id: &str, s: Status| Verdict {
+            attachment_id: id.into(),
+            status: s,
+            threat_name: "Eicar".into(),
+            detail: None,
+        };
+        h.apply(&v(&good, Status::Clean)).await.unwrap();
+        h.apply(&v(&bad, Status::Malicious)).await.unwrap();
+        h.apply(&v(&bad, Status::Malicious)).await.unwrap(); // duplicate: no event
+        let posts = cap.wait(2).await;
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert_eq!(posts[0]["type"], "inbound_verdict");
+        assert_eq!(posts[0]["status"], "MALICIOUS");
+        assert_eq!(posts[0]["threat"], "Eicar");
+        assert_eq!(posts[0]["attachment"], bad.as_str());
+        assert_eq!(posts[0]["mail_from"], msg().mail_from.as_str());
     }
 
     #[tokio::test]

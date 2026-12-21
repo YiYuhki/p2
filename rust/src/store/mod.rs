@@ -92,6 +92,13 @@ pub trait Store: Send + Sync {
     async fn mark_expired(&self, id: &str, at: DateTime<Utc>) -> Result<()>;
 
     async fn create_hold(&self, h: &Hold) -> Result<()>;
+    /// The hold recorded under idempotency `key` that is still live at
+    /// `now` (expires after it), whatever its status. `NotFound` otherwise.
+    async fn find_hold_by_idempotency_key(&self, key: &str, now: DateTime<Utc>) -> Result<Hold>;
+    /// Inserts `h` under idempotency `key`, atomically with respect to other
+    /// inserts of the same key, unless a hold with that key is live at
+    /// `h.created_at`: that hold is returned and nothing is inserted.
+    async fn create_hold_once(&self, h: &Hold, key: &str) -> Result<Option<Hold>>;
     async fn get_hold(&self, id: &str) -> Result<Hold>;
     async fn get_hold_by_token_hash(&self, th: &str) -> Result<Hold>;
     async fn list_holds(
@@ -152,5 +159,121 @@ pub(crate) fn after_cursor(t: DateTime<Utc>, id: &str, page: &Page) -> bool {
         None => true,
         Some(b) if t == b => id < page.before_id.as_str(),
         Some(b) => t < b,
+    }
+}
+
+/// Backend conformance for hold idempotency (run against every store).
+#[cfg(test)]
+pub(crate) mod conformance {
+    use super::*;
+    use chrono::Duration;
+
+    fn hold(id: &str, created_at: DateTime<Utc>, ttl: Duration) -> Hold {
+        Hold {
+            id: id.into(),
+            token_hash: format!("th-{id}"),
+            mail_from: "a@x".into(),
+            rcpt_to: vec!["b@y".into()],
+            subject: "s".into(),
+            storage_key: format!("holds/{id}"),
+            size: 1,
+            findings: None,
+            status: HoldStatus::Held,
+            created_at,
+            expires_at: created_at + ttl,
+            decided_at: None,
+            decided_by: String::new(),
+            reason: String::new(),
+        }
+    }
+
+    fn id() -> String {
+        uuid::Uuid::new_v4().to_string()
+    }
+
+    pub(crate) async fn hold_idempotency(s: std::sync::Arc<dyn Store>) {
+        let now = Utc::now();
+        let key = format!("k-{}", id());
+        // An expired hold with the key does not count.
+        let old = hold(&id(), now - Duration::hours(2), Duration::hours(1));
+        assert_eq!(
+            s.create_hold_once(&old, &key).await.unwrap().map(|h| h.id),
+            None
+        );
+        assert_eq!(
+            s.find_hold_by_idempotency_key(&key, now)
+                .await
+                .map(|h| h.id),
+            Err(StoreError::NotFound)
+        );
+        let live = hold(&id(), now, Duration::hours(3));
+        assert!(s.create_hold_once(&live, &key).await.unwrap().is_none());
+        assert_eq!(
+            s.find_hold_by_idempotency_key(&key, now).await.unwrap().id,
+            live.id
+        );
+        // A repeat returns the live hold and inserts nothing.
+        let dup = hold(&id(), now, Duration::hours(3));
+        assert_eq!(
+            s.create_hold_once(&dup, &key).await.unwrap().map(|h| h.id),
+            Some(live.id.clone())
+        );
+        assert_eq!(
+            s.get_hold(&dup.id).await.map(|h| h.id),
+            Err(StoreError::NotFound)
+        );
+        // A decided hold still answers repeats until it expires.
+        s.decide_hold(&live.id, HoldStatus::Released, "admin", "", now)
+            .await
+            .unwrap();
+        assert_eq!(
+            s.find_hold_by_idempotency_key(&key, now).await.unwrap().id,
+            live.id
+        );
+        assert_eq!(
+            s.find_hold_by_idempotency_key(&key, now + Duration::hours(4))
+                .await
+                .map(|h| h.id),
+            Err(StoreError::NotFound)
+        );
+        // Unkeyed holds and other keys never match.
+        let plain = hold(&id(), now, Duration::hours(3));
+        s.create_hold(&plain).await.unwrap();
+        assert_eq!(
+            s.find_hold_by_idempotency_key("other", now)
+                .await
+                .map(|h| h.id),
+            Err(StoreError::NotFound)
+        );
+        // Concurrent inserts of one key: exactly one wins.
+        let key2 = format!("k-{}", id());
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let (s, key2) = (s.clone(), key2.clone());
+                tokio::spawn(async move {
+                    let h = hold(&id(), Utc::now(), Duration::hours(3));
+                    s.create_hold_once(&h, &key2).await.unwrap().is_none()
+                })
+            })
+            .collect();
+        let mut won = 0;
+        for t in tasks {
+            won += usize::from(t.await.unwrap());
+        }
+        assert_eq!(won, 1);
+
+        // Leave no HELD hold behind (shared databases list expired ones).
+        let mut ids = vec![old.id.clone(), plain.id.clone()];
+        ids.push(s.find_hold_by_idempotency_key(&key2, now).await.unwrap().id);
+        for hid in ids {
+            s.decide_hold(&hid, HoldStatus::Rejected, "test", "cleanup", Utc::now())
+                .await
+                .unwrap();
+        }
+        assert!(s
+            .list_holds(Some(HoldStatus::Held), 100, Page::default())
+            .await
+            .unwrap()
+            .is_empty());
     }
 }

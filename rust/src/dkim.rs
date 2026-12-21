@@ -72,7 +72,11 @@ pub(crate) struct Field {
 /// Normalizes bare LF and bare CR to CRLF, exactly as the SMTP client does
 /// on the wire (smtpclient::StuffState), so a signature computed here still
 /// verifies on the bytes the next hop receives.
-pub(crate) fn crlf(msg: &[u8]) -> Vec<u8> {
+pub(crate) fn crlf(msg: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    // Mail is almost always CRLF already: borrow it instead of copying.
+    if is_strict_crlf(msg) {
+        return std::borrow::Cow::Borrowed(msg);
+    }
     let mut out = Vec::with_capacity(msg.len() + msg.len() / 40);
     let mut i = 0;
     while i < msg.len() {
@@ -88,7 +92,26 @@ pub(crate) fn crlf(msg: &[u8]) -> Vec<u8> {
         }
         i += 1;
     }
-    out
+    std::borrow::Cow::Owned(out)
+}
+
+/// Every CR is followed by LF and every LF preceded by CR.
+pub(crate) fn is_strict_crlf(msg: &[u8]) -> bool {
+    let n = msg.len();
+    let mut i = 0;
+    while i < n {
+        match msg[i] {
+            b'\r' => {
+                if msg.get(i + 1) != Some(&b'\n') {
+                    return false;
+                }
+                i += 2;
+            }
+            b'\n' => return false,
+            _ => i += 1,
+        }
+    }
+    true
 }
 
 /// Splits a CRLF message into header fields and body.
@@ -176,8 +199,69 @@ pub(crate) fn canon_header(raw: &[u8], c: Canon) -> Vec<u8> {
 
 /// Canonicalizes a CRLF body in one pass with no per-line allocation:
 /// trailing empty lines are counted and only emitted when content follows.
+#[cfg(test)]
 pub(crate) fn canon_body(body: &[u8], c: Canon) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len() + 2);
+    canon_body_into(body, c, &mut out);
+    out
+}
+
+/// Receives canonical body bytes.
+pub(crate) trait CanonSink {
+    fn put(&mut self, b: &[u8]);
+}
+
+impl CanonSink for Vec<u8> {
+    fn put(&mut self, b: &[u8]) {
+        self.extend_from_slice(b);
+    }
+}
+
+/// Hashes canonical body bytes as they are produced (no body-sized copy),
+/// counting them for the `l=` check.
+pub(crate) struct BodyHasher {
+    h: Sha256,
+    buf: Vec<u8>,
+    len: usize,
+}
+
+impl BodyHasher {
+    pub(crate) fn new() -> Self {
+        BodyHasher {
+            h: Sha256::new(),
+            buf: Vec::with_capacity(16 << 10),
+            len: 0,
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> ([u8; 32], usize) {
+        self.h.update(&self.buf);
+        (self.h.finalize().into(), self.len)
+    }
+}
+
+impl CanonSink for BodyHasher {
+    fn put(&mut self, b: &[u8]) {
+        self.len += b.len();
+        self.buf.extend_from_slice(b);
+        if self.buf.len() >= 16 << 10 {
+            self.h.update(&self.buf);
+            self.buf.clear();
+        }
+    }
+}
+
+/// SHA-256 and length of the canonical body, without materializing it.
+pub(crate) fn body_hash(body: &[u8], c: Canon) -> ([u8; 32], usize) {
+    let mut h = BodyHasher::new();
+    canon_body_into(body, c, &mut h);
+    h.finish()
+}
+
+/// [`canon_body`] into a sink. Relaxed lines are emitted in runs between
+/// whitespace, not byte by byte.
+pub(crate) fn canon_body_into(body: &[u8], c: Canon, out: &mut impl CanonSink) {
+    let mut wrote = false;
     let mut pending_empty = 0usize;
     let mut rest = body;
     while !rest.is_empty() {
@@ -195,33 +279,42 @@ pub(crate) fn canon_body(body: &[u8], c: Canon) -> Vec<u8> {
             continue;
         }
         for _ in 0..pending_empty {
-            out.extend_from_slice(b"\r\n");
+            out.put(b"\r\n");
         }
         pending_empty = 0;
+        wrote = true;
         match c {
-            Canon::Simple => out.extend_from_slice(line),
+            Canon::Simple => out.put(line),
             Canon::Relaxed => {
-                let mut wsp = false;
-                for &b in line {
-                    if is_wsp(b) {
-                        wsp = true;
-                    } else {
-                        if wsp {
-                            out.push(b' ');
-                        }
-                        wsp = false;
-                        out.push(b);
+                // Runs of WSP become one SP; trailing WSP is dropped.
+                let mut i = 0;
+                let n = line.len();
+                while i < n {
+                    let ws = i;
+                    while i < n && is_wsp(line[i]) {
+                        i += 1;
                     }
+                    if i >= n {
+                        break; // trailing whitespace
+                    }
+                    if i > ws {
+                        out.put(b" ");
+                    }
+                    let st = i;
+                    while i < n && !is_wsp(line[i]) {
+                        i += 1;
+                    }
+                    out.put(&line[st..i]);
                 }
             }
         }
-        out.extend_from_slice(b"\r\n");
+        out.put(b"\r\n");
     }
-    if out.is_empty() && c == Canon::Simple {
-        out.extend_from_slice(b"\r\n");
+    if !wrote && c == Canon::Simple {
+        out.put(b"\r\n");
     }
-    out
 }
+
 // ---------------------------------------------------------------------------
 // Tag lists
 
@@ -401,20 +494,21 @@ pub(crate) fn signed_headers(
     data
 }
 
-/// Canonicalized bodies, computed at most once per canonicalization.
+/// Canonical body hashes and lengths, computed at most once per
+/// canonicalization (streamed: the canonical body is never stored).
 #[derive(Default)]
 pub(crate) struct BodyCache {
-    simple: Option<Vec<u8>>,
-    relaxed: Option<Vec<u8>>,
+    simple: Option<([u8; 32], usize)>,
+    relaxed: Option<([u8; 32], usize)>,
 }
 
 impl BodyCache {
-    pub(crate) fn get(&mut self, body: &[u8], c: Canon) -> &[u8] {
+    pub(crate) fn get(&mut self, body: &[u8], c: Canon) -> ([u8; 32], usize) {
         let slot = match c {
             Canon::Simple => &mut self.simple,
             Canon::Relaxed => &mut self.relaxed,
         };
-        slot.get_or_insert_with(|| canon_body(body, c))
+        *slot.get_or_insert_with(|| body_hash(body, c))
     }
 }
 
@@ -538,20 +632,20 @@ fn prepare_one(
         }
 
         // Body hash (canonical bodies are shared between signatures).
-        let cb = cache.get(body, bc);
+        let (digest, cb_len) = cache.get(body, bc);
         if let Some(l) = tag(&tags, "l") {
             let l: usize = l.trim().parse().map_err(|_| Fail::Perm)?;
-            if l > cb.len() {
+            if l > cb_len {
                 return Err(Fail::Perm);
             }
             // l= lets anyone append unsigned content (RFC 6376 §8.2) — e.g. a
             // phishing body after a signed newsletter. A signature that does
             // not cover the whole body is treated as failing.
-            if l < cb.len() {
+            if l < cb_len {
                 return Err(Fail::Bad);
             }
         }
-        if Sha256::digest(cb).as_slice() != bh.as_slice() {
+        if digest.as_slice() != bh.as_slice() {
             return Err(Fail::Bad);
         }
 
@@ -681,8 +775,8 @@ impl Signer {
     pub fn sign(&self, msg: &[u8]) -> std::result::Result<Vec<u8>, String> {
         let msg = crlf(msg);
         let (fields, body) = split(&msg);
-        let bh = base64::engine::general_purpose::STANDARD
-            .encode(Sha256::digest(canon_body(body, Canon::Relaxed)));
+        let bh =
+            base64::engine::general_purpose::STANDARD.encode(body_hash(body, Canon::Relaxed).0);
 
         // Signed header list: present headers, bottom-up instance selection.
         let mut used = vec![false; fields.len()];
@@ -756,8 +850,31 @@ mod tests {
     const MSG: &[u8] = b"From: Alice <alice@example.com>\r\nTo: bob@example.net\r\nSubject:  Hello   there\r\nDate: Mon, 1 Jan 2024 00:00:00 +0000\r\n\r\nHi Bob,  \r\nthis is a test.\r\n\r\n\r\n";
 
     #[test]
+    fn streamed_body_hash_matches_canonical_body() {
+        let big = "x  y\t \r\n".repeat(20_000) + "\r\n\r\n";
+        for body in [
+            &b""[..],
+            b"\r\n",
+            b"\r\n\r\n",
+            b" lead\r\n",
+            b"a  b \t\r\n\r\n \r\nc",
+            b"\t\t\r\nx\r\n",
+            big.as_bytes(),
+        ] {
+            for c in [Canon::Simple, Canon::Relaxed] {
+                let want = canon_body(body, c);
+                let (h, n) = body_hash(body, c);
+                assert_eq!(n, want.len(), "{c:?} {:?}", &body[..body.len().min(20)]);
+                assert_eq!(h.as_slice(), Sha256::digest(&want).as_slice());
+            }
+        }
+        assert_eq!(canon_body(b" lead  x \r\n", Canon::Relaxed), b" lead x\r\n");
+    }
+
+    #[test]
     fn crlf_matches_wire_normalization() {
-        assert_eq!(crlf(b"a\rb\nc\r\nd\r"), b"a\r\nb\r\nc\r\nd\r\n");
+        assert_eq!(&*crlf(b"a\rb\nc\r\nd\r"), b"a\r\nb\r\nc\r\nd\r\n");
+        assert!(matches!(crlf(b"a\r\nb\r\n"), std::borrow::Cow::Borrowed(_)));
     }
 
     #[tokio::test]
@@ -936,7 +1053,8 @@ mod r2_tests {
             "DKIM-Signature: v=1; a=rsa-sha256; d=attacker.net; s=s1; h={}; bh={bh}; b=",
             h.join(":")
         );
-        let msg = crlf(format!("{head}\r\n{fields}\r\n{body}").as_bytes());
+        let full = format!("{head}\r\n{fields}\r\n{body}");
+        let msg = crlf(full.as_bytes());
         let (fl, _) = split(&msg);
         let idx = name_index(&fl);
         let hs: Vec<String> = h.iter().map(|s| s.to_ascii_lowercase()).collect();
