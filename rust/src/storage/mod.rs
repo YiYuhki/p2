@@ -59,7 +59,8 @@ pub trait Storage: Send + Sync {
         Ok(Box::pin(stream::once(async move { Ok(Bytes::from(data)) })))
     }
     async fn delete(&self, key: &str) -> Result<()>;
-    /// Backend type ("fs"/"s3"), published in analysis jobs.
+    /// Backend type ("fs"; "fs+aes-gcm" when encrypted at rest), published
+    /// in analysis jobs.
     fn kind(&self) -> &str;
     fn bucket(&self) -> &str;
     async fn ping(&self) -> Result<()>;
@@ -70,13 +71,18 @@ pub trait Storage: Send + Sync {
 pub struct Encrypted {
     inner: Arc<dyn Storage>,
     enc: Encryptor,
+    kind: String,
 }
 
 impl Encrypted {
     /// Wraps `inner`; `key` must be exactly 32 bytes.
     pub fn new(inner: Arc<dyn Storage>, key: &[u8]) -> Result<Self> {
         let enc = Encryptor::new(key).map_err(|e| StorageError::Invalid(e.to_string()))?;
-        Ok(Encrypted { inner, enc })
+        // Jobs advertise the wrapped kind ("fs+aes-gcm") so an analyzer that
+        // reads the object store directly never mistakes ciphertext for the
+        // attachment: it must use the content API (which decrypts).
+        let kind = format!("{}{ENCRYPTED_KIND_SUFFIX}", inner.kind());
+        Ok(Encrypted { inner, enc, kind })
     }
 }
 
@@ -99,7 +105,7 @@ impl Storage for Encrypted {
         self.inner.delete(key).await
     }
     fn kind(&self) -> &str {
-        self.inner.kind()
+        &self.kind
     }
     fn bucket(&self) -> &str {
         self.inner.bucket()
@@ -108,6 +114,11 @@ impl Storage for Encrypted {
         self.inner.ping().await
     }
 }
+
+/// Appended to the backend kind published in analysis jobs when objects are
+/// encrypted at rest (e.g. "fs+aes-gcm"): a direct reader would see
+/// ciphertext and must fetch `content_url` instead.
+pub const ENCRYPTED_KIND_SUFFIX: &str = "+aes-gcm";
 
 /// Decrypts a framed ciphertext stream frame by frame. Ends with an error
 /// item when the input stops before the final frame or fails authentication.
@@ -212,6 +223,9 @@ mod tests {
         // Directly on disk via the inner FS: ciphertext, not plaintext.
         let raw = fs.get("a/b.bin").await.unwrap();
         assert_ne!(raw, plain);
+        // Jobs must not advertise a plain "fs" object for ciphertext.
+        assert_eq!(fs.kind(), "fs");
+        assert_eq!(enc.kind(), "fs+aes-gcm");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

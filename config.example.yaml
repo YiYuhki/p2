@@ -117,6 +117,8 @@ internal_api:                    # used by the external analysis engine only
   admin_token: ${SECMAIL_ADMIN_TOKEN}   # DLP admin endpoints (/internal/v1/dlp/*); must differ from token
 
 storage:
+  # Rust build (rust/): only `fs` is implemented — `type: s3` is rejected by
+  # `secmail validate-config`; set `type: fs` and `fs.dir` for it.
   type: s3                       # s3 (AWS S3 / MinIO / RustFS / Ceph RGW) | fs
   encryption_key: ${SECMAIL_STORAGE_KEY}   # 64 hex chars (32 bytes) → AES-256-GCM at rest; empty disables
   # With encryption on, analyzers must read attachments via the content API (direct reads see ciphertext).
@@ -186,6 +188,8 @@ outbound:
 
 dlp:
   scan_attachments: true           # docx/xlsx/pptx, hwp/hwpx, pdf, zip/gzip/tar/7z/rar (nested), csv/txt, legacy doc/xls
+                                   # (Rust build: text files, zip (nested) and docx/xlsx/pptx/hwpx/odf; others -> uninspectable;
+                                   #  ocr / sevenzip_command are Go-only and reported as ignored)
   # sevenzip_command: 7z           # 7z/rar/xz/zstd extraction (auto-detected on PATH; "none" disables)
   scan_internal: false             # true: also inspect mail between internal addresses
   dry_run: false                 # true: record decisions + metrics but relay anyway (tune before enforcing)

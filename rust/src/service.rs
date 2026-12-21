@@ -15,7 +15,7 @@ use chrono::Utc;
 
 use crate::gateway::{Envelope, MessageProcessor, ProcessError};
 use crate::metrics::Metrics;
-use crate::model::{Attachment, Job, JobObject, Message, Status};
+use crate::model::{Attachment, Job, Message, Status};
 use crate::queue::{Priority, Queue};
 use crate::storage::Storage;
 use crate::store::Store;
@@ -39,6 +39,7 @@ pub struct Service {
     gateway_id: String,
     blocked_extensions: std::collections::HashSet<String>,
     rewrite: crate::mimetree::Options,
+    advertise_url: String,
 }
 
 impl Service {
@@ -71,7 +72,15 @@ impl Service {
                 .map(|e| e.trim_start_matches('.').to_lowercase())
                 .collect(),
             rewrite: crate::mimetree::Options::default(),
+            advertise_url: String::new(),
         }
+    }
+
+    /// Sets the internal API base URL advertised to the analyzer: jobs then
+    /// carry `content_url`/`verdict_url` (see [`crate::janitor::job_for`]).
+    pub fn with_advertise_url(mut self, url: &str) -> Self {
+        self.advertise_url = url.trim_end_matches('/').to_string();
+        self
     }
 
     /// Sets the MIME rewrite policy (inline images, signed/encrypted handling).
@@ -163,24 +172,11 @@ impl Service {
                 status,
             });
             if status == Status::Pending {
-                jobs.push(Job {
-                    version: 1,
-                    attachment_id: id.clone(),
-                    message_id: msg_id.clone(),
-                    filename: att.filename.clone(),
-                    content_type: att.content_type.clone(),
-                    size: att.size,
-                    sha256: att.sha256.clone(),
-                    storage: JobObject {
-                        kind: self.storage.kind().to_string(),
-                        bucket: self.storage.bucket().to_string(),
-                        key: key.clone(),
-                    },
-                    content_url: String::new(),
-                    verdict_url: String::new(),
-                    attempt: 1,
-                    enqueued_at: now,
-                });
+                jobs.push(crate::janitor::job_for(
+                    &att,
+                    self.storage.as_ref(),
+                    &self.advertise_url,
+                ));
                 self.metrics
                     .attachments
                     .with_label_values(&["pending"])

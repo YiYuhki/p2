@@ -98,14 +98,34 @@ pub struct Rule {
 }
 
 /// Scanner options.
-#[derive(Default)]
 pub struct Options {
     pub disabled: Vec<String>,
     pub min_counts: HashMap<String, usize>,
     pub rules: Vec<Rule>,
+    /// Inspect attachments (text files, ZIP archives, OOXML documents).
+    /// When false only the subject and message bodies are scanned. Default
+    /// true.
+    pub scan_attachments: bool,
+    /// Archive extraction bounds.
+    pub limits: super::extract::Limits,
     pub combine_pii: bool,
     pub combine_min_pii: usize,
     pub combine_bulk: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            disabled: Vec::new(),
+            min_counts: HashMap::new(),
+            rules: Vec::new(),
+            scan_attachments: true,
+            limits: super::extract::Limits::default(),
+            combine_pii: false,
+            combine_min_pii: 0,
+            combine_bulk: 0,
+        }
+    }
 }
 
 pub struct Scanner {
@@ -530,7 +550,21 @@ impl Scanner {
                 .extend(self.scan_text(&tp.location, &normalize_text(&tp.text, tp.html)));
         }
         for att in &parsed.attachments {
+            if !self.opts.scan_attachments {
+                break;
+            }
             let loc = format!("첨부 {}", att.filename);
+            if super::extract::is_zip(&att.data) {
+                // ZIP archives and OOXML documents (docx/xlsx/pptx, ...).
+                let x = super::extract::extract(&loc, &att.data, &self.opts.limits);
+                for (l, t) in &x.texts {
+                    rep.findings
+                        .extend(self.scan_text(l, &normalize_text(t, false)));
+                }
+                rep.uninspectable.extend(x.problems);
+                rep.encrypted.extend(x.encrypted);
+                continue;
+            }
             let lname = att.filename.to_ascii_lowercase();
             let ext = lname.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
             let rtf = att.content_type.ends_with("/rtf") || ext == "rtf";
@@ -566,7 +600,7 @@ impl Scanner {
 }
 
 /// File extensions scanned as text whatever their declared type.
-const TEXT_EXTS: &[&str] = &[
+pub(crate) const TEXT_EXTS: &[&str] = &[
     "txt",
     "csv",
     "tsv",
@@ -849,7 +883,7 @@ fn is_hidden_tag(inner: &str) -> bool {
 
 /// Decodes numeric character references (with or without the final ';') and
 /// the common named ones.
-fn decode_entities(s: &str) -> String {
+pub(crate) fn decode_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
     }

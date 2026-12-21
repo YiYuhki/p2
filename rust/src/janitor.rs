@@ -50,6 +50,18 @@ impl SmtpMailer {
 
     /// Builds the RFC 5322 message (base64 UTF-8 body, RFC 2047 subject).
     pub fn build(&self, to: &[String], subject: &str, body: &str, now: DateTime<Utc>) -> Vec<u8> {
+        self.build_with_to(&to.join(", "), subject, body, now)
+    }
+
+    /// Like [`SmtpMailer::build`] with a literal `To:` header value (e.g.
+    /// "undisclosed-recipients:;" so recipients do not see each other).
+    pub fn build_with_to(
+        &self,
+        to_header: &str,
+        subject: &str,
+        body: &str,
+        now: DateTime<Utc>,
+    ) -> Vec<u8> {
         let b64 = base64::engine::general_purpose::STANDARD;
         let enc = |s: &str| format!("=?UTF-8?B?{}?=", b64.encode(s));
         let domain = self
@@ -70,7 +82,7 @@ impl SmtpMailer {
             .collect();
         format!(
             "From: {from}\r\nTo: {}\r\nSubject: {}\r\nDate: {}\r\nMessage-ID: <{}@{domain}>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\nAuto-Submitted: auto-generated\r\n\r\n{}\r\n",
-            to.join(", "),
+            to_header.replace(['\r', '\n'], " "),
             enc(subject),
             now.format("%a, %d %b %Y %H:%M:%S +0000"),
             uuid::Uuid::new_v4(),
@@ -88,6 +100,24 @@ impl SmtpMailer {
             .await
             .map_err(|e| e.to_string())
     }
+
+    /// Sends one notice to `to` (envelope recipients) with an
+    /// "undisclosed-recipients" header, so recipients are not disclosed to
+    /// each other.
+    pub async fn send_undisclosed(
+        &self,
+        to: &[String],
+        subject: &str,
+        body: &str,
+    ) -> Result<(), String> {
+        if self.from.is_empty() {
+            return Err("mailer: no sender address configured".into());
+        }
+        let msg = self.build_with_to("undisclosed-recipients:;", subject, body, Utc::now());
+        crate::smtpclient::send(&self.opts, &self.from, to, &msg)
+            .await
+            .map_err(|e| e.to_string())
+    }
 }
 
 #[async_trait]
@@ -97,12 +127,47 @@ impl crate::portal::Mailer for SmtpMailer {
     }
 }
 
+/// Recipients per verdict notice (envelope); larger lists are split.
+pub const NOTICE_MAX_RECIPIENTS: usize = 100;
+
+/// Default time a message's verdict notice waits for the verdicts of its
+/// other attachments before it is sent with what has landed.
+pub const NOTICE_WINDOW: Duration = Duration::from_secs(30);
+
+/// Pending batches kept in memory; beyond this, notices are sent at once.
+const NOTICE_MAX_BATCHES: usize = 10_000;
+
+/// Attachment lines listed per notice.
+const NOTICE_MAX_LINES: usize = 50;
+
+/// One attachment's final verdict, waiting to be reported.
+#[derive(Clone, Debug)]
+struct NoticeItem {
+    filename: String,
+    status: Status,
+    threat: String,
+}
+
+/// Verdicts of one message collected for a single notice.
+struct NoticeBatch {
+    subject: String,
+    rcpt: Vec<String>,
+    /// Verdicts expected before the notice is sent early (attachments of
+    /// the message; blocked ones never get a verdict, so the window flushes).
+    expected: usize,
+    items: Vec<NoticeItem>,
+}
+
 /// Applies analyzer verdicts (queue consumer), optionally notifying the
-/// original recipients once a final CLEAN/MALICIOUS verdict lands.
+/// original recipients once final CLEAN/MALICIOUS verdicts land: one notice
+/// per message summarizing its attachments, sent when every attachment has a
+/// verdict or after a short window, whichever comes first.
 pub struct VerdictHandler {
     store: Arc<dyn Store>,
     metrics: Arc<Metrics>,
     notifier: Option<Arc<SmtpMailer>>,
+    window: Duration,
+    batches: Arc<std::sync::Mutex<std::collections::HashMap<String, NoticeBatch>>>,
 }
 
 impl VerdictHandler {
@@ -111,11 +176,19 @@ impl VerdictHandler {
             store,
             metrics,
             notifier: None,
+            window: NOTICE_WINDOW,
+            batches: Arc::default(),
         }
     }
 
     pub fn with_notifier(mut self, n: Arc<SmtpMailer>) -> Self {
         self.notifier = Some(n);
+        self
+    }
+
+    /// Sets how long a message's notice waits for its other verdicts.
+    pub fn with_notice_window(mut self, d: Duration) -> Self {
+        self.window = d;
         self
     }
 
@@ -168,37 +241,128 @@ impl VerdictHandler {
     }
 
     async fn after_verdict(&self, v: &Verdict, threat: &str) {
-        let notify =
-            self.notifier.is_some() && matches!(v.status, Status::Clean | Status::Malicious);
-        if !notify {
+        let Some(notifier) = self.notifier.clone() else {
+            return;
+        };
+        if !matches!(v.status, Status::Clean | Status::Malicious) {
             return;
         }
-        let (mut filename, mut subject, mut rcpt) = (String::new(), String::new(), Vec::new());
-        if let Ok(a) = self.store.get_attachment(&v.attachment_id).await {
-            filename = a.filename;
-            if let Ok(m) = self.store.get_message(&a.message_id).await {
-                subject = m.subject;
-                rcpt = m.rcpt_to;
-            }
+        let Ok(a) = self.store.get_attachment(&v.attachment_id).await else {
+            return;
+        };
+        let Ok(m) = self.store.get_message(&a.message_id).await else {
+            return;
+        };
+        if m.rcpt_to.is_empty() {
+            return;
         }
-        if let (true, Some(n)) = (notify && !rcpt.is_empty(), &self.notifier) {
-            let (subj, body) = if v.status == Status::Malicious {
-                (
-                    "[보안] 첨부파일이 차단되었습니다".to_string(),
-                    format!("받으신 메일({subject:?})의 첨부파일 '{filename}'이(가) 보안 검사에서 위협({threat})으로 판정되어 차단되었습니다.\n해당 파일은 내려받을 수 없습니다. 문의는 보안 담당자에게 연락하세요."),
-                )
+        let item = NoticeItem {
+            filename: a.filename,
+            status: v.status,
+            threat: threat.to_string(),
+        };
+        let (ready, start_timer) = {
+            let mut b = self.batches.lock().unwrap_or_else(|e| e.into_inner());
+            let new = !b.contains_key(&m.id);
+            if new && b.len() >= NOTICE_MAX_BATCHES {
+                // Too many open batches: report this verdict on its own.
+                let one = NoticeBatch {
+                    subject: m.subject,
+                    rcpt: m.rcpt_to,
+                    expected: 1,
+                    items: vec![item],
+                };
+                (Some(one), false)
             } else {
-                (
-                    "[보안] 첨부파일 검사 완료".to_string(),
-                    format!("받으신 메일({subject:?})의 첨부파일 '{filename}'이(가) 보안 검사를 통과했습니다.\n원본 메일 본문의 다운로드 링크에서 파일을 받으실 수 있습니다."),
-                )
-            };
-            let n = n.clone();
+                let e = b.entry(m.id.clone()).or_insert_with(|| NoticeBatch {
+                    subject: m.subject,
+                    rcpt: m.rcpt_to,
+                    expected: usize::try_from(m.attachment_count).unwrap_or(1).max(1),
+                    items: Vec::new(),
+                });
+                e.items.push(item);
+                if e.items.len() >= e.expected {
+                    (b.remove(&m.id), false)
+                } else {
+                    (None, new)
+                }
+            }
+        };
+        if let Some(batch) = ready {
+            tokio::spawn(send_notice(notifier, batch));
+        } else if start_timer {
+            let (batches, id, window) = (self.batches.clone(), m.id, self.window);
             tokio::spawn(async move {
-                if let Err(e) = n.send_to(&rcpt, &subj, &body).await {
-                    eprintln!("verdict notice send failed: {e}");
+                tokio::time::sleep(window).await;
+                let batch = batches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                if let Some(batch) = batch {
+                    send_notice(notifier, batch).await;
                 }
             });
+        }
+    }
+}
+
+/// Renders one message's verdict summary (subject, body).
+fn render_notice(b: &NoticeBatch) -> (String, String) {
+    let blocked = b
+        .items
+        .iter()
+        .filter(|i| i.status == Status::Malicious)
+        .count();
+    let subj = if blocked > 0 {
+        "[보안] 첨부파일이 차단되었습니다"
+    } else {
+        "[보안] 첨부파일 검사 완료"
+    };
+    let mut body = format!(
+        "받으신 메일({:?})의 첨부파일 {}개에 대한 보안 검사 결과입니다.\n\n",
+        b.subject,
+        b.items.len()
+    );
+    for i in b.items.iter().take(NOTICE_MAX_LINES) {
+        if i.status == Status::Malicious {
+            body.push_str(&format!(
+                " - {}: 차단됨 (위협: {})\n",
+                i.filename,
+                if i.threat.is_empty() {
+                    "탐지"
+                } else {
+                    &i.threat
+                }
+            ));
+        } else {
+            body.push_str(&format!(" - {}: 검사 통과\n", i.filename));
+        }
+    }
+    if b.items.len() > NOTICE_MAX_LINES {
+        body.push_str(&format!(" - 외 {}개\n", b.items.len() - NOTICE_MAX_LINES));
+    }
+    body.push('\n');
+    if blocked > 0 {
+        body.push_str("차단된 파일은 내려받을 수 없습니다. 문의는 보안 담당자에게 연락하세요.\n");
+    }
+    if blocked < b.items.len() {
+        body.push_str(
+            "검사를 통과한 파일은 원본 메일 본문의 다운로드 링크에서 받으실 수 있습니다.\n",
+        );
+    }
+    (subj.to_string(), body)
+}
+
+/// Sends a batch's notice to its recipients, at most
+/// [`NOTICE_MAX_RECIPIENTS`] per message.
+async fn send_notice(n: Arc<SmtpMailer>, b: NoticeBatch) {
+    let (subj, body) = render_notice(&b);
+    let mut rcpt = b.rcpt;
+    rcpt.sort();
+    rcpt.dedup();
+    for chunk in rcpt.chunks(NOTICE_MAX_RECIPIENTS) {
+        if let Err(e) = n.send_undisclosed(chunk, &subj, &body).await {
+            eprintln!("verdict notice send failed: {e}");
         }
     }
 }
@@ -220,10 +384,23 @@ pub struct Janitor {
     pub analysis_timeout: Duration,
     pub max_attempts: i32,
     pub audit_retention: Option<Duration>,
+    /// Internal API base advertised in re-queued jobs (see [`job_for`]).
+    pub advertise_url: String,
 }
 
-/// Rebuilds the analysis job for an attachment.
-pub fn job_for(a: &Attachment, storage: &dyn Storage) -> Job {
+/// Builds the analysis job for an attachment (analyzer contract). With an
+/// `advertise_url` (the internal API base the analyzer reaches) the job
+/// carries `content_url`/`verdict_url`; the bundled analyzer needs both.
+pub fn job_for(a: &Attachment, storage: &dyn Storage, advertise_url: &str) -> Job {
+    let base = advertise_url.trim_end_matches('/');
+    let (content_url, verdict_url) = if base.is_empty() {
+        (String::new(), String::new())
+    } else {
+        (
+            format!("{base}/internal/v1/attachments/{}/content", a.id),
+            format!("{base}/internal/v1/attachments/{}/verdict", a.id),
+        )
+    };
     Job {
         version: 1,
         attachment_id: a.id.clone(),
@@ -237,8 +414,8 @@ pub fn job_for(a: &Attachment, storage: &dyn Storage) -> Job {
             bucket: storage.bucket().to_string(),
             key: a.storage_key.clone(),
         },
-        content_url: String::new(),
-        verdict_url: String::new(),
+        content_url,
+        verdict_url,
         attempt: a.attempts,
         enqueued_at: Utc::now(),
     }
@@ -285,7 +462,10 @@ impl Janitor {
                 a.attempts += 1;
                 match self
                     .queue
-                    .enqueue(job_for(&a, self.storage.as_ref()), Priority::Normal)
+                    .enqueue(
+                        job_for(&a, self.storage.as_ref(), &self.advertise_url),
+                        Priority::Normal,
+                    )
                     .await
                 {
                     Ok(()) => st.requeued += 1,
@@ -350,7 +530,9 @@ pub const RELAY_UNKNOWN: &str = "relay result unknown";
 /// Outcome of relaying one message.
 #[derive(Debug)]
 pub enum RelayOutcome {
-    Delivered,
+    /// Accepted for at least one recipient; `refused` lists recipients the
+    /// next hop refused at RCPT ("addr: reply"), which were not sent to.
+    Delivered { refused: Vec<String> },
     /// Failed before the next hop could have accepted the message.
     NotSent(String),
     /// Failed during or after DATA without a definite SMTP rejection: the
@@ -359,7 +541,10 @@ pub enum RelayOutcome {
 }
 
 /// Relays a message, classifying failures by whether the message may have
-/// been accepted. QUIT errors are ignored (the message was already accepted).
+/// been accepted. A recipient refused at RCPT (SMTP reply) is skipped and
+/// reported; the message goes to the accepted ones, and only when none is
+/// accepted is it `NotSent`. QUIT errors are ignored (the message was already
+/// accepted).
 pub async fn relay(opts: &SmtpOptions, from: &str, to: &[String], msg: &[u8]) -> RelayOutcome {
     use crate::smtpclient::{Client, Error};
     let mut c = match Client::dial(opts).await {
@@ -369,15 +554,23 @@ pub async fn relay(opts: &SmtpOptions, from: &str, to: &[String], msg: &[u8]) ->
     if let Err(e) = c.mail(from).await {
         return RelayOutcome::NotSent(e.to_string());
     }
+    let mut refused = Vec::new();
+    let mut accepted = 0usize;
     for t in to {
-        if let Err(e) = c.rcpt(t).await {
-            return RelayOutcome::NotSent(e.to_string());
+        match c.rcpt(t).await {
+            Ok(()) => accepted += 1,
+            Err(e @ Error::Smtp { .. }) => refused.push(format!("{t}: {e}")),
+            Err(e) => return RelayOutcome::NotSent(e.to_string()),
         }
+    }
+    if accepted == 0 {
+        let _ = c.quit().await;
+        return RelayOutcome::NotSent(format!("all recipients refused: {}", refused.join("; ")));
     }
     match c.data(msg).await {
         Ok(()) => {
             let _ = c.quit().await;
-            RelayOutcome::Delivered
+            RelayOutcome::Delivered { refused }
         }
         // An SMTP reply code (DATA refused, or the final reply after the
         // message was a 4xx/5xx) is a definite "not accepted".
@@ -387,6 +580,10 @@ pub async fn relay(opts: &SmtpOptions, from: &str, to: &[String], msg: &[u8]) ->
         Err(e @ Error::Transport(_)) => RelayOutcome::Unknown(e.to_string()),
     }
 }
+
+/// Prefix of the reason recorded on a released hold whose relay skipped
+/// recipients the next hop refused.
+pub const RELAY_PARTIAL: &str = "relayed; refused recipients";
 
 /// DLP review decisions that relay a released hold to the outbound next hop.
 pub struct RelayHoldReviewer {
@@ -422,7 +619,18 @@ impl crate::portal::HoldReviewer for RelayHoldReviewer {
             .decide_hold(id, HoldStatus::Released, by, "", Utc::now())
             .await?;
         match relay(&self.next_hop, &h.mail_from, &h.rcpt_to, &raw).await {
-            RelayOutcome::Delivered => {
+            RelayOutcome::Delivered { refused } => {
+                if !refused.is_empty() {
+                    eprintln!(
+                        "janitor: hold {id} relayed; {} recipient(s) refused",
+                        refused.len()
+                    );
+                    let reason = crate::portal::truncate(
+                        &format!("{RELAY_PARTIAL}: {}", refused.join("; ")),
+                        300,
+                    );
+                    let _ = self.store.set_hold_reason(id, &reason).await;
+                }
                 let _ = self.storage.delete(&h.storage_key).await;
                 Ok(())
             }
@@ -573,6 +781,7 @@ mod tests {
             analysis_timeout: Duration::from_secs(600),
             max_attempts: 3,
             audit_retention: None,
+            advertise_url: "http://secmail:8081/".into(),
         };
         let st = j.sweep_once(now).await;
         assert_eq!(st.gave_up, 1);
@@ -581,10 +790,19 @@ mod tests {
             Status::Error
         );
         assert!(st.requeued >= 1);
-        assert!(queue
-            .snapshot()
+        let jobs = queue.snapshot();
+        let a1 = jobs
             .iter()
-            .any(|j| j.attachment_id == "a1" && j.attempt == 2));
+            .find(|j| j.attachment_id == "a1" && j.attempt == 2)
+            .expect("a1 re-queued");
+        assert_eq!(
+            a1.content_url,
+            "http://secmail:8081/internal/v1/attachments/a1/content"
+        );
+        assert_eq!(
+            a1.verdict_url,
+            "http://secmail:8081/internal/v1/attachments/a1/verdict"
+        );
         assert_eq!(st.expired, 1);
         assert!(storage.get("k/a3").await.is_err());
     }
@@ -798,6 +1016,7 @@ mod tests {
             analysis_timeout: Duration::from_secs(600),
             max_attempts: 3,
             audit_retention: None,
+            advertise_url: "http://secmail:8081/".into(),
         };
         let st = j.sweep_once(now).await;
         assert_eq!(st.requeued, 0);
@@ -824,5 +1043,189 @@ mod tests {
         assert_eq!(p.headers.get_first_value("Subject").unwrap(), "인증 코드");
         assert!(p.get_body().unwrap().contains("123456"));
         assert_eq!(sanitize_threat_name(&"가".repeat(200)).len(), 255);
+    }
+
+    /// Multi-connection SMTP sink: refuses RCPT for addresses starting with
+    /// "bad", reports each accepted message as (recipients, data).
+    async fn multi_sink() -> (
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<(Vec<String>, Vec<u8>)>,
+    ) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = l.accept().await else { return };
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let mut c = BufReader::new(s);
+                    c.write_all(b"220 sink\r\n").await.unwrap();
+                    let mut rcpts = Vec::new();
+                    loop {
+                        let mut line = String::new();
+                        if c.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let up = line.to_ascii_uppercase();
+                        if up.starts_with("RCPT TO:<BAD") {
+                            c.write_all(b"550 no such user\r\n").await.unwrap();
+                        } else if up.starts_with("RCPT") {
+                            rcpts.push(line.trim()[9..].trim_matches(['<', '>']).to_string());
+                            c.write_all(b"250 ok\r\n").await.unwrap();
+                        } else if up.starts_with("DATA") {
+                            c.write_all(b"354 go\r\n").await.unwrap();
+                            let d = crate::smtpclient::read_data(&mut c, 0).await.unwrap();
+                            let _ = tx.send((std::mem::take(&mut rcpts), d));
+                            c.write_all(b"250 ok\r\n").await.unwrap();
+                        } else if up.starts_with("QUIT") {
+                            c.write_all(b"221 bye\r\n").await.unwrap();
+                            return;
+                        } else {
+                            c.write_all(b"250 ok\r\n").await.unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        (addr, rx)
+    }
+
+    #[tokio::test]
+    async fn release_tolerates_refused_recipients() {
+        let (store, storage, _q) = deps().await;
+        let (addr, mut rx) = multi_sink().await;
+        let r = RelayHoldReviewer::new(
+            store.clone(),
+            storage.clone(),
+            SmtpOptions {
+                addr,
+                timeout: Duration::from_secs(5),
+                ..Default::default()
+            },
+        );
+        // One refused recipient: delivered to the others, refusal recorded.
+        let mut h = hold("p1");
+        h.rcpt_to = vec![
+            "ok1@partner.example".into(),
+            "bad@partner.example".into(),
+            "ok2@partner.example".into(),
+        ];
+        store.create_hold(&h).await.unwrap();
+        storage.put("holds/p1", b"x\r\n").await.unwrap();
+        r.release("p1", "admin").await.unwrap();
+        let (rcpts, _) = rx.recv().await.unwrap();
+        assert_eq!(rcpts, ["ok1@partner.example", "ok2@partner.example"]);
+        let got = store.get_hold("p1").await.unwrap();
+        assert_eq!(got.status, HoldStatus::Released);
+        assert!(
+            got.reason.starts_with(RELAY_PARTIAL) && got.reason.contains("bad@partner.example"),
+            "{}",
+            got.reason
+        );
+        // Every recipient refused: reopened (nothing was sent).
+        let mut h = hold("p2");
+        h.rcpt_to = vec!["bad1@partner.example".into(), "bad2@partner.example".into()];
+        store.create_hold(&h).await.unwrap();
+        storage.put("holds/p2", b"x\r\n").await.unwrap();
+        let e = r.release("p2", "admin").await.unwrap_err();
+        assert!(e.to_string().contains("all recipients refused"), "{e}");
+        assert_eq!(store.get_hold("p2").await.unwrap().status, HoldStatus::Held);
+    }
+
+    fn notice_att(id: &str, msg: &str, name: &str) -> Attachment {
+        let now = Utc::now();
+        let mut a = att(id, now, 1, now + chrono::Duration::days(1));
+        a.message_id = msg.into();
+        a.filename = name.into();
+        a.token_hash = format!("t{id}");
+        a
+    }
+
+    #[tokio::test]
+    async fn verdict_notices_are_batched_per_message() {
+        let (store, _s, _q) = deps().await;
+        let (addr, mut rx) = multi_sink().await;
+        let mailer = Arc::new(SmtpMailer::new(
+            SmtpOptions {
+                addr,
+                timeout: Duration::from_secs(5),
+                ..Default::default()
+            },
+            "noreply@corp.test",
+            "gw",
+        ));
+        let h = VerdictHandler::new(store.clone(), Arc::new(Metrics::new()))
+            .with_notifier(mailer)
+            .with_notice_window(Duration::from_millis(300));
+        let id = || uuid::Uuid::new_v4().to_string();
+        let v = |id: &str, s: Status| Verdict {
+            attachment_id: id.into(),
+            status: s,
+            threat_name: "Eicar".into(),
+            detail: None,
+        };
+        // Message 1: two attachments, two recipients -> one notice listing both.
+        let (a1, a2) = (id(), id());
+        let mut m = msg();
+        m.id = "n1".into();
+        m.rcpt_to = vec!["u1@corp.test".into(), "u2@corp.test".into()];
+        store
+            .create_message(
+                &m,
+                &[
+                    notice_att(&a1, "n1", "a.pdf"),
+                    notice_att(&a2, "n1", "b.exe"),
+                ],
+            )
+            .await
+            .unwrap();
+        h.apply(&v(&a1, Status::Clean)).await.unwrap();
+        h.apply(&v(&a2, Status::Malicious)).await.unwrap();
+        let (rcpts, data) = rx.recv().await.unwrap();
+        assert_eq!(rcpts, ["u1@corp.test", "u2@corp.test"]);
+        let p = mailparse::parse_mail(&data).unwrap();
+        use mailparse::MailHeaderMap;
+        assert_eq!(
+            p.headers.get_first_value("To").unwrap(),
+            "undisclosed-recipients:;"
+        );
+        let body = p.get_body().unwrap();
+        assert!(
+            body.contains("a.pdf: 검사 통과") && body.contains("b.exe: 차단됨 (위협: Eicar)"),
+            "{body}"
+        );
+        // Message 2: 150 recipients, only one of its two attachments gets a
+        // verdict -> sent after the window, split into chunks of 100.
+        let (b1, b2) = (id(), id());
+        let mut m = msg();
+        m.id = "n2".into();
+        m.rcpt_to = (0..150).map(|i| format!("r{i}@corp.test")).collect();
+        store
+            .create_message(
+                &m,
+                &[
+                    notice_att(&b1, "n2", "c.pdf"),
+                    notice_att(&b2, "n2", "d.pdf"),
+                ],
+            )
+            .await
+            .unwrap();
+        h.apply(&v(&b1, Status::Clean)).await.unwrap();
+        let mut sizes = Vec::new();
+        for _ in 0..2 {
+            let (r, d) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(String::from_utf8_lossy(&d).contains("Subject:"));
+            sizes.push(r.len());
+        }
+        sizes.sort();
+        assert_eq!(sizes, [50, 100]);
+        // Nothing else was sent (no per-attachment / per-recipient notices).
+        assert!(tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .is_err());
     }
 }

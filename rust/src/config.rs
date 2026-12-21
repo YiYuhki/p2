@@ -106,6 +106,10 @@ pub struct Config {
     pub dnsbl: Dnsbl,
     pub greylist: Greylist,
     pub analysis: Analysis,
+    /// Non-fatal findings of loading/validation (unknown or Go-only keys, a
+    /// relative storage directory). Printed by the binary at startup.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -255,13 +259,39 @@ pub struct InternalApi {
     pub advertise_url: String,
 }
 
+/// Object storage. The Rust build implements only `type: fs` (S3/MinIO is
+/// Go-only); `storage.fs.dir` is the directory, `storage.dir` a legacy alias.
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct Storage {
     #[serde(rename = "type")]
     pub kind: String,
     pub encryption_key: String,
+    pub fs: FsStorage,
+    /// Legacy alias of `fs.dir` (used when `fs.dir` is empty).
     pub dir: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct FsStorage {
+    pub dir: String,
+}
+
+/// Directory used when neither `storage.fs.dir` nor `storage.dir` is set.
+pub const DEFAULT_STORAGE_DIR: &str = "./data/objects";
+
+impl Storage {
+    /// The resolved filesystem directory (valid after [`Config::validate`]).
+    pub fn dir(&self) -> &str {
+        if !self.fs.dir.is_empty() {
+            &self.fs.dir
+        } else if !self.dir.is_empty() {
+            &self.dir
+        } else {
+            DEFAULT_STORAGE_DIR
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -331,6 +361,60 @@ pub struct Dlp {
     pub scan_internal: bool,
     pub dry_run: bool,
     pub digest: Digest,
+    /// Built-in detector IDs to turn off.
+    pub disabled: Vec<String>,
+    /// Bulk thresholds per detector ID.
+    pub min_counts: std::collections::HashMap<String, usize>,
+    /// Organisation-specific patterns.
+    pub rules: Vec<DlpRule>,
+    /// Escalate identity-revealing datasets to high (default true).
+    pub combine_pii: Option<bool>,
+    /// Distinct PII types in one location that escalate (default 2).
+    pub combine_min_pii: usize,
+    /// Records of one PII type in one location that escalate (default 20).
+    pub combine_bulk: usize,
+}
+
+/// A custom DLP detector (same keys as the Go `dlp.rules` entries).
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default)]
+pub struct DlpRule {
+    pub id: String,
+    pub name: String,
+    pub pattern: String,
+    pub severity: String,
+    pub category: String,
+    pub min_count: usize,
+    pub context: Vec<String>,
+}
+
+impl Dlp {
+    /// Scanner options for this policy (custom rules are compiled, and
+    /// rejected, by [`crate::dlp::Scanner::new`]).
+    pub fn scanner_options(&self) -> crate::dlp::Options {
+        crate::dlp::Options {
+            disabled: self.disabled.clone(),
+            min_counts: self.min_counts.clone(),
+            rules: self
+                .rules
+                .iter()
+                .map(|r| crate::dlp::Rule {
+                    id: r.id.clone(),
+                    name: r.name.clone(),
+                    pattern: r.pattern.clone(),
+                    severity: r.severity.clone(),
+                    category: r.category.clone(),
+                    min_count: r.min_count,
+                    context: r.context.clone(),
+                })
+                .collect(),
+            scan_attachments: self.scan_attachments,
+            combine_pii: self.combine_pii.unwrap_or(true),
+            combine_min_pii: self.combine_min_pii,
+            combine_bulk: self.combine_bulk,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -500,6 +584,7 @@ impl Default for Config {
             dnsbl: Dnsbl::default(),
             greylist: Greylist::default(),
             analysis: Analysis::default(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -597,7 +682,8 @@ impl Default for Storage {
         Storage {
             kind: "fs".into(),
             encryption_key: String::new(),
-            dir: "./data/objects".into(),
+            fs: FsStorage::default(),
+            dir: String::new(),
         }
     }
 }
@@ -629,6 +715,12 @@ impl Default for Dlp {
             scan_internal: false,
             dry_run: false,
             digest: Digest::default(),
+            disabled: vec![],
+            min_counts: Default::default(),
+            rules: vec![],
+            combine_pii: None,
+            combine_min_pii: 2,
+            combine_bulk: 20,
         }
     }
 }
@@ -669,30 +761,37 @@ pub fn load(path: &str) -> Result<Config, String> {
 /// Like [`load`] but from an in-memory YAML string (for tests).
 pub fn load_str(raw: &str) -> Result<Config, String> {
     let expanded = expand_env(raw);
-    let mut cfg: Config =
-        serde_norway::from_str(&expanded).map_err(|e| format!("parse config: {e}"))?;
+    let mut unknown: Vec<String> = Vec::new();
+    let de = serde_norway::Deserializer::from_str(&expanded);
+    let mut cfg: Config = serde_ignored::deserialize(de, |path| unknown.push(path.to_string()))
+        .map_err(|e| format!("parse config: {e}"))?;
+    // Configs are shared with the Go build: keys only it implements (S3,
+    // OCR, 7-Zip, ...) are accepted but reported, never silently dropped.
+    cfg.warnings.extend(
+        unknown
+            .into_iter()
+            .map(|k| format!("config key {k:?} is not supported by the Rust build (ignored)")),
+    );
     cfg.validate()?;
     Ok(cfg)
 }
 
 /// Expands `${VAR}` from the environment (unset -> empty), mirroring os.ExpandEnv
-/// for the `${VAR}` form used in the config.
+/// for the `${VAR}` form used in the config. Text outside references is copied
+/// as-is (UTF-8 preserved).
 fn expand_env(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            if let Some(end) = s[i + 2..].find('}') {
-                let name = &s[i + 2..i + 2 + end];
-                out.push_str(&std::env::var(name).unwrap_or_default());
-                i = i + 2 + end + 1;
-                continue;
-            }
-        }
-        out.push(bytes[i] as char);
-        i += 1;
+    let mut rest = s;
+    while let Some(i) = rest.find("${") {
+        let after = &rest[i + 2..];
+        let Some(end) = after.find('}') else {
+            break;
+        };
+        out.push_str(&rest[..i]);
+        out.push_str(&std::env::var(&after[..end]).unwrap_or_default());
+        rest = &after[end + 1..];
     }
+    out.push_str(rest);
     out
 }
 
@@ -720,6 +819,30 @@ impl Config {
             "postgres" => {}
             v => errs.push(format!(
                 "database.type: unknown value {v:?} (memory|postgres)"
+            )),
+        }
+        match self.storage.kind.as_str() {
+            "" | "fs" => {
+                self.storage.kind = "fs".into();
+                if self.storage.fs.dir.is_empty() {
+                    self.storage.fs.dir = if self.storage.dir.is_empty() {
+                        self.warnings.push(format!(
+                            "storage.fs.dir is not set; using {DEFAULT_STORAGE_DIR} (relative to the working directory)"
+                        ));
+                        DEFAULT_STORAGE_DIR.to_string()
+                    } else {
+                        self.storage.dir.clone()
+                    };
+                }
+                if !std::path::Path::new(&self.storage.fs.dir).is_absolute() {
+                    self.warnings.push(format!(
+                        "storage.fs.dir {:?} is relative: objects land under the working directory",
+                        self.storage.fs.dir
+                    ));
+                }
+            }
+            v => errs.push(format!(
+                "storage.type {v} is not supported by the Rust build (only fs)"
             )),
         }
         if !self.storage.encryption_key.is_empty() {
@@ -893,6 +1016,61 @@ impl Config {
                 );
             }
         }
+        if self.outbound.next_hop.require_tls {
+            if !self.outbound.next_hop.starttls {
+                errs.push(
+                    "outbound.next_hop.require_tls needs outbound.next_hop.starttls: true".into(),
+                );
+            }
+            if self.outbound.next_hop.insecure_skip_verify {
+                errs.push(
+                    "outbound.next_hop.require_tls forbids outbound.next_hop.insecure_skip_verify: true"
+                        .into(),
+                );
+            }
+        }
+        if self.queue.kind == "redis" {
+            // An external analyzer consumes the jobs: it needs the content
+            // and verdict URLs, and a token to call them with.
+            if self.internal_api.advertise_url.is_empty() {
+                errs.push(
+                    "internal_api.advertise_url is required when queue.type is redis (the analyzer fetches content_url / posts verdict_url)"
+                        .into(),
+                );
+            }
+            if self.internal_api.listen.is_empty() || self.internal_api.token.is_empty() {
+                errs.push(
+                    "internal_api.listen and internal_api.token are required when queue.type is redis"
+                        .into(),
+                );
+            }
+        }
+        if !self.internal_api.advertise_url.is_empty() {
+            let u = &self.internal_api.advertise_url;
+            let ok = (u.starts_with("http://") || u.starts_with("https://"))
+                && !u.contains(['?', '#', '@', ' ']);
+            if !ok {
+                errs.push(format!(
+                    "internal_api.advertise_url {u:?} must be an http(s) URL without credentials, query or fragment"
+                ));
+            }
+        }
+        if self.outbound.enabled || !self.dlp.rules.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            for r in &self.dlp.rules {
+                if r.id.trim().is_empty() {
+                    errs.push("dlp.rules: every rule needs an id".into());
+                } else if !seen.insert(r.id.as_str()) {
+                    errs.push(format!("dlp.rules: duplicate id {:?}", r.id));
+                }
+                if r.pattern.is_empty() {
+                    errs.push(format!("dlp.rules {:?}: pattern is required", r.id));
+                }
+            }
+            if let Err(e) = crate::dlp::Scanner::new(self.dlp.scanner_options()) {
+                errs.push(e);
+            }
+        }
         if !self.internal_api.listen.is_empty() && self.internal_api.token.len() < 16 {
             errs.push("internal_api.token must be at least 16 characters".into());
         }
@@ -1000,5 +1178,175 @@ mod tests {
             .expect("header mode behind trusted proxies");
         assert_eq!(cfg.portal.trusted_proxies.len(), 2);
         assert_eq!(cfg.portal.auth.otp_lockout_failures, 10);
+    }
+
+    const BASE: &str = "upstream: {addr: 'mx:25'}\nsmtp: {accepted_domains: [a.com]}\ninternal_api: {listen: ''}\n";
+
+    #[test]
+    fn utf8_and_env_expansion() {
+        std::env::set_var("SECMAIL_TEST_GW_ID", "게이트웨이-1");
+        let cfg = load_str(&format!(
+            "# 한국어 주석: 보안 메일 게이트웨이 ${{UNSET_SECMAIL_X}}\n{BASE}rewrite:\n  gateway_id: \"${{SECMAIL_TEST_GW_ID}}/본사\"\n\
+             analysis:\n  notify_from: \"알림 <n@a.com>\"\n"
+        ))
+        .expect("non-ASCII config");
+        assert_eq!(cfg.rewrite.gateway_id, "게이트웨이-1/본사");
+        assert_eq!(cfg.analysis.notify_from, "알림 <n@a.com>");
+        assert_eq!(expand_env("가${UNSET_SECMAIL_X}나 $5 ${"), "가나 $5 ${");
+    }
+
+    #[test]
+    fn storage_type_and_dir() {
+        let cfg = load_str(&format!(
+            "{BASE}storage: {{type: fs, fs: {{dir: /var/lib/x}}}}\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.storage.dir(), "/var/lib/x");
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+        // Legacy alias.
+        let cfg = load_str(&format!("{BASE}storage: {{dir: /srv/obj}}\n")).unwrap();
+        assert_eq!(cfg.storage.dir(), "/srv/obj");
+        // Default: relative, with a warning.
+        let cfg = load_str(BASE).unwrap();
+        assert_eq!(cfg.storage.dir(), DEFAULT_STORAGE_DIR);
+        assert!(cfg.warnings.iter().any(|w| w.contains("storage.fs.dir")));
+        // S3 (Go-only) and unknown types are rejected.
+        let e = load_str(&format!("{BASE}storage: {{type: s3, s3: {{bucket: b}}}}\n")).unwrap_err();
+        assert!(
+            e.contains("storage.type s3 is not supported by the Rust build"),
+            "{e}"
+        );
+        assert!(load_str(&format!("{BASE}storage: {{type: gcs}}\n")).is_err());
+    }
+
+    #[test]
+    fn unknown_keys_are_warned_not_fatal() {
+        let cfg = load_str(&format!(
+            "{BASE}dlp:\n  sevenzip_command: 7z\n  ocr: {{enabled: true}}\nbogus_top: 1\n"
+        ))
+        .unwrap();
+        for k in ["dlp.sevenzip_command", "dlp.ocr", "bogus_top"] {
+            assert!(
+                cfg.warnings.iter().any(|w| w.contains(k)),
+                "{k}: {:?}",
+                cfg.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn redis_queue_needs_analyzer_endpoints() {
+        let tok = "internal_api: {listen: ':8081', token: 0123456789abcdef0123";
+        let base =
+            "upstream: {addr: 'mx:25'}\nsmtp: {accepted_domains: [a.com]}\nqueue: {type: redis}\n";
+        let e = load_str(&format!("{base}{tok}}}\n")).unwrap_err();
+        assert!(e.contains("internal_api.advertise_url is required"), "{e}");
+        let e = load_str(&format!(
+            "{base}internal_api: {{listen: '', advertise_url: 'http://s:8081'}}\n"
+        ))
+        .unwrap_err();
+        assert!(
+            e.contains("internal_api.listen and internal_api.token"),
+            "{e}"
+        );
+        let e = load_str(&format!("{base}{tok}, advertise_url: 'ftp://s'}}\n")).unwrap_err();
+        assert!(e.contains("advertise_url"), "{e}");
+        let cfg = load_str(&format!(
+            "{base}{tok}, advertise_url: 'http://secmail:8081/'}}\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.internal_api.advertise_url, "http://secmail:8081");
+    }
+
+    #[test]
+    fn next_hop_tls_combination() {
+        let ob = "outbound: {enabled: true, allowed_clients: [10.0.0.1], next_hop: {addr: 'n:25'";
+        let dlp = "dlp: {notify_from: d@a.com, admins: [s@a.com]}\n";
+        assert!(load_str(&format!(
+            "{BASE}{dlp}{ob}, starttls: true, require_tls: true, insecure_skip_verify: true}}}}\n"
+        ))
+        .is_err());
+        assert!(load_str(&format!("{BASE}{dlp}{ob}, require_tls: true}}}}\n")).is_err());
+        load_str(&format!(
+            "{BASE}{dlp}{ob}, starttls: true, require_tls: true}}}}\n"
+        ))
+        .expect("verified TLS");
+    }
+
+    #[test]
+    fn dlp_policy_keys_are_wired() {
+        let ob =
+            "outbound: {enabled: true, allowed_clients: [10.0.0.1], next_hop: {addr: 'n:25'}}\n";
+        let cfg = load_str(&format!(
+            "{BASE}{ob}dlp:\n  notify_from: d@a.com\n  admins: [s@a.com]\n  scan_attachments: false\n  disabled: [jwt]\n\
+             \x20 min_counts: {{kr_mobile: 3}}\n  combine_pii: false\n  combine_min_pii: 3\n  combine_bulk: 50\n\
+             \x20 rules:\n    - id: codename\n      name: 프로젝트 코드명\n      pattern: 'PRJ-(ORION-\\d{{3}})'\n      severity: high\n"
+        ))
+        .unwrap();
+        let o = cfg.dlp.scanner_options();
+        assert!(!o.scan_attachments && !o.combine_pii);
+        assert_eq!((o.combine_min_pii, o.combine_bulk), (3, 50));
+        assert_eq!(o.disabled, vec!["jwt".to_string()]);
+        assert_eq!(o.min_counts["kr_mobile"], 3);
+        let sc = crate::dlp::Scanner::new(o).unwrap();
+        let f = sc.scan_text("x", "PRJ-ORION-123");
+        assert!(
+            f.iter()
+                .any(|f| f.detector == "codename" && f.name == "프로젝트 코드명"),
+            "{f:?}"
+        );
+        // Defaults: combine on, attachments scanned.
+        let d = Dlp::default().scanner_options();
+        assert!(d.scan_attachments && d.combine_pii);
+        // Bad rules are configuration errors.
+        for bad in [
+            "rules: [{id: r, pattern: '(', severity: high}]",
+            "rules: [{id: r, pattern: 'x', severity: urgent}]",
+            "rules: [{pattern: 'x', severity: high}]",
+            "rules: [{id: r, pattern: 'x', severity: high}, {id: r, pattern: 'y', severity: low}]",
+        ] {
+            assert!(
+                load_str(&format!(
+                    "{BASE}{ob}dlp: {{notify_from: d@a.com, admins: [s@a.com], {bad}}}\n"
+                ))
+                .is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    /// The shipped example configs validate with this build once the Go-only
+    /// S3 storage is swapped for fs (S3 is rejected with a clear error).
+    #[test]
+    fn shipped_configs_validate() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+        let vars = [
+            ("${SECMAIL_INTERNAL_TOKEN}", "0123456789abcdef0123456789"),
+            ("${SECMAIL_ADMIN_TOKEN}", "fedcba9876543210fedcba9876"),
+            (
+                "${SECMAIL_SESSION_SECRET}",
+                "s3cr3t-s3cr3t-s3cr3t-s3cr3t-s3cr3t-xx",
+            ),
+            ("${SECMAIL_DATABASE_DSN}", "postgres://u:p@db/secmail"),
+            ("${MAIL_DOMAIN}", "example.com"),
+            ("${PORTAL_BASE_URL}", "https://mail.example.com"),
+        ];
+        // deploy/config.postfix.yaml is not listed: it sets
+        // portal.trust_proxy_headers without portal.trusted_proxies, which
+        // both builds reject (portal settings, tracked separately).
+        for f in ["config.example.yaml", "deploy/config.docker.yaml"] {
+            let Ok(mut raw) = std::fs::read_to_string(format!("{root}/{f}")) else {
+                continue;
+            };
+            for (k, v) in vars {
+                raw = raw.replace(k, v);
+            }
+            let e = load_str(&raw).unwrap_err();
+            assert!(e.contains("storage.type s3 is not supported"), "{f}: {e}");
+            let fs = raw.replacen("\n  type: s3", "\n  type: fs", 1);
+            if let Err(e) = load_str(&fs) {
+                panic!("{f} (storage fs): {e}");
+            }
+        }
     }
 }

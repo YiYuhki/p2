@@ -46,7 +46,10 @@ fn flag(args: &[String], name: &str) -> Option<String> {
 
 fn validate_config(args: &[String]) -> Result<(), String> {
     let path = flag(args, "-config").unwrap_or_else(|| "config.yaml".to_string());
-    config::load(&path).map(|_| ())?;
+    let cfg = config::load(&path)?;
+    for w in &cfg.warnings {
+        eprintln!("warning: {w}");
+    }
     println!("{path}: OK");
     Ok(())
 }
@@ -131,6 +134,8 @@ fn tz_offset(tz: &str) -> (i32, String) {
 }
 
 /// Builds the Redis URL from host:port (or a full redis:// URL) plus auth/db.
+/// The password is percent-encoded so characters like '@', ':' or '/' in it
+/// cannot change the host the client connects to.
 fn redis_url(r: &config::Redis) -> String {
     if r.addr.starts_with("redis://") || r.addr.starts_with("rediss://") {
         return r.addr.clone();
@@ -138,13 +143,29 @@ fn redis_url(r: &config::Redis) -> String {
     let auth = if r.password.is_empty() {
         String::new()
     } else {
-        format!(":{}@", r.password)
+        format!(":{}@", percent_encode(&r.password))
     };
     format!("redis://{auth}{}/{}", r.addr, r.db)
 }
 
+/// Percent-encodes everything but RFC 3986 unreserved characters.
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 async fn run(cfg_path: &str) -> Result<(), String> {
     let cfg: Config = config::load(cfg_path)?;
+    for w in &cfg.warnings {
+        eprintln!("config warning: {w}");
+    }
     let metrics = Arc::new(Metrics::new());
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let upstream = smtp_opts(&cfg.upstream, &cfg.smtp.hostname);
@@ -163,10 +184,11 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         Arc::new(secmail::store::Memory::new())
     };
     let mut storage: Arc<dyn secmail::storage::Storage> = Arc::new(
-        secmail::storage::Fs::new(&cfg.storage.dir)
+        secmail::storage::Fs::new(cfg.storage.dir())
             .await
             .map_err(|e| e.to_string())?,
     );
+    eprintln!("storage: fs {}", cfg.storage.dir());
     if !cfg.storage.encryption_key.is_empty() {
         let key = hex_decode(&cfg.storage.encryption_key)
             .map_err(|e| format!("storage.encryption_key: {e}"))?;
@@ -217,6 +239,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             analysis_timeout: cfg.analysis.timeout,
             max_attempts: cfg.analysis.max_attempts,
             audit_retention,
+            advertise_url: cfg.internal_api.advertise_url.clone(),
         }
         .run(cfg.analysis.janitor_interval, shutdown_rx.clone()),
     );
@@ -233,6 +256,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             cfg.rewrite.gateway_id.clone(),
             &cfg.rewrite.blocked_extensions,
         )
+        .with_advertise_url(&cfg.internal_api.advertise_url)
         .with_rewrite(secmail::mimetree::Options {
             keep_inline_images: cfg.rewrite.keep_inline_images,
             signed_passthrough: cfg.rewrite.signed_policy == config::POLICY_PASSTHROUGH,
@@ -366,11 +390,8 @@ async fn run(cfg_path: &str) -> Result<(), String> {
     let next_hop = smtp_opts(&cfg.outbound.next_hop, &cfg.smtp.hostname);
     if cfg.outbound.enabled {
         let scanner = Arc::new(
-            secmail::dlp::Scanner::new(secmail::dlp::Options {
-                combine_pii: true,
-                ..Default::default()
-            })
-            .map_err(|e| e.to_string())?,
+            secmail::dlp::Scanner::new(cfg.dlp.scanner_options())
+                .map_err(|e| format!("dlp: {e}"))?,
         );
         let policy = secmail::outbound::Policy {
             high: cfg.dlp.actions.high.clone(),
@@ -511,7 +532,8 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             token: cfg.internal_api.token.clone(),
             admin_token: cfg.internal_api.admin_token.clone(),
         }
-        .with_verdicts(verdicts.clone());
+        .with_verdicts(verdicts.clone())
+        .with_storage(storage.clone());
         if cfg.outbound.enabled {
             api = api.with_holds(Arc::new(secmail::janitor::RelayHoldReviewer::new(
                 store.clone(),
@@ -521,6 +543,9 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         }
         app = app.merge(secmail::internalapi::router(api));
         eprintln!("internal API mounted (/internal/v1/...)");
+        if cfg.internal_api.advertise_url.is_empty() {
+            eprintln!("internal_api.advertise_url not set: analysis jobs carry no content_url/verdict_url");
+        }
     }
     eprintln!("ops HTTP (/metrics, /healthz) listening on {ops_listen}");
     let http_task = tokio::spawn(secmail::http::serve(ops_l, app));
@@ -562,5 +587,26 @@ fn flatten(
         Ok(Ok(())) => Err(format!("{name} listener stopped")),
         Ok(Err(e)) => Err(format!("{name}: {e}")),
         Err(e) => Err(format!("{name}: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redis_password_is_percent_encoded() {
+        let r = config::Redis {
+            addr: "redis:6379".into(),
+            password: "p@ss:w/rd#?".into(),
+            db: 2,
+            ..Default::default()
+        };
+        assert_eq!(redis_url(&r), "redis://:p%40ss%3Aw%2Frd%23%3F@redis:6379/2");
+        let r = config::Redis {
+            addr: "redis:6379".into(),
+            ..Default::default()
+        };
+        assert_eq!(redis_url(&r), "redis://redis:6379/0");
     }
 }

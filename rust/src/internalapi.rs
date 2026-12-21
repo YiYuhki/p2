@@ -1,7 +1,15 @@
 //! Internal API for the external analyzer and DLP administration. Port of the Go
-//! `internal/internalapi`: verdict submission (analyzer token) and the DLP admin
-//! endpoints — holds list/release/reject, events, audit log, rule test — guarded
-//! by the admin token.
+//! `internal/internalapi`. Analyzer endpoints (analyzer token):
+//!
+//! ```text
+//! GET  /internal/v1/attachments/{id}          metadata
+//! GET  /internal/v1/attachments/{id}/content  decrypted bytes (X-SHA256)
+//! POST /internal/v1/attachments/{id}/verdict  {"status":"CLEAN|MALICIOUS|ERROR","threat_name":"...","detail":{...}}
+//! POST /internal/v1/verdicts                  same, with "attachment_id" in the body
+//! ```
+//!
+//! and the DLP admin endpoints — holds list/release/reject, events, audit
+//! log, rule test — guarded by the admin token.
 //!
 //! Verdicts go through [`VerdictHandler::apply`] (the same validation and
 //! notification path as the queue consumer). Hold decisions go through the
@@ -26,6 +34,7 @@ use crate::janitor::VerdictHandler;
 use crate::model::{HoldStatus, Status, Verdict};
 use crate::portal::HoldReviewer;
 use crate::queue::HandlerError;
+use crate::storage::Storage;
 use crate::store::{EventFilter, Page, Store, StoreError};
 
 /// Request bodies larger than this are rejected (413).
@@ -54,6 +63,11 @@ impl ApiState {
     pub fn with_verdicts(self, verdicts: Arc<VerdictHandler>) -> Api {
         Api::from(self).with_verdicts(verdicts)
     }
+
+    /// See [`Api::with_storage`].
+    pub fn with_storage(self, storage: Arc<dyn Storage>) -> Api {
+        Api::from(self).with_storage(storage)
+    }
 }
 
 /// The full internal API state handed to the router.
@@ -67,6 +81,9 @@ pub struct Api {
     pub holds: Option<Arc<dyn HoldReviewer>>,
     /// Validates and applies analyzer verdicts.
     pub verdicts: Arc<VerdictHandler>,
+    /// Object store the content endpoint reads (decrypting when encryption
+    /// at rest is on). `None`: the content endpoint answers 503.
+    pub storage: Option<Arc<dyn Storage>>,
 }
 
 impl From<ApiState> for Api {
@@ -83,6 +100,7 @@ impl From<ApiState> for Api {
             admin_token: s.admin_token,
             holds: None,
             verdicts,
+            storage: None,
         }
     }
 }
@@ -99,6 +117,12 @@ impl Api {
         self.verdicts = verdicts;
         self
     }
+
+    /// Sets the object store served by the content endpoint.
+    pub fn with_storage(mut self, storage: Arc<dyn Storage>) -> Self {
+        self.storage = Some(storage);
+        self
+    }
 }
 
 /// Builds the internal API router.
@@ -106,6 +130,15 @@ pub fn router(state: impl Into<Api>) -> Router {
     let state: Api = state.into();
     Router::new()
         .route("/internal/v1/verdicts", post(post_verdict))
+        .route("/internal/v1/attachments/{id}", get(attachment_meta))
+        .route(
+            "/internal/v1/attachments/{id}/content",
+            get(attachment_content),
+        )
+        .route(
+            "/internal/v1/attachments/{id}/verdict",
+            post(attachment_verdict),
+        )
         .route("/internal/v1/dlp/holds", get(list_holds))
         .route("/internal/v1/dlp/holds/{id}/release", post(release_hold))
         .route("/internal/v1/dlp/holds/{id}/reject", post(reject_hold))
@@ -165,6 +198,68 @@ async fn post_verdict(
     if !bearer(&headers, &st.token) {
         return err(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
+    apply_verdict(&st, body).await
+}
+
+/// Body of `POST /internal/v1/attachments/{id}/verdict`: the id comes from
+/// the path (an `attachment_id` in the body, as the analyzer sends it, must
+/// match it).
+#[derive(Deserialize)]
+struct PathVerdictBody {
+    #[serde(default)]
+    attachment_id: String,
+    status: String,
+    #[serde(default)]
+    threat_name: String,
+    #[serde(default)]
+    detail: Option<serde_json::Value>,
+}
+
+async fn attachment_verdict(
+    State(st): State<Api>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<PathVerdictBody>, axum::extract::rejection::JsonRejection>,
+) -> axum::response::Response {
+    if !bearer(&headers, &st.token) {
+        return err(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let Ok(Json(body)) = body else {
+        return err(StatusCode::BAD_REQUEST, "invalid JSON").into_response();
+    };
+    if !body.attachment_id.is_empty() && body.attachment_id != id {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "attachment_id does not match the URL",
+        )
+        .into_response();
+    }
+    let att = match lookup(&st, &id).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    // Duplicate result for a finalized attachment: 409 (the analyzer treats
+    // it as success). The store transition is the real guard against races.
+    if att.status != Status::Pending {
+        return err(
+            StatusCode::CONFLICT,
+            "attachment already has a final status",
+        )
+        .into_response();
+    }
+    apply_verdict(
+        &st,
+        VerdictBody {
+            attachment_id: id,
+            status: body.status,
+            threat_name: body.threat_name,
+            detail: body.detail,
+        },
+    )
+    .await
+}
+
+async fn apply_verdict(st: &Api, body: VerdictBody) -> axum::response::Response {
     let status = match body.status.as_str() {
         "CLEAN" => Status::Clean,
         "MALICIOUS" => Status::Malicious,
@@ -188,6 +283,107 @@ async fn post_verdict(
             err(StatusCode::SERVICE_UNAVAILABLE, "temporarily unavailable").into_response()
         }
     }
+}
+
+/// Loads an attachment by a UUID path id (anything else is 404).
+async fn lookup(st: &Api, id: &str) -> Result<crate::model::Attachment, axum::response::Response> {
+    if uuid::Uuid::parse_str(id).is_err() {
+        return Err(err(StatusCode::NOT_FOUND, "not found").into_response());
+    }
+    match st.store.get_attachment(id).await {
+        Ok(a) => Ok(a),
+        Err(StoreError::NotFound) => Err(err(StatusCode::NOT_FOUND, "not found").into_response()),
+        Err(e) => {
+            eprintln!("internalapi: get attachment {id}: {e}");
+            Err(err(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response())
+        }
+    }
+}
+
+async fn attachment_meta(
+    State(st): State<Api>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    if !bearer(&headers, &st.token) {
+        return err(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let a = match lookup(&st, &id).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let mut v = json!({
+        "id": a.id, "message_id": a.message_id, "filename": a.filename,
+        "content_type": a.content_type, "size": a.size, "sha256": a.sha256,
+        "status": a.status, "attempts": a.attempts, "created_at": a.created_at,
+        "expires_at": a.expires_at,
+    });
+    if !a.threat_name.is_empty() {
+        v["threat_name"] = json!(a.threat_name);
+    }
+    if let Some(d) = a.verdict_detail {
+        v["detail"] = d;
+    }
+    if let Some(t) = a.analyzed_at {
+        v["analyzed_at"] = json!(t);
+    }
+    (StatusCode::OK, Json(v)).into_response()
+}
+
+/// Streams the attachment's plaintext (decrypted when encryption at rest is
+/// on), with the recorded SHA-256 in `X-SHA256` so the analyzer can verify it.
+async fn attachment_content(
+    State(st): State<Api>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    use axum::http::header;
+    if !bearer(&headers, &st.token) {
+        return err(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let Some(storage) = st.storage.clone() else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "content not configured").into_response();
+    };
+    let a = match lookup(&st, &id).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if a.status == Status::Expired {
+        return err(StatusCode::GONE, "expired").into_response();
+    }
+    let stream = match storage.get_stream(&a.storage_key).await {
+        Ok(s) => s,
+        Err(crate::storage::StorageError::NotFound) => {
+            return err(StatusCode::NOT_FOUND, "object not found").into_response()
+        }
+        Err(e) => {
+            eprintln!("internalapi: open object for {}: {e}", a.id);
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "storage error").into_response();
+        }
+    };
+    // A stream error (truncated / tampered ciphertext) aborts the response
+    // before Content-Length is reached; the analyzer also checks X-SHA256.
+    let mut resp = axum::body::Body::from_stream(stream).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(v) = header::HeaderValue::from_str(&a.size.max(0).to_string()) {
+        h.insert(header::CONTENT_LENGTH, v);
+    }
+    if let Ok(v) = header::HeaderValue::from_str(&a.sha256) {
+        h.insert("x-sha256", v);
+    }
+    h.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    h.insert(
+        "x-content-type-options",
+        header::HeaderValue::from_static("nosniff"),
+    );
+    resp
 }
 
 // ---- DLP admin (admin token) ----
@@ -791,6 +987,186 @@ mod tests {
         let acts = store.list_admin_actions(10, Page::default()).await.unwrap();
         assert_eq!(acts.len(), 1, "audit row written");
         assert_eq!(acts[0].detail, h.reason);
+    }
+
+    /// Raw request returning (status, headers, body bytes).
+    async fn http(
+        addr: &str,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: &str,
+    ) -> (u16, String, Vec<u8>) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&buf[..split]).to_lowercase();
+        let code = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        (code, head, buf[split + 4..].to_vec())
+    }
+
+    /// Analyzer hand-off end to end, with encryption at rest: the quarantine
+    /// publishes a job with content/verdict URLs, the content endpoint serves
+    /// the decrypted bytes matching the job's sha256, and a verdict posted to
+    /// verdict_url makes the attachment CLEAN.
+    #[tokio::test]
+    async fn analyzer_handoff_end_to_end() {
+        use sha2::Digest;
+        let store: Arc<Memory> = Arc::new(Memory::new());
+        let dir = std::env::temp_dir().join(format!("secmail-e2e-{}", uuid::Uuid::new_v4()));
+        let fs: Arc<dyn Storage> = Arc::new(
+            crate::storage::Fs::new(dir.to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        let storage: Arc<dyn Storage> =
+            Arc::new(crate::storage::Encrypted::new(fs.clone(), &[9u8; 32]).unwrap());
+        let queue = Arc::new(crate::queue::Memory::new());
+        let metrics = Arc::new(crate::metrics::Metrics::new());
+        let addr = serve_api(
+            base(&store)
+                .with_verdicts(Arc::new(VerdictHandler::new(
+                    store.clone(),
+                    metrics.clone(),
+                )))
+                .with_storage(storage.clone()),
+        )
+        .await;
+        let svc = crate::service::Service::new(
+            store.clone(),
+            storage.clone(),
+            queue.clone(),
+            metrics,
+            "https://sec.example.com".into(),
+            std::time::Duration::from_secs(3600),
+            "gw".into(),
+            &[],
+        )
+        .with_advertise_url(&format!("http://{addr}/"));
+        let payload = "%PDF-1.4 견적서\n".as_bytes();
+        let b64 = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(payload)
+        };
+        let raw = format!(
+            "From: a@ext.org\r\nTo: b@example.com\r\nSubject: s\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"B\"\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n\
+--B\r\nContent-Type: application/pdf; name=\"q.pdf\"\r\nContent-Disposition: attachment; filename=\"q.pdf\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n{b64}\r\n--B--\r\n"
+        );
+        let env = crate::gateway::Envelope {
+            mail_from: "a@ext.org".into(),
+            rcpt_to: vec!["b@example.com".into()],
+            ..Default::default()
+        };
+        svc.quarantine(&env, raw.as_bytes()).await.unwrap();
+
+        let jobs = queue.snapshot();
+        assert_eq!(jobs.len(), 1);
+        let j = &jobs[0];
+        let id = &j.attachment_id;
+        assert_eq!(
+            j.content_url,
+            format!("http://{addr}/internal/v1/attachments/{id}/content")
+        );
+        assert_eq!(
+            j.verdict_url,
+            format!("http://{addr}/internal/v1/attachments/{id}/verdict")
+        );
+        assert_eq!(
+            j.storage.kind, "fs+aes-gcm",
+            "direct readers see ciphertext"
+        );
+        // On disk: ciphertext.
+        let at_rest = fs.get(&j.storage.key).await.unwrap();
+        assert_ne!(at_rest, payload);
+
+        let content_path = format!("/internal/v1/attachments/{id}/content");
+        // Admin token is not the analyzer token.
+        let (code, _, _) = raw_req(&addr, &content_path, ADMIN).await;
+        assert_eq!(code, 401);
+        let (code, head, body) = raw_req(&addr, &content_path, ANALYZER).await;
+        assert_eq!(code, 200);
+        assert_eq!(body, payload, "decrypted plaintext served");
+        let sum: String = sha2::Sha256::digest(&body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(sum, j.sha256);
+        assert!(head.contains(&format!("x-sha256: {sum}")), "{head}");
+        assert!(head.contains(&format!("content-length: {}", payload.len())));
+        // Metadata endpoint.
+        let (code, _, meta) = http(
+            &addr,
+            "GET",
+            &format!("/internal/v1/attachments/{id}"),
+            ANALYZER,
+            "",
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(String::from_utf8_lossy(&meta).contains("\"status\":\"PENDING\""));
+        // Unknown / non-UUID ids are 404.
+        let (code, _, _) = raw_req(&addr, "/internal/v1/attachments/nope/content", ANALYZER).await;
+        assert_eq!(code, 404);
+
+        // The verdict exactly as analyzer/main.go posts it.
+        let verdict_path = format!("/internal/v1/attachments/{id}/verdict");
+        let body =
+            format!(r#"{{"attachment_id":"{id}","status":"CLEAN","detail":{{"engine":"x"}}}}"#);
+        let (code, _, _) = http(&addr, "POST", &verdict_path, ADMIN, &body).await;
+        assert_eq!(code, 401);
+        let (code, _, _) = http(&addr, "POST", &verdict_path, ANALYZER, &body).await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            store.get_attachment(id).await.unwrap().status,
+            Status::Clean
+        );
+        // Duplicate: 409 (the analyzer treats it as success).
+        let (code, _, _) = http(&addr, "POST", &verdict_path, ANALYZER, &body).await;
+        assert_eq!(code, 409);
+        // Mismatched id / bad JSON / bad status: 400.
+        let other = format!(
+            r#"{{"attachment_id":"{}","status":"CLEAN"}}"#,
+            uuid::Uuid::new_v4()
+        );
+        assert_eq!(
+            http(&addr, "POST", &verdict_path, ANALYZER, &other).await.0,
+            400
+        );
+        assert_eq!(
+            http(&addr, "POST", &verdict_path, ANALYZER, "{").await.0,
+            400
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    async fn raw_req(addr: &str, path: &str, token: &str) -> (u16, String, Vec<u8>) {
+        http(addr, "GET", path, token, "").await
+    }
+
+    #[tokio::test]
+    async fn content_without_storage_is_unavailable() {
+        let (addr, store) = serve().await;
+        let id = uuid::Uuid::new_v4().to_string();
+        seed_pending(&store, &[&id]).await;
+        let (code, _, _) = raw_req(
+            &addr,
+            &format!("/internal/v1/attachments/{id}/content"),
+            ANALYZER,
+        )
+        .await;
+        assert_eq!(code, 503);
     }
 
     #[tokio::test]
