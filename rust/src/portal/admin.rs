@@ -449,11 +449,15 @@ async fn decide(st: Portal, id: String, req: Request, release: bool) -> Response
     if uuid::Uuid::parse_str(&id).is_err() {
         return json_error(StatusCode::BAD_REQUEST, "bad id");
     }
+    let mut notified = false;
     let (action, reason, res) = if release {
         ("release", String::new(), reviewer.release(&id, &user).await)
     } else {
         let reason = truncate(r.form_value("reason").trim(), 300);
-        let res = reviewer.reject(&id, &user, &reason).await;
+        let res = reviewer
+            .reject_and_notify(&id, &user, &reason)
+            .await
+            .map(|n| notified = n);
         ("reject", reason, res)
     };
     match res {
@@ -468,7 +472,10 @@ async fn decide(st: Portal, id: String, req: Request, release: bool) -> Response
                 "portal: admin hold decision hold={id} by={user} status={}",
                 st_.as_str()
             );
-            json_response(StatusCode::OK, json!({ "status": st_.as_str() }))
+            json_response(
+                StatusCode::OK,
+                json!({ "status": st_.as_str(), "sender_notified": notified }),
+            )
         }
         Err(StoreError::Conflict) => {
             record_admin(&st, &user, action, &id, &reason, "conflict").await;

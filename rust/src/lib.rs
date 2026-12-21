@@ -21,6 +21,7 @@ pub mod metrics;
 pub mod mimeproc;
 pub mod mimetree;
 pub mod model;
+pub mod notify;
 pub mod outbound;
 pub mod portal;
 pub mod processor;

@@ -1,7 +1,8 @@
 //! Outbound Data Loss Prevention. Port of the Go `internal/outbound` decision
 //! core: scan an outgoing message, map findings to an action (allow/notify/
 //! hold/block) and apply it as the SMTP proxy's MessageProcessor — relaying,
-//! holding for review, or blocking.
+//! holding for review, or blocking. Admin review links and sender notices go
+//! through an optional [`Notifier`], always off the SMTP transaction.
 
 use std::sync::Arc;
 
@@ -11,7 +12,9 @@ use chrono::Utc;
 use crate::config::{ACTION_ALLOW, ACTION_BLOCK, ACTION_HOLD, ACTION_NOTIFY};
 use crate::dlp::{Report, Scanner, Severity};
 use crate::gateway::{Envelope, MessageProcessor, ProcessError, SmtpError};
+use crate::mimeproc;
 use crate::model::{DlpEvent, Hold, HoldStatus};
+use crate::notify::{Detection, Notifier};
 use crate::storage::Storage;
 use crate::store::Store;
 
@@ -77,7 +80,13 @@ pub struct Service {
     storage: Arc<dyn Storage>,
     policy: Policy,
     hold_ttl: chrono::Duration,
+    notifier: Option<Arc<Notifier>>,
 }
+
+/// Longest subject kept on holds/events and in notices (bytes).
+const MAX_SUBJECT_BYTES: usize = 500;
+/// Only this much of a message is searched for its header block.
+const MAX_HEADER_BYTES: usize = 256 << 10;
 
 impl Service {
     pub fn new(
@@ -94,16 +103,42 @@ impl Service {
             policy,
             hold_ttl: chrono::Duration::from_std(hold_ttl)
                 .unwrap_or_else(|_| chrono::Duration::hours(72)),
+            notifier: None,
         }
     }
 
-    fn exempt(&self, env: &Envelope) -> bool {
-        let from = env.mail_from.to_lowercase();
-        if self
-            .policy
-            .exempt_senders
-            .iter()
-            .any(|s| s.to_lowercase() == from)
+    /// Sends admin review links and sender notices through `n`. Without a
+    /// notifier holds are only reachable from the admin dashboard / API.
+    pub fn with_notifier(mut self, n: Arc<Notifier>) -> Self {
+        self.notifier = Some(n);
+        self
+    }
+
+    /// Same as [`Self::with_notifier`] for an optional notifier.
+    pub fn with_notifier_opt(self, n: Option<Arc<Notifier>>) -> Self {
+        match n {
+            Some(n) => self.with_notifier(n),
+            None => self,
+        }
+    }
+
+    fn is_exempt_sender(&self, addr: &str) -> bool {
+        !addr.is_empty()
+            && self
+                .policy
+                .exempt_senders
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(addr))
+    }
+
+    fn exempt(&self, env: &Envelope, hdr: &Headers) -> bool {
+        // The envelope sender is unauthenticated: the visible From must be
+        // an exempt sender too.
+        if self.is_exempt_sender(&env.mail_from)
+            && hdr
+                .from_addr
+                .as_deref()
+                .is_some_and(|a| self.is_exempt_sender(a))
         {
             return true;
         }
@@ -121,7 +156,14 @@ impl Service {
             })
     }
 
-    async fn record_event(&self, env: &Envelope, action: &str, report: &Report) {
+    async fn record_event(
+        &self,
+        env: &Envelope,
+        subject: &str,
+        action: &str,
+        report: &Report,
+        hold_id: &str,
+    ) {
         let findings = serde_json::to_value(report).ok();
         let _ = self
             .store
@@ -129,54 +171,179 @@ impl Service {
                 id: uuid::Uuid::new_v4().to_string(),
                 mail_from: env.mail_from.clone(),
                 rcpt_to: env.rcpt_to.clone(),
-                subject: subject_of(report),
+                subject: subject.to_string(),
                 action: action.to_string(),
                 severity: report.max_severity().as_str().to_string(),
                 findings,
-                hold_id: String::new(),
+                hold_id: hold_id.to_string(),
                 at: Utc::now(),
             })
             .await;
     }
 
+    /// Stores the message and the hold; returns the hold and its review
+    /// token (plaintext, only its hash is stored).
     async fn create_hold(
         &self,
         env: &Envelope,
+        subject: &str,
         report: &Report,
         raw: &[u8],
-    ) -> Result<(), ProcessError> {
+    ) -> Result<(Hold, String), ProcessError> {
         let id = uuid::Uuid::new_v4().to_string();
         let key = format!("holds/{id}");
         self.storage
             .put(&key, raw)
             .await
             .map_err(|_| ProcessError::TempFail)?;
-        let token = uuid::Uuid::new_v4().to_string();
+        let token = random_token();
         let now = Utc::now();
-        self.store
-            .create_hold(&Hold {
-                id,
-                token_hash: sha256_hex(token.as_bytes()),
-                mail_from: env.mail_from.clone(),
-                rcpt_to: env.rcpt_to.clone(),
-                subject: subject_of(report),
-                storage_key: key,
-                size: raw.len() as i64,
-                findings: serde_json::to_value(report).ok(),
-                status: HoldStatus::Held,
-                created_at: now,
-                expires_at: now + self.hold_ttl,
-                decided_at: None,
-                decided_by: String::new(),
-                reason: String::new(),
-            })
-            .await
-            .map_err(|_| ProcessError::TempFail)
+        let hold = Hold {
+            id,
+            token_hash: sha256_hex(token.as_bytes()),
+            mail_from: env.mail_from.clone(),
+            rcpt_to: env.rcpt_to.clone(),
+            subject: subject.to_string(),
+            storage_key: key,
+            size: raw.len() as i64,
+            findings: serde_json::to_value(report).ok(),
+            status: HoldStatus::Held,
+            created_at: now,
+            expires_at: now + self.hold_ttl,
+            decided_at: None,
+            decided_by: String::new(),
+            reason: String::new(),
+        };
+        if self.store.create_hold(&hold).await.is_err() {
+            let _ = self.storage.delete(&hold.storage_key).await;
+            return Err(ProcessError::TempFail);
+        }
+        Ok((hold, token))
+    }
+
+    /// Queues the notices for a flagged message (never blocks the SMTP reply).
+    fn notify(
+        &self,
+        env: &Envelope,
+        subject: &str,
+        report: Report,
+        action: &str,
+        hold: Option<(&Hold, &str)>,
+    ) {
+        let Some(n) = &self.notifier else {
+            return;
+        };
+        n.spawn_detection(Detection {
+            mail_from: env.mail_from.clone(),
+            rcpt_to: env.rcpt_to.clone(),
+            subject: subject.to_string(),
+            report,
+            action: action.to_string(),
+            review_url: hold.map(|(_, t)| n.review_url(t)).unwrap_or_default(),
+            hold_expires: hold.map(|(h, _)| h.expires_at),
+        });
     }
 }
 
-fn subject_of(_report: &Report) -> String {
-    String::new() // subject is taken from the message in the full wiring
+/// The few top-level headers the service needs.
+#[derive(Default)]
+struct Headers {
+    subject: String,
+    /// The single RFC 5322 From mailbox (None when absent, repeated, a list
+    /// or unparsable).
+    from_addr: Option<String>,
+}
+
+/// Parses the top-level header block (unfolded) without parsing the body.
+fn top_headers(raw: &[u8]) -> Headers {
+    let head = &raw[..raw.len().min(MAX_HEADER_BYTES)];
+    let end = head
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .or_else(|| head.windows(2).position(|w| w == b"\n\n"))
+        .unwrap_or(head.len());
+    let text = String::from_utf8_lossy(&head[..end]);
+    let mut fields: Vec<(String, String)> = Vec::new();
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.starts_with([' ', '\t']) {
+            if let Some((_, v)) = fields.last_mut() {
+                v.push(' ');
+                v.push_str(line.trim_start());
+            }
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            fields.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    let mut out = Headers::default();
+    if let Some((_, v)) = fields.iter().find(|(k, _)| k == "subject") {
+        out.subject = clean_subject(&mimeproc::decode_header(mimeproc::head_str(
+            v,
+            mimeproc::MAX_RAW_SUBJECT,
+        )));
+    }
+    let froms: Vec<&String> = fields
+        .iter()
+        .filter(|(k, _)| k == "from")
+        .map(|(_, v)| v)
+        .collect();
+    if froms.len() == 1 {
+        out.from_addr = single_mailbox(froms[0]);
+    }
+    out
+}
+
+/// Control characters removed, whitespace collapsed, truncated.
+fn clean_subject(s: &str) -> String {
+    let s: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::portal::truncate(&s, MAX_SUBJECT_BYTES)
+}
+
+/// The addr-spec of a From value holding exactly one mailbox.
+fn single_mailbox(v: &str) -> Option<String> {
+    // Drop quoted strings and comments, which may contain '<', ',' or '@'.
+    let mut bare = String::with_capacity(v.len());
+    let (mut quoted, mut depth, mut esc) = (false, 0usize, false);
+    for c in v.chars() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        match c {
+            '\\' if quoted || depth > 0 => esc = true,
+            '"' if depth == 0 => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted && depth > 0 => depth -= 1,
+            _ if quoted || depth > 0 => {}
+            _ => bare.push(c),
+        }
+    }
+    if quoted || depth > 0 || bare.contains([',', ';']) {
+        return None;
+    }
+    let addr = match (bare.find('<'), bare.rfind('>')) {
+        (Some(a), Some(b)) if a < b && bare.matches('<').count() == 1 => &bare[a + 1..b],
+        (None, None) => bare.as_str(),
+        _ => return None,
+    };
+    let addr = addr.trim();
+    if addr.matches('@').count() != 1 || addr.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(addr.to_string())
+}
+
+fn random_token() -> String {
+    use base64::Engine;
+    let mut b = [0u8; 24];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut b);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -189,9 +356,11 @@ fn sha256_hex(data: &[u8]) -> String {
 #[async_trait]
 impl MessageProcessor for Service {
     async fn process(&self, env: &Envelope, raw: &[u8]) -> Result<Vec<u8>, ProcessError> {
-        if self.exempt(env) {
+        let hdr = top_headers(raw);
+        if self.exempt(env, &hdr) {
             let empty = Report::default();
-            self.record_event(env, "exempt", &empty).await;
+            self.record_event(env, &hdr.subject, "exempt", &empty, "")
+                .await;
             return Ok(raw.to_vec());
         }
         // MIME parsing + regex scanning of up to max_message_bytes is
@@ -202,22 +371,39 @@ impl MessageProcessor for Service {
             .await
             .map_err(|_| ProcessError::TempFail)?;
         let action = decide(&report, &self.policy);
-        self.record_event(env, &action, &report).await;
+        let subject = hdr.subject;
 
         if self.policy.dry_run {
+            // Would have acted, but dry-run relays regardless (no notices,
+            // no hold).
+            self.record_event(env, &subject, &action, &report, "").await;
             return Ok(raw.to_vec());
         }
         match action.as_str() {
-            ACTION_BLOCK => Err(ProcessError::Reject(SmtpError::new(
-                550,
-                "Message blocked by data-loss-prevention policy",
-            ))),
+            ACTION_BLOCK => {
+                self.record_event(env, &subject, &action, &report, "").await;
+                self.notify(env, &subject, report, &action, None);
+                Err(ProcessError::Reject(SmtpError::new(
+                    550,
+                    "Message blocked by data-loss-prevention policy",
+                )))
+            }
             ACTION_HOLD => {
-                self.create_hold(env, &report, raw).await?;
+                let (hold, token) = self.create_hold(env, &subject, &report, raw).await?;
+                self.record_event(env, &subject, &action, &report, &hold.id)
+                    .await;
+                self.notify(env, &subject, report, &action, Some((&hold, &token)));
                 Err(ProcessError::Held)
             }
-            // allow / notify -> relay (recipient notice is sent in the full wiring)
-            _ => Ok(raw.to_vec()),
+            ACTION_NOTIFY => {
+                self.record_event(env, &subject, &action, &report, "").await;
+                self.notify(env, &subject, report, &action, None);
+                Ok(raw.to_vec())
+            }
+            _ => {
+                self.record_event(env, &subject, &action, &report, "").await;
+                Ok(raw.to_vec())
+            }
         }
     }
 }
@@ -337,9 +523,293 @@ mod tests {
             p,
             std::time::Duration::from_secs(1),
         );
-        let r = svc.process(&env(), RRN_MSG).await;
+        let msg = |from: &str| {
+            let mut m = format!("From: {from}\r\n").into_bytes();
+            m.extend_from_slice(RRN_MSG);
+            m
+        };
+        let r = svc
+            .process(&env(), &msg("\"Staff\" <Staff@corp.com>"))
+            .await;
         assert!(r.is_ok(), "exempt sender should relay despite RRN");
+        // The envelope alone is spoofable: a different (or missing) From
+        // header is not exempt.
+        let r = svc.process(&env(), &msg("boss@corp.com")).await;
+        assert!(matches!(r, Err(ProcessError::Held)), "{r:?}");
+        let r = svc.process(&env(), RRN_MSG).await;
+        assert!(matches!(r, Err(ProcessError::Held)), "{r:?}");
+        let r = svc
+            .process(&env(), &msg("staff@corp.com, boss@corp.com"))
+            .await;
+        assert!(matches!(r, Err(ProcessError::Held)), "mailbox list: {r:?}");
         let _ = svc_arc;
+    }
+
+    #[test]
+    fn header_parsing() {
+        let h = top_headers(
+            b"Subject: =?UTF-8?B?7Jew67SJ?=\r\n \tfolded\r\nFrom: \"a, <b>\" (c@d) <X@Corp.com>\r\n\r\nFrom: body@x.org\r\n",
+        );
+        assert_eq!(h.subject, "연봉 folded");
+        assert_eq!(h.from_addr.as_deref(), Some("X@Corp.com"));
+        assert_eq!(single_mailbox("a@b.c").as_deref(), Some("a@b.c"));
+        assert_eq!(single_mailbox("<a@b.c> <d@e.f>"), None);
+        assert_eq!(single_mailbox("a@b.c, d@e.f"), None);
+        assert_eq!(single_mailbox("undisclosed"), None);
+        let h = top_headers(b"From: a@b.c\r\nFrom: d@e.f\r\n\r\n");
+        assert_eq!(h.from_addr, None, "repeated From");
+        let long = format!("Subject: {}\r\n\r\n", "가".repeat(400));
+        assert!(top_headers(long.as_bytes()).subject.len() <= MAX_SUBJECT_BYTES);
+    }
+
+    // ---- notifications ----
+
+    use crate::notify::{NotifyingHoldReviewer, Options as NotifyOptions, RecordingSender};
+    use crate::portal::{HoldReviewer, StoreHoldReviewer};
+
+    fn notifier(rec: &Arc<RecordingSender>, notify_sender: bool) -> Arc<Notifier> {
+        Arc::new(Notifier::new(
+            rec.clone(),
+            NotifyOptions {
+                admins: vec!["sec@corp.com".into()],
+                from: "dlp@corp.com".into(),
+                notify_sender,
+                own_domains: vec!["corp.com".into()],
+                public_base_url: "http://portal.test".into(),
+                ..Default::default()
+            },
+        ))
+    }
+
+    async fn notifying_service(
+        p: Policy,
+        n: Arc<Notifier>,
+    ) -> (Arc<Service>, Arc<Memory>, Arc<dyn Storage>) {
+        let scanner = Arc::new(
+            Scanner::new(DlpOptions {
+                combine_pii: true,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let store: Arc<Memory> = Arc::new(Memory::new());
+        let dir = std::env::temp_dir().join(format!("secmail-out-{}", uuid::Uuid::new_v4()));
+        let storage: Arc<dyn Storage> = Arc::new(Fs::new(dir.to_str().unwrap()).await.unwrap());
+        let svc = Service::new(
+            scanner,
+            store.clone() as Arc<dyn Store>,
+            storage.clone(),
+            p,
+            std::time::Duration::from_secs(3600),
+        )
+        .with_notifier(n);
+        (Arc::new(svc), store, storage)
+    }
+
+    /// Waits for the spawned notices to land.
+    async fn wait_sent(rec: &RecordingSender, n: usize) -> Vec<crate::notify::SentNotice> {
+        for _ in 0..200 {
+            if rec.sent().len() >= n {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // Give a stray extra notice a chance to show up too.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        rec.sent()
+    }
+
+    async fn http(addr: &str, method: &str, path: &str, form: &str) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+        if method == "POST" {
+            req.push_str(&format!(
+                "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n",
+                form.len()
+            ));
+        }
+        req.push_str("\r\n");
+        req.push_str(form);
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let code = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        (code, text)
+    }
+
+    #[tokio::test]
+    async fn hold_mails_working_review_link_and_reject_notifies_sender() {
+        let rec = Arc::new(RecordingSender::new());
+        let n = notifier(&rec, true);
+        let (svc, store, storage) = notifying_service(policy(ACTION_HOLD), n.clone()).await;
+        let msg = b"Subject: =?UTF-8?B?6rOg6rCdIOuqheuLqA==?=\r\nContent-Type: text/plain\r\n\r\n\xEC\xA3\xBC\xEB\xAF\xBC 900101-1234567\r\n";
+        let r = svc.process(&env(), msg).await;
+        assert!(matches!(r, Err(ProcessError::Held)));
+
+        // The hold carries the decoded subject; the event links the hold.
+        let holds = store
+            .list_holds(Some(HoldStatus::Held), 10, Page::default())
+            .await
+            .unwrap();
+        assert_eq!(holds.len(), 1);
+        assert_eq!(holds[0].subject, "고객 명단");
+        let evs = store
+            .list_dlp_events(Default::default(), 10, Page::default())
+            .await
+            .unwrap();
+        assert_eq!(evs[0].hold_id, holds[0].id);
+        assert_eq!(evs[0].subject, "고객 명단");
+
+        // One admin review mail (with the link) + one sender "held" notice.
+        let sent = wait_sent(&rec, 2).await;
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        let admin = sent
+            .iter()
+            .find(|m| m.to == vec!["sec@corp.com".to_string()])
+            .expect("admin mail");
+        assert!(admin.subject.contains("[DLP HOLD]"), "{}", admin.subject);
+        assert!(admin.subject.contains("고객 명단"));
+        let sender = sent
+            .iter()
+            .find(|m| m.to == vec!["staff@corp.com".to_string()])
+            .expect("sender mail");
+        assert!(sender.body.contains("보류"));
+        assert!(!sender.body.contains("/dlp/"), "sender never gets the link");
+        let link = admin
+            .body
+            .split_whitespace()
+            .find(|w| w.starts_with("http://portal.test/dlp/"))
+            .expect("review link in admin mail");
+        let path = link.strip_prefix("http://portal.test").unwrap().to_string();
+
+        // The link opens the review page through the real portal router
+        // (auth mode none: the unguessable link is the credential).
+        let reviewer: Arc<dyn HoldReviewer> = Arc::new(NotifyingHoldReviewer::new(
+            Arc::new(StoreHoldReviewer::new(store.clone())),
+            store.clone(),
+            n.clone(),
+        ));
+        let portal = crate::portal::PortalState::new(
+            store.clone(),
+            storage,
+            Arc::new(crate::metrics::Metrics::new()),
+        )
+        .with_options(crate::portal::PortalOptions {
+            dlp_admins: vec!["sec@corp.com".into()],
+            rate_limit_rps: 1000.0,
+            rate_limit_burst: 1000,
+            ..Default::default()
+        })
+        .with_holds(reviewer);
+        let app = crate::portal::router(portal);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                l,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+        let (code, body) = http(&addr, "GET", &path, "").await;
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains("검토 대기"));
+        assert!(body.contains("발신자에게 전달됨"), "reason label");
+
+        // Reject: the sender is told, and the page says so.
+        let (code, body) = http(&addr, "POST", &format!("{path}/reject"), "reason=mask").await;
+        assert_eq!(code, 200, "{body}");
+        assert!(
+            body.contains("발신자에게 안내 메일을 발송했습니다"),
+            "{body}"
+        );
+        let sent = wait_sent(&rec, 3).await;
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        let notice = &sent[2];
+        assert_eq!(notice.to, vec!["staff@corp.com".to_string()]);
+        assert!(notice.subject.contains("처리 결과"));
+        assert!(notice.body.contains("반려"));
+        assert!(notice.body.contains("사유: mask"));
+        assert_eq!(
+            store.get_hold(&holds[0].id).await.unwrap().status,
+            HoldStatus::Rejected
+        );
+    }
+
+    #[tokio::test]
+    async fn reject_without_sender_notice_does_not_claim_one() {
+        let rec = Arc::new(RecordingSender::new());
+        let n = notifier(&rec, false);
+        let store: Arc<Memory> = Arc::new(Memory::new());
+        let now = Utc::now();
+        let h = Hold {
+            id: uuid::Uuid::new_v4().to_string(),
+            token_hash: "t".into(),
+            mail_from: "staff@corp.com".into(),
+            rcpt_to: vec!["x@y.org".into()],
+            subject: "s".into(),
+            storage_key: "k".into(),
+            size: 1,
+            findings: None,
+            status: HoldStatus::Held,
+            created_at: now,
+            expires_at: now + chrono::Duration::hours(1),
+            decided_at: None,
+            decided_by: String::new(),
+            reason: String::new(),
+        };
+        store.create_hold(&h).await.unwrap();
+        let rv = NotifyingHoldReviewer::new(
+            Arc::new(StoreHoldReviewer::new(store.clone())),
+            store.clone(),
+            n,
+        );
+        assert!(!rv.notifies_sender("staff@corp.com"));
+        assert!(!rv.reject_and_notify(&h.id, "sec", "x").await.unwrap());
+        assert!(wait_sent(&rec, 1).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn notify_action_sends_exactly_one_admin_mail() {
+        let rec = Arc::new(RecordingSender::new());
+        // Sender notices off: only the admin notice.
+        let (svc, _store, _) =
+            notifying_service(policy(ACTION_NOTIFY), notifier(&rec, false)).await;
+        let r = svc.process(&env(), RRN_MSG).await;
+        assert!(r.is_ok(), "notify relays");
+        let sent = wait_sent(&rec, 1).await;
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].to, vec!["sec@corp.com".to_string()]);
+        assert!(sent[0].subject.starts_with("[DLP NOTIFY]"));
+        assert!(!sent[0].body.contains("/dlp/"), "no review link for notify");
+
+        // An uninspectable part mapped to notify also tells the admins.
+        let rec = Arc::new(RecordingSender::new());
+        let mut p = policy(ACTION_HOLD);
+        p.uninspectable = ACTION_NOTIFY.into();
+        let (svc, _store, _) = notifying_service(p, notifier(&rec, false)).await;
+        let enc = b"Subject: x\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: application/octet-stream\r\n\r\n\xff\xff\x00\x01\xff\xff\x02\x03\r\n--B--\r\n";
+        let r = svc.process(&env(), enc).await;
+        assert!(r.is_ok(), "{r:?}");
+        let sent = wait_sent(&rec, 1).await;
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].subject.starts_with("[DLP NOTIFY]"));
+    }
+
+    #[tokio::test]
+    async fn dry_run_and_exempt_send_nothing() {
+        let rec = Arc::new(RecordingSender::new());
+        let mut p = policy(ACTION_HOLD);
+        p.dry_run = true;
+        let (svc, _store, _) = notifying_service(p, notifier(&rec, true)).await;
+        assert!(svc.process(&env(), RRN_MSG).await.is_ok());
+        assert!(wait_sent(&rec, 1).await.is_empty());
     }
 
     #[tokio::test]

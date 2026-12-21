@@ -32,6 +32,25 @@ use crate::store::{Store, StoreError};
 pub trait HoldReviewer: Send + Sync {
     async fn release(&self, id: &str, by: &str) -> Result<(), StoreError>;
     async fn reject(&self, id: &str, by: &str, reason: &str) -> Result<(), StoreError>;
+
+    /// Rejects and reports whether the sender was actually sent a notice
+    /// (so the review page only claims it when true). Defaults to [`reject`]
+    /// with no notice.
+    ///
+    /// [`reject`]: HoldReviewer::reject
+    async fn reject_and_notify(
+        &self,
+        id: &str,
+        by: &str,
+        reason: &str,
+    ) -> Result<bool, StoreError> {
+        self.reject(id, by, reason).await.map(|()| false)
+    }
+
+    /// Whether a decision on a hold from `mail_from` notifies the sender.
+    fn notifies_sender(&self, _mail_from: &str) -> bool {
+        false
+    }
 }
 
 /// A [`HoldReviewer`] that records decisions with `Store::decide_hold`.
@@ -185,10 +204,19 @@ fn render_hold(
 
     let forms = if h.status == HoldStatus::Held {
         let b = esc(&base).into_string();
+        let notifies = st
+            .holds
+            .as_ref()
+            .is_some_and(|r| r.notifies_sender(&h.mail_from));
+        let label = if notifies {
+            "반려 사유 (선택, 발신자에게 전달됨)"
+        } else {
+            "반려 사유 (선택, 기록용)"
+        };
         Html::raw(format!(
             r#"<form method="post" action="{b}/release"><button type="submit">승인 후 발송</button></form>
   <form method="post" action="{b}/reject">
-    <label for="reason">반려 사유 (선택, 발신자에게 전달됨)</label>
+    <label for="reason">{label}</label>
     <input id="reason" name="reason" maxlength="300" placeholder="예: 고객 주민번호를 마스킹한 뒤 다시 보내주세요">
     <button class="danger" type="submit">반려</button>
   </form>"#
@@ -311,10 +339,14 @@ async fn hold_decide(st: Portal, token: String, req: Request, release: bool) -> 
     } else {
         ("reject", truncate(r.form_value("reason").trim(), 300))
     };
+    let mut notified = false;
     let res = if release {
         reviewer.release(&h.id, &by).await
     } else {
-        reviewer.reject(&h.id, &by, &reason).await
+        reviewer
+            .reject_and_notify(&h.id, &by, &reason)
+            .await
+            .map(|n| notified = n)
     };
     let result = match &res {
         Ok(()) => "ok",
@@ -343,7 +375,11 @@ async fn hold_decide(st: Portal, token: String, req: Request, release: bool) -> 
             &h,
             &user,
             "",
-            "반려되었습니다. 발신자에게 안내 메일이 발송됩니다.",
+            if notified {
+                "반려되었습니다. 발신자에게 안내 메일을 발송했습니다."
+            } else {
+                "반려되었습니다."
+            },
         ),
         Err(_) if h.status != HoldStatus::Held => render_hold(
             &st,
