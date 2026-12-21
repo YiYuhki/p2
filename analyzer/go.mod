@@ -5,7 +5,7 @@
 // stay pure-Go (CGO_ENABLED=0) and free of the libyara build dependency.
 module github.com/yiyuhki/p2/analyzer
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/YiYuhki/p1 v0.0.0
@@ -33,7 +33,7 @@ require (
 	go.mozilla.org/pkcs7 v0.10.0 // indirect
 	go.uber.org/atomic v1.11.0 // indirect
 	go4.org v0.0.0-20200411211856-f5505b9728dd // indirect
-	golang.org/x/crypto v0.59.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect

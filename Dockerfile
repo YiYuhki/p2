@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.26.11-alpine AS build
+FROM golang:1.26.12-alpine AS build
 WORKDIR /src
 # NB: we do NOT `go mod download` separately. go.mod has a local `replace` for
 # the malengine engine (../p1) that only the `malengine` build tag uses and that

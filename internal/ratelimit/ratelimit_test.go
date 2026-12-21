@@ -8,8 +8,11 @@ import (
 func TestBurstThenDeny(t *testing.T) {
 	// 0 rps refill within the test window, burst 2: first two allowed, third denied.
 	l := New(0.0001, 2)
-	if !l.Allow("1.2.3.4") || !l.Allow("1.2.3.4") {
-		t.Fatal("first two within burst should be allowed")
+	// Each Allow consumes a token, so the two calls are deliberate.
+	for i := 0; i < 2; i++ {
+		if !l.Allow("1.2.3.4") {
+			t.Fatalf("call %d within burst should be allowed", i+1)
+		}
 	}
 	if l.Allow("1.2.3.4") {
 		t.Fatal("third over burst should be denied")
