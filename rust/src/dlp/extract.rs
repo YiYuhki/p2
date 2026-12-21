@@ -141,8 +141,8 @@ impl Extractor<'_> {
         };
         let office = za.file_names().any(|n| {
             matches!(
-                n,
-                "[Content_Types].xml" | "mimetype" | "META-INF/manifest.xml"
+                n.as_deref(),
+                Ok("[Content_Types].xml" | "mimetype" | "META-INF/manifest.xml")
             )
         });
         if office {
@@ -154,7 +154,13 @@ impl Extractor<'_> {
         let n = za.len();
         for i in 0..n.min(self.lim.max_entries) {
             let (name, is_dir, encrypted) = match za.by_index_raw(i) {
-                Ok(f) => (f.name().to_string(), f.is_dir(), f.encrypted()),
+                Ok(f) => match f.name() {
+                    Ok(name) => (name.into_owned(), f.is_dir(), f.encrypted()),
+                    Err(_) => {
+                        self.problem(loc, "손상된 압축파일 항목");
+                        continue;
+                    }
+                },
                 Err(_) => {
                     self.problem(loc, "손상된 압축파일 항목");
                     continue;
@@ -207,7 +213,10 @@ impl Extractor<'_> {
         let n = za.len();
         for i in 0..n.min(self.lim.max_entries) {
             let (name, encrypted) = match za.by_index_raw(i) {
-                Ok(f) => (f.name().to_ascii_lowercase(), f.encrypted()),
+                Ok(f) => match f.name() {
+                    Ok(name) => (name.to_ascii_lowercase(), f.encrypted()),
+                    Err(_) => continue,
+                },
                 Err(_) => continue,
             };
             if !name.ends_with(".xml")

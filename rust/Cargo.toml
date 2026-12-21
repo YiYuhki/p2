@@ -45,7 +45,7 @@ psl = "2.1.120"
 tokio-rustls = { version = "0.26.2", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "logging", "std", "tls12"] }
 webpki-roots = "1.0.2"
-zip = { version = "3.0.0", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2"] }
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 serde_ignored = "0.1.14"
 bytes = "1.12.2"
