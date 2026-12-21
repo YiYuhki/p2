@@ -1,4 +1,5 @@
-//! TLS plumbing (tokio-rustls, ring provider): server configuration for the
+//! TLS plumbing (tokio-rustls with the aws-lc-rs provider; post-quantum
+//! X25519MLKEM768 key exchange preferred): server configuration for the
 //! inbound STARTTLS listener and client configuration for upstream STARTTLS,
 //! plus the boxed duplex stream type the SMTP code upgrades in place.
 
@@ -17,7 +18,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 pub type BoxIo = Box<dyn Io>;
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// Loads a PEM certificate chain and private key into a server config.
