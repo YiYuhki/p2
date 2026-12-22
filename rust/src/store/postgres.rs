@@ -405,6 +405,32 @@ fn scan_attachment(r: &Row) -> Result<Attachment> {
     })
 }
 
+/// An attachment row that cannot be decoded, reduced to what expiry uses
+/// (`id`, `storage_key`); every other field is a neutral placeholder.
+fn expiry_stub(id: String, storage_key: String, now: DateTime<Utc>) -> Attachment {
+    Attachment {
+        id,
+        message_id: String::new(),
+        filename: String::new(),
+        content_type: String::new(),
+        size: 0,
+        sha256: String::new(),
+        storage_key,
+        token_hash: String::new(),
+        status: Status::Expired,
+        threat_name: String::new(),
+        verdict_detail: None,
+        attempts: 0,
+        created_at: now,
+        updated_at: now,
+        queued_at: now,
+        analyzed_at: None,
+        expires_at: now,
+        download_count: 0,
+        last_downloaded_at: None,
+    }
+}
+
 /// The verdict detail of an attachment row. The detail is informational
 /// (the status is authoritative), so a stored document that no longer
 /// decodes (e.g. nested past serde_json's recursion limit by older verdict
@@ -728,20 +754,32 @@ impl Store for Postgres {
             "SELECT {ATTACHMENT_COLS} FROM attachments
              WHERE status <> 'EXPIRED' AND expires_at < $1 ORDER BY expires_at LIMIT $2"
         );
-        // Decoded row by row: one row that fails to decode is logged and
-        // skipped instead of stopping expiry for every other attachment.
+        // Decoded row by row. A row that fails to decode must still expire
+        // (left non-EXPIRED it would stay first in this order forever and,
+        // with enough of them, stall expiry of every other attachment): it
+        // is returned as a stub carrying only what expiry needs (id and
+        // storage key, so its object is deleted), or, when even its storage
+        // key cannot be read, marked EXPIRED here directly.
         let rows = self.query(&sql, &[&now, &limit_param(limit)]).await?;
-        Ok(rows
-            .iter()
-            .filter_map(|r| match scan_attachment(r) {
-                Ok(a) => Some(a),
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            match scan_attachment(r) {
+                Ok(a) => out.push(a),
                 Err(e) => {
                     let id: String = r.try_get(0).unwrap_or_default();
-                    eprintln!("store: list_expired: skipping unreadable attachment {id}: {e}");
-                    None
+                    eprintln!("store: list_expired: unreadable attachment {id}: {e}");
+                    match r.try_get::<_, String>(6) {
+                        Ok(key) if !key.is_empty() => out.push(expiry_stub(id, key, now)),
+                        _ => {
+                            if let Err(e) = self.mark_expired(&id, now).await {
+                                eprintln!("store: list_expired: expire {id}: {e}");
+                            }
+                        }
+                    }
                 }
-            })
-            .collect())
+            }
+        }
+        Ok(out)
     }
 
     async fn mark_expired(&self, id: &str, at: DateTime<Utc>) -> Result<()> {
@@ -1440,8 +1478,8 @@ mod tests {
         let a = s.get_attachment(&deep).await.unwrap();
         assert_eq!(a.status, Status::Clean);
         assert_eq!(a.verdict_detail, None);
-        // An unknown status makes a row undecodable altogether: it is
-        // skipped, the others are still listed.
+        // An unknown status makes a row undecodable altogether: it is still
+        // listed for expiry (as a stub), the others are listed too.
         let (bad_mid, bad) = (id(), id());
         s.create_message(
             &message(&bad_mid),
@@ -1471,9 +1509,76 @@ mod tests {
             .map(|a| a.id)
             .collect();
         got.sort();
-        let mut want = vec![deep.clone(), ok.clone()];
+        let mut want = vec![deep.clone(), ok.clone(), bad.clone()];
         want.sort();
         assert_eq!(got, want);
+        db.drop().await;
+    }
+
+    #[tokio::test]
+    async fn undecodable_expired_rows_do_not_stall_expiry() {
+        let Some(db) = TestDb::new().await else {
+            return;
+        };
+        let s = &db.store;
+        let (mid, good, seed) = (id(), id(), id());
+        s.create_message(
+            &message(&mid),
+            &[
+                att(&good, &mid, "g1", Status::Pending),
+                att(&seed, &mid, "s1", Status::Pending),
+            ],
+        )
+        .await
+        .unwrap();
+        s.execute(
+            "ALTER TABLE attachments DROP CONSTRAINT IF EXISTS attachments_status_check",
+            &[],
+        )
+        .await
+        .unwrap();
+        // 600 undecodable rows that expired before the good one; a third of
+        // them without a storage key.
+        s.execute(
+            "INSERT INTO attachments
+             SELECT (jsonb_populate_record(a, jsonb_build_object(
+                 'id', gen_random_uuid(),
+                 'token_hash', md5(g::text) || md5(g::text || 'x'),
+                 'storage_key', CASE WHEN g % 3 = 0 THEN '' ELSE 'k/bad' || g END,
+                 'status', 'BOGUS',
+                 'expires_at', now() - interval '2 days'))).*
+             FROM attachments a, generate_series(1, 600) g WHERE a.id = $1::text::uuid",
+            &[&seed],
+        )
+        .await
+        .unwrap();
+        s.execute(
+            "UPDATE attachments SET expires_at = now() - interval '1 day'
+             WHERE id IN ($1::text::uuid, $2::text::uuid)",
+            &[&good, &seed],
+        )
+        .await
+        .unwrap();
+        // What the janitor does each sweep: list 500, expire each.
+        let now = Utc::now();
+        let mut seen_good = false;
+        for _ in 0..4 {
+            for a in s.list_expired(now, 500).await.unwrap() {
+                seen_good |= a.id == good;
+                assert!(a.id == good || a.id == seed || a.storage_key.starts_with("k/bad"));
+                s.mark_expired(&a.id, now).await.unwrap();
+            }
+        }
+        assert!(seen_good, "the good row was reached");
+        assert!(s.list_expired(now, 500).await.unwrap().is_empty());
+        let left = s
+            .query(
+                "SELECT count(*) FROM attachments WHERE status <> 'EXPIRED'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(left[0].get::<_, i64>(0), 0);
         db.drop().await;
     }
 

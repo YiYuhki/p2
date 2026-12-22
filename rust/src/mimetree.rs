@@ -1197,8 +1197,9 @@ const MAX_SIGNATURE: usize = 64 * 1024;
 /// nameless or conventionally named (smime.p7s, signature.asc, *.sig — both
 /// the Content-Type name and the Content-Disposition filename), not blocked,
 /// small, and actually shaped like a signature (an ASCII-armored PGP
-/// signature, or a DER SEQUENCE for S/MIME). Anything else in the signature
-/// slot is extracted.
+/// signature, or a CMS signedData that is detached: no eContent). Anything
+/// else in the signature slot is extracted. DLP still text-scans a kept
+/// signature ([`signature_text`]), it only does not count as uninspectable.
 fn signature_ok(p: &Part, blocked: &dyn Fn(&str) -> bool) -> bool {
     let mt = p.media_type().0;
     if p.is_multipart() || p.opaque.is_some() || !is_signature_type(&mt) {
@@ -1224,8 +1225,21 @@ fn signature_ok(p: &Part, blocked: &dyn Fn(&str) -> bool) -> bool {
             .starts_with(b"-----BEGIN PGP SIGNATURE-----")
             && body.is_ascii()
     } else {
-        cms_content_type_is(&body, OID_SIGNED_DATA)
+        is_cms_detached_signed(&body)
     }
+}
+
+/// Text of a detached signature part for DLP: its decoded body, plus the
+/// dearmored packets of a PGP signature, read as lossy UTF-8 (a signature
+/// can carry free-form data: notations, certificate fields).
+pub fn signature_text(p: &Part) -> String {
+    let body = p.decode_body();
+    let mut t = String::from_utf8_lossy(&body).replace('\0', " ");
+    if let Some(b) = dearmor(&body, "PGP SIGNATURE") {
+        t.push('\n');
+        t.push_str(&String::from_utf8_lossy(&b).replace('\0', " "));
+    }
+    t
 }
 
 /// A detached signature that is the second child of a multipart/signed
@@ -1339,6 +1353,92 @@ pub fn is_cms_enveloped(d: &[u8]) -> bool {
     cms_content_type_is(d, OID_ENVELOPED_DATA) || cms_content_type_is(d, OID_AUTH_ENVELOPED_DATA)
 }
 
+/// One BER element header (single-byte tags): (tag, header length, content
+/// length; None for the indefinite form).
+fn ber_header(d: &[u8]) -> Option<(u8, usize, Option<usize>)> {
+    let tag = *d.first()?;
+    if tag & 0x1f == 0x1f {
+        return None;
+    }
+    match *d.get(1)? {
+        0x80 => Some((tag, 2, None)),
+        n if n < 0x80 => Some((tag, 2, Some(usize::from(n)))),
+        n if (0x81..=0x84).contains(&n) => {
+            let k = usize::from(n & 0x7f);
+            let mut len = 0usize;
+            for &b in d.get(2..2 + k)? {
+                len = len.checked_mul(256)?.checked_add(usize::from(b))?;
+            }
+            Some((tag, 2 + k, Some(len)))
+        }
+        _ => None,
+    }
+}
+
+/// Encoded length of the BER element at the start of `d` (an indefinite
+/// length is resolved by walking to its end-of-contents, `depth` levels
+/// at most); None when it does not fit in `d`.
+fn ber_len(d: &[u8], depth: usize) -> Option<usize> {
+    let (tag, h, len) = ber_header(d)?;
+    if let Some(n) = len {
+        let end = h.checked_add(n)?;
+        return (end <= d.len()).then_some(end);
+    }
+    if tag & 0x20 == 0 || depth == 0 {
+        return None;
+    }
+    let mut i = h;
+    loop {
+        let rest = d.get(i..)?;
+        if rest.starts_with(&[0, 0]) {
+            return Some(i + 2);
+        }
+        i += ber_len(rest, depth - 1)?;
+    }
+}
+
+/// (tag, contents) of the BER element at the start of `d`.
+fn ber_contents(d: &[u8]) -> Option<(u8, &[u8])> {
+    let (tag, h, len) = ber_header(d)?;
+    let total = ber_len(d, 32)?;
+    let end = if len.is_some() { total } else { total - 2 };
+    Some((tag, &d[h..end]))
+}
+
+/// The data is a CMS ContentInfo of a *detached* signedData: its
+/// encapContentInfo holds the eContentType only, no eContent.
+fn is_cms_detached_signed(d: &[u8]) -> bool {
+    let detached = || -> Option<bool> {
+        let (t, ci) = ber_contents(d)?;
+        let rest = ci.strip_prefix(OID_SIGNED_DATA)?;
+        if t != 0x30 {
+            return None;
+        }
+        let (t, explicit) = ber_contents(rest)?;
+        if t != 0xa0 {
+            return None;
+        }
+        let (t, sd) = ber_contents(explicit)?;
+        if t != 0x30 {
+            return None;
+        }
+        // version INTEGER, digestAlgorithms SET, encapContentInfo SEQUENCE.
+        let mut i = 0;
+        for want in [0x02, 0x31] {
+            if ber_header(&sd[i..])?.0 != want {
+                return None;
+            }
+            i += ber_len(&sd[i..], 32)?;
+        }
+        let (t, eci) = ber_contents(&sd[i..])?;
+        if t != 0x30 || ber_header(eci)?.0 != 0x06 {
+            return None;
+        }
+        Some(ber_len(eci, 32)? == eci.len())
+    };
+    detached().unwrap_or(false)
+}
+
 /// The data is a CMS ContentInfo whose contentType (directly after the
 /// outer SEQUENCE header) is the encoded `oid`.
 fn cms_content_type_is(d: &[u8], oid: &[u8]) -> bool {
@@ -1358,11 +1458,17 @@ fn cms_content_type_is(d: &[u8], oid: &[u8]) -> bool {
 /// The binary payload of an ASCII-armored "PGP MESSAGE" block (armor
 /// headers and the CRC line skipped), or None when the text is not one.
 pub fn dearmor_pgp_message(d: &[u8]) -> Option<Vec<u8>> {
+    dearmor(d, "PGP MESSAGE")
+}
+
+/// The binary payload of an ASCII-armored block of the given `kind`
+/// ("PGP MESSAGE", "PGP SIGNATURE").
+fn dearmor(d: &[u8], kind: &str) -> Option<Vec<u8>> {
     use base64::Engine;
     let t = std::str::from_utf8(d).ok()?;
     let t = t.trim_start();
-    let rest = t.strip_prefix("-----BEGIN PGP MESSAGE-----")?;
-    let end = rest.find("-----END PGP MESSAGE-----")?;
+    let rest = t.strip_prefix(&format!("-----BEGIN {kind}-----"))?;
+    let end = rest.find(&format!("-----END {kind}-----"))?;
     let mut lines = rest[..end].lines();
     // The rest of the BEGIN line must be empty.
     if !lines.next()?.trim().is_empty() {
@@ -2645,7 +2751,7 @@ mod r2_tests {
         };
         let d = Options::default();
         let pgp_sig = "-----BEGIN PGP SIGNATURE-----\r\nSIG\r\n-----END PGP SIGNATURE-----";
-        let der_sig = "MIAGCSqGSIb3DQEHAqCAMIACAQEx";
+        let der_sig = "MIHBBgkqhkiG9w0BBwKggbMwgbACAQExDTALBglghkgBZQMEAgEwCwYJKoZIhvcNAQcBMYGOMIGLAgEBMCQwDDEKMAgGA1UEAwwBdAIUJXRRYmZ2l3XvN6JGk3pN9D95iWQwCwYJYIZIAWUDBAIBMAoGCCqGSM49BAMCBEcwRQIgGruv8SYCzmbjoD+S2hyaJXV8kHYkc6vVHs/WBa/MlIMCIQC0b8S7wvO/C9CdizOekAGsO333Aw8JV3+xGAxHypQBQA==";
         for (ok, body) in [
             ("application/pgp-signature", pgp_sig),
             ("application/pgp-signature; name=signature.asc", pgp_sig),
@@ -2662,6 +2768,15 @@ mod r2_tests {
             let (n, _, out) = run(raw.as_bytes(), &d);
             assert!(n.is_empty(), "{ok}");
             assert_eq!(out, raw, "{ok}: untouched");
+        }
+        // signedData that carries content (eContent, definite or
+        // indefinite BER) is not a detached signature: extracted.
+        for attached in ["MIHhBgkqhkiG9w0BBwKggdMwgdACAQExDTALBglghkgBZQMEAgEwLAYJKoZIhvcNAQcBoB8EHeyjvOuvvOuyiO2YuCA5MDAxMDEtMTIzNDU2Nw0KMYGNMIGKAgEBMCQwDDEKMAgGA1UEAwwBdAIUJXRRYmZ2l3XvN6JGk3pN9D95iWQwCwYJYIZIAWUDBAIBMAoGCCqGSM49BAMCBEYwRAIgZdFSm6r1Q6N+0q041cDrt/FiQAkzFKyuzYTHeIpjKDwCIEiblZx3RSt6YowJRRgEkfFDCZJQt71zIkAafu6+hBoA", "MIAGCSqGSIb3DQEHAqCAMIACAQExDTALBglghkgBZQMEAgEwgAYJKoZIhvcNAQcBoIAkgAQHaGVsbG8NCgAAAAAAADGBjTCBigIBATAkMAwxCjAIBgNVBAMMAXQCFCV0UWJmdpd17zeiRpN6TfQ/eYlkMAsGCWCGSAFlAwQCATAKBggqhkjOPQQDAgRGMEQCIGgkJjn7p4U1HwZIQdZYIqnH3wIEJioM7BRtEselyBxRAiAaXbojtWRwqFgf4uPFglb0rSYgmrpEJkDoxmEOLBgZfwAAAAAAAA=="] {
+            let raw = mk(
+                "application/pkcs7-signature; name=smime.p7s\r\nContent-Transfer-Encoding: base64",
+                attached,
+            );
+            assert_eq!(run(raw.as_bytes(), &d).0.len(), 1, "attached signedData");
         }
         for bad in [
             "application/pgp-signature; name=readme.txt",
@@ -3271,7 +3386,7 @@ mod r3_tests {
         let (n, s, out) = run(pgp, &sp);
         assert!(n.is_empty() && s == "signed");
         assert_eq!(out.as_bytes(), pgp);
-        let smime = b"From: a@x\r\nContent-Type: multipart/signed; boundary=B; protocol=\"application/pkcs7-signature\"\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhello\r\n--B\r\nContent-Type: application/pkcs7-signature; name=smime.p7s\r\nContent-Disposition: attachment; filename=smime.p7s\r\nContent-Transfer-Encoding: base64\r\n\r\nMIAGCSqGSIb3DQEHAqCAMIACAQEx\r\n--B--\r\n";
+        let smime = b"From: a@x\r\nContent-Type: multipart/signed; boundary=B; protocol=\"application/pkcs7-signature\"\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhello\r\n--B\r\nContent-Type: application/pkcs7-signature; name=smime.p7s\r\nContent-Disposition: attachment; filename=smime.p7s\r\nContent-Transfer-Encoding: base64\r\n\r\nMIHBBgkqhkiG9w0BBwKggbMwgbACAQExDTALBglghkgBZQMEAgEwCwYJKoZIhvcNAQcBMYGOMIGLAgEBMCQwDDEKMAgGA1UEAwwBdAIUJXRRYmZ2l3XvN6JGk3pN9D95iWQwCwYJYIZIAWUDBAIBMAoGCCqGSM49BAMCBEcwRQIgGruv8SYCzmbjoD+S2hyaJXV8kHYkc6vVHs/WBa/MlIMCIQC0b8S7wvO/C9CdizOekAGsO333Aw8JV3+xGAxHypQBQA==\r\n--B--\r\n";
         assert_eq!(run(smime, &sp).1, "signed");
         // A text body with a harmless uuencoded file still passes.
         let ok_uu = String::from_utf8_lossy(pgp).replace(

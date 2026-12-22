@@ -105,8 +105,8 @@ pub trait MessageProcessor: Send + Sync {
 /// Default global budget of DATA bytes being processed at once, all
 /// listeners together (`smtp.max_inflight_bytes`).
 pub const DEFAULT_MAX_INFLIGHT_BYTES: usize = 512 << 20;
-/// How long a message waits for budget (in total, while it is read) before
-/// 452.
+/// How long a message waits for budget, per growth step while it is read,
+/// before 452.
 const BUDGET_WAIT: Duration = if cfg!(test) {
     Duration::from_millis(300)
 } else {
@@ -168,19 +168,20 @@ impl ByteBudget {
             budget: self.clone(),
             permit: None,
             cap,
-            deadline: Instant::now() + wait,
+            wait,
         }
     }
 }
 
 /// A message's share of the [`ByteBudget`], reserved incrementally while
 /// DATA is read so the budget bounds received bytes, not only processed
-/// ones. All waits of one reservation share one deadline.
+/// ones. Each growth step waits at most `wait` for room, so a slow large
+/// message is not refused merely for having been read for a while.
 struct Reservation {
     budget: ByteBudget,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
     cap: usize,
-    deadline: Instant,
+    wait: Duration,
 }
 
 impl Reservation {
@@ -233,8 +234,7 @@ impl Reservation {
         if need == 0 {
             return Some(self.covered());
         }
-        let wait = self.deadline.saturating_duration_since(Instant::now());
-        match timeout(wait, self.budget.sem.clone().acquire_many_owned(need)).await {
+        match timeout(self.wait, self.budget.sem.clone().acquire_many_owned(need)).await {
             Ok(Ok(p)) => {
                 self.add(p);
                 Some(self.covered())
@@ -949,16 +949,18 @@ impl Backend {
                         }
                     };
                     // Global in-flight budget, reserved as the message is
-                    // read (up front for a declared SIZE): the message and
-                    // the copies processing makes of it must fit, or the
-                    // client retries.
+                    // read: the message and the copies processing makes of
+                    // it must fit, or the client retries. A declared SIZE
+                    // reserves at most one small chunk before 354 (a client
+                    // idling in DATA must not pin budget for bytes it never
+                    // sends); the rest grows as bytes actually arrive.
                     let mut budget = self
                         .inflight
                         .reservation(self.opts.max_message_bytes, BUDGET_WAIT);
                     if let Some(n) = txn.size.filter(|&n| n > 0) {
                         let max = self.opts.max_message_bytes;
                         let n = if max > 0 { n.min(max) } else { n };
-                        if budget.grow(n).await.is_none() {
+                        if budget.grow(n.min(BUDGET_CHUNK)).await.is_none() {
                             txn.abort().await;
                             conn.reply(452, "4.3.1 Insufficient system resources, please retry")
                                 .await?;
@@ -1706,6 +1708,70 @@ mod tests {
         assert_eq!(read_reply(&mut r).await.0, 250);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(budget.available(), 256 << 10);
+    }
+
+    #[tokio::test]
+    async fn declared_size_does_not_pin_budget_while_idle_in_data() {
+        let (up, rec) = fake_upstream().await;
+        let budget = ByteBudget::new(4 << 20);
+        let mut o = inbound(up);
+        o.inflight = Some(budget.clone());
+        o.max_message_bytes = 50 << 20;
+        o.max_data_per_ip = 100;
+        let addr = start(o).await;
+        // Many clients declare the maximum SIZE and then idle in DATA.
+        let mut idle = Vec::new();
+        for _ in 0..12 {
+            let (mut r, mut w) = session(&addr).await;
+            let mail = format!("MAIL FROM:<a@ext.org> SIZE={}", 50 << 20);
+            assert_eq!(cmd(&mut r, &mut w, &mail).await, 250);
+            assert_eq!(cmd(&mut r, &mut w, "RCPT TO:<user@example.com>").await, 250);
+            assert_eq!(cmd(&mut r, &mut w, "DATA").await, 354);
+            idle.push((r, w));
+        }
+        // Each holds at most a small initial chunk (plus read-ahead).
+        assert!(budget.available() >= (4 << 20) - 12 * 2 * BUDGET_CHUNK);
+        // A small message from another client still goes through.
+        let (mut r, mut w) = session(&addr).await;
+        assert_eq!(cmd(&mut r, &mut w, "MAIL FROM:<b@ext2.org>").await, 250);
+        assert_eq!(cmd(&mut r, &mut w, "RCPT TO:<user@example.com>").await, 250);
+        assert_eq!(cmd(&mut r, &mut w, "DATA").await, 354);
+        w.write_all(b"Subject: hi\r\n\r\nhello\r\n.\r\n")
+            .await
+            .unwrap();
+        assert_eq!(read_reply(&mut r).await.0, 250);
+        assert_eq!(rec.data.lock().unwrap().len(), 1);
+        // A declared SIZE above the maximum is still refused up front.
+        assert_eq!(
+            cmd(
+                &mut r,
+                &mut w,
+                &format!("MAIL FROM:<b@ext2.org> SIZE={}", (50 << 20) + 1)
+            )
+            .await,
+            552
+        );
+        drop(idle);
+    }
+
+    #[tokio::test]
+    async fn reservation_wait_applies_per_growth_step() {
+        let budget = ByteBudget::new(256 << 10);
+        let mut res = budget.reservation(0, Duration::from_millis(200));
+        assert!(res.grow(1000).await.is_some());
+        // Long after the reservation was created, a growth step that must
+        // wait briefly for room still gets its own full wait.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let held = budget
+            .acquire(budget.available(), Duration::from_millis(10))
+            .await
+            .unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(held);
+        });
+        assert!(res.grow(100 << 10).await.is_some());
+        release.await.unwrap();
     }
 
     #[tokio::test]

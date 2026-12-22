@@ -164,6 +164,11 @@ pub struct Report {
     pub uninspectable: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub encrypted: Vec<String>,
+    /// Parts the scan could not fully cover (ambiguous parts beyond the
+    /// interpretation budget); also listed in `uninspectable`. The policy
+    /// escalates these to its strictest configured action.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<String>,
 }
 
 impl Report {
@@ -555,6 +560,9 @@ impl Scanner {
             rep.findings
                 .extend(self.scan_text(&tp.location, &normalize_text(&tp.text, tp.html)));
         }
+        // One inflate budget for the whole message: many (or many readings
+        // of the same) archives do not each get a fresh one.
+        let mut inflate = self.opts.limits.max_inflate;
         for att in &parsed.attachments {
             if !self.opts.scan_attachments {
                 break;
@@ -571,7 +579,12 @@ impl Scanner {
             }
             if super::extract::is_zip(&att.data) {
                 // ZIP archives and OOXML documents (docx/xlsx/pptx, ...).
-                let x = super::extract::extract(&loc, &att.data, &self.opts.limits);
+                let x = super::extract::extract_budgeted(
+                    &loc,
+                    &att.data,
+                    &self.opts.limits,
+                    &mut inflate,
+                );
                 for (l, t) in &x.texts {
                     rep.findings
                         .extend(self.scan_text(l, &normalize_text(t, false)));
@@ -608,6 +621,7 @@ impl Scanner {
         }
         rep.uninspectable.extend(parsed.uninspectable);
         rep.encrypted.extend(parsed.encrypted);
+        rep.incomplete.extend(parsed.incomplete);
         self.escalate(&mut rep);
         rep.findings.sort_by_key(|f| std::cmp::Reverse(f.sev()));
         rep
@@ -1567,7 +1581,7 @@ name,ssn\r\nkim,900101-1234567\r\n--B--\r\n";
     #[test]
     fn detached_signatures_and_pgp_control_parts_are_not_uninspectable() {
         let s = scanner();
-        let smime = b"From: a@x\r\nContent-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; micalg=sha-256; boundary=S\r\n\r\n--S\r\nContent-Type: text/plain\r\n\r\nhello\r\n--S\r\nContent-Type: application/pkcs7-signature; name=smime.p7s\r\nContent-Disposition: attachment; filename=smime.p7s\r\nContent-Transfer-Encoding: base64\r\n\r\nMIAGCSqGSIb3DQEHAqCAMIACAQEx\r\n--S--\r\n";
+        let smime = b"From: a@x\r\nContent-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; micalg=sha-256; boundary=S\r\n\r\n--S\r\nContent-Type: text/plain\r\n\r\nhello\r\n--S\r\nContent-Type: application/pkcs7-signature; name=smime.p7s\r\nContent-Disposition: attachment; filename=smime.p7s\r\nContent-Transfer-Encoding: base64\r\n\r\nMIHBBgkqhkiG9w0BBwKggbMwgbACAQExDTALBglghkgBZQMEAgEwCwYJKoZIhvcNAQcBMYGOMIGLAgEBMCQwDDEKMAgGA1UEAwwBdAIUJXRRYmZ2l3XvN6JGk3pN9D95iWQwCwYJYIZIAWUDBAIBMAoGCCqGSM49BAMCBEcwRQIgGruv8SYCzmbjoD+S2hyaJXV8kHYkc6vVHs/WBa/MlIMCIQC0b8S7wvO/C9CdizOekAGsO333Aw8JV3+xGAxHypQBQA==\r\n--S--\r\n";
         let rep = s.scan_message(smime);
         assert!(
             rep.uninspectable.is_empty() && !rep.has_encrypted(),
@@ -1579,13 +1593,41 @@ name,ssn\r\nkim,900101-1234567\r\n--B--\r\n";
         // A binary "signature" that is not signedData, or in the wrong
         // place, is still reported.
         let fake = String::from_utf8_lossy(smime)
-            .replace("MIAGCSqGSIb3DQEHAqCAMIACAQEx", "gIGCg4SFhoeIiYqL");
+            .replace("MIHBBgkqhkiG9w0BBwKggbMwgbACAQExDTALBglghkgBZQMEAgEwCwYJKoZIhvcNAQcBMYGOMIGLAgEBMCQwDDEKMAgGA1UEAwwBdAIUJXRRYmZ2l3XvN6JGk3pN9D95iWQwCwYJYIZIAWUDBAIBMAoGCCqGSM49BAMCBEcwRQIgGruv8SYCzmbjoD+S2hyaJXV8kHYkc6vVHs/WBa/MlIMCIQC0b8S7wvO/C9CdizOekAGsO333Aw8JV3+xGAxHypQBQA==", "gIGCg4SFhoeIiYqL");
         assert!(!s.scan_message(fake.as_bytes()).uninspectable.is_empty());
         // PGP/MIME control part: only the ciphertext counts.
         let raw = b"From: a@x\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=E\r\n\r\n--E\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--E\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nywFi\r\n-----END PGP MESSAGE-----\r\n--E--\r\n";
         let rep = s.scan_message(raw);
         assert!(rep.uninspectable.is_empty(), "{rep:?}");
         assert!(rep.has_encrypted());
+    }
+
+    #[test]
+    fn detached_signatures_are_text_scanned_not_exempt() {
+        let s = scanner();
+        // Data hidden in an armored "signature" is still scanned.
+        let pgp = "From: a@x\r\nContent-Type: multipart/signed; protocol=\"application/pgp-signature\"; micalg=pgp-sha256; boundary=S\r\n\r\n--S\r\nContent-Type: text/plain\r\n\r\nhello\r\n--S\r\nContent-Type: application/pgp-signature; name=signature.asc\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n이름,주민번호\r\n김,900101-1234567\r\n-----END PGP SIGNATURE-----\r\n--S--\r\n";
+        let rep = s.scan_message(pgp.as_bytes());
+        assert!(has_rrn(&rep), "{rep:?}");
+        assert!(rep.uninspectable.is_empty(), "{rep:?}");
+        // ... also when base64-armored inside the signature.
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode("주민번호 900101-1234567");
+        let pgp = format!("From: a@x\r\nContent-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=S\r\n\r\n--S\r\nContent-Type: text/plain\r\n\r\nhello\r\n--S\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\n{b64}\r\n-----END PGP SIGNATURE-----\r\n--S--\r\n");
+        assert!(has_rrn(&s.scan_message(pgp.as_bytes())));
+        // S/MIME signedData carrying the content (eContent): not a detached
+        // signature, so it is inspected: a finding or uninspectable.
+        let smime = |sig: &str| {
+            format!("From: a@x\r\nContent-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; micalg=sha-256; boundary=S\r\n\r\n--S\r\nContent-Type: text/plain\r\n\r\nhello\r\n--S\r\nContent-Type: application/pkcs7-signature; name=smime.p7s\r\nContent-Disposition: attachment; filename=smime.p7s\r\nContent-Transfer-Encoding: base64\r\n\r\n{sig}\r\n--S--\r\n")
+        };
+        let rep = s.scan_message(smime("MIHhBgkqhkiG9w0BBwKggdMwgdACAQExDTALBglghkgBZQMEAgEwLAYJKoZIhvcNAQcBoB8EHeyjvOuvvOuyiO2YuCA5MDAxMDEtMTIzNDU2Nw0KMYGNMIGKAgEBMCQwDDEKMAgGA1UEAwwBdAIUJXRRYmZ2l3XvN6JGk3pN9D95iWQwCwYJYIZIAWUDBAIBMAoGCCqGSM49BAMCBEYwRAIgZdFSm6r1Q6N+0q041cDrt/FiQAkzFKyuzYTHeIpjKDwCIEiblZx3RSt6YowJRRgEkfFDCZJQt71zIkAafu6+hBoA").as_bytes());
+        assert!(has_rrn(&rep) || !rep.uninspectable.is_empty(), "{rep:?}");
+        // A genuine detached signature: no findings, not uninspectable.
+        let rep = s.scan_message(smime("MIHBBgkqhkiG9w0BBwKggbMwgbACAQExDTALBglghkgBZQMEAgEwCwYJKoZIhvcNAQcBMYGOMIGLAgEBMCQwDDEKMAgGA1UEAwwBdAIUJXRRYmZ2l3XvN6JGk3pN9D95iWQwCwYJYIZIAWUDBAIBMAoGCCqGSM49BAMCBEcwRQIgGruv8SYCzmbjoD+S2hyaJXV8kHYkc6vVHs/WBa/MlIMCIQC0b8S7wvO/C9CdizOekAGsO333Aw8JV3+xGAxHypQBQA==").as_bytes());
+        assert!(
+            rep.findings.is_empty() && rep.uninspectable.is_empty(),
+            "{rep:?}"
+        );
     }
 
     #[test]
@@ -1620,6 +1662,114 @@ name,ssn\r\nkim,900101-1234567\r\n--B--\r\n";
         assert_eq!(html_to_text("a<br>b"), "a\nb");
         assert_eq!(html_to_text("1 < 2 & 3"), "1 < 2 & 3");
         assert_eq!(decode_entities("&lt;&amp;&#65;&#x42&zz;"), "<&AB&zz;");
+    }
+
+    fn ambiguous_part(ctes: &[&str], body: &str) -> String {
+        let mut p = String::from("--B\r\nContent-Type: text/plain\r\n");
+        for c in ctes {
+            p.push_str(&format!("Content-Transfer-Encoding: {c}\r\n"));
+        }
+        p.push_str(&format!("\r\n{body}\r\n"));
+        p
+    }
+
+    #[test]
+    fn ambiguity_decoys_do_not_hide_the_real_part() {
+        use base64::Engine;
+        let s = scanner();
+        let enc = base64::engine::general_purpose::STANDARD.encode("주민번호 900101-1234567");
+        // 100 decoys with 4 x 4 readings each exhaust the optional budget.
+        let mut raw =
+            String::from("From: a@x\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n");
+        for _ in 0..100 {
+            raw.push_str(&ambiguous_part(
+                &["7bit", "8bit", "binary", "quoted-printable"],
+                "decoy",
+            ));
+        }
+        raw.push_str(&ambiguous_part(&["7bit", "base64"], &enc));
+        raw.push_str("--B--\r\n");
+        let rep = s.scan_message(raw.as_bytes());
+        assert!(has_rrn(&rep), "real part read under its last value");
+        // The truncation is recorded for the policy.
+        assert!(!rep.incomplete.is_empty(), "{:?}", rep.uninspectable);
+        // More than MAX_FIELD_VALUES values: the last one is still tried,
+        // and the part is marked incomplete.
+        let raw = format!(
+            "From: a@x\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n{}--B--\r\n",
+            ambiguous_part(
+                &[
+                    "7bit",
+                    "8bit",
+                    "binary",
+                    "quoted-printable",
+                    "x-a",
+                    "x-b",
+                    "base64"
+                ],
+                &enc
+            )
+        );
+        let rep = s.scan_message(raw.as_bytes());
+        assert!(has_rrn(&rep), "{rep:?}");
+        assert!(!rep.incomplete.is_empty());
+        // A plain two-value conflict is fully covered: not incomplete.
+        let raw = format!(
+            "From: a@x\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n{}--B--\r\n",
+            ambiguous_part(&["7bit", "base64"], &enc)
+        );
+        let rep = s.scan_message(raw.as_bytes());
+        assert!(has_rrn(&rep) && rep.incomplete.is_empty(), "{rep:?}");
+    }
+
+    #[test]
+    fn interpretation_cost_is_bounded_by_bytes() {
+        // A 4 MB part with 4 x 4 x 4 readings: at most ~2x the message is
+        // re-read, and the cut is recorded.
+        let body_lines = format!("{}\r\n", "x".repeat(62)).repeat(1 << 16);
+        let mut raw = String::from("From: a@x\r\n");
+        for i in 0..4 {
+            raw.push_str(&format!("Content-Type: text/plain; charset=x{i}\r\n"));
+            raw.push_str(&format!(
+                "Content-Disposition: inline; filename=a{i}.txt\r\n"
+            ));
+        }
+        for c in ["7bit", "8bit", "binary", "quoted-printable"] {
+            raw.push_str(&format!("Content-Transfer-Encoding: {c}\r\n"));
+        }
+        raw.push_str("\r\n");
+        raw.push_str(&body_lines);
+        let parsed = crate::mimeproc::parse(raw.as_bytes()).unwrap();
+        let readings = parsed.text_parts.len() + parsed.attachments.len();
+        assert!(readings <= 3, "{readings} readings");
+        assert!(!parsed.incomplete.is_empty());
+    }
+
+    #[test]
+    fn inflate_budget_is_shared_by_the_message() {
+        let s = Scanner::new(Options {
+            limits: crate::dlp::extract::Limits {
+                max_inflate: 1 << 20,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        use base64::Engine;
+        let part = vec![b'a'; 600 << 10];
+        let z = super::super::extract::tests::build_zip(&[("1.txt", &part)]);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&z);
+        let mut raw =
+            String::from("From: a@x\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n");
+        for i in 0..2 {
+            raw.push_str(&format!("--B\r\nContent-Type: application/zip; name=a{i}.zip\r\nContent-Transfer-Encoding: base64\r\n\r\n{b64}\r\n"));
+        }
+        raw.push_str("--B--\r\n");
+        let rep = s.scan_message(raw.as_bytes());
+        assert!(
+            rep.uninspectable.iter().any(|u| u.contains("한도 초과")),
+            "{rep:?}"
+        );
     }
 
     #[test]

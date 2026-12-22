@@ -71,6 +71,20 @@ pub fn decide(report: &Report, policy: &Policy) -> String {
         };
         act = stricter(act, enc);
     }
+    if !report.incomplete.is_empty() {
+        // Part of the message was deliberately left unscanned (ambiguous
+        // parts beyond the interpretation budget): whatever it hides gets
+        // the strictest action this policy uses for anything.
+        for a in [
+            &policy.high,
+            &policy.medium,
+            &policy.low,
+            &policy.uninspectable,
+            &policy.encrypted,
+        ] {
+            act = stricter(act, a);
+        }
+    }
     act.to_string()
 }
 
@@ -1238,5 +1252,26 @@ mod tests {
         assert_eq!(decide(&rep, &policy(ACTION_HOLD)), "hold");
         // No findings -> allow.
         assert_eq!(decide(&Report::default(), &policy(ACTION_HOLD)), "allow");
+    }
+
+    #[test]
+    fn incomplete_scan_gets_the_strictest_configured_action() {
+        let rep = Report {
+            uninspectable: vec!["x".into()],
+            incomplete: vec!["x".into()],
+            ..Default::default()
+        };
+        let mut p = policy(ACTION_HOLD);
+        p.uninspectable = ACTION_NOTIFY.into();
+        p.encrypted = ACTION_NOTIFY.into();
+        assert_eq!(decide(&rep, &p), "hold");
+        p.medium = ACTION_BLOCK.into();
+        assert_eq!(decide(&rep, &p), "block");
+        // Without the incomplete mark only the uninspectable action applies.
+        let rep = Report {
+            uninspectable: vec!["x".into()],
+            ..Default::default()
+        };
+        assert_eq!(decide(&rep, &p), "notify");
     }
 }

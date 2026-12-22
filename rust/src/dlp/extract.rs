@@ -64,12 +64,20 @@ pub fn is_zip(d: &[u8]) -> bool {
 
 /// Extracts the text of a ZIP archive / ZIP-packaged document.
 pub fn extract(loc: &str, data: &[u8], lim: &Limits) -> Extracted {
+    let mut budget = lim.max_inflate;
+    extract_budgeted(loc, data, lim, &mut budget)
+}
+
+/// [`extract`] drawing on a caller's inflate `budget` (shared by all the
+/// attachments of one message), which is reduced by what was inflated.
+pub fn extract_budgeted(loc: &str, data: &[u8], lim: &Limits, budget: &mut u64) -> Extracted {
     let mut x = Extractor {
         lim,
-        budget: lim.max_inflate,
+        budget: *budget,
         out: Extracted::default(),
     };
     x.zip(loc, data, 0);
+    *budget = x.budget;
     x.out
 }
 
@@ -134,16 +142,20 @@ impl Extractor<'_> {
         Ok(b)
     }
 
+    /// A ZIP archive or ZIP-packaged document at nesting `depth`. The depth
+    /// limit is checked here, before anything else, so it bounds every kind
+    /// of nesting (archives and office packages in any mix): `zip` is the
+    /// only way back into extraction from a member.
     fn zip(&mut self, loc: &str, data: &[u8], depth: usize) {
+        if depth >= self.lim.max_depth {
+            return self.problem(loc, "압축 중첩 한도 초과");
+        }
         let mut za = match zip::ZipArchive::new(Cursor::new(data)) {
             Ok(z) => z,
             Err(_) => return self.problem(loc, "손상된 압축파일"),
         };
         if self.is_office_package(&mut za) {
             return self.office(loc, &mut za, depth);
-        }
-        if depth >= self.lim.max_depth {
-            return self.problem(loc, "압축 중첩 한도 초과");
         }
         let n = za.len();
         for i in 0..n.min(self.lim.max_entries) {
@@ -213,16 +225,15 @@ impl Extractor<'_> {
     /// naming an ODF or HWPX media type). A marker name alone is not enough:
     /// anything else is inspected as a plain archive.
     fn is_office_package(&mut self, za: &mut Archive<'_>) -> bool {
-        const MAX_MARKER: u64 = 64 << 10;
+        // Large real-world packages have content-types documents well past
+        // 64 KiB; reads are charged to the inflate budget either way.
+        const MAX_MARKER: u64 = 4 << 20;
         let mut marker = |name: &str| -> Option<Vec<u8>> {
             let i = za.index_for_name(name)?;
-            let f = za.by_index(i).ok()?;
-            if f.size() > MAX_MARKER {
+            if za.by_index_raw(i).ok()?.size() > MAX_MARKER {
                 return None;
             }
-            let mut b = Vec::new();
-            f.take(MAX_MARKER).read_to_end(&mut b).ok()?;
-            Some(b)
+            self.read(za, i).ok()
         };
         if let Some(b) = marker("[Content_Types].xml") {
             let t = String::from_utf8_lossy(&b);
@@ -253,6 +264,9 @@ impl Extractor<'_> {
     /// are skipped (no OCR in this build); anything else is reported as
     /// uninspectable.
     fn office(&mut self, loc: &str, za: &mut Archive<'_>, depth: usize) {
+        if depth >= self.lim.max_depth {
+            return self.problem(loc, "압축 중첩 한도 초과");
+        }
         let mut text = String::new();
         let mut text_full = false;
         let n = za.len();
@@ -305,7 +319,11 @@ impl Extractor<'_> {
                 xml_text(&mut text, &b);
                 text.push('\n');
                 text_full = text.len() > self.lim.max_text_per_file;
-            } else if !is_image(&b) {
+            } else if is_image(&b) || (is_media_folder(&name) && is_media(&b)) {
+                // Pictures anywhere, and audio/video in the package's own
+                // media folders (identified by magic bytes, not by name):
+                // no OCR / speech-to-text in this build.
+            } else {
                 self.file(&sub, &raw_name, &b, depth + 1);
             }
         }
@@ -317,9 +335,14 @@ impl Extractor<'_> {
 }
 
 /// The data is a raster/vector picture (by magic bytes): PNG, JPEG, GIF,
-/// BMP, TIFF, WebP, EMF or WMF.
+/// BMP, TIFF, WebP, EMF, WMF, JPEG XR / HD Photo (.wdp/.jxr), StarView
+/// metafile (ODF ObjectReplacements) or ICO.
 fn is_image(d: &[u8]) -> bool {
-    d.starts_with(b"\x89PNG\r\n\x1a\n")
+    d.starts_with(b"II\xbc\x01")
+        || d.starts_with(b"II\xbc\x00")
+        || d.starts_with(b"VCLMTF")
+        || (d.len() >= 22 && d.starts_with(&[0, 0, 1, 0]) && d[4..6] != [0, 0])
+        || d.starts_with(b"\x89PNG\r\n\x1a\n")
         || d.starts_with(b"\xff\xd8\xff")
         || d.starts_with(b"GIF87a")
         || d.starts_with(b"GIF89a")
@@ -330,6 +353,39 @@ fn is_image(d: &[u8]) -> bool {
         || (d.len() >= 44 && d[..4] == [1, 0, 0, 0] && &d[40..44] == b" EMF")
         || d.starts_with(&[0xd7, 0xcd, 0xc6, 0x9a])
         || (d.len() >= 18 && (d.starts_with(&[1, 0, 9, 0]) || d.starts_with(&[2, 0, 9, 0])))
+}
+
+/// The data is audio or video (by magic bytes): MP4/MOV/M4A (ISO base
+/// media), WAV/AVI (RIFF), MP3, ASF (WMV/WMA), Ogg, FLAC, MIDI, Matroska /
+/// WebM, MPEG program stream.
+fn is_media(d: &[u8]) -> bool {
+    let at = |i: usize, m: &[u8]| d.len() >= i + m.len() && &d[i..i + m.len()] == m;
+    (d.len() >= 12
+        && ["ftyp", "moov", "mdat", "wide", "free", "skip"]
+            .iter()
+            .any(|b| at(4, b.as_bytes())))
+        || (at(0, b"RIFF") && (at(8, b"WAVE") || at(8, b"AVI ")))
+        || at(0, b"ID3")
+        || (d.len() >= 4 && d[0] == 0xff && d[1] & 0xe0 == 0xe0 && d[1] & 0x06 != 0)
+        || at(0, &[0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11])
+        || at(0, b"OggS")
+        || at(0, b"fLaC")
+        || at(0, b"MThd")
+        || at(0, &[0x1a, 0x45, 0xdf, 0xa3])
+        || at(0, &[0, 0, 1, 0xba])
+}
+
+/// The (lowercased) part lives in a package's own media / picture folder:
+/// OOXML `*/media/`, ODF `Pictures/`, `ObjectReplacements/`, `Thumbnails/`,
+/// HWPX `BinData/`, `Preview/`.
+fn is_media_folder(lower_name: &str) -> bool {
+    let dir = lower_name.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    dir.split('/').any(|c| {
+        matches!(
+            c,
+            "media" | "pictures" | "objectreplacements" | "thumbnails" | "bindata" | "preview"
+        )
+    })
 }
 
 /// Separator emitted after an element (by local name) in OOXML/ODF/HWPX.
@@ -686,6 +742,155 @@ Content-Transfer-Encoding: base64\r\n\r\n{b64}\r\n--B--\r\n"
         z[c + 8] |= 1;
         let rep = s.scan_message(&mail_with("e.zip", "application/zip", &z));
         assert!(rep.has_encrypted(), "{rep:?}");
+    }
+
+    fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in entries {
+            let o = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            w.start_file(*name, o).unwrap();
+            w.write_all(data).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn deeply_nested_office_packages_hit_the_nesting_limit() {
+        // 1000 docx nested inside each other (stored, ~300 KB): must not
+        // recurse without bound (stack overflow aborts the process).
+        let mut z = stored_zip(&[("[Content_Types].xml", CT), ("a.txt", b"900101-1234567")]);
+        for _ in 0..1000 {
+            z = stored_zip(&[("[Content_Types].xml", CT), ("e", &z)]);
+        }
+        let started = std::time::Instant::now();
+        let x = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || extract("a.docx", &z, &Limits::default()))
+            .unwrap()
+            .join()
+            .expect("no stack overflow");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(x.problems.iter().any(|p| p.contains("중첩 한도")), "{x:?}");
+        // Office packages and archives mixed count towards one depth.
+        let mut z = build_zip(&[("t.txt", b"x")]);
+        for i in 0..6 {
+            z = if i % 2 == 0 {
+                build_zip(&[("[Content_Types].xml", CT), ("word/embeddings/e.zip", &z)])
+            } else {
+                build_zip(&[(&format!("l{i}.docx"), &z)])
+            };
+        }
+        let x = extract("a.docx", &z, &Limits::default());
+        assert!(x.problems.iter().any(|p| p.contains("중첩 한도")), "{x:?}");
+    }
+
+    #[test]
+    fn ordinary_office_media_is_not_uninspectable() {
+        let mut mp4 = vec![0, 0, 0, 0x20];
+        mp4.extend_from_slice(b"ftypisom\0\0\x02\0isomiso2avc1mp41");
+        mp4.extend_from_slice(&[0xff; 4096]);
+        let mut wav = b"RIFF\x24\x08\0\0WAVEfmt ".to_vec();
+        wav.extend_from_slice(&[0x11; 512]);
+        let mut mp3 = b"ID3\x03\0\0\0\0\0\x0a".to_vec();
+        mp3.extend_from_slice(&[0xfb; 512]);
+        let mut wmv = vec![0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9];
+        wmv.extend_from_slice(&[0x80; 512]);
+        let mut wdp = b"II\xbc\x01\x08\0\0\0".to_vec();
+        wdp.extend_from_slice(&[0xc3; 512]);
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><text>900101-1234567</text></svg>";
+        // Large content-types document (many overrides).
+        let mut big_ct = String::from(
+            r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+        );
+        while big_ct.len() < 200 << 10 {
+            big_ct.push_str(r#"<Override PartName="/ppt/slides/slideN.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>"#);
+        }
+        big_ct.push_str("</Types>");
+        let pptx = build_zip(&[
+            ("[Content_Types].xml", big_ct.as_bytes()),
+            (
+                "ppt/slides/slide1.xml",
+                b"<p:sld><a:p><a:r><a:t>hello</a:t></a:r></a:p></p:sld>",
+            ),
+            ("ppt/media/media1.mp4", &mp4),
+            ("ppt/media/media2.wav", &wav),
+            ("ppt/media/media3.mp3", &mp3),
+            ("ppt/media/media4.wmv", &wmv),
+        ]);
+        let x = extract("a.pptx", &pptx, &Limits::default());
+        assert!(x.problems.is_empty(), "{:?}", x.problems);
+        assert!(
+            x.texts
+                .iter()
+                .any(|(l, t)| l == "a.pptx" && t.contains("hello")),
+            "{x:?}"
+        );
+        let docx = build_zip(&[
+            ("[Content_Types].xml", CT),
+            (
+                "word/document.xml",
+                b"<w:document><w:p><w:t>hi</w:t></w:p></w:document>",
+            ),
+            ("word/media/hdphoto1.wdp", &wdp),
+            ("word/media/image2.svg", svg.as_bytes()),
+            (
+                "word/vbaProject.bin",
+                &[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0xff],
+            ),
+            // Not media by magic bytes: still inspected.
+            ("word/media/media9.mp4", "900101-1234567".as_bytes()),
+        ]);
+        let x = extract("b.docx", &docx, &Limits::default());
+        assert_eq!(x.problems.len(), 1, "{:?}", x.problems);
+        assert!(x.problems[0].contains("vbaProject.bin"), "{:?}", x.problems);
+        assert!(
+            x.texts
+                .iter()
+                .any(|(l, t)| l == "b.docx > word/media/image2.svg" && t.contains("900101")),
+            "{x:?}"
+        );
+        assert!(
+            x.texts
+                .iter()
+                .any(|(l, t)| l == "b.docx > word/media/media9.mp4" && t.contains("900101")),
+            "{x:?}"
+        );
+        let mut svm = b"VCLMTF\x01\0\x31\0\0\0".to_vec();
+        svm.extend_from_slice(&[0x90; 512]);
+        let png = [0x89u8, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0];
+        let odt = build_zip(&[
+            ("mimetype", b"application/vnd.oasis.opendocument.text"),
+            (
+                "content.xml",
+                b"<office:text><text:p>hi</text:p></office:text>",
+            ),
+            ("ObjectReplacements/Object 1", &svm),
+            ("Thumbnails/thumbnail.png", &png),
+            ("Object 1/content.xml", b"<math/>"),
+        ]);
+        let x = extract("c.odt", &odt, &Limits::default());
+        assert!(x.problems.is_empty(), "{:?}", x.problems);
+        let hwpx = build_zip(&[
+            ("mimetype", b"application/hwp+zip"),
+            (
+                "Contents/section0.xml",
+                b"<hs:sec><hp:p><hp:t>hi</hp:t></hp:p></hs:sec>",
+            ),
+            (
+                "BinData/image1.bmp",
+                &[
+                    b'B', b'M', 0x46, 0, 0, 0, 0, 0, 0, 0, 0x36, 0, 0, 0, 0x28, 0,
+                ],
+            ),
+            ("Preview/PrvImage.png", &png),
+            ("Preview/PrvText.txt", b"hi"),
+        ]);
+        let x = extract("d.hwpx", &hwpx, &Limits::default());
+        assert!(x.problems.is_empty(), "{:?}", x.problems);
+        // Audio/video magic outside the media folders is still inspected.
+        let docx = build_zip(&[("[Content_Types].xml", CT), ("word/embeddings/x.bin", &mp4)]);
+        let x = extract("e.docx", &docx, &Limits::default());
+        assert_eq!(x.problems.len(), 1, "{:?}", x.problems);
     }
 
     #[test]

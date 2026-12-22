@@ -49,6 +49,11 @@ pub struct Parsed {
     pub uninspectable: Vec<String>,
     /// Opaque encrypted parts.
     pub encrypted: Vec<String>,
+    /// Ambiguous parts not inspected under every reading (interpretation
+    /// budget or value cap hit). The policy escalates these to its strictest
+    /// configured action (see [`crate::outbound::decide`]); each is also
+    /// listed in `uninspectable`.
+    pub incomplete: Vec<String>,
 }
 
 /// The first `max` bytes of `s` (snapped to a char boundary).
@@ -86,6 +91,10 @@ pub fn parse(raw: &[u8]) -> Result<Parsed, String> {
     let mut b = Budget {
         uu: mimetree::MAX_ATTACHMENTS,
         variants: MAX_INTERPRETATIONS,
+        bytes: raw
+            .len()
+            .saturating_mul(2)
+            .clamp(MIN_INTERPRETATION_BYTES, MAX_INTERPRETATION_BYTES),
     };
     walk(&root, 0, "", &mut out, &mut b);
     Ok(out)
@@ -113,19 +122,34 @@ fn opaque_reason(o: Opaque) -> String {
 struct Budget {
     /// uuencoded files (shared with MIME entities).
     uu: usize,
-    /// Interpretations of ambiguous entities left to inspect.
+    /// Optional interpretations of ambiguous entities left to inspect.
     variants: usize,
+    /// Body bytes re-read for interpretations of ambiguous entities (all of
+    /// them, nested ones included) left.
+    bytes: usize,
 }
 
-/// Interpretations of ambiguous entities inspected per message.
+/// Optional interpretations (beyond each entity's first-value and
+/// last-value readings) of ambiguous entities inspected per message.
 const MAX_INTERPRETATIONS: usize = 64;
-/// Distinct values of one Content-* field tried per ambiguous entity.
+/// Distinct values of one Content-* field tried per ambiguous entity (the
+/// first ones and always the last one).
 const MAX_FIELD_VALUES: usize = 4;
+/// Interpretation bytes per message: twice the message, within these bounds.
+const MIN_INTERPRETATION_BYTES: usize = 1 << 20;
+const MAX_INTERPRETATION_BYTES: usize = 64 << 20;
 
-/// Inspects an entity with conflicting Content-* fields under every
-/// combination of their values (as different clients would read it), so
-/// e.g. "CTE: 7bit" followed by "CTE: base64" cannot hide base64 content.
-/// The entity stays uninspectable; this only adds what each reading shows.
+/// Inspects an entity with conflicting Content-* fields under combinations
+/// of their values (as different clients would read it), so e.g.
+/// "CTE: 7bit" followed by "CTE: base64" cannot hide base64 content. The
+/// entity stays uninspectable; this only adds what each reading shows.
+///
+/// The first-value and last-value readings (what parsers taking the first
+/// or the last field see) are always tried; other combinations only while
+/// the per-message variant budget lasts. Every reading is charged to the
+/// per-message byte budget. Whenever a reading is left out (value cap,
+/// variant or byte budget), the entity is recorded in `out.incomplete`, so
+/// the policy escalates instead of the content going unscanned.
 fn walk_interpretations(
     part: &Part,
     msg_depth: usize,
@@ -133,12 +157,20 @@ fn walk_interpretations(
     out: &mut Parsed,
     b: &mut Budget,
 ) {
-    let values = |name: &str| -> Vec<Option<String>> {
+    let mut truncated = false;
+    let mut values = |name: &str| -> Vec<Option<String>> {
         let mut v: Vec<String> = Vec::new();
         for h in part.headers(name) {
-            if !v.contains(&h) && v.len() < MAX_FIELD_VALUES {
+            if !v.contains(&h) {
                 v.push(h);
             }
+        }
+        if v.len() > MAX_FIELD_VALUES {
+            // The first ones and the last one.
+            truncated = true;
+            let last = v.pop();
+            v.truncate(MAX_FIELD_VALUES - 1);
+            v.extend(last);
         }
         if v.is_empty() {
             vec![None]
@@ -151,46 +183,63 @@ fn walk_interpretations(
         values("content-transfer-encoding"),
         values("content-disposition"),
     );
-    let mut n = 0;
-    for ct in &cts {
-        for cte in &ctes {
-            for cd in &cds {
-                if b.variants == 0 {
-                    out.uninspectable
-                        .push(format!("{prefix}모호한 파트의 해석 수 한도 초과"));
-                    return;
+    // First-value and last-value readings first, then the rest.
+    let last = (cts.len() - 1, ctes.len() - 1, cds.len() - 1);
+    let mut combos = vec![(0, 0, 0)];
+    if last != (0, 0, 0) {
+        combos.push(last);
+    }
+    for i in 0..cts.len() {
+        for j in 0..ctes.len() {
+            for k in 0..cds.len() {
+                if (i, j, k) != (0, 0, 0) && (i, j, k) != last {
+                    combos.push((i, j, k));
                 }
-                b.variants -= 1;
-                n += 1;
-                let mut raw = Vec::new();
-                for (h, v) in [
-                    ("Content-Type", ct),
-                    ("Content-Transfer-Encoding", cte),
-                    ("Content-Disposition", cd),
-                ] {
-                    if let Some(v) = v {
-                        raw.extend_from_slice(format!("{h}: {v}\r\n").as_bytes());
-                    }
-                }
-                let head = raw.len();
-                raw.extend_from_slice(b"\r\n");
-                raw.extend_from_slice(part.raw_body());
-                let mut p = mimetree::parse(&raw);
-                if p.opaque() == Some(Opaque::Ambiguous) {
-                    // Still ambiguous (duplicate parameters): read the body
-                    // as one text leaf under this transfer encoding.
-                    let mut leaf = Vec::new();
-                    if let Some(v) = cte {
-                        leaf.extend_from_slice(
-                            format!("Content-Transfer-Encoding: {v}\r\n").as_bytes(),
-                        );
-                    }
-                    leaf.extend_from_slice(&raw[head..]);
-                    p = mimetree::parse(&leaf);
-                }
-                walk(&p, msg_depth, &format!("{prefix}(해석 {n}) "), out, b);
             }
         }
+    }
+    let cost = part.raw_body().len().max(1);
+    for (n, &(i, j, k)) in combos.iter().enumerate() {
+        let required = n < 2;
+        if (!required && b.variants == 0) || b.bytes < cost {
+            truncated = true;
+            break;
+        }
+        if !required {
+            b.variants -= 1;
+        }
+        b.bytes -= cost;
+        let (ct, cte, cd) = (&cts[i], &ctes[j], &cds[k]);
+        let mut raw = Vec::new();
+        for (h, v) in [
+            ("Content-Type", ct),
+            ("Content-Transfer-Encoding", cte),
+            ("Content-Disposition", cd),
+        ] {
+            if let Some(v) = v {
+                raw.extend_from_slice(format!("{h}: {v}\r\n").as_bytes());
+            }
+        }
+        let head = raw.len();
+        raw.extend_from_slice(b"\r\n");
+        raw.extend_from_slice(part.raw_body());
+        let mut p = mimetree::parse(&raw);
+        if p.opaque() == Some(Opaque::Ambiguous) {
+            // Still ambiguous (duplicate parameters): read the body
+            // as one text leaf under this transfer encoding.
+            let mut leaf = Vec::new();
+            if let Some(v) = cte {
+                leaf.extend_from_slice(format!("Content-Transfer-Encoding: {v}\r\n").as_bytes());
+            }
+            leaf.extend_from_slice(&raw[head..]);
+            p = mimetree::parse(&leaf);
+        }
+        walk(&p, msg_depth, &format!("{prefix}(해석 {}) ", n + 1), out, b);
+    }
+    if truncated {
+        let why = format!("{prefix}모호한 파트의 해석 수 한도 초과 (일부 해석 미검사)");
+        out.uninspectable.push(why.clone());
+        out.incomplete.push(why);
     }
 }
 
@@ -210,9 +259,19 @@ fn walk(part: &Part, msg_depth: usize, prefix: &str, out: &mut Parsed, b: &mut B
     }
     if part.is_multipart() {
         for (i, sub) in part.children().iter().enumerate() {
-            // Detached signatures and the PGP/MIME control part are
-            // protocol data, not content.
-            if mimetree::is_detached_signature(part, i) || mimetree::is_pgp_control_part(part, i) {
+            // The PGP/MIME control part is protocol data, not content.
+            if mimetree::is_pgp_control_part(part, i) {
+                continue;
+            }
+            // A detached signature stays in the relayed message, so it is
+            // still text-scanned (it can carry free-form data), but it is
+            // never reported as uninspectable.
+            if mimetree::is_detached_signature(part, i) {
+                out.text_parts.push(TextPart {
+                    location: format!("{prefix}서명 파트"),
+                    text: mimetree::signature_text(sub),
+                    html: false,
+                });
                 continue;
             }
             walk(sub, msg_depth, prefix, out, b);

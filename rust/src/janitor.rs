@@ -171,6 +171,25 @@ pub struct VerdictHandler {
     batches: Arc<std::sync::Mutex<std::collections::HashMap<String, NoticeBatch>>>,
 }
 
+/// The `inbound_verdict` security event for a MALICIOUS attachment.
+fn malicious_event(
+    attachment_id: &str,
+    threat: &str,
+    m: Option<&crate::model::Message>,
+) -> crate::webhook::Event {
+    crate::webhook::Event {
+        kind: "inbound_verdict".into(),
+        at: Some(Utc::now()),
+        status: "MALICIOUS".into(),
+        threat: threat.to_string(),
+        attachment: attachment_id.to_string(),
+        mail_from: m.map(|m| m.mail_from.clone()).unwrap_or_default(),
+        rcpt_to: m.map(|m| m.rcpt_to.clone()).unwrap_or_default(),
+        subject: m.map(|m| m.subject.clone()).unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
 impl VerdictHandler {
     pub fn new(store: Arc<dyn Store>, metrics: Arc<Metrics>) -> Self {
         VerdictHandler {
@@ -248,18 +267,20 @@ impl VerdictHandler {
         }
     }
 
-    /// Runs the post-verdict handling (the `inbound_verdict` webhook for
-    /// MALICIOUS, the recipient notice) for a verdict that was recorded
-    /// without analysis, e.g. copied from an identical attachment by verdict
-    /// reuse. The attachment and its message must already be stored.
-    pub async fn announce_recorded(&self, attachment_id: &str, status: Status, threat: &str) {
-        let v = Verdict {
-            attachment_id: attachment_id.to_string(),
-            status,
-            threat_name: threat.to_string(),
-            detail: None,
+    /// Posts the `inbound_verdict` security event for a MALICIOUS verdict
+    /// recorded without analysis (copied from an identical attachment by
+    /// verdict reuse). No recipient notice: the relayed message already
+    /// carries the verdict in its banner. The attachment and its message
+    /// must already be stored.
+    pub async fn announce_reused_malicious(&self, attachment_id: &str, threat: &str) {
+        let Some(w) = self.webhook.clone() else {
+            return;
         };
-        self.after_verdict(&v, threat).await;
+        let m = match self.store.get_attachment(attachment_id).await {
+            Ok(a) => self.store.get_message(&a.message_id).await.ok(),
+            Err(_) => None,
+        };
+        w.send(malicious_event(attachment_id, threat, m.as_ref()));
     }
 
     async fn after_verdict(&self, v: &Verdict, threat: &str) {
@@ -280,17 +301,7 @@ impl VerdictHandler {
             None => None,
         };
         if let Some(w) = webhook {
-            w.send(crate::webhook::Event {
-                kind: "inbound_verdict".into(),
-                at: Some(Utc::now()),
-                status: "MALICIOUS".into(),
-                threat: threat.to_string(),
-                attachment: v.attachment_id.clone(),
-                mail_from: m.as_ref().map(|m| m.mail_from.clone()).unwrap_or_default(),
-                rcpt_to: m.as_ref().map(|m| m.rcpt_to.clone()).unwrap_or_default(),
-                subject: m.as_ref().map(|m| m.subject.clone()).unwrap_or_default(),
-                ..Default::default()
-            });
+            w.send(malicious_event(&v.attachment_id, threat, m.as_ref()));
         }
         let Some(notifier) = self.notifier.clone() else {
             return;

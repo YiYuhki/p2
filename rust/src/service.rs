@@ -43,9 +43,17 @@ pub struct Service {
     /// Reuse a CLEAN/MALICIOUS verdict for identical content analyzed within
     /// this window (`analysis.verdict_reuse_window`; zero disables).
     verdict_reuse_window: Option<chrono::Duration>,
-    /// Post-verdict handling (webhook, recipient notice) for reused verdicts.
+    /// Post-verdict handling (the MALICIOUS webhook) for reused verdicts.
     verdicts: Option<Arc<crate::janitor::VerdictHandler>>,
+    /// Reused MALICIOUS verdicts already announced: (sha256, recipients) ->
+    /// when, so a client retrying the same message within the reuse window
+    /// does not post the event again.
+    reuse_announced:
+        std::sync::Mutex<std::collections::HashMap<(String, Vec<String>), std::time::Instant>>,
 }
+
+/// Most remembered reuse announcements (older ones are forgotten first).
+const MAX_REUSE_ANNOUNCED: usize = 10_000;
 
 impl Service {
     #[allow(clippy::too_many_arguments)]
@@ -80,6 +88,7 @@ impl Service {
             advertise_url: String::new(),
             verdict_reuse_window: None,
             verdicts: None,
+            reuse_announced: Default::default(),
         }
     }
 
@@ -92,8 +101,9 @@ impl Service {
         self
     }
 
-    /// Gives reused verdicts the same post-verdict handling as analyzed ones
-    /// (the `inbound_verdict` webhook for MALICIOUS, recipient notices).
+    /// Posts the `inbound_verdict` webhook for reused MALICIOUS verdicts, once
+    /// per (content, recipients) within the reuse window. Reused verdicts get
+    /// no recipient notice: the relayed banner already shows them.
     pub fn with_verdict_handler(mut self, h: Arc<crate::janitor::VerdictHandler>) -> Self {
         self.verdicts = Some(h);
         self
@@ -267,8 +277,13 @@ impl Service {
             let _ = self.queue.enqueue(job, Priority::High).await;
         }
         if let Some(h) = &self.verdicts {
-            for a in atts.iter().filter(|a| reused.contains(&a.id)) {
-                h.announce_recorded(&a.id, a.status, &a.threat_name).await;
+            for a in atts
+                .iter()
+                .filter(|a| a.status == Status::Malicious && reused.contains(&a.id))
+            {
+                if self.first_reuse_announcement(&a.sha256, &env.rcpt_to) {
+                    h.announce_reused_malicious(&a.id, &a.threat_name).await;
+                }
             }
         }
 
@@ -296,6 +311,39 @@ impl Service {
         })
         .await
         .map_err(|_| ProcessError::TempFail)
+    }
+
+    /// Whether a reused MALICIOUS verdict for `sha256` to `rcpt` has not
+    /// been announced within the reuse window (and records it now).
+    fn first_reuse_announcement(&self, sha256: &str, rcpt: &[String]) -> bool {
+        let window = self
+            .verdict_reuse_window
+            .and_then(|w| w.to_std().ok())
+            .unwrap_or_default();
+        let mut rcpt: Vec<String> = rcpt.iter().map(|r| r.to_ascii_lowercase()).collect();
+        rcpt.sort();
+        rcpt.dedup();
+        let now = std::time::Instant::now();
+        let mut m = self
+            .reuse_announced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = (sha256.to_string(), rcpt);
+        if m.get(&key)
+            .is_some_and(|&at| now.duration_since(at) < window)
+        {
+            return false;
+        }
+        if m.len() >= MAX_REUSE_ANNOUNCED {
+            m.retain(|_, at| now.duration_since(*at) < window);
+            if m.len() >= MAX_REUSE_ANNOUNCED {
+                if let Some(oldest) = m.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone()) {
+                    m.remove(&oldest);
+                }
+            }
+        }
+        m.insert(key, now);
+        true
     }
 
     /// A verdict for identical content within the reuse window, if any.
@@ -720,6 +768,52 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--B--\r\n";
             .await
             .unwrap();
         prior.id
+    }
+
+    #[tokio::test]
+    async fn reused_malicious_verdict_is_announced_once_per_recipient() {
+        let env = |rcpt: &str| Envelope {
+            mail_from: "a@ext.org".into(),
+            rcpt_to: vec![rcpt.into()],
+            ..Default::default()
+        };
+        let (s, store, _q) = svc(&[]).await;
+        let cap = Arc::new(crate::webhook::Capture::default());
+        let h = crate::janitor::VerdictHandler::new(store.clone(), Arc::new(Metrics::new()))
+            .with_webhook(Some(cap.notifier()));
+        let s = s
+            .with_verdict_reuse(std::time::Duration::from_secs(3600))
+            .with_verdict_handler(Arc::new(h));
+        seed_verdict(
+            &store,
+            b"%PDF-1.4\n",
+            Status::Malicious,
+            "Eicar",
+            Utc::now() - chrono::Duration::minutes(10),
+        )
+        .await;
+        // Client retries of the same message: one event.
+        for _ in 0..3 {
+            s.quarantine(&env("b@example.com"), MSG).await.unwrap();
+        }
+        let posts = cap.wait(2).await;
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert_eq!(posts[0]["status"], "MALICIOUS");
+        assert_eq!(posts[0]["rcpt_to"][0], "b@example.com");
+        // Another recipient is a separate event.
+        s.quarantine(&env("c@example.com"), MSG).await.unwrap();
+        assert_eq!(cap.wait(2).await.len(), 2);
+        // Reused CLEAN verdicts post nothing.
+        let (s, store, _q) = svc(&[]).await;
+        let cap = Arc::new(crate::webhook::Capture::default());
+        let h = crate::janitor::VerdictHandler::new(store.clone(), Arc::new(Metrics::new()))
+            .with_webhook(Some(cap.notifier()));
+        let s = s
+            .with_verdict_reuse(std::time::Duration::from_secs(3600))
+            .with_verdict_handler(Arc::new(h));
+        seed_verdict(&store, b"%PDF-1.4\n", Status::Clean, "", Utc::now()).await;
+        s.quarantine(&env("b@example.com"), MSG).await.unwrap();
+        assert!(cap.wait(1).await.is_empty());
     }
 
     #[tokio::test]
