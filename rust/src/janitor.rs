@@ -506,7 +506,10 @@ impl Janitor {
             .unwrap_or(chrono::Duration::minutes(10));
         // Absolute deadline: twice the time all attempts may take. It bounds
         // an attachment whose analyzer keeps fetching the content (crash
-        // loop) without ever answering, which never goes stale.
+        // loop) without ever answering, which never goes stale. It applies
+        // only to attachments picked at least once: one never picked never
+        // reached an analyzer (e.g. a long queue outage), so no late verdict
+        // could rescue it; it keeps being retried up to `max_attempts`.
         let deadline = timeout
             .checked_mul(self.max_attempts.clamp(1, 1 << 20) * 2)
             .and_then(|d| now.checked_sub_signed(d))
@@ -521,7 +524,8 @@ impl Janitor {
                 Vec::new()
             });
         for mut a in stale {
-            if a.attempts >= self.max_attempts || a.created_at < deadline {
+            if a.attempts >= self.max_attempts || (a.created_at < deadline && a.picked_at.is_some())
+            {
                 // Marked as a timeout: a late CLEAN/MALICIOUS verdict from
                 // a backlogged analyzer still replaces it.
                 let detail = serde_json::json!({
@@ -1303,8 +1307,9 @@ mod tests {
             hold_notifier: None,
             metrics: Some(metrics.clone()),
         };
-        // Still down for several sweeps: nothing consumed, nothing given up.
-        for k in 1..=4 {
+        // Still down for hours (far past timeout x max_attempts x 2): nothing
+        // consumed, nothing given up, since it never reached an analyzer.
+        for k in 1..=16 {
             let st = j.sweep_once(now + chrono::Duration::minutes(11 * k)).await;
             assert_eq!(
                 (st.enqueue_failed, st.requeued, st.gave_up),
@@ -1319,11 +1324,11 @@ mod tests {
                 .enqueue_failures
                 .with_label_values(&["janitor"])
                 .get(),
-            4
+            16
         );
         // Back up: queued at the next sweep and analyzed.
         queue.down.store(false, std::sync::atomic::Ordering::SeqCst);
-        let st = j.sweep_once(now + chrono::Duration::minutes(55)).await;
+        let st = j.sweep_once(now + chrono::Duration::minutes(190)).await;
         assert_eq!((st.enqueue_failed, st.requeued), (0, 1), "{st:?}");
         let jobs = queue.inner.snapshot();
         assert_eq!(jobs.len(), 1);

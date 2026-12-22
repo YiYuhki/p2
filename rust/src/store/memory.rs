@@ -145,6 +145,10 @@ impl Store for Memory {
             if super::is_reused(a) {
                 continue;
             }
+            // Extension-policy verdicts say nothing about the bytes.
+            if super::is_policy_verdict(a) {
+                continue;
+            }
             if best
                 .map(|b| analyzed > b.analyzed_at.unwrap())
                 .unwrap_or(true)
@@ -201,7 +205,7 @@ impl Store for Memory {
             |a| {
                 a.status == Status::Pending
                     && ((a.queued_at < older_than && a.picked_at.map_or(true, |p| p < older_than))
-                        || a.created_at < created_before)
+                        || (a.created_at < created_before && a.picked_at.is_some()))
             },
             |a| a.queued_at,
         ))
@@ -575,6 +579,12 @@ mod tests {
     #[tokio::test]
     async fn picks_and_timeouts_conformance() {
         crate::store::conformance::picks_and_timeouts(std::sync::Arc::new(Memory::new())).await;
+    }
+
+    #[tokio::test]
+    async fn policy_verdicts_not_reused_conformance() {
+        crate::store::conformance::policy_verdicts_not_reused(std::sync::Arc::new(Memory::new()))
+            .await;
     }
 
     #[tokio::test]

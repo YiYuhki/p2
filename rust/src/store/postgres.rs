@@ -689,9 +689,17 @@ impl Store for Postgres {
              WHERE sha256 = $1 AND analyzed_at >= $2 AND status IN ('CLEAN', 'MALICIOUS')
                AND NOT COALESCE(jsonb_typeof(verdict_detail) = 'object'
                                 AND verdict_detail ? 'reused_from', false)
+               AND threat_name <> $3
+               AND NOT COALESCE(jsonb_typeof(verdict_detail) = 'object'
+                                AND verdict_detail ->> 'reason' = $4, false)
              ORDER BY analyzed_at DESC LIMIT 1"
         );
-        self.one_attachment(&sql, &[&sha256, &since]).await
+        let (threat, reason) = (
+            crate::store::BLOCKED_EXTENSION_THREAT,
+            crate::store::BLOCKED_EXTENSION_REASON,
+        );
+        self.one_attachment(&sql, &[&sha256, &since, &threat, &reason])
+            .await
     }
 
     async fn mark_requeued(&self, id: &str, at: DateTime<Utc>) -> Result<()> {
@@ -776,7 +784,7 @@ impl Store for Postgres {
             "SELECT {ATTACHMENT_COLS} FROM attachments
              WHERE status = 'PENDING'
                AND ((queued_at < $1 AND (picked_at IS NULL OR picked_at < $1))
-                    OR created_at < $3)
+                    OR (created_at < $3 AND picked_at IS NOT NULL))
              ORDER BY queued_at LIMIT $2"
         );
         self.attachments(&sql, &[&older_than, &limit_param(limit), &created_before])
@@ -1675,6 +1683,19 @@ mod tests {
             pool: store.pool.clone(),
         });
         crate::store::conformance::picks_and_timeouts(shared).await;
+        TestDb { store, dsn, schema }.drop().await;
+    }
+
+    #[tokio::test]
+    async fn policy_verdicts_not_reused_conformance() {
+        let Some(db) = TestDb::new().await else {
+            return;
+        };
+        let TestDb { store, dsn, schema } = db;
+        let shared: std::sync::Arc<dyn Store> = std::sync::Arc::new(Postgres {
+            pool: store.pool.clone(),
+        });
+        crate::store::conformance::policy_verdicts_not_reused(shared).await;
         TestDb { store, dsn, schema }.drop().await;
     }
 

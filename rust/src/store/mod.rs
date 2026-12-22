@@ -90,11 +90,12 @@ pub trait Store: Send + Sync {
     async fn mark_picked(&self, id: &str, at: DateTime<Utc>) -> Result<()>;
     async fn record_download(&self, ev: DownloadEvent) -> Result<()>;
     /// PENDING attachments whose last activity, the later of `queued_at` and
-    /// `picked_at`, is before `older_than`, or that were created before
-    /// `created_before` whatever their activity (the janitor's absolute
-    /// deadline, so an analyzer that keeps fetching the content without
-    /// ever answering cannot keep one PENDING forever); oldest `queued_at`
-    /// first.
+    /// `picked_at`, is before `older_than`, or that were picked at least
+    /// once and created before `created_before` whatever their activity (the
+    /// janitor's absolute deadline, so an analyzer that keeps fetching the
+    /// content without ever answering cannot keep one PENDING forever; one
+    /// never picked never reached an analyzer and is not subject to it);
+    /// oldest `queued_at` first.
     async fn list_stale_pending(
         &self,
         older_than: DateTime<Utc>,
@@ -172,6 +173,26 @@ pub fn accepts_verdict(a: &Attachment, status: Status) -> bool {
 
 /// Key of a reused verdict's detail naming the original analysis row.
 pub const REUSED_FROM: &str = "reused_from";
+
+/// Threat name of an attachment marked MALICIOUS by the blocked-extension
+/// policy (not by an analysis).
+pub const BLOCKED_EXTENSION_THREAT: &str = "blocked.extension";
+
+/// `reason` in the verdict detail of a blocked-extension row.
+pub const BLOCKED_EXTENSION_REASON: &str = "blocked_extension";
+
+/// The verdict was produced by extension policy, not by analyzing the
+/// bytes (detail `reason: blocked_extension`, or the policy threat name for
+/// rows written before the detail existed). Never a reuse source: the same
+/// bytes under an allowed name must be analyzed.
+pub fn is_policy_verdict(a: &Attachment) -> bool {
+    a.threat_name == BLOCKED_EXTENSION_THREAT
+        || a.verdict_detail
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(|r| r.as_str())
+            == Some(BLOCKED_EXTENSION_REASON)
+}
 
 /// The attachment's verdict was copied from another row (its detail carries
 /// [`REUSED_FROM`]) rather than produced by an analysis.
@@ -292,6 +313,11 @@ pub(crate) mod conformance {
         // Past the absolute deadline it is listed although just picked.
         let listed = stale(s.list_stale_pending(cutoff, now, 10).await.unwrap());
         assert!(listed.contains(&p) && listed.contains(&t));
+        // The deadline only applies to picked attachments: one never picked
+        // (just re-queued) is not listed by it.
+        s.mark_requeued(&t, now).await.unwrap();
+        let listed = stale(s.list_stale_pending(cutoff, now, 10).await.unwrap());
+        assert!(listed.contains(&p) && !listed.contains(&t));
         assert_eq!(s.mark_picked(&id(), now).await, Err(StoreError::NotFound));
 
         // Timeout ERROR (janitor give-up) vs analyzer ERROR.
@@ -329,6 +355,65 @@ pub(crate) mod conformance {
             s.set_verdict(&e, Status::Clean, "", None, now).await,
             Err(StoreError::Conflict)
         );
+    }
+
+    /// Extension-policy MALICIOUS rows (detail reason or, for older rows,
+    /// the policy threat name) are never reuse sources; analyses are.
+    pub(crate) async fn policy_verdicts_not_reused(s: std::sync::Arc<dyn Store>) {
+        let now = Utc::now();
+        let m = Message {
+            id: id(),
+            message_id: "<p@x>".into(),
+            received_at: Some(now),
+            attachment_count: 3,
+            ..Default::default()
+        };
+        let sha = format!("sha-{}", id());
+        let row = |status: Status, threat: &str, detail: Option<serde_json::Value>| Attachment {
+            id: id(),
+            message_id: m.id.clone(),
+            filename: "x.exe".into(),
+            content_type: "application/octet-stream".into(),
+            size: 1,
+            sha256: sha.clone(),
+            storage_key: format!("k/{}", id()),
+            token_hash: format!("th-{}", id()),
+            status,
+            threat_name: threat.into(),
+            verdict_detail: detail,
+            attempts: 1,
+            created_at: now,
+            updated_at: now,
+            queued_at: now,
+            picked_at: None,
+            analyzed_at: Some(now),
+            expires_at: now + Duration::days(1),
+            download_count: 0,
+            last_downloaded_at: None,
+        };
+        let blocked = row(
+            Status::Malicious,
+            BLOCKED_EXTENSION_THREAT,
+            Some(serde_json::json!({"reason": BLOCKED_EXTENSION_REASON})),
+        );
+        let legacy = row(Status::Malicious, BLOCKED_EXTENSION_THREAT, None);
+        s.create_message(&m, &[blocked, legacy]).await.unwrap();
+        let since = now - Duration::hours(1);
+        assert_eq!(
+            s.find_reusable_verdict(&sha, since).await.err(),
+            Some(StoreError::NotFound)
+        );
+        // A real (older) analysis of the same bytes is still reusable.
+        let mut clean = row(Status::Clean, "", None);
+        clean.analyzed_at = Some(now - Duration::minutes(5));
+        let m2 = Message {
+            id: id(),
+            ..m.clone()
+        };
+        clean.message_id = m2.id.clone();
+        let cid = clean.id.clone();
+        s.create_message(&m2, &[clean]).await.unwrap();
+        assert_eq!(s.find_reusable_verdict(&sha, since).await.unwrap().id, cid);
     }
 
     pub(crate) async fn hold_idempotency(s: std::sync::Arc<dyn Store>) {

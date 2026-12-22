@@ -187,9 +187,14 @@ impl Service {
             let sha256 = sha256_hex(&a.data);
             let mut detail = None;
             let (status, threat, analyzed) = if blocked {
+                // A policy verdict, never a reuse source for the same bytes
+                // under another name (see store::is_policy_verdict).
+                detail = Some(serde_json::json!({
+                    "reason": crate::store::BLOCKED_EXTENSION_REASON,
+                }));
                 (
                     Status::Malicious,
-                    "blocked.extension".to_string(),
+                    crate::store::BLOCKED_EXTENSION_THREAT.to_string(),
                     Some(now),
                 )
             } else {
@@ -1049,6 +1054,40 @@ Content-Disposition: attachment; filename=\"evil.exe.\"\r\n\r\nMZ\r\n--B--\r\n";
             queue.snapshot().is_empty(),
             "blocked attachment must not be enqueued"
         );
+    }
+
+    /// The same bytes first blocked as x.exe, then sent as report.pdf: the
+    /// pdf is analyzed (queued, PENDING), not reused as MALICIOUS.
+    #[tokio::test]
+    async fn blocked_extension_verdict_is_not_reused() {
+        let (s, store, queue) = svc(&["exe".into()]).await;
+        let s = s.with_verdict_reuse(std::time::Duration::from_secs(24 * 3600));
+        let env = Envelope {
+            mail_from: "a@ext.org".into(),
+            rcpt_to: vec!["b@example.com".into()],
+            ..Default::default()
+        };
+        let msg = |name: &str| {
+            format!(
+                "From: a@ext.org\r\nSubject: x\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"B\"\r\n\r\n\
+--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n\
+--B\r\nContent-Type: application/octet-stream; name=\"{name}\"\r\n\
+Content-Disposition: attachment; filename=\"{name}\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--B--\r\n"
+            )
+        };
+        s.quarantine(&env, msg("x.exe").as_bytes()).await.unwrap();
+        assert!(queue.snapshot().is_empty());
+        s.quarantine(&env, msg("report.pdf").as_bytes())
+            .await
+            .unwrap();
+        let jobs = queue.snapshot();
+        assert_eq!(jobs.len(), 1, "the pdf is analyzed");
+        assert_eq!(jobs[0].filename, "report.pdf");
+        let a = store.get_attachment(&jobs[0].attachment_id).await.unwrap();
+        assert_eq!(a.status, Status::Pending);
+        assert!(!crate::store::is_reused(&a));
     }
 
     #[tokio::test]
