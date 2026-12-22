@@ -2668,8 +2668,9 @@ pub fn is_pgp_encrypted_packets(d: &[u8]) -> bool {
 
 /// Any entity in the tree carries a blocked name (Content-Disposition
 /// filename or Content-Type name) or could not be interpreted (opaque, an
-/// unsplit multipart, an invalid Content-Type, or, in an embedded message, a boundary collision, see
-/// [`CollisionSink`]: whoever opens it may see other parts), or a text/plain leaf, a preamble or an
+/// unsplit multipart, an invalid Content-Type, or, in an embedded message or a
+/// [`Part::headerless_reading`], a boundary collision, see [`CollisionSink`]:
+/// whoever opens it may see other parts), or a text/plain leaf, a preamble or an
 /// epilogue has a line at which Thunderbird would open a uuencode, yEnc or BinHex attachment (see
 /// [`has_encoded_line`]).
 fn any_blocked_name(p: &Part, blocked: &dyn Fn(&str) -> bool) -> bool {
@@ -2685,8 +2686,9 @@ fn any_blocked_name_in(p: &Part, blocked: &dyn Fn(&str) -> bool, msg_depth: usiz
         return true;
     }
     if p.hides_parts()
-        || p.headerless_reading()
-            .is_some_and(|r| any_blocked_name_in(&r, blocked, msg_depth))
+        || p.headerless_reading().is_some_and(|r| {
+            !find_collisions(&r).is_empty() || any_blocked_name_in(&r, blocked, msg_depth)
+        })
     {
         return true;
     }
@@ -6473,6 +6475,28 @@ Content-Type: multipart/alternative; boundary=\"{i}\"\r\n\r\n--{i}\r\nContent-Ty
                 }
             }
         }
+    }
+
+    /// Ordinary signed mail is still passed through, byte for byte.
+    #[test]
+    fn ordinary_signed_passes_through() {
+        let mut n = 0;
+        for (name, raw) in readings_corpus("../roundtrip") {
+            let mut p = parse(&raw);
+            if p.media_type().0 != "multipart/signed" {
+                continue;
+            }
+            n += 1;
+            let o = Options {
+                signed_passthrough: true,
+                ..Default::default()
+            };
+            let exe = |n: &str| n.to_lowercase().ends_with(".exe");
+            let r = extract_with(&mut p, &o, &exe).unwrap();
+            assert_eq!(r.skipped, "signed", "{name}");
+            assert!(p.to_bytes() == raw, "{name}: changed");
+        }
+        assert!(n >= 2, "corpus: {n} signed messages");
     }
 
     /// An ambiguous boundary with a preamble or an epilogue gets a fresh one

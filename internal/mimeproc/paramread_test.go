@@ -167,6 +167,29 @@ func TestReadingsCorpus(t *testing.T) {
 	}
 }
 
+// Ordinary signed mail is still passed through, byte for byte.
+func TestOrdinarySignedPassesThrough(t *testing.T) {
+	n := 0
+	for name, raw := range roundTripCorpus(t) {
+		root := mustParse(t, raw)
+		if mt, _ := root.MediaType(); mt != "multipart/signed" {
+			continue
+		}
+		n++
+		res, err := Extract(root, Options{SignedPassthrough: true, Blocked: blockedExe})
+		if err != nil || res.Skipped != "signed" {
+			t.Errorf("%s: not passed through: %+v %v", name, res, err)
+			continue
+		}
+		if out, err := root.Bytes(); err != nil || !bytes.Equal(out, raw) {
+			t.Errorf("%s: changed (%v):\n%s", name, err, out)
+		}
+	}
+	if n < 2 {
+		t.Fatalf("corpus: %d signed messages", n)
+	}
+}
+
 // An ambiguous boundary with a preamble or an epilogue gets a fresh one that
 // every reader reads alike, whatever the other parameters.
 func TestAmbiguousBoundaryRewritten(t *testing.T) {

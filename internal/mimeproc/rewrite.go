@@ -461,7 +461,7 @@ func blockedOrConflicting(p *Part, opts Options, msgDepth int) bool {
 		if p.hasInvalidType() || p.hidesParts() {
 			return true // whoever reads it as a multipart sees other parts
 		}
-		if r, ok := p.headerlessReading(); !ok || r != nil && blockedOrConflicting(r, opts, msgDepth) {
+		if r, ok := p.headerlessReading(); !ok || r != nil && suspiciousReading(r, opts, msgDepth) {
 			return true
 		}
 		mt, _ := p.MediaType()
@@ -490,12 +490,19 @@ func blockedOrConflicting(p *Part, opts Options, msgDepth int) bool {
 	return false
 }
 
-// suspiciousMessage is blockedOrConflicting for an attached message, which
-// must also parse, have no boundary collision (whoever opens it may see
-// other parts) and no embedded files in its text.
+// suspiciousReading is blockedOrConflicting for an entity parsed from a leaf's
+// body (an attached message, a headerlessReading), which must also have no
+// boundary collision (whoever opens it may see other parts), no embedded files
+// in its text and no part in a preamble or epilogue.
+func suspiciousReading(r *Part, opts Options, msgDepth int) bool {
+	return blockedOrConflicting(r, opts, msgDepth) || r.hasStrayDelimiter() || hasEncodedText(r)
+}
+
+// suspiciousMessage is suspiciousReading for an attached message, which must
+// also parse.
 func suspiciousMessage(raw []byte, opts Options, msgDepth int) bool {
 	inner, err := Parse(raw)
-	return err != nil || blockedOrConflicting(inner, opts, msgDepth) || inner.hasStrayDelimiter() || hasEncodedText(inner)
+	return err != nil || suspiciousReading(inner, opts, msgDepth)
 }
 
 // conflictingContentHeaders reports duplicate Content-Type,
@@ -792,7 +799,7 @@ func isAttachment(p *Part, opts Options) bool {
 		// message/external-body reassemble or fetch content in the client.
 		return true
 	}
-	if r, ok := p.headerlessReading(); !ok || r != nil && isAttachment(r, opts) {
+	if r, ok := p.headerlessReading(); !ok || r != nil && (conflictingContentHeaders(r) || isAttachment(r, opts)) {
 		return true
 	}
 	if opts.KeepInlineImages && keepInlineImage(p, mt, names, opts.inline) {
