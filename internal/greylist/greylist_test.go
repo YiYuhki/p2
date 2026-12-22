@@ -138,3 +138,27 @@ func TestLargeSendDrainsOverRetries(t *testing.T) {
 		}
 	}
 }
+
+// A neighbour in the same /24 that floods never-retried triplets must not
+// block a legitimate sender of that range, and its pending entries age out.
+func TestNeighbourCannotStarveSameNetwork(t *testing.T) {
+	now := time.Now()
+	g := New(5*time.Minute, 36*time.Hour)
+	g.now = func() time.Time { return now }
+	for i := 0; i < 500; i++ {
+		g.Allow("203.0.113.66", "x"+itoa(i)+"@spam.example", "ceo@us")
+	}
+	if g.Allow("203.0.113.10", "news@legit.example", "ceo@us") {
+		t.Fatal("first attempt must be deferred")
+	}
+	now = now.Add(15 * time.Minute)
+	if !g.Allow("203.0.113.10", "news@legit.example", "ceo@us") {
+		t.Fatal("legitimate sender starved by a neighbour's pending flood")
+	}
+	// Never-retried pending entries expire after pendingTTL, not 36h.
+	now = now.Add(pendingTTL + time.Minute)
+	g.Sweep()
+	if n := g.Len(); n != 1 { // only the passed triplet remains
+		t.Fatalf("entries after pending TTL: %d, want 1", n)
+	}
+}
