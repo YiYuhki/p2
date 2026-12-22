@@ -1440,6 +1440,115 @@ mod r3_tests {
         }
     }
 
+    /// With the attachment service in the path, multipart mail it leaves
+    /// alone (nothing extracted, defanged or stripped) is relayed byte for
+    /// byte, so DKIM and S/MIME/PGP signatures over it still verify.
+    #[tokio::test]
+    async fn unmodified_multipart_mail_is_relayed_byte_exact_through_the_service() {
+        use base64::Engine;
+        use rsa::pkcs8::EncodePublicKey;
+        let dir = std::env::temp_dir().join(format!("secmail-proc-{}", uuid::Uuid::new_v4()));
+        let svc = Arc::new(Service::new(
+            Arc::new(crate::store::Memory::new()),
+            Arc::new(
+                crate::storage::Fs::new(dir.to_str().unwrap())
+                    .await
+                    .unwrap(),
+            ),
+            Arc::new(crate::queue::Memory::new()),
+            Arc::new(Metrics::new()),
+            "https://sec.test".into(),
+            std::time::Duration::from_secs(3600),
+            "gw".into(),
+            &[],
+        ));
+        let env = Envelope {
+            mail_from: "a@x".into(),
+            rcpt_to: vec!["b@corp.test".into()],
+            remote_addr: "192.0.2.1:1".into(),
+            helo: "h".into(),
+            tls: false,
+        };
+        let p = InboundProcessor::with_options(
+            Some(svc),
+            None,
+            Options {
+                hostname: "gw.corp.test".into(),
+                ..Default::default()
+            },
+        );
+        let head = "From: a@example.com\r\nTo: b@corp.test\r\nSubject: s\r\nMIME-Version: 1.0\r\n";
+        let shapes: Vec<String> = vec![
+            // Outlook / PHPMailer preamble.
+            format!(
+                "{head}Content-Type: multipart/alternative; boundary=\"b\"\r\n\r\n\
+                 This is a multi-part message in MIME format.\r\n\r\n\
+                 --b\r\nContent-Type: text/plain\r\n\r\nhi\r\n\
+                 --b\r\nContent-Type: text/html\r\n\r\n<p>hi</p>\r\n--b--\r\n"
+            ),
+            // Empty preamble: the body starts with CRLF then the delimiter.
+            format!(
+                "{head}Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+                 \r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b--\r\n"
+            ),
+            // Gmail: a nested close directly followed by the parent delimiter.
+            format!(
+                "{head}Content-Type: multipart/related; boundary=\"R\"\r\n\r\n\
+                 --R\r\nContent-Type: multipart/alternative; boundary=\"A\"\r\n\r\n\
+                 --A\r\nContent-Type: text/plain\r\n\r\nhi\r\n\
+                 --A\r\nContent-Type: text/html\r\n\r\n<p>hi</p>\r\n\
+                 --A--\r\n--R\r\nContent-Type: text/css\r\nContent-ID: <c@x>\r\n\r\n\
+                 p {{ color: red }}\r\n\
+                 --R--\r\n"
+            ),
+            // Epilogue after the close delimiter, padding on delimiter lines.
+            format!(
+                "{head}Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+                 --b  \r\nContent-Type: text/plain\r\n\r\nhi\r\n--b--\t\r\n\
+                 epilogue text\r\n\r\n"
+            ),
+            // LF-only line breaks.
+            format!(
+                "{head}Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+                 --b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b--\r\n"
+            )
+            .replace("\r\n", "\n"),
+            // Missing final CRLF.
+            format!(
+                "{head}Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+                 --b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b--"
+            ),
+        ];
+        for raw in &shapes {
+            let out = p.process(&env, raw.as_bytes()).await.unwrap();
+            assert!(
+                out.ends_with(raw.as_bytes()),
+                "{raw:?}\n=> {:?}",
+                String::from_utf8_lossy(&out)
+            );
+        }
+        // A DKIM signature over the original still verifies after relay.
+        let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 1024).unwrap();
+        let txt = format!(
+            "v=DKIM1; k=rsa; p={}",
+            base64::engine::general_purpose::STANDARD
+                .encode(key.to_public_key().to_public_key_der().unwrap().as_bytes())
+        );
+        let r = Static::default().with_txt("s._domainkey.example.com", &[&txt]);
+        let signer = crate::dkim::Signer::new("example.com", "s", key);
+        for raw in &shapes[..4] {
+            let signed = signer.sign(raw.as_bytes()).unwrap();
+            let out = p.process(&env, &signed).await.unwrap();
+            let v = crate::dkim::verify(&out, &r).await;
+            assert!(
+                v.iter()
+                    .any(|x| x.value == "pass" && x.domain == "example.com"),
+                "{v:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn strip_keeps_bytes_and_catches_bare_cr() {
         let drop = |n: &str, _: &str| n.starts_with("x-secmail-");

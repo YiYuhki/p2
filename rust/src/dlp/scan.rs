@@ -153,6 +153,12 @@ pub struct Finding {
     pub samples: Vec<String>,
     #[serde(skip)]
     sev: Severity,
+    /// The distinct values counted (normalized: digits only for number
+    /// detectors), for identity detectors only and bounded; lets
+    /// [`Scanner::escalate`] count one value matched by several detectors
+    /// once.
+    #[serde(skip)]
+    values: Vec<String>,
 }
 
 impl Finding {
@@ -624,6 +630,14 @@ impl Scanner {
             }
             let n = seen.len();
             if n >= d.min_count.max(1) {
+                let values = if is_identity_detector(&d.id) {
+                    seen.iter()
+                        .take(MAX_COMBINE_VALUES)
+                        .map(|k| combine_key(d.digits, k))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 out.push(Finding {
                     detector: d.id.clone(),
                     name: d.name.clone(),
@@ -633,6 +647,7 @@ impl Scanner {
                     count: n,
                     samples,
                     sev: d.severity,
+                    values,
                 });
             }
         }
@@ -640,6 +655,15 @@ impl Scanner {
     }
     /// Adds a synthetic high-severity "pii_combination" finding for each location
     /// that holds several distinct personal-data types, or a bulk list of one.
+    ///
+    /// A combination needs at least one personal identifier (RRN/foreigner
+    /// number, passport, driver licence, card, bulk mobile numbers): business
+    /// and corporate registration numbers name companies, not people, and
+    /// never count toward one. Kinds are counted by distinct value: a value
+    /// matched by several detectors (a business number also shaped like an
+    /// account number) counts once, as its strongest kind. Email addresses
+    /// count toward a combination but never toward bulk (a quoted thread
+    /// easily lists 20 addresses).
     pub fn escalate(&self, rep: &mut Report) {
         if !self.opts.combine_pii {
             return;
@@ -655,32 +679,47 @@ impl Scanner {
             self.opts.combine_bulk
         };
 
+        #[derive(Default)]
         struct Agg {
-            types: HashSet<String>,
+            /// value -> rank of the strongest detector that matched it.
+            values: HashMap<String, usize>,
+            /// Detectors found here with no recorded values.
+            bare: HashSet<usize>,
             max: usize,
         }
         let mut by_loc: HashMap<String, Agg> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
         for f in &rep.findings {
-            if !is_identity_detector(&f.detector) {
+            let Some(rank) = identity_rank(&f.detector) else {
                 continue;
-            }
+            };
             let a = by_loc.entry(f.location.clone()).or_insert_with(|| {
                 order.push(f.location.clone());
-                Agg {
-                    types: HashSet::new(),
-                    max: 0,
-                }
+                Agg::default()
             });
-            a.types.insert(f.detector.clone());
-            if f.count > a.max {
+            if f.values.is_empty() {
+                a.bare.insert(rank);
+            }
+            for v in &f.values {
+                let r = a.values.entry(v.clone()).or_insert(rank);
+                *r = (*r).min(rank);
+            }
+            if f.detector != "email_address" && f.count > a.max {
                 a.max = f.count;
             }
         }
         for loc in order {
             let a = &by_loc[&loc];
-            let reason = if a.types.len() >= min_pii {
-                format!("서로 다른 개인정보 {}종이 함께 있음", a.types.len())
+            let kinds: HashSet<usize> = a
+                .values
+                .values()
+                .copied()
+                .chain(a.bare.iter().copied())
+                .filter(|&r| IDENTITY_KINDS[r].1 != Kind::Company)
+                .collect();
+            let personal = kinds.iter().any(|&r| IDENTITY_KINDS[r].1 == Kind::Personal);
+            let reason = if personal && kinds.len() >= min_pii {
+                format!("서로 다른 개인정보 {}종이 함께 있음", kinds.len())
             } else if a.max >= bulk {
                 format!("동일 개인정보 {}건 이상 대량", a.max)
             } else {
@@ -692,9 +731,10 @@ impl Scanner {
                 category: CATEGORY_PII.into(),
                 severity: Severity::High.as_str().into(),
                 location: loc,
-                count: a.types.len(),
+                count: kinds.len(),
                 samples: vec![reason],
                 sev: Severity::High,
+                values: Vec::new(),
             });
         }
     }
@@ -1450,20 +1490,52 @@ fn c1_remap(v: u32) -> u32 {
     }
 }
 
+/// What an identity detector's value identifies, for [`Scanner::escalate`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Identifies a person by itself; a combination needs one.
+    Personal,
+    /// Personal data that alone does not identify a person.
+    Supporting,
+    /// Identifies a company: never part of a combination.
+    Company,
+}
+
+/// Identity detectors, strongest first: a value matched by several counts
+/// as the first of them.
+const IDENTITY_KINDS: [(&str, Kind); 10] = [
+    ("kr_rrn", Kind::Personal),
+    ("kr_passport", Kind::Personal),
+    ("kr_driver_license", Kind::Personal),
+    ("credit_card", Kind::Personal),
+    ("kr_corp_reg", Kind::Company),
+    ("kr_biz_reg", Kind::Company),
+    ("iban", Kind::Supporting),
+    ("kr_mobile", Kind::Personal),
+    ("bank_account", Kind::Supporting),
+    ("email_address", Kind::Supporting),
+];
+
+/// Values per finding kept for combination counting.
+const MAX_COMBINE_VALUES: usize = 4096;
+
+fn identity_rank(id: &str) -> Option<usize> {
+    IDENTITY_KINDS.iter().position(|(k, _)| *k == id)
+}
+
 fn is_identity_detector(id: &str) -> bool {
-    matches!(
-        id,
-        "kr_rrn"
-            | "kr_passport"
-            | "kr_driver_license"
-            | "credit_card"
-            | "kr_biz_reg"
-            | "kr_corp_reg"
-            | "bank_account"
-            | "iban"
-            | "kr_mobile"
-            | "email_address"
-    )
+    identity_rank(id).is_some()
+}
+
+/// The value a combination counts: the digits of a number, so the same
+/// number seen by detectors with different keys (literal or digits-only)
+/// is one value.
+fn combine_key(digits: bool, key: &str) -> String {
+    if digits {
+        super::detectors::digits(key)
+    } else {
+        key.to_lowercase()
+    }
 }
 
 /// Lower-cases ASCII letters only, preserving byte offsets.

@@ -676,12 +676,14 @@ fn is_media_folder(lower_name: &str) -> bool {
 /// Separator emitted after an element (by local name) in OOXML/ODF/HWPX:
 /// line breaks, [`super::scan::CELL`] after table / spreadsheet cells and
 /// shared strings (never bridged by any detector), a tab for a tab stop.
+/// Chart caches (`<c:pt><c:v>4503</c:v></c:pt>`) and cell values are cells
+/// too, so neighbouring data points never join into one number.
 fn xml_break(local: &str) -> Option<&'static str> {
     match local {
-        "p" | "row" | "tr" | "br" | "h" => Some("\n"),
+        "p" | "row" | "tr" | "br" | "h" | "line-break" | "lineBreak" | "cr" => Some("\n"),
         // Each shared string is a cell value of its own.
         "si" => Some("\u{1F}\n"),
-        "c" | "tc" | "table-cell" => Some("\u{1F}"),
+        "c" | "tc" | "table-cell" | "covered-table-cell" | "pt" | "v" => Some("\u{1F}"),
         "tab" => Some("\t"),
         _ => None,
     }
@@ -733,7 +735,7 @@ pub fn xml_text(out: &mut String, b: &[u8]) {
             .next()
             .unwrap_or("");
         let local = name.rsplit(':').next().unwrap_or(name);
-        if !end && (local == "br" || local == "tab") {
+        if !end && (local == "br" || local == "tab" || name == "text:s") {
             out.push(' ');
         }
         if end || self_closing {
@@ -782,6 +784,51 @@ pub(crate) mod tests {
             br#"<?xml version="1.0"?><w:document><w:p><w:r><w:t>a &amp; b</w:t></w:r></w:p><!-- x --><w:p><w:t><![CDATA[<c>]]></w:t><w:br/>z</w:p></w:document>"#,
         );
         assert_eq!(s, "a & b\n<c> \nz\n");
+    }
+
+    #[test]
+    fn xml_text_chart_points_and_odf_breaks_are_boundaries() {
+        let mut s = String::new();
+        xml_text(
+            &mut s,
+            r#"<c:chartSpace><c:tx><c:v>카드 결제 건수</c:v></c:tx><c:numCache><c:formatCode>General</c:formatCode><c:pt idx="0"><c:v>4503</c:v></c:pt><c:pt idx="1"><c:v>3810</c:v></c:pt><c:pt idx="2"><c:v>4105</c:v></c:pt><c:pt idx="3"><c:v>3990</c:v></c:pt></c:numCache></c:chartSpace>"#
+                .as_bytes(),
+        );
+        assert!(!s.contains("45033810"), "{s:?}");
+        let mut s = String::new();
+        xml_text(
+            &mut s,
+            br#"<office:text><text:p>4503<text:line-break/>3810</text:p><text:p>4105<text:s/>3990</text:p><table:table-row><table:table-cell><text:p>1</text:p></table:table-cell><table:covered-table-cell/><table:table-cell><text:p>2</text:p></table:table-cell></table:table-row></office:text>"#,
+        );
+        assert!(!s.contains("45033810") && !s.contains("41053990"), "{s:?}");
+    }
+
+    #[test]
+    fn chart_cache_numbers_are_not_a_card() {
+        let docx = build_zip(&[
+            ("[Content_Types].xml", CT),
+            (
+                "word/document.xml",
+                "<w:document><w:p><w:t>월별 카드 결제 건수</w:t></w:p></w:document>".as_bytes(),
+            ),
+            (
+                "word/charts/chart1.xml",
+                "<c:chartSpace><c:ser><c:tx><c:v>카드 결제 건수</c:v></c:tx><c:val><c:numRef><c:numCache><c:pt idx=\"0\"><c:v>4503</c:v></c:pt><c:pt idx=\"1\"><c:v>3810</c:v></c:pt><c:pt idx=\"2\"><c:v>4105</c:v></c:pt><c:pt idx=\"3\"><c:v>3990</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:chartSpace>".as_bytes(),
+            ),
+        ]);
+        let x = extract("a.docx", &docx, &Limits::default());
+        let s = crate::dlp::Scanner::new(crate::dlp::Options {
+            combine_pii: true,
+            ..Default::default()
+        })
+        .unwrap();
+        for (loc, t) in &x.texts {
+            let f = s.scan_text(loc, t);
+            assert!(
+                f.iter().all(|f| f.detector != "credit_card"),
+                "{t:?}: {f:?}"
+            );
+        }
     }
 
     #[test]

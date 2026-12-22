@@ -167,6 +167,25 @@ pub fn valid_biz_reg(v: &str) -> bool {
     check == d_at(&d, 9)
 }
 
+/// A dashed 10–16 digit number that is not shaped like a phone number
+/// (`010-2345-6789`, `02-123-4567`) or a checksum-valid business
+/// registration number (`214-86-18758`).
+pub fn valid_bank_account(v: &str) -> bool {
+    let d = digits(v);
+    if d.len() < 10 || d.len() > 16 {
+        return false;
+    }
+    let groups: Vec<&str> = v.split('-').collect();
+    let lens: Vec<usize> = groups.iter().map(|g| g.len()).collect();
+    let phone = lens.len() == 3
+        && v.starts_with('0')
+        && (2..=3).contains(&lens[0])
+        && (3..=4).contains(&lens[1])
+        && lens[2] == 4;
+    let biz = lens == [3, 2, 5] && valid_biz_reg(v);
+    !phone && !biz
+}
+
 pub fn valid_corp_reg(v: &str) -> bool {
     let d = digits(v);
     if d.len() != 13 {
@@ -714,20 +733,26 @@ pub fn builtin() -> Vec<Detector> {
             re: re(&format!(
                 r"{ND}(\d{{2,6}}-\d{{2,6}}-\d{{2,7}}(?:-\d{{1,7}})?){NDE}"
             )),
+            // Bank names only in their compound forms: "우리 회사",
+            // "하나 더", "한빛기업", "account manager" are ordinary words.
             context: sv(&[
                 "계좌",
                 "예금주",
                 "입금",
                 "송금",
-                "account",
+                "account no",
+                "account number",
+                "bank account",
                 "은행",
                 "bank",
                 "농협",
-                "국민",
+                "국민은행",
+                "kb",
                 "신한",
-                "우리",
-                "하나",
-                "기업",
+                "우리은행",
+                "하나은행",
+                "기업은행",
+                "ibk",
                 "카카오뱅크",
                 "토스",
                 "새마을",
@@ -735,10 +760,7 @@ pub fn builtin() -> Vec<Detector> {
                 "수협",
                 "대출",
             ]),
-            validate: Some(|v| {
-                let d = digits(v);
-                d.len() >= 10 && d.len() <= 16
-            }),
+            validate: Some(valid_bank_account),
             mask: mask_middle(3, 3),
             needs_context: None,
             min_count: 0,

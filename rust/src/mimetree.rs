@@ -3254,7 +3254,11 @@ pub fn insert_banner(root: &mut Part, b: &Banner) {
     // skips them) and extract already fixed the collisions its rewrite made,
     // so no signature is removed here in practice (the notice is already in
     // the banner).
-    fix_boundary_collisions(root);
+    let removed = fix_boundary_collisions(root);
+    debug_assert!(
+        !removed,
+        "insert_banner removed a signature extract did not announce"
+    );
 }
 
 fn node<'a>(root: &'a Part, path: &[usize]) -> &'a Part {
@@ -3404,10 +3408,23 @@ fn find_collisions(
             continue;
         }
         for (d, at) in bounds.iter() {
-            if line.starts_with(d.as_bytes()) && !hits.contains(at) {
+            if is_delimiter_line(line, d.as_bytes()) && !hits.contains(at) {
                 hits.push(at.clone());
             }
         }
+    }
+}
+
+/// Whether `line` (without its line break) would be read as the delimiter
+/// `d` ("--boundary") by a lenient parser: `d` followed by nothing, by
+/// linear whitespace or by "--". A longer boundary that merely starts with
+/// it ("--B20" for "--B2") is a different delimiter.
+fn is_delimiter_line(line: &[u8], d: &[u8]) -> bool {
+    match line.strip_prefix(d) {
+        Some(rest) => {
+            rest.is_empty() || rest[0] == b' ' || rest[0] == b'\t' || rest.starts_with(b"--")
+        }
+        None => false,
     }
 }
 
@@ -5887,18 +5904,58 @@ Content-Type: application/octet-stream; name=x.exe\r\n\r\nMZ+AAA-\r\n+AC0ALQ-B+A
         }
     }
 
-    /// A kept leaf line that starts with an ancestor's delimiter gets the
-    /// ancestor a fresh boundary.
+    /// Only a line a lenient parser reads as the delimiter collides: the
+    /// delimiter followed by nothing, whitespace or "--", never a longer
+    /// boundary that starts with it.
+    #[test]
+    fn delimiter_line_matching() {
+        for (l, hit) in [
+            ("--B2", true),
+            ("--B2 ", true),
+            ("--B2\tx", true),
+            ("--B2--", true),
+            ("--B2--x", true),
+            ("--B20", false),
+            ("--B2x", false),
+            ("-B2", false),
+            ("x--B2", false),
+        ] {
+            assert_eq!(is_delimiter_line(l.as_bytes(), b"--B2"), hit, "{l}");
+        }
+    }
+
+    /// A parent boundary that is a prefix of a line in signed content
+    /// ("--B20" under boundary "B2") is no collision: the boundary is kept
+    /// and the signature stays.
+    #[test]
+    fn boundary_prefix_is_no_collision() {
+        let raw = "From: a@x\r\nContent-Type: multipart/mixed; boundary=B2\r\n\r\n--B2\r\n\
+Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=S\r\n\r\n--S\r\n\
+Content-Type: text/plain\r\n\r\nsigned\r\n--B20\r\n--B2x\r\n\
+--S\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\niQEz\r\n-----END PGP SIGNATURE-----\r\n--S--\r\n\
+--B2\r\nContent-Type: application/octet-stream; name=a.exe\r\nContent-Disposition: attachment; filename=a.exe\r\n\r\nMZ\r\n--B2--\r\n";
+        let mut p = parse(raw.as_bytes());
+        let r = extract(&mut p, &Options::default()).unwrap();
+        assert_eq!(r.attachments.len(), 1);
+        assert!(!r.signature_removed);
+        let out = String::from_utf8_lossy(&p.to_bytes()).into_owned();
+        assert!(out.contains("boundary=B2\r\n"), "{out}");
+        assert!(out.contains("multipart/signed"), "{out}");
+        assert!(out.contains("PGP SIGNATURE"), "{out}");
+    }
+
+    /// A kept leaf line that a lenient parser reads as an ancestor's
+    /// delimiter gets the ancestor a fresh boundary.
     #[test]
     fn boundary_collisions_are_fixed() {
         let raw = "From: a@x\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\
-Content-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: text/calendar\r\n\r\nBEGIN:VCALENDAR\r\n--Bx\r\n\
+Content-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: text/calendar\r\n\r\nBEGIN:VCALENDAR\r\n--B x\r\n\
 --B\r\nContent-Type: application/pdf; name=a.pdf\r\n\r\n%PDF\r\n--B--\r\n";
         let (_, out) = banner_run(raw);
         let p = parse(out.as_bytes());
         assert_ne!(p.boundary.as_deref(), Some("B"), "{out}");
         assert_eq!(p.children.len(), 2, "{out}");
-        assert!(p.children[1].text().unwrap().contains("\r\n--Bx"), "{out}");
+        assert!(p.children[1].text().unwrap().contains("\r\n--B x"), "{out}");
     }
 
     /// UTF-7 "+AGI-egin" is "begin" once the charset is decoded (the banner
@@ -6329,7 +6386,7 @@ mod banner_charset_tests {
     fn boundary_fix_inside_signed_removes_the_signature() {
         let raw = "From: a@x\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\
 Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=S\r\n\r\n--S\r\n\
-Content-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\nContent-Type: text/plain\r\n\r\nhi\r\n--Ax\r\n--A--\r\n\
+Content-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\nContent-Type: text/plain\r\n\r\nhi\r\n--A--x\r\n--A--\r\n\
 --S\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\niQEz\r\n-----END PGP SIGNATURE-----\r\n--S--\r\n\
 --B\r\nContent-Type: application/octet-stream; name=a.exe\r\nContent-Disposition: attachment; filename=a.exe\r\n\r\nMZ\r\n--B--\r\n";
         let mut p = parse(raw.as_bytes());
@@ -6342,10 +6399,10 @@ Content-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\nContent-Type: text
         let p = parse(out.as_bytes());
         let ls = all_leaves(&p);
         assert_eq!(ls.len(), 1, "{out}");
-        assert!(ls[0].text().unwrap().contains("\r\n--Ax"), "{out}");
+        assert!(ls[0].text().unwrap().contains("\r\n--A--x"), "{out}");
         // A collision outside the signed content leaves the signature.
         let raw = "From: a@x\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\
-Content-Type: text/plain\r\n\r\nhi\r\n--Bx\r\n--B\r\n\
+Content-Type: text/plain\r\n\r\nhi\r\n--B\tx\r\n--B\r\n\
 Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=S\r\n\r\n--S\r\n\
 Content-Type: text/plain\r\n\r\nsigned\r\n\
 --S\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\niQEz\r\n-----END PGP SIGNATURE-----\r\n--S--\r\n\

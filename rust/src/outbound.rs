@@ -1526,4 +1526,101 @@ mod tests {
         };
         assert_eq!(decide(&rep, &p), "notify");
     }
+
+    /// Default scanner options and actions (`high: hold`).
+    fn default_scan(body: &str) -> (Report, String) {
+        let cfg = crate::config::Dlp::default();
+        let s = Scanner::new(cfg.scanner_options()).unwrap();
+        let raw = format!(
+            "From: a@corp.example\r\nTo: b@partner.example\r\nSubject: hi\r\n\
+             Content-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n"
+        );
+        let rep = s.scan_message(raw.as_bytes());
+        let p = Policy {
+            high: cfg.actions.high.clone(),
+            medium: cfg.actions.medium.clone(),
+            low: cfg.actions.low.clone(),
+            uninspectable: cfg.actions.uninspectable.clone(),
+            encrypted: cfg.actions.encrypted.clone(),
+            exempt_senders: vec![],
+            exempt_recipient_domains: vec![],
+            dry_run: false,
+        };
+        let act = decide(&rep, &p);
+        (rep, act)
+    }
+
+    fn has(rep: &Report, id: &str) -> bool {
+        rep.findings.iter().any(|f| f.detector == id)
+    }
+
+    #[test]
+    fn business_mail_is_not_a_pii_combination() {
+        let quoted: String = (1..=20)
+            .map(|n| format!("> From: 직원{n} <user{n}@partner.co.kr>\r\n"))
+            .collect();
+        for body in [
+            "우리 회사 사업자등록번호는 214-86-18758 입니다. 세금계산서 발행 부탁드립니다.",
+            "김철수 과장 | 한빛기업(주) | M. 010-2345-6789 | 사업자등록번호 214-86-18758",
+            "(주)한빛소프트 | 사업자등록번호 214-86-18758 | 법인등록번호 110111-0012346",
+            quoted.as_str(),
+        ] {
+            let (rep, act) = default_scan(body);
+            assert!(!has(&rep, "pii_combination"), "{body}: {:?}", rep.findings);
+            assert_ne!(rep.max_severity(), Severity::High, "{body}");
+            assert_ne!(act, ACTION_HOLD, "{body}: {:?}", rep.findings);
+        }
+        for body in [
+            "하나 더 문의드립니다. 연락처 010-2345-6789",
+            "Please call our account manager at 010-2345-6789.",
+            "우리은행 고객센터 02-1234-5678 로 연락 주세요.",
+            "입금 확인 후 사업자등록번호 214-86-18758 로 세금계산서 발행",
+        ] {
+            let (rep, _) = default_scan(body);
+            assert!(!has(&rep, "bank_account"), "{body}: {:?}", rep.findings);
+        }
+    }
+
+    #[test]
+    fn real_pii_combinations_still_hold() {
+        let mobiles = "010-1111-2222, 010-3333-4444, 010-5555-6666, 010-7777-8888, 010-9999-0000";
+        for body in [
+            format!("주민등록번호 900101-1234567 연락처 {mobiles}"),
+            "명단: 홍길동 주민등록번호 900101-1234567 카드 4111 1111 1111 1111".to_string(),
+            "카드번호 4111-1111-1111-1111 결제 계좌 국민은행 123456-01-234567".to_string(),
+        ] {
+            let (rep, act) = default_scan(&body);
+            assert!(has(&rep, "pii_combination"), "{body}: {:?}", rep.findings);
+            assert_eq!(act, ACTION_HOLD, "{body}");
+        }
+        // A card alone matched by the account pattern too is one value, not two.
+        let (rep, _) = default_scan("결제 계좌 대신 카드 4111-1111-1111-1111 사용");
+        assert!(!has(&rep, "pii_combination"), "{:?}", rep.findings);
+        // Account + business numbers only: nothing personal.
+        let (rep, _) = default_scan(
+            "입금 계좌: 123456-01-234567 (예금주 (주)한빛소프트, 사업자등록번호 214-86-18758)",
+        );
+        assert!(has(&rep, "bank_account"), "{:?}", rep.findings);
+        assert!(!has(&rep, "pii_combination"), "{:?}", rep.findings);
+        // A bulk list of mobiles is still bulk.
+        let list: String = (0..25)
+            .map(|i| format!("010-2{i:03}-{:04}\r\n", 1000 + i))
+            .collect();
+        let (rep, _) = default_scan(&list);
+        assert!(has(&rep, "pii_combination"), "{:?}", rep.findings);
+    }
+
+    #[test]
+    fn real_bank_accounts_are_detected() {
+        for body in [
+            "입금 계좌: 123456-01-234567",
+            "계좌번호 110-123-456789 로 송금 바랍니다",
+            "기업은행 012-345678-01-012 입금 부탁드립니다",
+            "KB 123456-78-901234",
+            "Bank account number: 1002-345-678901",
+        ] {
+            let (rep, _) = default_scan(body);
+            assert!(has(&rep, "bank_account"), "{body}: {:?}", rep.findings);
+        }
+    }
 }
