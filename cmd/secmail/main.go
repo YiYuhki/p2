@@ -549,6 +549,10 @@ func run(cfgPath, components string, log *slog.Logger) error {
 			if interval <= 0 {
 				interval = 24 * time.Hour
 			}
+			recipients, invalid := notify.FilterRecipients(recipients)
+			if len(invalid) > 0 {
+				log.Warn("dlp.digest: skipping recipients that are not plain mailboxes", "skipped", invalid)
+			}
 			dm := digest.New(st, notify.NewSMTPSender(upstreamOpts(cfg)), cfg.DLP.NotifyFrom, "보안메일", recipients, loc)
 			if dm == nil {
 				log.Warn("dlp.digest.enabled set but no notify_from/recipients; digest disabled")

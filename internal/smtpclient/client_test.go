@@ -3,7 +3,9 @@ package smtpclient
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
+	"net"
 	"net/textproto"
 	"strings"
 	"testing"
@@ -71,5 +73,45 @@ func TestSendRefusesInvalidRecipient(t *testing.T) {
 		if err := Send(o, "otp@example.com", to, []byte("x")); !errors.Is(err, ErrInvalidRecipient) {
 			t.Errorf("Send(%q) = %v, want ErrInvalidRecipient", to, err)
 		}
+	}
+}
+
+// SendPartialContext gives up when its context is done even though the next
+// hop's per-command timeout is far longer (it stalls after RCPT).
+func TestSendPartialContextHonorsDeadline(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		tp := textproto.NewConn(c)
+		tp.PrintfLine("220 fake")
+		for {
+			line, err := tp.ReadLine()
+			if err != nil {
+				return
+			}
+			if strings.HasPrefix(strings.ToUpper(line), "RCPT") {
+				continue // never answer
+			}
+			tp.PrintfLine("250 ok")
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = SendPartialContext(ctx, Options{Addr: l.Addr().String(), Timeout: time.Minute},
+		"a@example.com", []string{"b@example.com"}, []byte("Subject: x\r\n\r\nhi\r\n"))
+	if err == nil || IsResultUnknown(err) {
+		t.Fatalf("want a definite failure, got %v", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("send took %v despite a 200ms context", d)
 	}
 }

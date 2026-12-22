@@ -230,6 +230,13 @@ type session struct {
 	// was then refused (greylisted): the upstream transaction must be rebuilt
 	// with only the accepted recipients before DATA.
 	upExtra bool
+	// broken is set when the upstream connection was lost while a
+	// transaction was open. The local envelope is kept (go-smtp still holds
+	// the accepted recipients), but the upstream no longer has it, so further
+	// RCPTs and the message are tempfailed until RSET or the transaction ends:
+	// the sender retries the whole transaction later instead of getting a
+	// 503 (and bouncing recipients that were already accepted).
+	broken bool
 }
 
 var (
@@ -320,8 +327,11 @@ func (s *session) Mail(from string, opts *smtp.MailOptions) error {
 }
 
 func (s *session) Rcpt(to string, _ *smtp.RcptOptions) error {
-	if s.up == nil || !s.inTx {
+	if !s.inTx {
 		return errNoMail
+	}
+	if s.broken || s.up == nil {
+		return errUpstreamUnavailable
 	}
 	if len(s.b.opts.RecipientDomains) > 0 && !domainIn(to, s.b.opts.RecipientDomains) {
 		return errRelayDenied
@@ -358,7 +368,7 @@ func domainIn(addr string, domains []string) bool {
 }
 
 func (s *session) Data(r io.Reader) error {
-	if s.up == nil || !s.inTx || len(s.rcpt) == 0 {
+	if !s.inTx || len(s.rcpt) == 0 {
 		return &smtp.SMTPError{Code: 503, EnhancedCode: smtp.EnhancedCode{5, 5, 1}, Message: "Need RCPT command"}
 	}
 	if d := s.b.opts.DataTimeout; d > 0 && s.conn != nil && s.conn.Conn() != nil {
@@ -366,6 +376,11 @@ func (s *session) Data(r io.Reader) error {
 		// so this bounds the whole transfer (clamped to the session cap by
 		// LimitListener). The next command line resets it.
 		_ = s.conn.Conn().SetReadDeadline(time.Now().Add(d))
+	}
+	if s.broken || s.up == nil {
+		// The upstream went away mid-transaction: go-smtp discards the
+		// body and the sender retries later.
+		return errUpstreamUnavailable
 	}
 	raw, err := io.ReadAll(r)
 	if err != nil {
@@ -537,6 +552,7 @@ func (s *session) resetState() {
 	s.upOpts = nil
 	s.rcpt = nil
 	s.upExtra = false
+	s.broken = false
 }
 
 func (s *session) Reset() {
@@ -546,15 +562,18 @@ func (s *session) Reset() {
 	s.resetState()
 }
 
-// closeUpstream drops the upstream connection. Any open transaction went
-// with it, so the local envelope is cleared too: it must never describe a
-// transaction the upstream does not hold.
+// closeUpstream drops the upstream connection. An open transaction went with
+// it: it is marked broken (see session.broken) rather than cleared, so the
+// client's later RCPT and DATA get a temporary failure, not 503. RSET, a
+// failed or completed DATA, or the next MAIL (which re-dials) clears it.
 func (s *session) closeUpstream() {
 	if s.up != nil {
 		s.up.Close()
 		s.up = nil
 	}
-	s.resetState()
+	if s.inTx {
+		s.broken = true
+	}
 }
 
 func (s *session) Logout() error {

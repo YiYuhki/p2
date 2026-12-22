@@ -63,7 +63,8 @@ func TestBoundedTable(t *testing.T) {
 	now := time.Now()
 	g := New(time.Minute, time.Hour)
 	g.now = func() time.Time { return now }
-	g.maxEntries, g.maxPendingIP = 50, 5
+	g.setMaxEntries(50)
+	g.maxPendingIP = 5
 	// One address floods: only maxPendingIP of its entries are kept.
 	for i := 0; i < 100; i++ {
 		if g.Allow("192.0.2.7", "a@ext", "u"+itoa(i)+"@us") {
@@ -194,7 +195,7 @@ func TestIPv6FloodDoesNotEvictLegitimateSenders(t *testing.T) {
 	}
 	// One /64 alone stays within its aggregate cap.
 	flood(1)
-	if got := len(g.pending[netKey(ip6(0, 0))]); got != DefaultMaxPendingPerNet {
+	if got := g.nets.n[netKey(ip6(0, 0))]; got != DefaultMaxPendingPerNet {
 		t.Fatalf("/64 pending = %d, want the per-network cap %d", got, DefaultMaxPendingPerNet)
 	}
 	// Enough /64s to overflow the whole table: eviction must hit them, not
@@ -212,8 +213,8 @@ func TestIPv6FloodDoesNotEvictLegitimateSenders(t *testing.T) {
 }
 
 // The aggregate per-network cap is checked in addition to the per-address
-// one: addresses of one /24 together cannot exceed it, but one address at its
-// own quota does not block a neighbour.
+// one. At the network cap a new triplet is still recorded: the oldest pending
+// entry of the network's largest address is evicted for it.
 func TestPerNetworkAggregateCap(t *testing.T) {
 	now := time.Now()
 	g := New(time.Minute, time.Hour)
@@ -224,34 +225,184 @@ func TestPerNetworkAggregateCap(t *testing.T) {
 			g.Allow("192.0.2."+itoa(a), "a@ext", "u"+itoa(a)+"-"+itoa(r)+"@us")
 		}
 	}
-	if n := g.Len(); n != 7 {
+	if n := g.Len(); n != 7 || g.nets.n[netKey("192.0.2.1")] != 7 {
 		t.Fatalf("entries = %d, want the network cap 7", n)
+	}
+	for ip, q := range g.ipQ {
+		if len(q) > 3 {
+			t.Fatalf("%s holds %d pending, over the per-address cap", ip, len(q))
+		}
+	}
+	// Address .5 came last and has entries recorded although the network
+	// was at its cap.
+	if len(g.ipQ["192.0.2.5"]) == 0 {
+		t.Fatal("a neighbour arriving at the network cap was not recorded")
 	}
 	// Another network is unaffected.
 	g.Allow("192.0.3.1", "a@ext", "b@us")
 	if n := g.Len(); n != 8 {
 		t.Fatalf("entries = %d, want 8", n)
 	}
-	// Passing frees network slots.
-	now = now.Add(2 * time.Minute)
-	if !g.Allow("192.0.2.1", "a@ext", "u1-0@us") {
-		t.Fatal("recorded triplet should pass")
-	}
+	// A newcomer address of the full network is recorded and passes.
 	if g.Allow("192.0.2.9", "a@ext", "new@us") {
 		t.Fatal("new triplet must be deferred")
 	}
-	if _, ok := g.seen[key(netKey("192.0.2.9"), "a@ext", "new@us")]; !ok {
-		t.Fatal("a freed network slot should record a new triplet")
+	now = now.Add(2 * time.Minute)
+	if !g.Allow("192.0.2.9", "a@ext", "new@us") {
+		t.Fatal("newcomer at the network cap should pass on retry")
+	}
+	if n := g.nets.n[netKey("192.0.2.9")]; n != 6 {
+		t.Fatalf("network pending after pass = %d, want 6", n)
 	}
 }
 
-// Eviction takes from the network with the most pending entries and keeps
-// the indexes consistent.
+// Neighbour scenario: two addresses fill their /24's pending cap with
+// never-retried triplets; a legitimate sender on a third address of that /24
+// is still recorded and passes on retry, at the flooders' expense.
+func TestNeighboursFillingNetworkCap(t *testing.T) {
+	now := time.Now()
+	g := New(5*time.Minute, 36*time.Hour)
+	g.now = func() time.Time { return now }
+	g.maxPendingIP = 500 // so two addresses can fill the 1000 network cap
+	for _, ip := range []string{"203.0.113.7", "203.0.113.8"} {
+		for r := 0; r < 600; r++ {
+			g.Allow(ip, "x@spam.example", ip+"-"+itoa(r)+"@us")
+		}
+	}
+	nk := netKey("203.0.113.7")
+	if g.nets.n[nk] != DefaultMaxPendingPerNet {
+		t.Fatalf("network pending = %d, want the cap", g.nets.n[nk])
+	}
+	for i := 0; i < 20; i++ {
+		if g.Allow("203.0.113.20", "news@legit.example", "u"+itoa(i)+"@us") {
+			t.Fatal("first attempt must be deferred")
+		}
+	}
+	if g.nets.n[nk] != DefaultMaxPendingPerNet || len(g.ipQ["203.0.113.7"])+len(g.ipQ["203.0.113.8"]) != DefaultMaxPendingPerNet-20 {
+		t.Fatalf("flooders did not pay: net %d, .7 %d, .8 %d", g.nets.n[nk], len(g.ipQ["203.0.113.7"]), len(g.ipQ["203.0.113.8"]))
+	}
+	now = now.Add(10 * time.Minute)
+	for i := 0; i < 20; i++ {
+		if !g.Allow("203.0.113.20", "news@legit.example", "u"+itoa(i)+"@us") {
+			t.Fatalf("legitimate neighbour %d starved", i)
+		}
+	}
+}
+
+// /64 flood: many addresses of one /64 each fill their per-address quota; a
+// legitimate address in the same /64 is still recorded and passes.
+func TestIPv6SubnetFloodNeighbourPasses(t *testing.T) {
+	now := time.Now()
+	g := New(5*time.Minute, 36*time.Hour)
+	g.now = func() time.Time { return now }
+	for a := 0; a < 50; a++ {
+		for r := 0; r < g.maxPendingIP; r++ {
+			g.Allow(ip6(7, a), "x@spam.example", "u"+itoa(a)+"-"+itoa(r)+"@us")
+		}
+	}
+	if n := g.nets.n[netKey(ip6(7, 0))]; n != DefaultMaxPendingPerNet {
+		t.Fatalf("/64 pending = %d, want the cap", n)
+	}
+	legit := ip6(7, 4000)
+	if g.Allow(legit, "news@legit.example", "ceo@us") {
+		t.Fatal("first attempt must be deferred")
+	}
+	now = now.Add(10 * time.Minute)
+	if !g.Allow(legit, "news@legit.example", "ceo@us") {
+		t.Fatal("legitimate address of a flooded /64 starved")
+	}
+}
+
+// Regression: passed entries were evicted only when nothing was pending, so
+// a table full of passed entries left about one pending slot and every
+// first-time sender was greylisted forever. Passed entries are now capped
+// below the table size.
+func TestTableFullOfPassedEntries(t *testing.T) {
+	now := time.Now()
+	g := New(time.Minute, 36*time.Hour)
+	g.now = func() time.Time { return now }
+	g.setMaxEntries(1000)
+	g.maxPendingIP = 1000
+	// Five busy senders (separate networks) pass 2000 triplets in all.
+	for round := 0; round < 10; round++ {
+		for a := 0; a < 5; a++ {
+			for r := 0; r < 40; r++ {
+				g.Allow("198.51."+itoa(a)+".1", "s@busy.example", "u"+itoa(round)+"-"+itoa(r)+"@us")
+			}
+		}
+		now = now.Add(2 * time.Minute)
+		for a := 0; a < 5; a++ {
+			for r := 0; r < 40; r++ {
+				if !g.Allow("198.51."+itoa(a)+".1", "s@busy.example", "u"+itoa(round)+"-"+itoa(r)+"@us") {
+					t.Fatal("busy sender's retry should pass")
+				}
+			}
+		}
+	}
+	if g.passed.Len() != 800 || g.Len() != 800 {
+		t.Fatalf("passed = %d, table = %d, want 800 (80%% of 1000)", g.passed.Len(), g.Len())
+	}
+	const legit = 20
+	ip := func(i int) string { return "192.0." + itoa(100+i) + ".25" }
+	for i := 0; i < legit; i++ {
+		if g.Allow(ip(i), "news@legit"+itoa(i)+".example", "ceo@us") {
+			t.Fatal("first attempt must be deferred")
+		}
+	}
+	now = now.Add(2 * time.Minute)
+	for i := 0; i < legit; i++ {
+		if !g.Allow(ip(i), "news@legit"+itoa(i)+".example", "ceo@us") {
+			t.Fatalf("legitimate sender %d greylisted forever (%d/%d passed)", i, i, legit)
+		}
+	}
+	if g.passed.Len() > 800 || g.Len() > 1000 {
+		t.Fatalf("caps exceeded: passed %d, table %d", g.passed.Len(), g.Len())
+	}
+}
+
+// Beyond the passed cap the least recently used passed entry goes.
+func TestPassedLRUEviction(t *testing.T) {
+	now := time.Now()
+	g := New(time.Minute, time.Hour)
+	g.now = func() time.Time { return now }
+	g.setMaxEntries(10) // 8 passed at most
+	pass := func(i int) {
+		t.Helper()
+		g.Allow("192.0.2.1", "a@ext", "u"+itoa(i)+"@us")
+		now = now.Add(2 * time.Minute)
+		if !g.Allow("192.0.2.1", "a@ext", "u"+itoa(i)+"@us") {
+			t.Fatalf("triplet %d should pass", i)
+		}
+	}
+	has := func(i int) bool { _, ok := g.seen[key(netKey("192.0.2.1"), "a@ext", "u"+itoa(i)+"@us")]; return ok }
+	for i := 0; i < 8; i++ {
+		pass(i)
+	}
+	g.Allow("192.0.2.1", "a@ext", "u0@us") // touch 0: 1 is now the LRU
+	pass(8)
+	if !has(0) || has(1) || !has(8) || g.passed.Len() != 8 {
+		t.Fatalf("LRU eviction wrong: 0=%v 1=%v 8=%v passed=%d", has(0), has(1), has(8), g.passed.Len())
+	}
+	pass(9) // evicts 2
+	if has(2) || !has(3) {
+		t.Fatalf("second eviction wrong: 2=%v 3=%v", has(2), has(3))
+	}
+	// Sweep keeps the LRU consistent.
+	now = now.Add(2 * time.Hour)
+	g.Sweep()
+	if g.Len() != 0 || g.passed.Len() != 0 {
+		t.Fatalf("after sweep: table %d, passed %d", g.Len(), g.passed.Len())
+	}
+}
+
+// Eviction from a full table takes from the network with the most pending
+// entries and keeps the indexes consistent.
 func TestEvictsFromLargestNetwork(t *testing.T) {
 	now := time.Now()
 	g := New(time.Minute, time.Hour)
 	g.now = func() time.Time { return now }
-	g.maxEntries, g.maxPendingIP, g.maxPendingNet = 10, 100, 100
+	g.setMaxEntries(10)
+	g.maxPendingIP, g.maxPendingNet = 100, 100
 	g.Allow("192.0.2.1", "a@ext", "small@us")
 	g.Allow("192.0.3.1", "a@ext", "small@us")
 	for r := 0; r < 20; r++ {
@@ -265,11 +416,17 @@ func TestEvictsFromLargestNetwork(t *testing.T) {
 			t.Fatalf("small network %s was evicted", ip)
 		}
 	}
-	if got, want := len(g.pending[netKey("203.0.113.5")]), 8; got != want || g.pendingIP["203.0.113.5"] != want {
-		t.Fatalf("flooding network pending = %d/%d, want %d", got, g.pendingIP["203.0.113.5"], want)
+	nk := netKey("203.0.113.5")
+	if got, want := g.nets.n[nk], 8; got != want || len(g.ipQ["203.0.113.5"]) != want || g.netIPs[nk].n["203.0.113.5"] != want {
+		t.Fatalf("flooding network pending = %d/%d, want %d", got, len(g.ipQ["203.0.113.5"]), want)
 	}
+	// The survivors are the newest ones.
+	if g.ipQ["203.0.113.5"][0] != key(nk, "a@ext", "u12@us") {
+		t.Fatalf("oldest surviving entry %q", g.ipQ["203.0.113.5"][0])
+	}
+	now = now.Add(5 * time.Hour)
 	g.Sweep()
-	if got := len(g.pending[netKey("203.0.113.5")]); got != 8 || g.maxCount < 8 || len(g.byCount[8]) != 1 {
-		t.Fatalf("indexes after sweep: pending=%d maxCount=%d", got, g.maxCount)
+	if g.Len() != 0 || len(g.ipQ) != 0 || len(g.nets.n) != 0 || len(g.netIPs) != 0 {
+		t.Fatalf("indexes after sweep: %d %d %d %d", g.Len(), len(g.ipQ), len(g.nets.n), len(g.netIPs))
 	}
 }

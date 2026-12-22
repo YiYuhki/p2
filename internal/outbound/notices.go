@@ -138,6 +138,13 @@ func (s *Service) send(ctx context.Context, to []string, subject, body string) {
 	if s.notifier == nil || s.opts.NotifyFrom == "" {
 		return
 	}
+	to, invalid := notify.FilterRecipients(to)
+	if len(invalid) > 0 {
+		s.log.Warn("notice: skipping recipients that are not plain mailboxes", "skipped", invalid)
+	}
+	if len(to) == 0 {
+		return
+	}
 	msg := notify.Build(s.opts.NotifyFrom, "보안 메일 게이트웨이", to, subject, body, s.now())
 	if err := s.notifier.Send(ctx, s.opts.NotifyFrom, to, msg); err != nil {
 		s.log.Error("send notice failed", "to", to, "err", err)

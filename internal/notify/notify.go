@@ -30,6 +30,22 @@ func (s *SMTPSender) Send(_ context.Context, from string, to []string, msg []byt
 	return smtpclient.Send(s.opts, from, to, msg)
 }
 
+// FilterRecipients splits to into the plain mailboxes smtpclient.Send accepts
+// and the rest. Send refuses the whole message if any recipient is invalid,
+// so callers sending one notice to a list (envelope recipients, admins) must
+// send to valid and log invalid, rather than let one odd address drop the
+// notice for everyone.
+func FilterRecipients(to []string) (valid, invalid []string) {
+	for _, r := range to {
+		if smtpclient.ValidMailbox(r) {
+			valid = append(valid, r)
+		} else {
+			invalid = append(invalid, r)
+		}
+	}
+	return valid, invalid
+}
+
 // Build renders a UTF-8 plain-text message.
 func Build(from, fromName string, to []string, subject, body string, now time.Time) []byte {
 	var id [12]byte

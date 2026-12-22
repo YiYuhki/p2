@@ -3,6 +3,7 @@ package gateway
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -157,5 +158,132 @@ func TestUpstreamIdleDropRedialsBeforeData(t *testing.T) {
 		}
 		// Idle between transactions too (re-dial at MAIL).
 		time.Sleep(1500 * time.Millisecond)
+	}
+}
+
+// lossUpstream answers RCPT busy@ with 421 and closes the connection on RCPT
+// drop@ (a transport error); everything else is accepted.
+type lossUpstream struct{ upstream }
+
+type lossSession struct {
+	upSession
+	c *smtp.Conn
+}
+
+func (u *lossUpstream) NewSession(c *smtp.Conn) (smtp.Session, error) {
+	return &lossSession{upSession: upSession{u: &u.upstream}, c: c}, nil
+}
+
+func (s *lossSession) Rcpt(to string, o *smtp.RcptOptions) error {
+	switch {
+	case strings.HasPrefix(to, "busy@"):
+		return &smtp.SMTPError{Code: 421, EnhancedCode: smtp.EnhancedCode{4, 3, 2}, Message: "Too busy, closing"}
+	case strings.HasPrefix(to, "drop@"):
+		s.c.Conn().Close()
+		return nil
+	}
+	return s.upSession.Rcpt(to, o)
+}
+
+// Regression (M1): when the upstream was lost mid-transaction (421 or a
+// transport error on RCPT), the session dropped its envelope, so the next
+// RCPT got 503 "Need MAIL" and DATA (after 354) 503 "Need RCPT": sending MTAs
+// bounced recipients that had already been accepted. The transaction is now
+// kept but broken: RCPT and the end of DATA are tempfailed (451 4.4.1), and
+// after RSET a new transaction re-dials and is delivered.
+func TestUpstreamLostMidTransactionTempfails(t *testing.T) {
+	for _, lost := range []string{"busy@example.com", "drop@example.com"} {
+		t.Run(lost, func(t *testing.T) {
+			up := &lossUpstream{}
+			be := NewBackend(passProc{}, BackendOptions{
+				Upstream: UpstreamOptions{Addr: serve(t, up), Timeout: 5 * time.Second},
+			}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			c, err := smtp.Dial(serve(t, be))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			want451 := func(what string, err error) {
+				t.Helper()
+				var se *smtp.SMTPError
+				if !errors.As(err, &se) || se.Code != 451 || se.EnhancedCode != (smtp.EnhancedCode{4, 4, 1}) {
+					t.Fatalf("%s: want 451 4.4.1, got %v", what, err)
+				}
+			}
+			if err := c.Mail("a@ext.org", nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Rcpt("u@example.com", nil); err != nil {
+				t.Fatal(err)
+			}
+			want451("RCPT "+lost, c.Rcpt(lost, nil))
+			want451("RCPT after loss", c.Rcpt("v@example.com", nil))
+			w, err := c.Data()
+			if err != nil {
+				t.Fatalf("DATA: %v", err)
+			}
+			io.WriteString(w, "Subject: x\r\n\r\nbody\r\n")
+			want451("end of DATA", w.Close())
+			up.mu.Lock()
+			n := len(up.msgs)
+			up.mu.Unlock()
+			if n != 0 {
+				t.Fatalf("upstream got %d messages from the broken transaction", n)
+			}
+
+			if err := c.Reset(); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Mail("a@ext.org", nil); err != nil {
+				t.Fatalf("MAIL after RSET: %v", err)
+			}
+			for _, r := range []string{"u@example.com", "v@example.com"} {
+				if err := c.Rcpt(r, nil); err != nil {
+					t.Fatalf("RCPT %s after RSET: %v", r, err)
+				}
+			}
+			w, err = c.Data()
+			if err != nil {
+				t.Fatal(err)
+			}
+			io.WriteString(w, "Subject: y\r\n\r\nbody\r\n")
+			if err := w.Close(); err != nil {
+				t.Fatalf("new transaction: %v", err)
+			}
+			m := up.last(t)
+			if m.from != "a@ext.org" || strings.Join(m.to, ",") != "u@example.com,v@example.com" {
+				t.Fatalf("relayed as %+v", m)
+			}
+		})
+	}
+}
+
+// A lost upstream with no recipient accepted yet: RCPT keeps being
+// tempfailed (not 503) until RSET.
+func TestUpstreamLostOnFirstRcpt(t *testing.T) {
+	up := &lossUpstream{}
+	be := NewBackend(passProc{}, BackendOptions{
+		Upstream: UpstreamOptions{Addr: serve(t, up), Timeout: 5 * time.Second},
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s := &session{b: be, remote: "192.0.2.1:2525"}
+	defer s.Logout()
+	if err := s.Mail("a@ext.org", nil); err != nil {
+		t.Fatal(err)
+	}
+	var se *smtp.SMTPError
+	for _, r := range []string{"busy@example.com", "u@example.com"} {
+		if err := s.Rcpt(r, nil); !errors.As(err, &se) || se.Code != 451 {
+			t.Fatalf("RCPT %s: want 451, got %v", r, err)
+		}
+	}
+	if err := s.Mail("b@ext.org", nil); !errors.As(err, &se) || se.Code != 503 {
+		t.Fatalf("nested MAIL: want 503, got %v", err)
+	}
+	s.Reset()
+	if err := s.Mail("a@ext.org", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Rcpt("u@example.com", nil); err != nil {
+		t.Fatalf("RCPT after RSET: %v", err)
 	}
 }

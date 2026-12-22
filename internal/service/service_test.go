@@ -18,6 +18,7 @@ import (
 	"github.com/yiyuhki/p2/internal/mimeproc"
 	"github.com/yiyuhki/p2/internal/model"
 	"github.com/yiyuhki/p2/internal/queue"
+	"github.com/yiyuhki/p2/internal/smtpclient"
 	"github.com/yiyuhki/p2/internal/storage"
 	"github.com/yiyuhki/p2/internal/store"
 )
@@ -642,5 +643,42 @@ func TestBlockedExtensionVerdictNotReused(t *testing.T) {
 	}
 	if l2 := mk("copy.pdf"); l2.Status != model.StatusClean {
 		t.Fatalf("analysis not reused: %s", l2.Status)
+	}
+}
+
+// strictSender refuses the whole message if any recipient is not a plain
+// mailbox, as smtpclient.Send does.
+type strictSender struct{ capSender }
+
+func (c *strictSender) Send(ctx context.Context, from string, to []string, msg []byte) error {
+	for _, r := range to {
+		if !smtpclient.ValidMailbox(r) {
+			return smtpclient.ErrInvalidRecipient
+		}
+	}
+	return c.capSender.Send(ctx, from, to, msg)
+}
+
+// Regression (L3): one envelope recipient that is not a plain mailbox made
+// smtpclient.Send refuse the whole verdict notice, so nobody was told. It is
+// now skipped and the others are notified.
+func TestVerdictNoticeSkipsInvalidRecipients(t *testing.T) {
+	s, _, _, _, _ := newSvc(t)
+	cs := &strictSender{}
+	s.opts.NotifyRecipients = true
+	s.opts.Notifier = cs
+	s.opts.NotifyFrom = "secmail@example.com"
+	ctx := context.Background()
+	links, err := s.Quarantine(ctx, &model.Message{RcptTo: []string{"user@corp.example", `"odd x"@corp.example`, "two@corp.example"}, Subject: "s"},
+		[]*mimeproc.Extracted{{Filename: "invoice.pdf", ContentType: "application/pdf", Data: []byte("%PDF")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyVerdict(ctx, model.Verdict{AttachmentID: links[0].AttachmentID, Status: model.StatusClean}); err != nil {
+		t.Fatal(err)
+	}
+	got := cs.wait(t)
+	if len(got) != 1 || !strings.HasPrefix(got[0], "user@corp.example,two@corp.example|") || strings.Contains(got[0], "odd x") {
+		t.Fatalf("notice: %v", got)
 	}
 }

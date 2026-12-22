@@ -313,7 +313,15 @@ func (s *Service) afterVerdict(ctx context.Context, v model.Verdict) {
 			MailFrom: mailFrom, RcptTo: rcpt, Subject: subject,
 		})
 	}
-	if notifyRcpt && len(rcpt) > 0 {
+	if notifyRcpt {
+		var invalid []string
+		if rcpt, invalid = notify.FilterRecipients(rcpt); len(invalid) > 0 {
+			s.log.Warn("verdict notice: skipping recipients that are not plain mailboxes",
+				"attachment", v.AttachmentID, "skipped", invalid)
+		}
+		notifyRcpt = len(rcpt) > 0
+	}
+	if notifyRcpt {
 		body := verdictBody(v.Status, filename, subject, v.ThreatName)
 		msg := notify.Build(s.opts.NotifyFrom, "보안 메일 게이트웨이", rcpt, verdictSubject(v.Status), body, s.now())
 		go func() {

@@ -259,7 +259,7 @@ func TestReleaseFailureReopensHold(t *testing.T) {
 	e := setup(t, nil)
 	e.send("kim@example.com", []string{"partner@ext.org"}, mail("x", "AKIAIOSFODNN7EXAMPLE"))
 	holds, _ := e.store.ListHolds(context.Background(), model.HoldHeld, 10, store.Page{})
-	e.svc.relay = func(string, []string, []byte) ([]smtpclient.RcptFailure, error) {
+	e.svc.relay = func(context.Context, string, []string, []byte) ([]smtpclient.RcptFailure, error) {
 		return nil, errors.New("next hop down")
 	}
 	if err := e.svc.Release(context.Background(), holds[0].ID, "sec"); err == nil {
@@ -338,8 +338,8 @@ func TestReleaseResultUnknownKeepsReleased(t *testing.T) {
 		t.Fatalf("holds %d", len(holds))
 	}
 	hop := smtpclient.Options{Addr: fakeNextHop(t, ""), Timeout: 5 * time.Second}
-	e.svc.relay = func(from string, to []string, msg []byte) ([]smtpclient.RcptFailure, error) {
-		return smtpclient.SendPartial(hop, from, to, msg)
+	e.svc.relay = func(ctx context.Context, from string, to []string, msg []byte) ([]smtpclient.RcptFailure, error) {
+		return smtpclient.SendPartialContext(ctx, hop, from, to, msg)
 	}
 	err := e.svc.Release(ctx, holds[0].ID, "sec")
 	if err == nil || !smtpclient.IsResultUnknown(err) || !strings.Contains(err.Error(), RelayUnknown) {
@@ -837,7 +837,7 @@ func TestReleaseFailureAfterCancelReopens(t *testing.T) {
 	e.send("kim@example.com", []string{"partner@ext.org"}, mail("x", "AKIAIOSFODNN7EXAMPLE"))
 	holds, _ := e.store.ListHolds(context.Background(), model.HoldHeld, 10, store.Page{})
 	ctx, cancel := context.WithCancel(context.Background())
-	e.svc.relay = func(string, []string, []byte) ([]smtpclient.RcptFailure, error) {
+	e.svc.relay = func(context.Context, string, []string, []byte) ([]smtpclient.RcptFailure, error) {
 		cancel()
 		return nil, errors.New("next hop down")
 	}
@@ -885,5 +885,104 @@ func TestJanitorRecoversAbandonedReleases(t *testing.T) {
 	before := e.next.count()
 	if err := e.svc.Release(ctx, holds[0].ID, "sec"); err != nil || e.next.count() != before+1 {
 		t.Fatalf("re-release: %v", err)
+	}
+}
+
+// ctxStore fails hold updates on a done context, as the Postgres store does.
+type ctxStore struct{ store.Store }
+
+func (s ctxStore) SetHoldReason(ctx context.Context, id, reason string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.Store.SetHoldReason(ctx, id, reason)
+}
+
+func (s ctxStore) ReopenHold(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.Store.ReopenHold(ctx, id)
+}
+
+// Regression (L2): the relay ignored the release context and could outlast
+// it, after which recording the outcome (reopen, result unknown) failed on
+// the expired context. The relay now gets its own deadline and the outcome
+// is recorded on a fresh context.
+func TestReleaseRelayTimeoutStillRecordsOutcome(t *testing.T) {
+	e := setup(t, nil)
+	ctx := context.Background()
+	e.svc.store = ctxStore{e.svc.store}
+	old := relayTimeout
+	relayTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { relayTimeout = old })
+	for _, unknown := range []bool{false, true} {
+		e.send("kim@example.com", []string{"partner@ext.org"}, mail("x", "AKIAIOSFODNN7EXAMPLE"))
+		holds, _ := e.store.ListHolds(ctx, model.HoldHeld, 10, store.Page{})
+		if len(holds) != 1 {
+			t.Fatalf("holds %d", len(holds))
+		}
+		e.svc.relay = func(rctx context.Context, _ string, _ []string, _ []byte) ([]smtpclient.RcptFailure, error) {
+			if _, ok := rctx.Deadline(); !ok {
+				t.Error("relay context has no deadline")
+			}
+			<-rctx.Done() // a next hop that never answers
+			if unknown {
+				return nil, &smtpclient.ResultUnknownError{Err: rctx.Err()}
+			}
+			return nil, rctx.Err()
+		}
+		if err := e.svc.Release(ctx, holds[0].ID, "sec"); err == nil {
+			t.Fatal("expected a relay error")
+		}
+		h, _ := e.store.GetHold(ctx, holds[0].ID)
+		if unknown {
+			if h.Status != model.HoldReleased || h.Reason != RelayUnknown {
+				t.Fatalf("result unknown not recorded: %s %q", h.Status, h.Reason)
+			}
+			continue
+		}
+		if h.Status != model.HoldHeld {
+			t.Fatalf("timed-out relay must reopen the hold, got %s %q", h.Status, h.Reason)
+		}
+		if err := e.store.DecideHold(ctx, h.ID, model.HoldRejected, "sec", "test", time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// The janitor must never treat a live release as abandoned.
+func TestStaleReleaseThresholdExceedsReleaseDuration(t *testing.T) {
+	if max := releasePrepTimeout + relayTimeout + recordTimeout; staleReleaseAfter <= max {
+		t.Fatalf("staleReleaseAfter %v <= longest release %v", staleReleaseAfter, max)
+	}
+}
+
+// strictBox refuses the whole message if any recipient is not a plain
+// mailbox, as smtpclient.Send does.
+type strictBox struct{ *mailbox }
+
+func (b strictBox) Send(ctx context.Context, from string, to []string, msg []byte) error {
+	for _, r := range to {
+		if !smtpclient.ValidMailbox(r) {
+			return smtpclient.ErrInvalidRecipient
+		}
+	}
+	return b.mailbox.Send(ctx, from, to, msg)
+}
+
+// Regression (L3): an admin list with one address that is not a plain
+// mailbox dropped the DLP notice for every admin.
+func TestNoticeSkipsInvalidRecipients(t *testing.T) {
+	e := setup(t, func(o *Options) { o.Admins = []string{"sec@example.com", "a%b@example.com", "ops@example.com"} })
+	e.svc.notifier = strictBox{e.box}
+	e.send("kim@example.com", []string{"partner@ext.org"}, mail("x", "AKIAIOSFODNN7EXAMPLE"))
+	e.box.waitFor(t, "sec@example.com,ops@example.com", "https://sec.example.com/dlp/")
+	e.box.mu.Lock()
+	defer e.box.mu.Unlock()
+	for _, m := range e.box.mail {
+		if strings.Contains(strings.Join(m.to, ","), "a%b") || strings.Contains(m.body, "a%b") {
+			t.Fatalf("invalid recipient kept: %v", m.to)
+		}
 	}
 }

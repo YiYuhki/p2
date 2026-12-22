@@ -88,10 +88,10 @@ func (s *Service) scanContext(ctx context.Context) (context.Context, context.Can
 	return context.WithTimeout(ctx, budget)
 }
 
-// Relayer delivers a released message (smtpclient.SendPartial in
-// production). failed lists recipients the next hop permanently refused while
-// the others were delivered (err == nil).
-type Relayer func(from string, to []string, msg []byte) (failed []smtpclient.RcptFailure, err error)
+// Relayer delivers a released message (smtpclient.SendPartialContext in
+// production) and must give up when ctx is done. failed lists recipients the
+// next hop permanently refused while the others were delivered (err == nil).
+type Relayer func(ctx context.Context, from string, to []string, msg []byte) (failed []smtpclient.RcptFailure, err error)
 
 type Service struct {
 	scanner  *dlp.Scanner
@@ -134,8 +134,8 @@ func New(sc *dlp.Scanner, st store.Store, obj storage.Storage, n notify.Sender, 
 	s := &Service{scanner: sc, store: st, storage: obj, notifier: n, opts: opts,
 		log: log.With("component", "dlp")}
 	s.dyn.Store(policyFrom(opts))
-	s.relay = func(from string, to []string, msg []byte) ([]smtpclient.RcptFailure, error) {
-		return smtpclient.SendPartial(opts.NextHop, from, to, msg)
+	s.relay = func(ctx context.Context, from string, to []string, msg []byte) ([]smtpclient.RcptFailure, error) {
+		return smtpclient.SendPartialContext(ctx, opts.NextHop, from, to, msg)
 	}
 	return s
 }
@@ -417,16 +417,27 @@ const RelayUnknown = "relay result unknown"
 // ErrNotHeld is returned when a hold was already decided (wraps store.ErrConflict).
 var ErrNotHeld = fmt.Errorf("hold is no longer pending: %w", store.ErrConflict)
 
+// The work after a release was claimed runs detached from the caller's
+// context (a client that disconnects mid-request must not leave the hold
+// RELEASED but unsent), in three separately bounded steps, so a slow relay
+// cannot use up the time needed to record its outcome.
 const (
-	// releaseTimeout bounds the work after a release was claimed (loading
-	// the stored copy, relaying, recording the outcome). It runs detached
-	// from the caller's context: a client that disconnects mid-request must
-	// not leave the hold RELEASED but unsent.
-	releaseTimeout = 2 * time.Minute
+	// releasePrepTimeout bounds loading the stored copy and marking the
+	// hold "relaying".
+	releasePrepTimeout = 2 * time.Minute
+	// recordTimeout bounds recording the relay outcome, on a fresh context.
+	recordTimeout = 30 * time.Second
 	// staleReleaseAfter is how long a release may stay marked in flight
-	// before the janitor treats it as abandoned (the process died).
-	staleReleaseAfter = 10 * time.Minute
+	// before the janitor treats it as abandoned (the process died). It
+	// exceeds the longest a live release can take (prep + relay + record),
+	// so the janitor never flags or reopens one still in progress.
+	staleReleaseAfter = 15 * time.Minute
 )
+
+// relayTimeout bounds the relay itself; the connection is closed when it
+// expires. It is well above the next-hop client's own timeouts for a normal
+// delivery (connect, commands, the final reply to DATA). A variable for tests.
+var relayTimeout = 8 * time.Minute
 
 // Release relays a held message to the next hop.
 func (s *Service) Release(ctx context.Context, id, by string) error {
@@ -454,18 +465,25 @@ func (s *Service) Release(ctx context.Context, id, by string) error {
 		}
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
-	defer cancel()
-	raw, err := s.load(ctx, h)
+	detached := context.WithoutCancel(ctx)
+	pctx, cancel := context.WithTimeout(detached, releasePrepTimeout)
+	raw, err := s.load(pctx, h)
 	if err == nil {
 		// From here on the next hop may accept the message: a crash must
 		// not lead to a reopen (and a second delivery).
-		err = s.store.SetHoldReason(ctx, id, model.HoldRelaying)
+		err = s.store.SetHoldReason(pctx, id, model.HoldRelaying)
 	}
+	cancel()
 	var failed []smtpclient.RcptFailure
 	if err == nil {
-		failed, err = s.relay(h.MailFrom, h.RcptTo, raw)
+		rctx, cancel := context.WithTimeout(detached, relayTimeout)
+		failed, err = s.relay(rctx, h.MailFrom, h.RcptTo, raw)
+		cancel()
 	}
+	// The outcome is recorded on a fresh context: the steps above may have
+	// used up their own deadlines.
+	ctx, cancel = context.WithTimeout(detached, recordTimeout)
+	defer cancel()
 	if err != nil && smtpclient.IsResultUnknown(err) {
 		// The next hop may already have accepted the message: never reopen
 		// (a second release would deliver it twice). Keep it RELEASED, flag

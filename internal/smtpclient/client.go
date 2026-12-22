@@ -3,6 +3,7 @@
 package smtpclient
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -25,33 +26,49 @@ type Options struct {
 
 // Dial connects, greets with HeloName and optionally upgrades to TLS.
 func Dial(o Options) (*smtp.Client, error) {
+	c, _, err := dial(context.Background(), o)
+	return c, err
+}
+
+// dial is Dial bounded by ctx: once ctx is done the TCP connection is closed,
+// so the handshake and every later command on the client fail promptly
+// (go-smtp sets its own per-command deadlines, which would override a
+// deadline set here). The caller must call stop when done with the client.
+func dial(ctx context.Context, o Options) (c *smtp.Client, stop func() bool, err error) {
 	if o.Timeout <= 0 {
 		o.Timeout = time.Minute
 	}
 	if o.HeloName == "" {
 		o.HeloName = "localhost"
 	}
-	conn, err := net.DialTimeout("tcp", o.Addr, o.Timeout)
+	raw, err := (&net.Dialer{Timeout: o.Timeout}).DialContext(ctx, "tcp", o.Addr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	stop = context.AfterFunc(ctx, func() { raw.Close() })
+	fail := func(err error) (*smtp.Client, func() bool, error) {
+		stop()
+		raw.Close()
+		return nil, nil, err
+	}
+	conn := raw
 	if o.StartTLS {
 		host, _, _ := net.SplitHostPort(o.Addr)
 		conn, err = startTLS(conn, o.HeloName, &tls.Config{
 			ServerName: host, InsecureSkipVerify: o.InsecureSkipVerify, MinVersion: tls.VersionTLS12,
 		}, o.Timeout)
 		if err != nil {
-			return nil, err
+			return fail(err)
 		}
 	}
-	c := smtp.NewClient(conn)
+	c = smtp.NewClient(conn)
 	c.CommandTimeout = o.Timeout
 	c.SubmissionTimeout = 5 * o.Timeout
 	if err := c.Hello(o.HeloName); err != nil {
 		c.Close()
-		return nil, err
+		return fail(err)
 	}
-	return c, nil
+	return c, stop, nil
 }
 
 // ResultUnknownError reports a failure after the whole message, including
@@ -165,10 +182,18 @@ type RcptFailure struct {
 // accepted, or a recipient gets a temporary (4xx) refusal, nothing is sent
 // and an error is returned (with failed listing the permanent refusals).
 func SendPartial(o Options, from string, to []string, msg []byte) (failed []RcptFailure, err error) {
-	c, err := Dial(o)
+	return SendPartialContext(context.Background(), o, from, to, msg)
+}
+
+// SendPartialContext is SendPartial bounded by ctx: when ctx is done the
+// connection is closed. Cancellation before the terminating "." is a definite
+// failure; after it, a *ResultUnknownError as usual.
+func SendPartialContext(ctx context.Context, o Options, from string, to []string, msg []byte) (failed []RcptFailure, err error) {
+	c, stop, err := dial(ctx, o)
 	if err != nil {
 		return nil, err
 	}
+	defer stop()
 	defer c.Close()
 	failed, err = sendMailPartial(c, from, to, msg, true)
 	if err != nil {
