@@ -155,3 +155,22 @@ func TestDMARCSubdomainPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestUnalignedTempErrorDoesNotSoftenReject(t *testing.T) {
+	e := New(fakeResolver{txt: map[string][]string{"_dmarc.victim.com": {"v=DMARC1; p=reject"}}}, 0)
+	for _, tc := range []struct {
+		name, spf, spfDomain string
+		dkim                 []Signature
+		want                 string
+	}{
+		{"unaligned spf", "temperror", "attacker.net", nil, "fail"},
+		{"unaligned dkim", "fail", "attacker.net", []Signature{{Result: "temperror", Domain: "attacker.net"}}, "fail"},
+		{"aligned spf", "temperror", "victim.com", nil, "temperror"},
+		{"aligned dkim", "fail", "attacker.net", []Signature{{Result: "temperror", Domain: "mail.victim.com"}}, "temperror"},
+	} {
+		r := e.EvaluateResult(context.Background(), "victim.com", tc.spf, tc.spfDomain, tc.dkim)
+		if r.Verdict != tc.want || r.Policy != "reject" {
+			t.Errorf("%s: got %s/%s, want %s/reject", tc.name, r.Verdict, r.Policy, tc.want)
+		}
+	}
+}

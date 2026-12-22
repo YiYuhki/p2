@@ -101,9 +101,15 @@ func (e *Evaluator) EvaluateResult(ctx context.Context, fromDomain, spfResult, s
 	if strings.EqualFold(spfResult, "pass") && aligned(spfDomain, fromDomain, aspf) {
 		return Result{AuthResults: frag("pass"), Verdict: "pass", Policy: policy}
 	}
-	// Nothing aligned. A transient underlying error → temperror (retry), not a
-	// hard fail of legitimate mail.
-	if isTemp(spfResult) || anyTemp(dkim) {
+	// Nothing aligned. A transient error on an identifier that would align →
+	// temperror (retry), not a hard fail of legitimate mail. A temperror on an
+	// unaligned identifier could never produce a pass, so it must not soften
+	// the verdict: a sender could provoke one to get past p=reject.
+	temp = isTemp(spfResult) && aligned(spfDomain, fromDomain, aspf)
+	for _, s := range dkim {
+		temp = temp || isTemp(s.Result) && aligned(s.Domain, fromDomain, adkim)
+	}
+	if temp {
 		return Result{AuthResults: frag("temperror"), Verdict: "temperror", Policy: policy}
 	}
 	return Result{AuthResults: frag("fail"), Verdict: "fail", Policy: sampled(policy, pctOf(rec), e.sample)}
@@ -179,15 +185,6 @@ func policyOf(rec string, subdomain bool) string {
 }
 
 func isTemp(result string) bool { return strings.EqualFold(result, "temperror") }
-
-func anyTemp(sigs []Signature) bool {
-	for _, s := range sigs {
-		if isTemp(s.Result) {
-			return true
-		}
-	}
-	return false
-}
 
 // lookupPolicy fetches the DMARC record for the domain, falling back to its
 // organizational domain (RFC 7489 §6.6.3). atOrg reports that the record is
