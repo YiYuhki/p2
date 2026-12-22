@@ -367,3 +367,48 @@ func TestParseOversizedHeaderBounded(t *testing.T) {
 		t.Fatalf("%d fields: %v", MaxHeaderFields, err)
 	}
 }
+
+// A multipart epilogue (what follows the close delimiter) is kept when the
+// tree is written back, also when its node is wrapped for the banner or
+// its content moves (replaceContent), and a delimiter-like line in it
+// makes the boundary change.
+func TestEpilogueKept(t *testing.T) {
+	raw := "From: a@b.c\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n--M\r\n" +
+		"Content-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\n" +
+		"Content-Type: text/plain; charset=us-ascii\r\n\r\nplain\r\n--A\r\n" +
+		"Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n<p>caf\xff</p>\r\n--A--\r\ninner epilogue\r\n--M--\r\nouter epilogue\r\n"
+	p := mustParse(t, []byte(raw))
+	if string(p.Epilogue) != "outer epilogue\r\n" || string(p.Children[0].Epilogue) != "inner epilogue" {
+		t.Fatalf("epilogues %q %q", p.Epilogue, p.Children[0].Epilogue)
+	}
+	out, err := p.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(string(out), "--M--\r\nouter epilogue\r\n") || !strings.Contains(string(out), "--A--\r\ninner epilogue\r\n--M") {
+		t.Fatalf("epilogue lost:\n%s", out)
+	}
+
+	wrapWithBanner(p.Children[0], bannerLeaf(banner, true))
+	p2 := Part{}
+	replaceContent(&p2, p)
+	for _, root := range []*Part{p, &p2} {
+		out, err := root.Bytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := mustParse(t, out)
+		if string(q.Epilogue) != "outer epilogue\r\n" || string(q.Children[0].Children[0].Epilogue) != "inner epilogue" {
+			t.Errorf("epilogue lost after wrapping:\n%s", out)
+		}
+	}
+
+	p = mustParse(t, []byte("From: a@b.c\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n--M\r\n\r\nx\r\n--M--\r\n--M\r\n"))
+	out, err = p.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "boundary=M") || !strings.HasSuffix(string(out), "--\r\n--M\r\n") {
+		t.Errorf("delimiter in the epilogue kept the boundary:\n%s", out)
+	}
+}

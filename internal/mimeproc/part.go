@@ -91,8 +91,11 @@ type Part struct {
 	// Body is the raw, transfer-encoded body. Nil for multipart nodes.
 	Body     []byte
 	Children []*Part
-	// Preamble/Epilogue of multipart nodes (usually empty).
+	// Preamble/Epilogue of multipart nodes (usually empty). Preamble is
+	// written before the first delimiter (with a CRLF of its own), Epilogue
+	// as it is after the close delimiter line.
 	Preamble []byte
+	Epilogue []byte
 	// Raw is the entity body exactly as parsed (for multipart nodes too),
 	// so a part can be re-parsed under another interpretation of its
 	// headers (see ParseEntity). It is not updated when the tree is
@@ -139,7 +142,7 @@ func (p *Part) IsMultipart() bool {
 
 // Parse reads a complete RFC 5322 message.
 //
-// Every Part.Body and Part.Preamble is a sub-slice of raw (capacity-capped,
+// Every Part.Body, Part.Preamble and Part.Epilogue is a sub-slice of raw (capacity-capped,
 // so appending to one never overwrites its neighbours) rather than a copy
 // made at each nesting level: a deeply nested message costs O(len(raw))
 // memory, not O(depth*len(raw)). Callers must not modify raw afterwards.
@@ -216,12 +219,12 @@ func (ps *parser) parseEntity(h textproto.Header, body []byte, depth int, count 
 		return nil, fmt.Errorf("mimeproc: %s without boundary", mt)
 	}
 	split := func(boundary string) error {
-		p.Children, p.Preamble, p.Boundary = nil, nil, boundary
+		p.Children, p.Preamble, p.Epilogue, p.Boundary = nil, nil, nil, boundary
 		if i := bytes.Index(body, []byte("--"+boundary)); i > 0 {
 			pre := bytes.TrimRight(body[:i], "\r\n")
 			p.Preamble = pre[:len(pre):len(pre)]
 		}
-		return ps.splitMultipart(body, boundary, func(ch textproto.Header, pb []byte) error {
+		epi, err := ps.splitMultipart(body, boundary, func(ch textproto.Header, pb []byte) error {
 			if *count++; *count > maxParts {
 				return ErrTooManyParts
 			}
@@ -232,6 +235,10 @@ func (ps *parser) parseEntity(h textproto.Header, body []byte, depth int, count 
 			p.Children = append(p.Children, child)
 			return nil
 		})
+		if err == nil && epi < len(body) {
+			p.Epilogue = body[epi:len(body):len(body)]
+		}
+		return err
 	}
 	err := split(boundary)
 	if err != nil && !errors.Is(err, ErrTooManyParts) && !errors.Is(err, ErrTooDeep) {
@@ -254,11 +261,13 @@ func (ps *parser) parseEntity(h textproto.Header, body []byte, depth int, count 
 }
 
 // splitMultipart walks the body parts of a multipart entity and calls fn with
-// each part's header and body, the body being a sub-slice of body. It follows
+// each part's header and body, the body being a sub-slice of body, and
+// returns the offset of the epilogue (what follows the close delimiter
+// line). It follows
 // the delimiter rules of go-message's textproto.MultipartReader (derived from
 // mime/multipart) so parse results are unchanged; it only avoids the copy that
 // reading every part through an io.Reader would make at each nesting level.
-func (ps *parser) splitMultipart(body []byte, boundary string, fn func(textproto.Header, []byte) error) error {
+func (ps *parser) splitMultipart(body []byte, boundary string, fn func(textproto.Header, []byte) error) (int, error) {
 	dashBoundary := []byte("--" + boundary)
 	nl := []byte("\r\n")
 	partsRead := 0
@@ -267,7 +276,7 @@ func (ps *parser) splitMultipart(body []byte, boundary string, fn func(textproto
 	for {
 		// NextPart: read lines until a delimiter line.
 		if pos >= len(body) {
-			return fmt.Errorf("mimeproc: multipart: NextPart: %w", io.EOF)
+			return 0, fmt.Errorf("mimeproc: multipart: NextPart: %w", io.EOF)
 		}
 		var line []byte
 		if end := bytes.IndexByte(body[pos:], '\n'); end >= 0 {
@@ -275,9 +284,9 @@ func (ps *parser) splitMultipart(body []byte, boundary string, fn func(textproto
 		} else {
 			// Last line without a newline: only a close delimiter is valid.
 			if isFinalBoundary(body[pos:], dashBoundary, nl) {
-				return nil
+				return len(body), nil
 			}
-			return fmt.Errorf("mimeproc: multipart: NextPart: %w", io.EOF)
+			return 0, fmt.Errorf("mimeproc: multipart: NextPart: %w", io.EOF)
 		}
 		pos += len(line)
 		if isDelimiterLine(line, dashBoundary, &nl, partsRead) {
@@ -286,15 +295,15 @@ func (ps *parser) splitMultipart(body []byte, boundary string, fn func(textproto
 			// MultipartReader does, then the body runs to the next delimiter.
 			h, hlen, err := ps.readHeader(body[pos:])
 			if err != nil {
-				return fmt.Errorf("mimeproc: multipart: %w", err)
+				return 0, fmt.Errorf("mimeproc: multipart: %w", err)
 			}
 			bs := pos + hlen
 			be, next, err := findBodyEnd(body, bs, dashBoundary, nl)
 			if err != nil {
-				return err
+				return 0, err
 			}
 			if err := fn(h, body[bs:be]); err != nil {
-				return err
+				return 0, err
 			}
 			pos = next
 			// The newline before the delimiter was consumed by findBodyEnd,
@@ -303,15 +312,15 @@ func (ps *parser) splitMultipart(body []byte, boundary string, fn func(textproto
 			continue
 		}
 		if isFinalBoundary(line, dashBoundary, nl) {
-			return nil
+			return pos, nil
 		}
 		if expectNewPart {
-			return fmt.Errorf("mimeproc: multipart: expecting a new Part; got line %q", line)
+			return 0, fmt.Errorf("mimeproc: multipart: expecting a new Part; got line %q", line)
 		}
 		if partsRead == 0 {
 			continue // preamble
 		}
-		return fmt.Errorf("mimeproc: multipart: unexpected line %q", line)
+		return 0, fmt.Errorf("mimeproc: multipart: unexpected line %q", line)
 	}
 }
 
@@ -417,7 +426,12 @@ func (p *Part) prepareBoundaries() {
 	boundary := params["boundary"]
 	collides := boundary == ""
 	if !collides {
+		// p's own preamble and epilogue too: a delimiter-like line there
+		// is one a lenient parser could split on.
 		m := &matchWriter{needle: []byte("--" + boundary)}
+		m.Write(p.Preamble)
+		m.tail = m.tail[:0]
+		m.Write(p.Epilogue)
 		for _, c := range p.Children {
 			m.tail = m.tail[:0] // children are checked one by one
 			if c.write(m); m.found {
@@ -466,6 +480,9 @@ func (p *Part) write(w writer) error {
 		w.WriteString("\r\n")
 	}
 	_, err := w.WriteString("--" + boundary + "--\r\n")
+	if len(p.Epilogue) > 0 {
+		_, err = w.Write(p.Epilogue)
+	}
 	return err
 }
 

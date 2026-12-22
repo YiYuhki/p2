@@ -6,6 +6,7 @@ import (
 	"io"
 	"math/rand"
 	"mime/quotedprintable"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -506,12 +507,11 @@ func TestBannerWrapKeepsRelatedRoot(t *testing.T) {
 
 // Only a text part a view displays is wrapped: an inline text/html beside
 // the plain body, which takes the banner, stays as it is, so the banner
-// shows once. A refused top-level body is still wrapped.
+// shows once. (A refused top-level body beside an inline text/plain: see
+// TestBannerInEveryDisplayedView.)
 func TestBannerWrapsOnlyDisplayedBodies(t *testing.T) {
 	const okPlain = "Content-Type: text/plain; charset=us-ascii\r\n\r\nplain body\r\n"
 	const odd = "Content-Type: text/html; charset=unknown-8bit\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: 8bit\r\n\r\n<p>caf\xe9</p>\r\n"
-	const badHTML = "Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n<html><body><p>caf\xe9</p></body></html>\r\n"
-	const inlinePlain = "Content-Type: text/plain; charset=us-ascii\r\nContent-Disposition: inline\r\n\r\nnote\r\n"
 	for what, c := range map[string]struct {
 		parts      []string
 		wrapped    int // index of the wrapped child of the root, or -1
@@ -519,7 +519,6 @@ func TestBannerWrapsOnlyDisplayedBodies(t *testing.T) {
 	}{
 		"inline html beside the body":        {[]string{okPlain, odd}, -1, false},
 		"inline html in an inner mixed":      {[]string{okPlain, "Content-Type: multipart/mixed; boundary=N\r\n\r\n--N\r\n" + odd + "--N--\r\n"}, -1, false},
-		"refused top-level html body":        {[]string{badHTML, inlinePlain}, 0, true},
 		"inline html in another alternative": {[]string{okPlain, "Content-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\n" + odd + "--A--\r\n"}, -1, false},
 	} {
 		raw := "From: a@b.c\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n"
@@ -554,6 +553,153 @@ func TestBannerWrapsOnlyDisplayedBodies(t *testing.T) {
 				t.Errorf("%s: html part %d changed:\n%s", what, i, out)
 			}
 		}
+	}
+}
+
+// clientShows reports whether a client preferring HTML (or plain text)
+// can show p as an alternative: a text leaf it reads, the first child of
+// a multipart/mixed (or other multipart), the root of a related or any
+// alternative.
+func clientShows(p *Part, html bool) bool {
+	mt, _ := p.MediaType()
+	switch {
+	case !p.IsMultipart():
+		return mt == "text/plain" || (html && mt == "text/html")
+	case mt == "multipart/alternative":
+		for _, c := range p.Children {
+			if clientShows(c, html) {
+				return true
+			}
+		}
+		return false
+	case mt == "multipart/related":
+		return clientShows(p.Children[relatedRootIndex(p)], html)
+	}
+	return clientShows(p.Children[0], html)
+}
+
+// clientView is the text a client preferring HTML (or plain text) shows
+// for p: the last alternative it can show, the root of a related, the
+// first child of a signed and every inline text part of a mixed.
+func clientView(p *Part, html bool) string {
+	mt, _ := p.MediaType()
+	switch {
+	case !p.IsMultipart():
+		if p.Disposition() == "attachment" || !strings.HasPrefix(mt, "text/") {
+			return ""
+		}
+		return string(p.DecodeBody()) + "\n"
+	case mt == "multipart/alternative":
+		for i := len(p.Children) - 1; i >= 0; i-- {
+			if clientShows(p.Children[i], html) {
+				return clientView(p.Children[i], html)
+			}
+		}
+		return ""
+	case mt == "multipart/related":
+		return clientView(p.Children[relatedRootIndex(p)], html)
+	case mt == "multipart/signed":
+		return clientView(p.Children[0], html)
+	}
+	var sb strings.Builder
+	for _, c := range p.Children {
+		sb.WriteString(clientView(c, html))
+	}
+	return sb.String()
+}
+
+// The banner shows exactly once in the view of an HTML client and of a
+// plain-text client, wherever the displayed body is: in a nested mixed or
+// alternative, the root a related's start names, or refused beside an
+// inline text part no view displays as the body (which is left alone).
+func TestBannerInEveryDisplayedView(t *testing.T) {
+	const okPlain = "Content-Type: text/plain; charset=us-ascii\r\n\r\nplain body\r\n"
+	const okPlain2 = "Content-Type: text/plain; charset=us-ascii\r\n\r\nplain two\r\n"
+	const okHTML = "Content-Type: text/html; charset=us-ascii\r\n\r\n<html><body><p>html body</p></body></html>\r\n"
+	const badPlain = "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\ncaf\xff au lait\r\n"
+	const badHTML = "Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n<html><body><p>caf\xff</p></body></html>\r\n"
+	const inlinePlain = "Content-Type: text/plain; charset=us-ascii\r\nContent-Disposition: inline\r\n\r\nnote\r\n"
+	const pdfInline = "Content-Type: application/pdf; name=i.pdf\r\nContent-Disposition: inline; filename=i.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n" + pdfB64 + "\r\n"
+	const pdfAttach = "Content-Type: application/pdf; name=a.pdf\r\nContent-Disposition: attachment; filename=a.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n" + pdfB64 + "\r\n"
+	n := 0
+	multi := func(sub string, parts ...string) string {
+		n++
+		b := "B" + strconv.Itoa(n)
+		s := "Content-Type: multipart/" + sub + "; boundary=" + b + "\r\n\r\n"
+		for _, p := range parts {
+			s += "--" + b + "\r\n" + p
+		}
+		return s + "--" + b + "--\r\n"
+	}
+	const resHTML = "Content-Type: text/html; charset=us-ascii\r\nContent-ID: <res@x>\r\n\r\n<html><body>resource</body></html>\r\n"
+	const rootHTML = "Content-Type: text/html; charset=us-ascii\r\nContent-ID: <root@x>\r\n\r\n<html><body>root</body></html>\r\n"
+	relStart := func() string {
+		n++
+		b := "R" + strconv.Itoa(n)
+		return "Content-Type: multipart/related; boundary=" + b + "; type=\"text/html\"; start=\"<root@x>\"\r\n\r\n--" + b + "\r\n" +
+			resHTML + "--" + b + "\r\n" + rootHTML + "--" + b + "--\r\n"
+	}
+	cases := []struct{ what, body string }{
+		{"html refused in a nested mixed", multi("alternative", okPlain, multi("mixed", badHTML, pdfInline))},
+		{"html refused first of a nested mixed with a second html", multi("mixed", multi("alternative", okPlain, multi("mixed", badHTML, pdfInline, okHTML)))},
+		{"html refused in a nested alternative", multi("mixed", multi("alternative", okPlain, multi("alternative", okPlain2, badHTML)), pdfAttach)},
+		{"related start names the second html", multi("mixed", multi("alternative", okPlain, relStart()), pdfAttach)},
+		{"refused html beside an inline plain", multi("mixed", badHTML, inlinePlain, pdfAttach)},
+		{"plain refused, html in a nested mixed", multi("mixed", multi("alternative", badPlain, multi("mixed", okHTML, pdfInline)), pdfAttach)},
+		{"apple mail inline layout", multi("alternative", okPlain, multi("mixed", badHTML, pdfInline, okHTML))},
+		{"nested alternative of one html", multi("mixed", multi("alternative", okPlain, multi("alternative", badHTML)), pdfAttach)},
+	}
+	for _, c := range cases {
+		raw := "From: a@b.c\r\nMIME-Version: 1.0\r\n" + c.body
+		res, out := rewrite(t, []byte(raw), Options{})
+		if len(res.Attachments) == 0 {
+			t.Fatalf("%s: no attachment extracted", c.what)
+		}
+		p := mustParse(t, []byte(out))
+		for _, html := range []bool{true, false} {
+			if got := strings.Count(clientView(p, html), "https://sec/d/x"); got != 1 {
+				t.Errorf("%s: html client %v sees %d banners:\n%s", c.what, html, got, out)
+			}
+		}
+		if c.what == "related start names the second html" {
+			if strings.Contains(decodedText(t, out), "resource"+banner.HTML) || !strings.Contains(decodedText(t, out), "root"+banner.HTML) {
+				t.Errorf("%s: banner not in the related root:\n%s", c.what, out)
+			}
+		}
+		if c.what == "refused html beside an inline plain" && strings.Contains(decodedText(t, out), "note\r\n\r\n"+banner.Text) {
+			t.Errorf("%s: banner in the inline plain:\n%s", c.what, out)
+		}
+	}
+}
+
+// A displayed body inside multipart/signed content is not changed (that
+// would break the signature): the outermost signed is wrapped whole when
+// the other body takes the banner, else a banner part is added.
+func TestBannerKeepsSignedContent(t *testing.T) {
+	const signed = "Content-Type: multipart/signed; boundary=S; protocol=\"application/pgp-signature\"\r\n\r\n--S\r\n" +
+		"Content-Type: text/html; charset=us-ascii\r\n\r\n<html><body>signed</body></html>\r\n--S\r\n" +
+		"Content-Type: application/pgp-signature\r\n\r\nsig\r\n--S--\r\n"
+	raw := "From: a@b.c\r\nContent-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\n" +
+		"Content-Type: text/plain; charset=us-ascii\r\n\r\nplain body\r\n--A\r\n" + signed + "--A--\r\n"
+	orig := mustParse(t, []byte(raw))
+	p, out := bannerPart(t, raw)
+	for _, html := range []bool{true, false} {
+		if got := strings.Count(clientView(p, html), "https://sec/d/x"); got != 1 {
+			t.Errorf("html client %v sees %d banners:\n%s", html, got, out)
+		}
+	}
+	view := p.Children[1]
+	if mt, _ := view.MediaType(); mt != "multipart/mixed" || len(view.Children) != 2 {
+		t.Fatalf("signed not wrapped:\n%s", out)
+	}
+	if !bytes.Contains([]byte(out), orig.Children[1].Raw) {
+		t.Errorf("signed content changed:\n%s", out)
+	}
+
+	raw = "From: a@b.c\r\n" + signed
+	p, out = bannerPart(t, raw)
+	if mt, _ := p.MediaType(); mt != "multipart/mixed" || len(p.Children) != 2 || !strings.Contains(out, string(mustParse(t, []byte(raw)).Raw)) {
+		t.Fatalf("signed root: no banner part or content changed:\n%s", out)
 	}
 }
 
