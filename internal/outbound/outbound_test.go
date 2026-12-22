@@ -397,7 +397,7 @@ func TestRejectAndExpiry(t *testing.T) {
 	}
 	e.box.waitFor(t, "kim@example.com", "마스킹 후 재발송")
 
-	e.svc.now = func() time.Time { return time.Now().Add(2 * time.Hour) }
+	e.svc.setClock(func() time.Time { return time.Now().Add(2 * time.Hour) })
 	e.svc.SweepOnce(ctx)
 	h, _ := e.store.GetHold(ctx, holds[1].ID)
 	if h.Status != model.HoldExpired {

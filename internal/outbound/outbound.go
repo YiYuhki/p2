@@ -99,8 +99,19 @@ type Service struct {
 	opts     Options
 	dyn      atomic.Pointer[dynPolicy]
 	log      *slog.Logger
-	now      func() time.Time
+	clock    atomic.Pointer[func() time.Time] // swapped by tests while notices run
 }
+
+// now is the service clock (time.Now unless a test replaced it).
+func (s *Service) now() time.Time {
+	if f := s.clock.Load(); f != nil {
+		return (*f)()
+	}
+	return time.Now()
+}
+
+// setClock replaces the service clock; safe while background notices run.
+func (s *Service) setClock(f func() time.Time) { s.clock.Store(&f) }
 
 // dynPolicy is the subset of options that can be hot-reloaded (SIGHUP) without
 // restarting listeners. It is swapped atomically and read as an immutable
@@ -118,7 +129,7 @@ func New(sc *dlp.Scanner, st store.Store, obj storage.Storage, n notify.Sender, 
 		opts.Location = time.Local
 	}
 	s := &Service{scanner: sc, store: st, storage: obj, notifier: n, opts: opts,
-		log: log.With("component", "dlp"), now: time.Now}
+		log: log.With("component", "dlp")}
 	s.dyn.Store(policyFrom(opts))
 	s.relay = func(from string, to []string, msg []byte) error {
 		return smtpclient.Send(opts.NextHop, from, to, msg)
