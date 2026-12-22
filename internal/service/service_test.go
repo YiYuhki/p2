@@ -705,3 +705,34 @@ func TestBlockedExtensionAnyName(t *testing.T) {
 		t.Fatalf("only the unblocked part is queued, got %d", len(jobs))
 	}
 }
+
+// Regression (b0079c3): filename="=?windows-1252?B?//5ldmlsLmV4ZQ==?=" is
+// "ÿþevil.exe" in clients, but FF FE was taken for a UTF-16 BOM and the
+// name decoded to CJK garbage, so the .exe was not blocked.
+func TestBlockedExtensionEncodedWordBOM(t *testing.T) {
+	s, _, _, _, _ := newSvc(t)
+	s.SetBlockedExtensions([]string{"exe"})
+	for _, cs := range []string{"windows-1252", "euc-kr", "shift_jis"} {
+		for _, bom := range []string{"//5", "/v/"} { // FF FE / FE FF + "evil.exe"
+			word := map[string]string{"//5": "//5ldmlsLmV4ZQ==", "/v/": "/v9ldmlsLmV4ZQ=="}[bom]
+			raw := "From: a@ext.org\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\n" +
+				"Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"=?" + cs + "?B?" + word + "?=\"\r\n" +
+				"Content-Transfer-Encoding: base64\r\n\r\nTVqQAAMAAAAEAAAA\r\n--B--\r\n"
+			root, err := mimeproc.Parse([]byte(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := mimeproc.Extract(root, mimeproc.Options{})
+			if err != nil || len(res.Attachments) != 1 {
+				t.Fatalf("extract: %v", err)
+			}
+			links, err := s.Quarantine(context.Background(), &model.Message{}, res.Attachments)
+			if err != nil || len(links) != 1 {
+				t.Fatalf("quarantine: %v", err)
+			}
+			if links[0].Status != model.StatusMalicious {
+				t.Errorf("%s %s: %q %q status %v, want MALICIOUS", cs, bom, res.Attachments[0].Filename, res.Attachments[0].Names, links[0].Status)
+			}
+		}
+	}
+}

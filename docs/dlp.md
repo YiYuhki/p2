@@ -53,7 +53,15 @@
 | **이미지** (png/jpg/gif/bmp/tiff/webp) | **OCR** (아래 참고) |
 | 동영상·음성·실행파일 | 검사 대상 아님 |
 
-**선언된 charset**: 본문·텍스트 첨부·첨부 메일 안의 파트·제목(encoded-word)에 선언된 charset은 발신자가 고르는 값이고, 수신자의 프로그램(엑셀·메모장 등)은 이를 무시하고 바이트를 그대로 보여 주기도 합니다. 그래서 선언된 charset으로 디코딩한 텍스트와 함께, charset과 무관한 해석(BOM → 유효한 UTF-8 → EUC-KR(CP949) → 손실 UTF-8)이 다르면 그것도 **같은 위치에서** 검사합니다. 같은 값은 위치마다 한 번만 세므로 두 해석에 모두 있어도 대량 판정 개수가 늘지 않습니다. 또 내용을 가리는 charset은 믿지 않고 자동 판별합니다: 어떤 데이터든 U+FFFD 하나로 디코딩되는 WHATWG "replacement" 레이블(`iso-2022-kr`, `csiso2022kr`, `hz-gb-2312`, `iso-2022-cn`, `iso-2022-cn-ext`), BOM·NUL 없이 유효한 UTF-8(ASCII) 데이터에 선언된 `utf-16le`/`utf-16be`, 디코딩 결과의 10%를 넘는 문자가 U+FFFD인 경우입니다. UTF-8/UTF-16 BOM은 선언된 charset보다 우선합니다.
+**선언된 charset**: 본문·텍스트 첨부·첨부 메일 안의 파트·제목(encoded-word)에 선언된 charset은 발신자가 고르는 값이고, 수신자의 프로그램(엑셀·메모장 등)은 이를 무시하고 바이트를 그대로 보여 주기도 합니다. 그래서 선언된 charset으로 디코딩한 텍스트와 함께, charset과 무관한 해석(BOM → 유효한 UTF-8 → EUC-KR(CP949) → 손실 UTF-8)이 다르면 그것도 **같은 위치에서** 검사합니다. 같은 값은 위치마다 한 번만 세므로 두 해석에 모두 있어도 대량 판정 개수가 늘지 않습니다. 또 내용을 가리는 charset은 믿지 않고 자동 판별합니다: 어떤 데이터든 U+FFFD 하나로 디코딩되는 WHATWG "replacement" 레이블(`iso-2022-kr`, `csiso2022kr`, `hz-gb-2312`, `iso-2022-cn`, `iso-2022-cn-ext`), BOM·NUL 없이 유효한 UTF-8(ASCII) 데이터에 선언된 `utf-16le`/`utf-16be`, 디코딩 결과의 10%를 넘는 문자가 U+FFFD인 경우입니다. 본문·파일에서는 UTF-8/UTF-16 BOM이 선언된 charset보다 우선하지만, 헤더 값(encoded-word·RFC 2231 파일명)은 메일 클라이언트처럼 **선언된 charset으로만** 디코딩합니다: `filename="=?windows-1252?B?//5ldmlsLmV4ZQ==?="`는 `ÿþevil.exe`이지 UTF-16이 아닙니다.
+
+**평문 해석**: 모든 텍스트 디코딩(본문, 텍스트 첨부, 첨부 메일 안의 파트, 제목, 서명·원문)에는 BOM·선언된 charset·UTF-16 추정을 모두 무시한 해석도 함께 검사합니다: NUL 바이트를 지운 바이트를 손실 UTF-8로 읽은 것과, 그것이 유효한 UTF-8이 아니면 CP949로 읽은 것입니다(BOM 없는 UTF-16LE ASCII `k\0i\0m\0`도 `kim`으로 읽힘). 텍스트 첨부는 선언된 charset 해석도 받으며, `charset=utf-16*`으로 선언된 `text/*` 첨부는 확장자가 없어도 NUL을 지운 내용이 텍스트이면 텍스트로 검사합니다. 첨부 파일명의 차단 확장자 검사도 선언된 charset·charset 무관·평문 해석으로 얻은 모든 이름을 봅니다.
+
+**HTML**: 본문(`text/html`), `.html`/`.htm` 첨부, 첨부 메일 안의 HTML 파트는 브라우저와 같은 HTML 토크나이저(`golang.org/x/net/html`)로 읽습니다. 태그가 아닌 `<`(`a < b`, `<3`)는 텍스트로 남고, 문자 참조(`&#57;&#48;`)를 디코딩하며, 인라인 태그로 나뉜 값(`900101-<b></b>1234567`)은 화면처럼 이어 읽습니다. 렌더링되는 텍스트, 속성 이름·값(따옴표 없는 값 포함), 주석·script·style 내용을 각각 별도 해석으로 같은 위치에서 검사하고, 원문도 함께 검사합니다.
+
+**format=flowed**: `text/plain; format=flowed` 본문·파트는 RFC 3676에 따라 소프트 줄바꿈을 이은 해석도 검사합니다(`delsp=yes`면 줄 끝 공백 삭제, 인용 깊이별로 결합).
+
+**uuencode / yEnc**: `Content-Transfer-Encoding: x-uuencode`(`x-uue`, `uuencode`)는 디코딩하고 `begin` 줄의 이름을 파일명으로 씁니다. 텍스트 본문·텍스트 첨부 안의 uuencode(`begin MODE 이름` + 데이터 줄) 블록과 yEnc(`=ybegin ... size= name=`) 블록도 디코딩해 그 이름의 첨부 파일처럼 검사합니다. 수신 메일에서는 Thunderbird 등이 이런 블록을 첨부로 보여 주지만 분리할 수 없으므로, 남는 텍스트 파트에 유효한 블록이 있으면 **메일 전체를 격리**합니다("begin"이라는 단어만 있는 평범한 글은 해당 없음).
 
 다음 파일은 내용을 볼 수 없으므로 **검사 불가**로 보고되고, `actions.uninspectable` 정책이 적용됩니다.
 - 암호화된 zip 항목

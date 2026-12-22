@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
-	"html"
 	"mime"
 	"regexp"
 	"sort"
@@ -801,13 +800,19 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 		isBody := name == "" && p.Disposition() != "attachment" && (mt == "text/plain" || mt == "text/html")
 		switch {
 		case isBody:
-			text := stripCellSep(mimeproc.DecodeText(params["charset"], p.DecodeBody()))
-			if mt == "text/html" {
-				text = htmlToText(text)
-			}
+			body := p.DecodeBody()
+			text := mimeproc.JoinReadings(textReadings(mt, params, body, mt == "text/html"))
 			bodyN++
 			rep.Findings = append(rep.Findings, s.ScanText(prefix+"본문", text)...)
 			notePGPBlocks(rep, prefix+"본문", []byte(text))
+			if s.opts.ScanAttachments {
+				// uuencoded / yEnc files in the text: clients such as
+				// Thunderbird show them as attachments.
+				for _, f := range mimeproc.EncodedFiles(body) {
+					fname := mimeproc.SanitizeFilename(f.Name)
+					s.scanFile(rep, st, prefix+"본문 내장 첨부 "+fname, fname, "", nil, f.Data)
+				}
+			}
 		case strings.HasPrefix(mt, "message/") && isMessageData(p.DecodeBody()):
 			if !s.opts.ScanAttachments {
 				return
@@ -845,57 +850,64 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 			case name == "":
 				loc = prefix + "첨부 (이름 없음)"
 			}
-			data := p.DecodeBody()
-			// Encrypted content cannot be inspected: report it as encrypted
-			// (dlp.actions.encrypted) rather than scanning ciphertext or
-			// armor as if it were text.
-			if mimeproc.IsSMIMEEnveloped(data) {
-				rep.Encrypted = append(rep.Encrypted, loc+": S/MIME 암호화 메시지")
-				return
-			}
-			switch mimeproc.ClassifyPGP(data) {
-			case mimeproc.PGPEncrypted:
-				rep.Encrypted = append(rep.Encrypted, loc+": PGP 암호화 메시지")
-				return
-			case mimeproc.PGPOther:
-				rep.Uninspectable = append(rep.Uninspectable, loc+": 해석할 수 없는 PGP 메시지")
-			}
-			// Text is scanned chunk by chunk as it is extracted (only the
-			// findings are kept), within the message's inflate allowance.
-			sink := func(tloc string) func(string, int, int, bool) {
-				ts := s.newTextScan(tloc)
-				return func(text string, lo, hi int, last bool) {
-					if !st.done() {
-						ts.feed(text, lo, hi)
-					}
-					if last {
-						rep.Findings = append(rep.Findings, ts.findings()...)
-					}
-				}
-			}
-			budget := attachmentBudget(s.opts.Limits, len(data), st.inflateLeft)
-			img := pdfImageOpts{ocr: s.opts.OCR.Engine != nil, max: s.opts.OCR.MaxImages, minPixels: s.opts.OCR.MinPixels}
-			ex := extract(st.ctx, loc, name, data, s.opts.Limits, budget, s.overlap, img, sink)
-			st.inflateLeft -= ex.Inflated
-			rep.Uninspectable = append(rep.Uninspectable, ex.Problems...)
-			// A cancelled extraction is reported as stopped by done(). Every
-			// other truncation (nesting or entry limits, the attachment's or
-			// the message's inflate allowance running out with content
-			// unread) escalates: the limits are far above ordinary mail, so
-			// reaching one is a sign of evasion, and spending the message
-			// allowance on padding must not hide a later attachment.
-			st.limited = st.limited || ((ex.Truncated || ex.OverBudget) && !st.done())
-			rep.Encrypted = append(rep.Encrypted, ex.Encrypted...)
-			st.images = append(st.images, ex.Images...)
-			if ex.Unknown && len(data) > 0 {
-				rep.Uninspectable = append(rep.Uninspectable, loc+": 검사할 수 없는 형식 ("+mt+")")
-			}
+			s.scanFile(rep, st, loc, name, mt, params, p.DecodeBody())
 		}
 	}
 	walk(root)
 	// Bodies may appear twice (text + html alternative): merge duplicates.
 	if bodyN > 1 {
 		rep.Findings = mergeSameLocation(rep.Findings, prefix+"본문")
+	}
+}
+
+// scanFile inspects the data of one attachment (or of a file embedded in a
+// text body) at loc: encrypted content is reported, everything else is
+// extracted and its text scanned within the message's limits. mt and
+// params are the declared Content-Type ("" and nil for none).
+func (s *Scanner) scanFile(rep *Report, st *scanState, loc, name, mt string, params map[string]string, data []byte) {
+	// Encrypted content cannot be inspected: report it as encrypted
+	// (dlp.actions.encrypted) rather than scanning ciphertext or
+	// armor as if it were text.
+	if mimeproc.IsSMIMEEnveloped(data) {
+		rep.Encrypted = append(rep.Encrypted, loc+": S/MIME 암호화 메시지")
+		return
+	}
+	switch mimeproc.ClassifyPGP(data) {
+	case mimeproc.PGPEncrypted:
+		rep.Encrypted = append(rep.Encrypted, loc+": PGP 암호화 메시지")
+		return
+	case mimeproc.PGPOther:
+		rep.Uninspectable = append(rep.Uninspectable, loc+": 해석할 수 없는 PGP 메시지")
+	}
+	// Text is scanned chunk by chunk as it is extracted (only the
+	// findings are kept), within the message's inflate allowance.
+	sink := func(tloc string) func(string, int, int, bool) {
+		ts := s.newTextScan(tloc)
+		return func(text string, lo, hi int, last bool) {
+			if !st.done() {
+				ts.feed(text, lo, hi)
+			}
+			if last {
+				rep.Findings = append(rep.Findings, ts.findings()...)
+			}
+		}
+	}
+	budget := attachmentBudget(s.opts.Limits, len(data), st.inflateLeft)
+	img := pdfImageOpts{ocr: s.opts.OCR.Engine != nil, max: s.opts.OCR.MaxImages, minPixels: s.opts.OCR.MinPixels}
+	ex := extractTyped(st.ctx, loc, name, mt, params, data, s.opts.Limits, budget, s.overlap, img, sink)
+	st.inflateLeft -= ex.Inflated
+	rep.Uninspectable = append(rep.Uninspectable, ex.Problems...)
+	// A cancelled extraction is reported as stopped by done(). Every
+	// other truncation (nesting or entry limits, the attachment's or
+	// the message's inflate allowance running out with content
+	// unread) escalates: the limits are far above ordinary mail, so
+	// reaching one is a sign of evasion, and spending the message
+	// allowance on padding must not hide a later attachment.
+	st.limited = st.limited || ((ex.Truncated || ex.OverBudget) && !st.done())
+	rep.Encrypted = append(rep.Encrypted, ex.Encrypted...)
+	st.images = append(st.images, ex.Images...)
+	if ex.Unknown && len(data) > 0 {
+		rep.Uninspectable = append(rep.Uninspectable, loc+": 검사할 수 없는 형식 ("+mt+")")
 	}
 }
 
@@ -1182,22 +1194,6 @@ func mergeSameLocation(fs []Finding, loc string) []Finding {
 		out = append(out, f)
 	}
 	return out
-}
-
-var (
-	reScriptStyle = regexp.MustCompile(`(?is)<(script|style)[^>]*>.*?</(script|style)>`)
-	reBlockTag    = regexp.MustCompile(`(?i)<(br|/p|/div|/tr|/li|/h[1-6])[^>]*>`)
-	reCellTag     = regexp.MustCompile(`(?i)</t[dh]>`)
-	reTag         = regexp.MustCompile(`<[^>]*>`)
-)
-
-func htmlToText(s string) string {
-	s = reScriptStyle.ReplaceAllString(s, " ")
-	s = reBlockTag.ReplaceAllString(s, "\n")
-	s = stripCellSep(s)
-	s = reCellTag.ReplaceAllString(s, cellSep)
-	s = reTag.ReplaceAllString(s, "")
-	return html.UnescapeString(s)
 }
 
 // ocrImages OCRs distinct, reasonably sized images within the configured

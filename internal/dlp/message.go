@@ -113,12 +113,12 @@ func (x *extractor) message(loc string, data []byte, depth int, declared bool) {
 			x.message(sub, body, depth+1, true)
 		case strings.HasPrefix(mt, "text/") && params["charset"] != "" && !looksLikeMessage(strings.ToLower(path.Ext(name)), body):
 			if _, err := mimeproc.ToUTF8(params["charset"], body); err == nil {
-				x.add(sub, stripCellSep(mimeproc.DecodeText(params["charset"], body)))
+				x.text(sub, name, mt, params, body, depth+1)
 				break
 			}
-			x.file(sub, name, body, depth+1)
+			x.fileTyped(sub, name, mt, params, body, depth+1)
 		default:
-			x.file(sub, name, body, depth+1)
+			x.fileTyped(sub, name, mt, params, body, depth+1)
 		}
 		return true
 	}

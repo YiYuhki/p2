@@ -1,6 +1,9 @@
 package mimeproc
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // A declared charset that would hide the text is refused (callers read the
 // bytes charset-independently); fitting ones decode as before.
@@ -17,13 +20,15 @@ func TestToUTF8UntrustedCharsets(t *testing.T) {
 	if out, err := ToUTF8("utf-16le", []byte("a\x00b\x00")); err != nil || string(out) != "ab" {
 		t.Errorf("utf-16le: %q %v", out, err)
 	}
-	if got := DecodeText("utf-16", []byte("\xff\xfea\x00b\x00")); got != "ab" {
+	// The plain readings (NULs dropped, BOM ignored) are added: a viewer
+	// that ignores the BOM shows "ÿþab".
+	if got := DecodeText("utf-16", []byte("\xff\xfea\x00b\x00")); !strings.HasPrefix(got, "ab\n") || !strings.Contains(got, "\ufffdab") {
 		t.Errorf("utf-16 BOM: %q", got)
 	}
 	if out, err := ToUTF8("euc-kr", []byte("\xc7\xd1\xb1\xdb")); err != nil || string(out) != "한글" {
 		t.Errorf("euc-kr: %q %v", out, err)
 	}
-	if got := DecodeText("euc-kr", []byte("\xc7\xd1\xb1\xdb")); got != "한글" {
+	if got := DecodeText("euc-kr", []byte("\xc7\xd1\xb1\xdb")); got != "한글\n\ufffdѱ\ufffd" { // + the lossy UTF-8 reading
 		t.Errorf("DecodeText euc-kr: %q", got)
 	}
 	// Mostly U+FFFD: the charset does not fit.
@@ -45,7 +50,7 @@ func TestDecodeHeaderUntrustedCharsets(t *testing.T) {
 	if got := DecodeHeader("=?euc-kr?B?x9Gx2w==?="); got != "한글" {
 		t.Errorf("euc-kr: %q", got)
 	}
-	if got := DecodeHeaderAll("=?euc-kr?B?x9Gx2w==?="); got != "한글" {
+	if got := DecodeHeaderAll("=?euc-kr?B?x9Gx2w==?="); got != "한글\n\ufffdѱ\ufffd" { // + the lossy UTF-8 reading
 		t.Errorf("DecodeHeaderAll euc-kr: %q", got)
 	}
 	// A fitting but different declared charset: both readings.

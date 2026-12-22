@@ -9,6 +9,7 @@ import (
 	"mime/quotedprintable"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf16"
@@ -35,6 +36,13 @@ func (p *Part) DecodeBody() []byte {
 			return p.Body
 		}
 		return out
+	case "x-uuencode", "x-uue", "uuencode", "x-uu":
+		// The first uuencoded file (its name is in Filename); a body with
+		// no "begin" line is left as it is.
+		if fs := uuFiles(p.Body, 1); len(fs) > 0 {
+			return fs[0].Data
+		}
+		return p.Body
 	default:
 		return p.Body
 	}
@@ -66,14 +74,20 @@ func decodeBase64Lenient(in []byte) []byte {
 // HZ-GB-2312, which decode any data to one U+FFFD; viewers such as
 // spreadsheets show the bytes as ASCII), UTF-16 declared on valid UTF-8
 // (ASCII) data with no BOM and no NULs, and a decode that is mostly U+FFFD.
-// A UTF-8/UTF-16 BOM wins over a declared charset.
+// A UTF-8/UTF-16 BOM wins over a declared charset (bodies and files, as
+// viewers sniff them; header values are decoded without BOM precedence,
+// see headerToUTF8).
 func ToUTF8(charset string, b []byte) ([]byte, error) {
+	return toUTF8(charset, b, true)
+}
+
+func toUTF8(charset string, b []byte, bomWins bool) ([]byte, error) {
 	cs := strings.ToLower(strings.TrimSpace(strings.Trim(strings.TrimSpace(charset), `"`)))
 	switch cs {
 	case "", "utf-8", "utf8", "us-ascii", "ascii":
 		return b, nil
 	}
-	if hasUTF16BOM(b) || bytes.HasPrefix(b, []byte{0xEF, 0xBB, 0xBF}) {
+	if bomWins && (hasUTF16BOM(b) || bytes.HasPrefix(b, []byte{0xEF, 0xBB, 0xBF})) {
 		return []byte(CharsetFree(b)), nil // a BOM wins
 	}
 	enc, err := htmlindex.Get(cs)
@@ -146,18 +160,112 @@ func decodeUTF16(b []byte, be bool) string {
 	return string(utf16.Decode(u))
 }
 
-// DecodeText decodes a text body in its declared charset (ToUTF8), or
-// charset-independently (CharsetFree) when the charset is unknown or does
-// not fit, and adds the CharsetFree reading when it differs (AddReading):
-// what inspection must read, so a declared charset cannot hide content a
-// recipient's viewer shows.
-func DecodeText(charset string, b []byte) string {
-	free := CharsetFree(b)
-	out, err := ToUTF8(charset, b)
+// headerToUTF8 decodes a header value (an encoded word, an RFC 2231
+// parameter) in its declared charset, as mail clients do: a leading
+// FF FE / FE FF / EF BB BF is text in that charset ("ÿþevil.exe" in
+// windows-1252), not a BOM. An unknown or unfitting charset reads the
+// bytes as charsetFreeNoBOM does.
+func headerToUTF8(charset string, b []byte) []byte {
+	out, err := toUTF8(charset, b, false)
 	if err != nil {
-		return free
+		return []byte(charsetFreeNoBOM(b))
 	}
-	return AddReading(string(out), free)
+	return out
+}
+
+// charsetFreeNoBOM is CharsetFree without BOM sniffing: valid UTF-8, else
+// EUC-KR (CP949), else UTF-8 with invalid bytes as spaces.
+func charsetFreeNoBOM(b []byte) string {
+	if utf8.Valid(b) {
+		return string(b)
+	}
+	if s, _, err := transform.Bytes(korean.EUCKR.NewDecoder(), b); err == nil {
+		return string(s)
+	}
+	return strings.ToValidUTF8(string(b), " ")
+}
+
+// stripNUL returns b without NUL bytes (b itself when it has none).
+func stripNUL(b []byte) []byte {
+	if bytes.IndexByte(b, 0) < 0 {
+		return b
+	}
+	out := make([]byte, 0, len(b))
+	for _, c := range b {
+		if c != 0 {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// plainReadings are the readings of b that ignore BOMs, declared charsets
+// and UTF-16 guessing (what a viewer that shows the bytes as they are, or
+// drops NULs, displays): the NUL-stripped bytes as UTF-8 with invalid
+// sequences as U+FFFD, and, when those bytes are not valid UTF-8, their
+// CP949 reading as well. Linear in len(b).
+func plainReadings(b []byte) []string {
+	s := stripNUL(b)
+	if utf8.Valid(s) {
+		return []string{string(s)}
+	}
+	out := []string{strings.ToValidUTF8(string(s), "\uFFFD")}
+	if d, _, err := transform.Bytes(korean.EUCKR.NewDecoder(), s); err == nil {
+		out = appendReading(out, string(d))
+	}
+	return out
+}
+
+// PlainText joins the plain readings of b (see plainReadings).
+func PlainText(b []byte) string {
+	return JoinReadings(plainReadings(b))
+}
+
+// appendReading adds r to rs unless a reading already holds it.
+func appendReading(rs []string, r string) []string {
+	for _, o := range rs {
+		if strings.Contains(o, r) {
+			return rs
+		}
+	}
+	return append(rs, r)
+}
+
+// JoinReadings joins readings of the same bytes with AddReading.
+func JoinReadings(rs []string) string {
+	if len(rs) == 0 {
+		return ""
+	}
+	out := rs[0]
+	for _, r := range rs[1:] {
+		out = AddReading(out, r)
+	}
+	return out
+}
+
+// DecodeTextReadings returns the distinct readings inspection must scan
+// for a text body or file: its declared charset (ToUTF8) when known and
+// fitting, the charset-independent reading (CharsetFree) and the plain
+// readings (plainReadings), so neither a declared charset nor a BOM can
+// hide content a recipient's viewer shows.
+func DecodeTextReadings(charset string, b []byte) []string {
+	var rs []string
+	if out, err := ToUTF8(charset, b); err == nil {
+		rs = append(rs, string(out))
+	}
+	rs = appendReading(rs, CharsetFree(b))
+	if bytes.IndexByte(b, 0) < 0 && !hasUTF16BOM(b) && !bytes.HasPrefix(b, []byte{0xEF, 0xBB, 0xBF}) && utf8.Valid(b) {
+		return rs // the plain reading is the CharsetFree one
+	}
+	for _, r := range plainReadings(b) {
+		rs = appendReading(rs, r)
+	}
+	return rs
+}
+
+// DecodeText joins DecodeTextReadings (see AddReading).
+func DecodeText(charset string, b []byte) string {
+	return JoinReadings(DecodeTextReadings(charset, b))
 }
 
 // AddReading appends other (another reading of the same bytes) to text on
@@ -170,21 +278,44 @@ func AddReading(text, other string) string {
 	return text + "\n" + other
 }
 
+// wordDecoder decodes encoded words in their declared charsets, with no
+// BOM precedence (see headerToUTF8); unknown or unfitting charsets read
+// charset-independently (an error would leave the whole header undecoded).
 var wordDecoder = &mime.WordDecoder{
 	CharsetReader: func(charset string, input io.Reader) (io.Reader, error) {
 		b, err := io.ReadAll(input)
 		if err != nil {
 			return nil, err
 		}
-		// Unknown or unfitting charsets read charset-independently
-		// (an error would leave the whole header undecoded).
-		out, err := ToUTF8(charset, b)
-		if err != nil {
-			out = []byte(CharsetFree(b))
-		}
-		return bytes.NewReader(out), nil
+		return bytes.NewReader(headerToUTF8(charset, b)), nil
 	},
 }
+
+// plainWordDecoder reads every encoded word as its NUL-stripped bytes in
+// lossy UTF-8, and plainCP949WordDecoder as their CP949 reading when they
+// are not valid UTF-8 (see plainReadings).
+var plainWordDecoder, plainCP949WordDecoder = &mime.WordDecoder{
+	CharsetReader: func(_ string, input io.Reader) (io.Reader, error) {
+		b, err := io.ReadAll(input)
+		if err != nil {
+			return nil, err
+		}
+		return strings.NewReader(plainReadings(b)[0]), nil
+	},
+}, &mime.WordDecoder{
+	CharsetReader: func(_ string, input io.Reader) (io.Reader, error) {
+		b, err := io.ReadAll(input)
+		if err != nil {
+			return nil, err
+		}
+		rs := plainReadings(b)
+		return strings.NewReader(rs[len(rs)-1]), nil
+	},
+}
+
+// inspectWordDecoders are the encoded-word readings besides wordDecoder's
+// that inspection and file-type checks consider.
+var inspectWordDecoders = []*mime.WordDecoder{charsetFreeWordDecoder, plainWordDecoder, plainCP949WordDecoder}
 
 // charsetFreeWordDecoder reads every encoded word with CharsetFree.
 var charsetFreeWordDecoder = &mime.WordDecoder{
@@ -204,15 +335,18 @@ func DecodeHeader(v string) string {
 	return decodeHeader(v, wordDecoder)
 }
 
-// DecodeHeaderAll is DecodeHeader for inspection: it adds the reading of
-// the encoded words that ignores their declared charsets (CharsetFree)
-// when it differs (see AddReading).
+// DecodeHeaderAll is DecodeHeader for inspection: it adds the readings of
+// the encoded words that ignore their declared charsets (CharsetFree and
+// the plain readings, see plainReadings) when they differ (see AddReading).
 func DecodeHeaderAll(v string) string {
 	d := DecodeHeader(v)
 	if !strings.Contains(v, "=?") {
 		return d
 	}
-	return AddReading(d, decodeHeader(v, charsetFreeWordDecoder))
+	for _, wd := range inspectWordDecoders {
+		d = AddReading(d, decodeHeader(v, wd))
+	}
+	return d
 }
 
 func decodeHeader(v string, wd *mime.WordDecoder) string {
@@ -230,8 +364,9 @@ func decodeHeader(v string, wd *mime.WordDecoder) string {
 }
 
 // Filename returns the sanitised filename of a part, or "" if none: the
-// Content-Disposition filename, else the Content-Type name. A part may carry
-// other names as well (see Filenames).
+// Content-Disposition filename, else the Content-Type name, else (for a
+// uuencoded transfer encoding) the name on the "begin" line. A part may
+// carry other names as well (see Filenames).
 func (p *Part) Filename() string {
 	name := ""
 	if cd := p.Header.Get("Content-Disposition"); cd != "" {
@@ -245,21 +380,26 @@ func (p *Part) Filename() string {
 		_, params := p.MediaType()
 		name = params["name"]
 	}
-	return cleanFilename(name)
+	if n := cleanFilename(name); n != "" {
+		return n
+	}
+	return SanitizeFilename(p.uuTransferName())
 }
 
 // Filenames returns every distinct non-empty sanitised name a client could
 // show or save the part under, Filename first: the Content-Disposition
 // filename and the Content-Type name, each as a strict parser reads it
 // (RFC 2231 decoded) and as a lenient one does (raw filename* / name*
-// values, the last of repeated parameters). A part with any of them is an
-// attachment, and file-type checks must consider all of them: a client may
-// prefer the Content-Type name (e.g. when the disposition's filename is
-// empty or sanitises to nothing).
+// values, RFC 2231 continuations and charsets, the last of repeated
+// parameters), and every reading of their encoded words and RFC 2231
+// bytes (the declared charset, CharsetFree and the plain readings, see
+// plainReadings), plus the "begin" line name of a uuencoded transfer
+// encoding. A part with any of them is an attachment, and file-type checks
+// must consider all of them: a client may prefer the Content-Type name
+// (e.g. when the disposition's filename is empty or sanitises to nothing).
 func (p *Part) Filenames() []string {
 	var out []string
-	add := func(raw string) {
-		n := cleanFilename(raw)
+	add := func(n string) {
 		if n == "" {
 			return
 		}
@@ -270,31 +410,124 @@ func (p *Part) Filenames() []string {
 		}
 		out = append(out, n)
 	}
+	addRaw := func(raw string) {
+		if raw == "" {
+			return
+		}
+		add(cleanFilename(raw))
+		if strings.Contains(raw, "=?") {
+			for _, wd := range inspectWordDecoders {
+				add(cleanFilenameWith(raw, wd))
+			}
+		}
+	}
+	addBytes := func(charset string, b []byte) {
+		if len(b) > maxRawFilenameBytes {
+			b = append(append([]byte(nil), b[:maxRawFilenameBytes/2]...), b[len(b)-maxRawFilenameBytes/2:]...)
+		}
+		add(SanitizeFilename(string(headerToUTF8(charset, b))))
+		add(SanitizeFilename(CharsetFree(b)))
+		for _, r := range plainReadings(b) {
+			add(SanitizeFilename(r))
+		}
+	}
 	add(p.Filename())
 	for _, f := range [...]struct{ field, key string }{{"Content-Disposition", "filename"}, {"Content-Type", "name"}} {
 		for _, v := range p.Header.Values(f.field) {
 			if _, params, err := mime.ParseMediaType(v); err == nil {
-				add(params[f.key])
+				addRaw(params[f.key])
 			}
 			loose := looseParams(v)
-			add(loose[f.key])
+			addRaw(loose[f.key])
 			if v := loose[f.key+"*"]; v != "" {
 				// RFC 2231 charset'lang'value: keep the value part.
 				if i := strings.LastIndexByte(v, '\''); i >= 0 {
 					v = v[i+1:]
 				}
-				add(v)
+				addRaw(v)
 				if u, err := url.PathUnescape(v); err == nil {
-					add(u)
+					addRaw(u)
 				}
 			}
+			if cs, b, ok := rfc2231Value(loose, f.key); ok {
+				addBytes(cs, b)
+			}
 		}
+	}
+	if n := p.uuTransferName(); n != "" {
+		addBytes("", []byte(n))
 	}
 	return out
 }
 
+// maxRFC2231Sections bounds the continuation sections rfc2231Value joins
+// (the joined value is cut to its head and tail by Filenames).
+const maxRFC2231Sections = 256
+
+// rfc2231Value reads the RFC 2231 form of parameter key from loosely
+// parsed params as a lenient client does: key* (extended) or the
+// continuations key*0, key*0*, key*1 ... joined, percent-decoded where
+// extended (invalid escapes kept as they are), with the charset of the
+// first extended section. It reports false when there is none.
+func rfc2231Value(params map[string]string, key string) (charset string, val []byte, ok bool) {
+	ext := func(v string, first bool) []byte {
+		if first {
+			if parts := strings.SplitN(v, "'", 3); len(parts) == 3 {
+				charset, v = parts[0], parts[2]
+			}
+		}
+		return percentDecodeLenient(v)
+	}
+	if v, ok := params[key+"*"]; ok {
+		b := ext(v, true)
+		return charset, b, true
+	}
+	for i := 0; i < maxRFC2231Sections; i++ {
+		k := key + "*" + strconv.Itoa(i)
+		if v, ok := params[k+"*"]; ok {
+			val = append(val, ext(v, i == 0)...)
+		} else if v, ok := params[k]; ok {
+			val = append(val, v...)
+		} else {
+			break
+		}
+		ok = true
+	}
+	return charset, val, ok
+}
+
+// percentDecodeLenient decodes %XX escapes, keeping invalid ones as is.
+func percentDecodeLenient(v string) []byte {
+	out := make([]byte, 0, len(v))
+	for i := 0; i < len(v); i++ {
+		if v[i] == '%' && i+2 < len(v) && isHex(v[i+1]) && isHex(v[i+2]) {
+			out = append(out, unhex(v[i+1])<<4|unhex(v[i+2]))
+			i += 2
+			continue
+		}
+		out = append(out, v[i])
+	}
+	return out
+}
+
+func isHex(c byte) bool {
+	return c >= '0' && c <= '9' || c|0x20 >= 'a' && c|0x20 <= 'f'
+}
+
+func unhex(c byte) byte {
+	if c <= '9' {
+		return c - '0'
+	}
+	return (c | 0x20) - 'a' + 10
+}
+
 // cleanFilename decodes and sanitises a raw filename parameter.
 func cleanFilename(name string) string {
+	return cleanFilenameWith(name, wordDecoder)
+}
+
+// cleanFilenameWith is cleanFilename with the encoded words read by wd.
+func cleanFilenameWith(name string, wd *mime.WordDecoder) string {
 	if name == "" {
 		return ""
 	}
@@ -303,7 +536,7 @@ func cleanFilename(name string) string {
 		// may leave it undecoded, which is harmless (shown raw).
 		name = name[:maxRawFilenameBytes/2] + name[len(name)-maxRawFilenameBytes/2:]
 	}
-	return SanitizeFilename(DecodeHeader(name))
+	return SanitizeFilename(decodeHeader(name, wd))
 }
 
 // Disposition returns the lower-cased Content-Disposition value.

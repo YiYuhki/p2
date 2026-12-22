@@ -47,6 +47,11 @@ var (
 	// fields with different values: parsers disagree on which one wins, so
 	// the caller must quarantine the message as a whole.
 	ErrConflictingHeaders = errors.New("mimeproc: conflicting duplicate Content-* header fields")
+	// ErrEmbeddedFile means a text part that stays in the message embeds a
+	// uuencoded or yEnc file (see HasEncodedFile): clients such as
+	// Thunderbird show it as an attachment the rewriter cannot detach, so
+	// the caller must quarantine the message as a whole.
+	ErrEmbeddedFile = errors.New("mimeproc: text part embeds a uuencoded or yEnc file")
 )
 
 // Extracted is an attachment removed from the tree.
@@ -79,6 +84,9 @@ func Extract(root *Part, opts Options) (*Result, error) {
 	}
 	if conflictingContentHeaders(root) {
 		return nil, ErrConflictingHeaders
+	}
+	if embedsEncodedFile(root, opts) {
+		return nil, ErrEmbeddedFile
 	}
 	mt, _ := root.MediaType()
 
@@ -113,6 +121,24 @@ func Extract(root *Part, opts Options) (*Result, error) {
 		root.Header.Set("Content-Type", mime.FormatMediaType("multipart/mixed", map[string]string{"boundary": NewBoundary()}))
 	}
 	return res, nil
+}
+
+// embedsEncodedFile reports a text leaf that is not an attachment (it
+// stays in the message) whose decoded body embeds a uuencoded or yEnc
+// file. Attached messages are attachments themselves and not descended.
+func embedsEncodedFile(p *Part, opts Options) bool {
+	if p.IsMultipart() {
+		for _, c := range p.Children {
+			if embedsEncodedFile(c, opts) {
+				return true
+			}
+		}
+		return false
+	}
+	if mt, _ := p.MediaType(); !strings.HasPrefix(mt, "text/") || isAttachment(p, opts) {
+		return false
+	}
+	return HasEncodedFile(p.DecodeBody())
 }
 
 // isEncrypted reports an encrypted (or opaque) container type, whatever its

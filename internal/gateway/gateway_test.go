@@ -1370,3 +1370,38 @@ func TestClaimsAuthservID(t *testing.T) {
 		t.Error("a result that only mentions us after ';' is not ours")
 	}
 }
+
+// Thunderbird shows a uuencoded (or yEnc) block in a text/plain body as an
+// attachment, which the rewriter cannot detach: the whole message is
+// quarantined. Ordinary text that mentions "begin" is relayed as usual.
+func TestUUEncodedBodyFileQuarantinesWhole(t *testing.T) {
+	var got []*mimeproc.Extracted
+	proc := NewProcessor(capQ{&got}, ProcessorOptions{Hostname: "gw.example.com", GatewayID: "gw", LinkTTL: time.Hour},
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	env := Envelope{MailFrom: "a@ext.org", RcptTo: []string{"u@example.com"}, RemoteAddr: "192.0.2.1:25"}
+	// uuencode of "MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00\xb8" (evil.exe).
+	block := "begin 755 evil.exe\r\n13%J0``,````$````__\\``+@`\r\n`\r\nend\r\n"
+	for _, body := range []string{block, "=ybegin line=128 size=4 name=evil.exe\r\nwv\x9a\xba\r\n=yend size=4\r\n"} {
+		got = nil
+		raw := "From: a@ext.org\r\nTo: u@example.com\r\nSubject: hi\r\nContent-Type: text/plain\r\n\r\nsee below\r\n\r\n" + body
+		out, err := proc.Process(context.Background(), env, []byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(out), "evil.exe") && strings.Contains(string(out), "see below") {
+			t.Fatalf("embedded file relayed:\n%s", out)
+		}
+		if len(got) != 1 || got[0].Filename != "original-message.eml" {
+			t.Fatalf("whole message must be quarantined, got %d", len(got))
+		}
+	}
+	got = nil
+	raw := "From: a@ext.org\r\nTo: u@example.com\r\nSubject: hi\r\nContent-Type: text/plain\r\n\r\nWe begin 644 tests tomorrow.\r\nend\r\n"
+	out, err := proc.Process(context.Background(), env, []byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 || !strings.Contains(string(out), "We begin 644 tests tomorrow.") {
+		t.Fatalf("ordinary text: quarantined %d\n%s", len(got), out)
+	}
+}

@@ -1,0 +1,194 @@
+package dlp
+
+import (
+	"context"
+	"encoding/base64"
+	"strings"
+	"testing"
+	"unicode/utf16"
+)
+
+func scanMsg(t *testing.T, raw string) *Report {
+	t.Helper()
+	return newScanner(t).ScanMessage(context.Background(), []byte(raw))
+}
+
+func utf16le(s string) []byte {
+	var b []byte
+	for _, u := range utf16.Encode([]rune(s)) {
+		b = append(b, byte(u), byte(u>>8))
+	}
+	return b
+}
+
+func attachment(ct, cd string, data []byte) string {
+	return "From: a@corp.example\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\n" +
+		"Content-Type: " + ct + "\r\n" + cd + "Content-Transfer-Encoding: base64\r\n\r\n" +
+		base64.StdEncoding.EncodeToString(data) + "\r\n--B--\r\n"
+}
+
+// A BOM-less UTF-16 attachment was read charset-free (valid UTF-8 with
+// NULs between the letters): nothing matched. Attachments now get the
+// declared-charset reading and the plain NUL-stripped one.
+func TestUTF16AttachmentWithoutBOM(t *testing.T) {
+	ascii := utf16le("name,rrn\r\nkim,900101-1234567\r\n")
+	korean := utf16le("이름,주민등록번호\r\n김철수,900101-1234567\r\n")
+	for _, tc := range []struct {
+		name, ct, cd string
+		data         []byte
+	}{
+		{"csv", "text/csv; charset=utf-16le; name=list.csv", "Content-Disposition: attachment; filename=list.csv\r\n", ascii},
+		{"csv no charset", "text/csv; name=list.csv", "Content-Disposition: attachment; filename=list.csv\r\n", ascii},
+		{"csv korean", "text/csv; charset=utf-16le; name=list.csv", "Content-Disposition: attachment; filename=list.csv\r\n", korean},
+		{"inline named txt", "text/plain; charset=utf-16le; name=memo.txt", "Content-Disposition: inline; filename=memo.txt\r\n", ascii},
+		{"inline named no ext", "text/plain; charset=utf-16le; name=memo", "Content-Disposition: inline; filename=memo\r\n", ascii},
+		{"inline named no ext korean", "text/plain; charset=UTF-16LE; name=memo", "", korean},
+	} {
+		if rep := scanMsg(t, attachment(tc.ct, tc.cd, tc.data)); !hasRRNAt(rep, "") {
+			t.Errorf("%s: no finding: %+v %v", tc.name, rep.Findings, rep.Uninspectable)
+		}
+	}
+	// Inside an attached .eml (octet-stream) as well.
+	inner := "From: a@b.c\r\nSubject: r\r\nContent-Type: multipart/mixed; boundary=I\r\n\r\n--I\r\nContent-Type: text/plain\r\n\r\nx\r\n--I\r\n" +
+		"Content-Type: text/plain; charset=utf-16le; name=memo\r\nContent-Transfer-Encoding: base64\r\n\r\n" +
+		base64.StdEncoding.EncodeToString(korean) + "\r\n--I--\r\n"
+	if rep := scanMsg(t, attachment("application/octet-stream; name=r.eml", "", []byte(inner))); !hasRRNAt(rep, "") {
+		t.Errorf("nested: %+v", rep.Findings)
+	}
+}
+
+// The HTML text extraction deleted everything between a non-tag "<" and
+// the next ">" (a regexp), and HTML attachments / HTML parts of attached
+// messages were scanned raw (no tag stripping, no character references).
+func TestHTMLTokenizedText(t *testing.T) {
+	body := func(h string) string {
+		return "From: a@corp.example\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + h + "\r\n"
+	}
+	for _, h := range []string{
+		"<p>a < rrn 900101-1234567 b > c</p>",
+		"<p>score <3 rrn 900101-1234567 2>1</p>",
+		"<p>rrn &#57;&#48;&#48;&#49;&#48;&#49;-&#x31;&#x32;&#x33;&#x34;&#x35;&#x36;&#x37;</p>",
+		"<p>rrn 900101-<b></b>1234567</p>",
+		"<p>rrn <img alt=900101-1234567></p>",
+		"<p>rrn <!-- 900101-1234567 --></p>",
+	} {
+		if rep := scanMsg(t, body(h)); !hasRRNAt(rep, "본문") {
+			t.Errorf("body %q: %+v", h, rep.Findings)
+		}
+	}
+	for _, h := range []string{
+		"<html><body>rrn &#57;&#48;&#48;&#49;&#48;&#49;-&#49;&#50;&#51;&#52;&#53;&#54;&#55;</body></html>",
+		"<html><body>rrn 900101-<b></b>1234567</body></html>",
+		"<html><body><p>a < rrn 900101-1234567 b > c</p></body></html>",
+	} {
+		for _, ct := range []string{"text/html; name=page.html", "application/octet-stream; name=page.htm"} {
+			if rep := scanMsg(t, attachment(ct, "", []byte(h))); !hasRRNAt(rep, "") {
+				t.Errorf("attachment %s %q: %+v", ct, h, rep.Findings)
+			}
+		}
+		inner := "From: a@b.c\r\nSubject: r\r\nContent-Type: multipart/alternative; boundary=I\r\n\r\n--I\r\nContent-Type: text/plain\r\n\r\nx\r\n--I\r\n" +
+			"Content-Type: text/html\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString([]byte(h)) + "\r\n--I--\r\n"
+		if rep := scanMsg(t, attachment("application/octet-stream; name=fw.eml", "", []byte(inner))); !hasRRNAt(rep, "") {
+			t.Errorf("nested html %q: %+v", h, rep.Findings)
+		}
+		inner = strings.Replace(inner, "Content-Type: text/html", "Content-Type: text/html; charset=utf-8", 1)
+		if rep := scanMsg(t, attachment("application/octet-stream; name=fw.eml", "", []byte(inner))); !hasRRNAt(rep, "") {
+			t.Errorf("nested html with charset %q: %+v", h, rep.Findings)
+		}
+	}
+	// Table cells stay separate values.
+	text, _, _ := htmlReadings("<table><tr><td>900101</td><td>1234567</td></tr></table>")
+	if !strings.Contains(text, "900101"+cellSep+"1234567") {
+		t.Errorf("cells: %q", text)
+	}
+	if text, _, _ := htmlReadings("<p>x</p><script>var a = '<p>';</script>y"); strings.Contains(text, "var a") {
+		t.Errorf("script content in rendered text: %q", text)
+	}
+}
+
+// format=flowed; delsp=yes wraps a line with an added space that the
+// client removes when it rejoins the lines.
+func TestFormatFlowedUnwrapped(t *testing.T) {
+	for _, tc := range []struct{ params, body string }{
+		{"format=flowed; delsp=yes", "rrn 900101-123 \r\n4567\r\n"},
+		{"format=flowed; DelSp=Yes", "rrn 900101-12 \r\n 34567\r\n"},
+		{"format=flowed", "rrn \r\n900101-1234567\r\n"},
+		{"format=flowed; delsp=yes", "> rrn 900101-123 \r\n> 4567\r\n"},
+	} {
+		raw := "From: a@corp.example\r\nContent-Type: text/plain; charset=utf-8; " + tc.params + "\r\n\r\n" + tc.body
+		if rep := scanMsg(t, raw); !hasRRNAt(rep, "본문") {
+			t.Errorf("%s %q: %+v", tc.params, tc.body, rep.Findings)
+		}
+		if rep := scanMsg(t, attachment("text/plain; charset=utf-8; name=n.txt; "+tc.params, "", []byte(tc.body))); !hasRRNAt(rep, "") {
+			t.Errorf("attachment %s %q: %+v", tc.params, tc.body, rep.Findings)
+		}
+	}
+	if got := unflow("a \r\nb\r\n-- \r\nsig\r\n>q \r\n>r\r\n", false); got != "a b\n-- \nsig\n> q r\n" {
+		t.Errorf("unflow: %q", got)
+	}
+	if got := unflow("90-12 \n34\n", true); got != "90-1234\n" {
+		t.Errorf("delsp: %q", got)
+	}
+}
+
+func uuencodeForTest(name string, data []byte) string {
+	var b strings.Builder
+	b.WriteString("begin 644 " + name + "\r\n")
+	enc := func(v byte) byte {
+		if v == 0 {
+			return '`'
+		}
+		return v + ' '
+	}
+	for len(data) > 0 {
+		n := min(len(data), 45)
+		chunk := append([]byte(nil), data[:n]...)
+		data = data[n:]
+		for len(chunk)%3 != 0 {
+			chunk = append(chunk, 0)
+		}
+		b.WriteByte(enc(byte(n)))
+		for i := 0; i < len(chunk); i += 3 {
+			c0, c1, c2 := chunk[i], chunk[i+1], chunk[i+2]
+			b.WriteByte(enc(c0 >> 2))
+			b.WriteByte(enc((c0<<4 | c1>>4) & 0x3f))
+			b.WriteByte(enc((c1<<2 | c2>>6) & 0x3f))
+			b.WriteByte(enc(c2 & 0x3f))
+		}
+		b.WriteString("\r\n")
+	}
+	b.WriteString("`\r\nend\r\n")
+	return b.String()
+}
+
+// uuencoded files in a text body (and the x-uuencode transfer encoding)
+// are decoded and scanned as files named from the "begin" line.
+func TestUUEncodedFileScanned(t *testing.T) {
+	csv := []byte("name,rrn\r\nkim,900101-1234567\r\n")
+	block := uuencodeForTest("list.csv", csv)
+	rep := scanMsg(t, "From: a@corp.example\r\nContent-Type: text/plain\r\n\r\nsee below\r\n\r\n"+block)
+	if !hasRRNAt(rep, "본문 내장 첨부 list.csv") {
+		t.Errorf("uuencode in body: %+v", rep.Findings)
+	}
+	// Zipped, so only decoding finds it.
+	z := zipOf(t, map[string]string{"list.csv": string(csv)})
+	rep = scanMsg(t, "From: a@corp.example\r\nContent-Type: text/plain\r\n\r\n"+uuencodeForTest("list.zip", z))
+	if !hasRRNAt(rep, "") {
+		t.Errorf("uuencoded zip in body: %+v", rep.Findings)
+	}
+	rep = scanMsg(t, "From: a@corp.example\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\n"+
+		"Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: x-uuencode\r\n\r\n"+uuencodeForTest("list.zip", z)+"--B--\r\n")
+	if !hasRRNAt(rep, "") {
+		t.Errorf("x-uuencode part: %+v", rep.Findings)
+	}
+	// In a text attachment.
+	rep = scanMsg(t, attachment("text/plain; name=notes.txt", "", []byte("notes\r\n"+uuencodeForTest("list.zip", z))))
+	if !hasRRNAt(rep, "") {
+		t.Errorf("uuencode in text attachment: %+v", rep.Findings)
+	}
+	// Ordinary text mentioning "begin" is not a file.
+	rep = scanMsg(t, "From: a@corp.example\r\nContent-Type: text/plain\r\n\r\nWe begin 644 tests now.\r\nbegin 600 x\r\nplain words\r\nend\r\n")
+	if len(rep.Findings) != 0 || len(rep.Uninspectable) != 0 {
+		t.Errorf("ordinary text: %+v %v", rep.Findings, rep.Uninspectable)
+	}
+}

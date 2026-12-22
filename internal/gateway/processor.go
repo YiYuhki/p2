@@ -134,6 +134,12 @@ func (p *Processor) Process(ctx context.Context, env Envelope, raw []byte) ([]by
 		log.Warn("conflicting duplicate Content-* headers, quarantining entire message")
 		return p.quarantineWhole(ctx, log, env, queueID, raw, auth)
 	}
+	if errors.Is(err, mimeproc.ErrEmbeddedFile) {
+		// A uuencoded/yEnc block in a text body is shown as an attachment
+		// by clients such as Thunderbird, but cannot be detached here.
+		log.Warn("text part embeds a uuencoded or yEnc file, quarantining entire message")
+		return p.quarantineWhole(ctx, log, env, queueID, raw, auth)
+	}
 	if err != nil {
 		log.Error("extract failed", "err", err)
 		return nil, errTempFail

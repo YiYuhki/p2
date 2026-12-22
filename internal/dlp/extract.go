@@ -183,12 +183,21 @@ func Extract(location, filename string, data []byte, lim Limits) Extracted {
 // (Limits.MaxImageInflate per attachment).
 func extract(ctx context.Context, location, filename string, data []byte, lim Limits, budget int64,
 	overlap int, img pdfImageOpts, sink textSink) Extracted {
+	return extractTyped(ctx, location, filename, "", nil, data, lim, budget, overlap, img, sink)
+}
+
+// extractTyped is extract for an attachment declared with media type mt
+// and Content-Type parameters params ("" and nil for none): a text file is
+// also read in its declared charset, as HTML when declared text/html and
+// unwrapped when format=flowed (see textReadings).
+func extractTyped(ctx context.Context, location, filename, mt string, params map[string]string, data []byte,
+	lim Limits, budget int64, overlap int, img pdfImageOpts, sink textSink) Extracted {
 	x := &extractor{ctx: ctx, lim: lim, sink: sink, overlap: max(overlap, minChunkOverlap),
 		budget: budget, start: budget, size: len(data), img: img, imgLeft: lim.MaxImageInflate}
 	if x.imgLeft <= 0 {
 		x.imgLeft = DefaultMaxImageInflate
 	}
-	x.file(location, filename, data, 0)
+	x.fileTyped(location, filename, mt, params, data, 0)
 	used := min(max(x.start-x.budget, 0), x.start)
 	return Extracted{Images: x.images, Problems: x.problems, Encrypted: x.encrypted,
 		Unknown: x.unknown, Truncated: x.truncated, Inflated: used, OverBudget: x.over}
@@ -426,6 +435,12 @@ func (x *extractor) locked(loc, why string) {
 // reports false when data is in no format it can read (executables, media,
 // unknown binaries); at depth 0 that marks the attachment Unknown.
 func (x *extractor) file(loc, name string, data []byte, depth int) (known bool) {
+	return x.fileTyped(loc, name, "", nil, data, depth)
+}
+
+// fileTyped is file for data declared with media type mt and Content-Type
+// parameters params ("" and nil for none; see extractTyped).
+func (x *extractor) fileTyped(loc, name, mt string, params map[string]string, data []byte, depth int) (known bool) {
 	defer func() {
 		if r := recover(); r != nil { // third-party parsers on hostile input
 			x.problem(loc, fmt.Sprintf("분석 중 오류 (%v)", r))
@@ -457,7 +472,7 @@ func (x *extractor) file(loc, name string, data []byte, depth int) (known bool) 
 		if isTextLike(ext, data) {
 			// An image header in front of text (or a .txt that starts
 			// like one): scan the text as well.
-			x.add(loc, decodeText(data))
+			x.text(loc, name, mt, params, data, depth)
 		}
 	case isHEIF(data):
 		x.images = append(x.images, Image{Location: loc, Data: data, Kind: KindHEIF,
@@ -468,14 +483,8 @@ func (x *extractor) file(loc, name string, data []byte, depth int) (known bool) 
 		// sees it, and unpack it as a message so encoded parts are decoded.
 		x.add(loc, decodeText(data))
 		x.message(loc, data, depth, ext == ".eml")
-	case isTextLike(ext, data):
-		t := decodeText(data)
-		if ext == ".tsv" {
-			// Tab-separated cells: a cell boundary, not a separator inside
-			// one value (see cellSep).
-			t = strings.ReplaceAll(t, "\t", cellSep)
-		}
-		x.add(loc, t)
+	case isTextLike(ext, data) || declaredUTF16Text(mt, params, ext, data):
+		x.text(loc, name, mt, params, data, depth)
 	default:
 		// Executables, media, unknown binaries: no text to inspect.
 		if depth == 0 {
@@ -565,14 +574,54 @@ func isTextLike(ext string, data []byte) bool {
 	return printable*100/n > 95
 }
 
-// decodeText handles UTF-8 (with BOM), UTF-16 (BOM) and EUC-KR/CP949. A
-// cellSep byte in the input is removed (see cellSep).
+// decodeText handles UTF-8 (with BOM), UTF-16 (BOM) and EUC-KR/CP949, and
+// adds the plain readings that ignore BOMs and UTF-16 (NUL bytes dropped;
+// see mimeproc.DecodeTextReadings). A cellSep byte in the input is removed
+// (see cellSep).
 func decodeText(b []byte) string {
-	return stripCellSep(decodeTextRaw(b))
+	return mimeproc.JoinReadings(textReadings("", nil, b, false))
 }
 
-func decodeTextRaw(b []byte) string {
-	return mimeproc.CharsetFree(b)
+// declaredUTF16Text reports a file declared as UTF-16 text (text/*; charset
+// utf-16*) that is text once its NUL bytes are dropped: BOM-less UTF-16
+// holds NULs, which isTextLike's sniffing refuses.
+func declaredUTF16Text(mt string, params map[string]string, ext string, data []byte) bool {
+	if !strings.HasPrefix(mt, "text/") {
+		return false
+	}
+	if cs := strings.ToLower(strings.Trim(strings.TrimSpace(params["charset"]), `"`)); !strings.HasPrefix(cs, "utf-16") &&
+		cs != "ucs-2" && cs != "unicode" && cs != "unicodefffe" && cs != "csunicode" && cs != "iso-10646-ucs-2" {
+		return false
+	}
+	head := data[:min(len(data), 16384)]
+	return isTextLike(ext, bytes.ReplaceAll(head, []byte{0}, nil))
+}
+
+// text extracts a text file: every reading of it (see textReadings; HTML
+// when declared text/html or named .html/.htm), tab-separated cells of a
+// .tsv as cell boundaries, and the uuencoded / yEnc files it embeds as
+// files of their own.
+func (x *extractor) text(loc, name, mt string, params map[string]string, data []byte, depth int) {
+	ext := strings.ToLower(path.Ext(name))
+	rs := textReadings(mt, params, data, isHTMLType(mt) || isHTMLName(ext))
+	t := mimeproc.JoinReadings(rs)
+	if ext == ".tsv" {
+		// Tab-separated cells: a cell boundary, not a separator inside
+		// one value (see cellSep).
+		t = strings.ReplaceAll(t, "\t", cellSep)
+	}
+	x.add(loc, t)
+	for _, f := range mimeproc.EncodedFiles(data) {
+		if x.exhausted(loc) || !x.charge(loc, int64(len(f.Data))) {
+			return
+		}
+		fname := mimeproc.SanitizeFilename(f.Name)
+		if depth+1 >= x.lim.MaxDepth {
+			x.tooDeep(loc + " > " + fname)
+			return
+		}
+		x.file(loc+" > "+fname, fname, f.Data, depth+1)
+	}
 }
 
 // ---- ZIP: plain archives and OOXML / HWPX / ODF documents ----
