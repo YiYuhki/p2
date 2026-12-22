@@ -6,8 +6,9 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use prometheus::{
     register_gauge_vec_with_registry, register_histogram_vec_with_registry,
-    register_histogram_with_registry, register_int_counter_vec_with_registry, Encoder, GaugeVec,
-    Histogram, HistogramVec, IntCounterVec, Registry, TextEncoder,
+    register_histogram_with_registry, register_int_counter_vec_with_registry,
+    register_int_counter_with_registry, Encoder, GaugeVec, Histogram, HistogramVec, IntCounter,
+    IntCounterVec, Registry, TextEncoder,
 };
 
 /// All gateway metrics, registered on a private registry.
@@ -27,6 +28,9 @@ pub struct Metrics {
     pub webhook_dropped: IntCounterVec,
     /// Analysis jobs that could not be queued, by source (ingest/janitor).
     pub enqueue_failures: IntCounterVec,
+    /// New greylist triplets let through unrecorded because the table was
+    /// full (fail open).
+    pub greylist_full: IntCounter,
 }
 
 impl Default for Metrics {
@@ -123,6 +127,12 @@ impl Metrics {
             r
         )
         .unwrap();
+        let greylist_full = register_int_counter_with_registry!(
+            "secmail_greylist_full_total",
+            "New greylist triplets allowed through unrecorded because the table was full.",
+            r
+        )
+        .unwrap();
         let enqueue_failures = register_int_counter_vec_with_registry!(
             "secmail_analysis_enqueue_failures_total",
             "Attachment analysis jobs that could not be queued, by source (ingest/janitor).",
@@ -146,6 +156,7 @@ impl Metrics {
             tls_cert_expiry,
             webhook_dropped,
             enqueue_failures,
+            greylist_full,
         }
     }
 

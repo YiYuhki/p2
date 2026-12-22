@@ -633,7 +633,7 @@ impl Digest {
     }
 
     fn render(&self, held: &[Hold]) -> (String, String) {
-        let fmt = |t: DateTime<Utc>| self.tz.local(t).0;
+        let fmt = |t: DateTime<Utc>| self.tz.format(t);
         let n = held.len();
         let subject = format!("[보안메일] 발송 보류 메일 {n}건 검토 대기");
         let mut b = format!(
@@ -786,5 +786,26 @@ mod tests {
         assert!(s[0].subject.contains("1건"));
         assert!(s[0].body.contains("a@corp.com"));
         assert!(Digest::new(store, rec, vec![], Default::default()).is_none());
+    }
+
+    /// Each digest timestamp carries its zone label, DST-correct per
+    /// timestamp (a January and a July instant in New York).
+    #[test]
+    fn digest_timestamps_carry_zone_label() {
+        use chrono::TimeZone;
+        let tz = crate::config::parse_timezone("America/New_York").unwrap();
+        let d = Digest::new(
+            Arc::new(Memory::new()),
+            Arc::new(RecordingSender::new()),
+            vec!["sec@corp.com".into()],
+            tz,
+        )
+        .unwrap();
+        let mut h = hold("a@corp.com");
+        h.created_at = Utc.with_ymd_and_hms(2026, 1, 15, 17, 0, 0).unwrap();
+        h.expires_at = Utc.with_ymd_and_hms(2026, 7, 15, 16, 0, 0).unwrap();
+        let (_, body) = d.render(&[h]);
+        assert!(body.contains("접수: 2026-01-15 12:00 EST"), "{body}");
+        assert!(body.contains("만료: 2026-07-15 12:00 EDT"), "{body}");
     }
 }

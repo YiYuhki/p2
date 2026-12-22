@@ -375,13 +375,15 @@ async fn run(cfg_path: &str) -> Result<(), String> {
     // ---- optional inbound protections ----
     let mut greylist: Option<Arc<dyn secmail::gateway::Greylister>> = None;
     if cfg.greylist.enabled {
-        let gl = Arc::new(secmail::greylist::Greylist::new(
-            cfg.greylist.delay,
-            cfg.greylist.expiry,
-        ));
+        let gl = Arc::new(
+            secmail::greylist::Greylist::new(cfg.greylist.delay, cfg.greylist.expiry)
+                .with_full_counter(metrics.greylist_full.clone()),
+        );
         let sweep = gl.clone();
         tokio::spawn(async move {
-            let mut t = tokio::time::interval(Duration::from_secs(3600));
+            // Every 5 minutes, so expired entries do not hold table space
+            // (allow() also drops a client's own expired entries lazily).
+            let mut t = tokio::time::interval(Duration::from_secs(5 * 60));
             loop {
                 t.tick().await;
                 sweep.sweep();
