@@ -32,6 +32,7 @@ pub mod ratelimit;
 pub mod redisq;
 pub mod service;
 pub mod shutdown;
+pub mod slog;
 pub mod smtpclient;
 pub mod spf;
 pub mod storage;

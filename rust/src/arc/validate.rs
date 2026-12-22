@@ -3,14 +3,14 @@
 //!
 //! The CPU-bound part ([`prepare`]: parsing, body/header hashing) is
 //! synchronous so callers can run it on a blocking thread; [`verify`] then
-//! only fetches keys (with the DKIM key lookup) and checks RSA signatures.
+//! only fetches keys (with the DKIM key lookup) and checks the signatures.
 
 use base64::Engine;
 use sha2::{Digest, Sha256};
 
 use crate::dkim::{
     canon_header, crlf, lookup_key, name_index, parse_canon, parse_h, parse_tags, signed_headers,
-    split, strip_fws, tag, verify_digest, without_b, BodyCache, Canon, Field,
+    split, strip_fws, tag, verify_digest, without_b, Alg, BodyCache, Canon, Field,
 };
 use crate::dns::Resolver;
 
@@ -62,6 +62,7 @@ impl ChainStatus {
 struct SigCheck {
     domain: String,
     selector: String,
+    alg: Alg,
     digest: Vec<u8>,
     b: Vec<u8>,
 }
@@ -205,18 +206,12 @@ fn prepare_checks(fields: &[Field], body: &[u8], sets: &[[usize; 3]]) -> Option<
         if cv != want || tag(&tags, "h").is_some() {
             return None; // a recorded failure, or an invalid chain
         }
-        if !tag(&tags, "a")?.trim().eq_ignore_ascii_case("rsa-sha256") {
-            return None;
-        }
         seal_tags.push(tags);
     }
 
     // The newest ARC-Message-Signature (§5.2 step 5).
     let ams = &fields[sets[n - 1][1]];
     let tags = parse_tags(&value_of(ams))?;
-    if !tag(&tags, "a")?.trim().eq_ignore_ascii_case("rsa-sha256") {
-        return None;
-    }
     let h = parse_h(tag(&tags, "h")?).ok()?;
     let (hc, bc) = match tag(&tags, "c").map(|c| c.trim().to_ascii_lowercase()) {
         None => (Canon::Simple, Canon::Simple),
@@ -236,6 +231,7 @@ fn prepare_checks(fields: &[Field], body: &[u8], sets: &[[usize; 3]]) -> Option<
     checks.push(SigCheck {
         domain: tag(&tags, "d")?.trim().to_ascii_lowercase(),
         selector: tag(&tags, "s")?.trim().to_string(),
+        alg: Alg::parse(tag(&tags, "a")?)?,
         digest: Sha256::digest(&data).to_vec(),
         b: b64d(tag(&tags, "b")?)?,
     });
@@ -252,6 +248,7 @@ fn prepare_checks(fields: &[Field], body: &[u8], sets: &[[usize; 3]]) -> Option<
         seal_checks.push(SigCheck {
             domain: tag(tags, "d")?.trim().to_ascii_lowercase(),
             selector: tag(tags, "s")?.trim().to_string(),
+            alg: Alg::parse(tag(tags, "a")?)?,
             digest: input.finalize().to_vec(),
             b: b64d(tag(tags, "b")?)?,
         });
@@ -321,7 +318,7 @@ async fn verify_within<R: Resolver + ?Sized>(
             .position(|k| *k == id)
             .and_then(|i| keys[i].as_ref());
         let ok = key
-            .map(|k| verify_digest(k, &c.digest, &c.b).is_ok())
+            .map(|k| verify_digest(k, c.alg, &c.digest, &c.b).is_ok())
             .unwrap_or(false);
         if !ok {
             return fail;
@@ -413,6 +410,41 @@ mod r3_tests {
         let st = verify_within(&p, &slow, Duration::from_millis(50)).await;
         assert_eq!(st.cv, Cv::Fail);
         assert!(t.elapsed() < Duration::from_millis(300));
+    }
+
+    /// A chain signed with an Ed25519 key verifies like an RSA one.
+    #[tokio::test]
+    async fn ed25519_chain() {
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let (rsa_msg, _) = {
+            let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 1024).unwrap();
+            let sealer = Sealer::new("hop.test", "s", "gw", key).unwrap();
+            let raw = b"From: a@x\r\nSubject: s\r\n\r\nbody\r\n";
+            (sealer.seal(raw, "spf=pass").unwrap(), ())
+        };
+        // The same set, signed again with the other algorithm: first the
+        // message signature, which the seal covers.
+        let mut msg = String::from_utf8(rsa_msg)
+            .unwrap()
+            .replace("a=rsa-sha256", "a=ed25519-sha256");
+        let kp = Ed25519KeyPair::generate().unwrap();
+        for (check, field) in [(0, "ARC-Message-Signature:"), (1, "ARC-Seal:")] {
+            let digest = prepare(msg.as_bytes()).checks[check].digest.clone();
+            let start = msg.find(field).unwrap();
+            let b = start + msg[start..].find(" b=").unwrap() + 3;
+            let end = b + msg[b..].find("\r\nARC-").unwrap();
+            msg.replace_range(b..end, &b64(kp.sign(&digest).as_ref()));
+        }
+        let txt = |k: &[u8]| format!("v=DKIM1; k=ed25519; p={}", b64(k));
+        let good = txt(kp.public_key().as_ref());
+        let r = Static::default().with_txt("s._domainkey.hop.test", &[&good]);
+        assert_eq!(verify(&prepare(msg.as_bytes()), &r).await.cv, Cv::Pass);
+        let bad = msg.replace("body", "b0dy");
+        assert_eq!(verify(&prepare(bad.as_bytes()), &r).await.cv, Cv::Fail);
+        let other = txt(Ed25519KeyPair::generate().unwrap().public_key().as_ref());
+        let r = Static::default().with_txt("s._domainkey.hop.test", &[&other]);
+        assert_eq!(verify(&prepare(msg.as_bytes()), &r).await.cv, Cv::Fail);
     }
 
     #[test]
