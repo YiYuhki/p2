@@ -135,7 +135,7 @@ portal:
 
 - 리스너마다 동시 연결 수(`smtp.max_connections`, 기본 1024)와 수신 리스너의 IP별 동시 연결 수(`smtp.max_connections_per_ip`, 기본 50)를 제한합니다. 초과 연결은 `421`을 받고 즉시 종료됩니다.
 - 발신(outbound) 리스너는 IP별 제한을 적용하지 않습니다(허용된 내부 메일 서버가 다수 연결을 열 수 있으므로). 대신 `outbound.allowed_clients` IP 목록으로 접근을 통제합니다.
-- 포털과 내부 API(HTTP)도 요청 헤더 10초, 헤더+본문 30초(`Content-Length`만 보내고 본문을 보내지 않는 slow-body 공격 차단), 유휴 연결 120초 타임아웃을 적용하고, 클라이언트(IPv4 주소, IPv6 `/64`)당 동시 연결을 64개로 제한합니다. 초과 연결은 응답 없이 즉시 닫습니다. `portal.trusted_proxies`의 리버스 프록시는 모든 사용자의 연결을 나르므로 IP별 제한에서 제외됩니다.
+- 포털과 내부 API(HTTP)도 요청 헤더 10초, 헤더+본문 30초(`Content-Length`만 보내고 본문을 보내지 않는 slow-body 공격 차단), 유휴 연결 120초 타임아웃을 적용하고, 포털은 클라이언트(IPv4 주소, IPv6 `/64`)당 동시 연결을 `portal.max_connections_per_ip`개(기본 64, `0`은 무제한)로 제한합니다. 초과 연결은 응답 없이 즉시 닫습니다. `portal.trusted_proxies`의 리버스 프록시는 모든 사용자의 연결을 나르므로 IP별 제한에서 제외됩니다. 내부 API는 토큰으로 인증되고 서비스 메시·SNAT 뒤에서 한 주소로 여러 연결이 모이는 경우가 많아 기본값이 무제한(`internal_api.max_connections_per_ip: 0`)이며, 필요하면 같은 키로 제한할 수 있습니다.
 - 과도하게 긴 SMTP 라인(`smtp.max_line_length`), 메시지 크기(`smtp.max_message_bytes`, SIZE로 광고), 읽기/쓰기 타임아웃(slow-loris 방지)을 적용합니다.
 - MIME 구조 자체도 제한합니다: 중첩 깊이 32단계, 전체 파트 수 10,000개를 넘으면 파싱을 거부하고 메일 전체를 통째로 격리합니다(작은 파트 수백만 개로 메모리를 소진시키는 증폭 공격 방어). 메일은 유실되지 않고 그대로 배달됩니다.
 - 부하가 큰 환경에서는 `smtp.max_connections`를 파일 디스크립터 한도(`ulimit -n`)와 함께 조정하세요.

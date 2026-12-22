@@ -345,7 +345,7 @@ impl Extractor<'_> {
                 continue;
             }
             match self.read(&mut za, i) {
-                Ok(b) => self.file(&sub, &name, &b, depth + 1),
+                Ok(b) => self.file(&sub, &name, &b, depth + 1, true),
                 Err(e) => {
                     self.read_failed(&sub, e);
                     if self.exhausted() {
@@ -360,7 +360,10 @@ impl Extractor<'_> {
     }
 
     /// One archive member: a nested archive, a text file, or uninspectable.
-    fn file(&mut self, loc: &str, name: &str, data: &[u8], depth: usize) {
+    /// A member that is a message is unpacked too, unless `unpack` is false
+    /// (a message [`crate::mimeproc::parse`] has already unpacked: only its
+    /// raw text is read).
+    fn file(&mut self, loc: &str, name: &str, data: &[u8], depth: usize, unpack: bool) {
         if is_zip(data) {
             return self.zip(loc, data, depth);
         }
@@ -373,14 +376,17 @@ impl Extractor<'_> {
         {
             self.out.encrypted.push(format!("{loc}: PGP 암호화 메시지"));
         }
-        if crate::mimeproc::looks_like_message(name, data) {
+        // A message's raw text is always read (verbatim nested messages
+        // rely on it, see message()).
+        let is_msg = !unpack || crate::mimeproc::looks_like_message(name, data);
+        if unpack && is_msg {
             self.message(loc, data, depth);
         }
         let lname = name.to_ascii_lowercase();
         let ext = lname.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
         match crate::mimeproc::decode_text(data, None) {
             crate::mimeproc::Decoded::Text(t) => self.add(loc, &t),
-            other if TEXT_EXTS.contains(&ext) => self.add(loc, &other.into_string()),
+            other if is_msg || TEXT_EXTS.contains(&ext) => self.add(loc, &other.into_string()),
             _ => self.problem(loc, "텍스트로 해석할 수 없는 파일"),
         }
     }
@@ -388,11 +394,17 @@ impl Extractor<'_> {
     /// An archive member that is a mail message (fwd.eml): its decoded
     /// text parts, and its attachments as further members. Counts as one
     /// nesting level (like an archive), so the depth limit bounds it too.
+    /// Messages attached inside it are already unpacked by `parse` (up to
+    /// its own embedded-message depth): their parts are among `m`'s, so
+    /// they are only read as raw text here, never parsed again, and not at
+    /// all when they are verbatim in this message's raw text (which
+    /// [`Self::file`] has read). Each level is parsed once and each byte
+    /// raw-scanned once: linear in size × depth.
     fn message(&mut self, loc: &str, data: &[u8], depth: usize) {
         if depth >= self.lim.max_depth {
             return self.limit(loc, DEPTH_MSG);
         }
-        let Ok(m) = crate::mimeproc::parse(data) else {
+        let Ok(m) = crate::mimeproc::parse_with(data, true) else {
             return;
         };
         let with_loc = |v: Vec<String>| v.into_iter().map(|w| format!("{loc}: {w}"));
@@ -406,12 +418,15 @@ impl Extractor<'_> {
             self.sink.end();
         }
         for a in m.attachments {
+            if a.expanded && a.in_raw {
+                continue;
+            }
             if self.deadline.expired() {
                 return self.limit(loc, DEADLINE_MSG);
             }
             let sub = format!("{loc} > 첨부 {}", label(&a.filename));
             let name = a.filename.rsplit(' ').next().unwrap_or("").to_string();
-            self.file(&sub, &name, &a.data, depth + 1);
+            self.file(&sub, &name, &a.data, depth + 1, !a.expanded);
         }
     }
 
@@ -522,7 +537,7 @@ impl Extractor<'_> {
                 // folders (identified by magic bytes, not by name): no OCR /
                 // speech-to-text in this build.
             } else {
-                self.file(&sub, &raw_name, &b, depth + 1);
+                self.file(&sub, &raw_name, &b, depth + 1, true);
             }
         }
         if n > self.lim.max_entries {
@@ -1797,5 +1812,69 @@ Content-Transfer-Encoding: base64\r\n\r\n{b64}\r\n"
         let docx = build_zip(&[("[Content_Types].xml", CT), ("word/other/image1.bmp", &bmp)]);
         let x = extract("a.docx", &docx, &Limits::default());
         assert_eq!(x.problems.len(), 1, "{x:?}");
+    }
+
+    /// `levels` .eml files attached to each other (8bit, so every level is
+    /// about `size` bytes), the innermost carrying `pii` after the filler.
+    fn nested_eml(levels: usize, size: usize, pii: &str) -> Vec<u8> {
+        let mut m = format!(
+            "From: a@corp.test\r\nSubject: inner\r\nContent-Type: text/plain\r\n\r\n{}\r\n{pii}\r\n",
+            filler(size, 3)
+        )
+        .into_bytes();
+        for k in 1..levels {
+            let mut w = format!(
+                "From: a@corp.test\r\nSubject: fwd {k}\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"L{k}\"\r\n\r\n--L{k}\r\nContent-Type: text/plain\r\n\r\nfwd\r\n\
+--L{k}\r\nContent-Type: application/octet-stream; name=\"fwd{k}.eml\"\r\n\
+Content-Disposition: attachment; filename=\"fwd{k}.eml\"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
+            )
+            .into_bytes();
+            w.extend_from_slice(&m);
+            w.extend_from_slice(format!("\r\n--L{k}--\r\n").as_bytes());
+            m = w;
+        }
+        m
+    }
+
+    #[test]
+    fn nested_eml_in_zip_is_parsed_once_per_level() {
+        // Every level used to be re-parsed by each enclosing level (once by
+        // mimeproc's own expansion, again through file() → message()):
+        // ~2^depth work, 16 MiB at depth 5 ran past the scan deadline.
+        let size = if cfg!(debug_assertions) {
+            2 << 20
+        } else {
+            16 << 20
+        };
+        let pii = "고객 주민번호 900101-1234567";
+        let eml = nested_eml(5, size, pii);
+        let z = build_zip(&[("mail/fwd.eml", &eml)]);
+        let s = crate::dlp::Scanner::new(crate::dlp::Options::default()).unwrap();
+        let t = std::time::Instant::now();
+        let rep = s.scan_message(&mail_with("a.zip", "application/zip", &z));
+        let took = t.elapsed();
+        assert!(has_rrn(&rep), "{:?}", rep.findings);
+        assert!(rep.incomplete.is_empty(), "{:?}", rep.incomplete);
+        assert!(rep.uninspectable.is_empty(), "{:?}", rep.uninspectable);
+        let max = std::time::Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 3 });
+        assert!(took < max, "{took:?}");
+        // The same messages attached directly (mimeproc's own expansion).
+        let t = std::time::Instant::now();
+        let rep = s.scan_message(&mail_with("fwd.eml", "message/rfc822", &eml));
+        let took_direct = t.elapsed();
+        assert!(has_rrn(&rep), "{:?}", rep.findings);
+        assert!(rep.incomplete.is_empty(), "{:?}", rep.incomplete);
+        assert!(took_direct < max, "{took_direct:?}");
+        eprintln!("nested eml {size} B x5: zip {took:?}, direct {took_direct:?}");
+        // Each level's text is read once (raw), plus once decoded.
+        let x = extract("a.zip", &z, &Limits::default());
+        assert!(x.incomplete.is_empty(), "{x:?}");
+        let hits = x
+            .texts
+            .iter()
+            .filter(|(_, t)| t.contains("900101-1234567"))
+            .count();
+        assert!(hits <= 2 * 5, "{hits} readings");
     }
 }

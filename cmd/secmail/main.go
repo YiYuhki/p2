@@ -505,7 +505,7 @@ func run(cfgPath, components string, log *slog.Logger) error {
 			}
 			portalTLS = &tls.Config{GetCertificate: rl.GetCertificate, MinVersion: tls.VersionTLS12}
 		}
-		stop, err := serveHTTP(&wg, errCh, log, "portal", cfg.Portal.Listen, p.Handler(), portalTLS, proxies)
+		stop, err := serveHTTP(&wg, errCh, log, "portal", cfg.Portal.Listen, p.Handler(), portalTLS, cfg.Portal.MaxConnectionsPerIP, proxies)
 		if err != nil {
 			return err
 		}
@@ -521,7 +521,7 @@ func run(cfgPath, components string, log *slog.Logger) error {
 		if outSvc != nil && cfg.InternalAPI.AdminToken != "" {
 			api.EnableDLPAdmin(cfg.InternalAPI.AdminToken, outSvc)
 		}
-		stop, err := serveHTTP(&wg, errCh, log, "internal-api", cfg.InternalAPI.Listen, api.Handler(), nil, nil)
+		stop, err := serveHTTP(&wg, errCh, log, "internal-api", cfg.InternalAPI.Listen, api.Handler(), nil, cfg.InternalAPI.MaxConnectionsPerIP, nil)
 		if err != nil {
 			return err
 		}
@@ -740,10 +740,6 @@ const (
 	httpReadHeaderTimeout = 10 * time.Second
 	httpReadTimeout       = 30 * time.Second
 	httpIdleTimeout       = 120 * time.Second
-	// httpMaxConnsPerIP caps the concurrent connections of one client (an
-	// IPv4 address or an IPv6 /64), so a single host cannot hold every
-	// connection the process can serve within the timeouts above.
-	httpMaxConnsPerIP = 64
 )
 
 // newHTTPServer returns the http.Server used for the portal and the
@@ -757,12 +753,16 @@ func newHTTPServer(h http.Handler, readTimeout time.Duration) *http.Server {
 	}
 }
 
-// limitHTTPListener wraps ln with the per-client connection cap. Clients in
-// exempt (the portal's trusted reverse proxies, which carry everyone's
-// connections) are not capped. A refused connection is closed without a
-// reply (it may be about to start a TLS handshake).
-func limitHTTPListener(ln net.Listener, log *slog.Logger, exempt []netip.Prefix) net.Listener {
-	ll := gateway.NewLimitListener(ln, 0, httpMaxConnsPerIP, log)
+// limitHTTPListener wraps ln with the per-client connection cap: at most
+// perIP concurrent connections from one client (an IPv4 address or an IPv6
+// /64), so a single host cannot hold every connection the process can serve
+// within the timeouts above; 0 means unlimited (portal.max_connections_per_ip,
+// internal_api.max_connections_per_ip). Clients in exempt (the portal's
+// trusted reverse proxies, which carry everyone's connections) are not
+// capped. A refused connection is closed without a reply (it may be about to
+// start a TLS handshake).
+func limitHTTPListener(ln net.Listener, log *slog.Logger, perIP int, exempt []netip.Prefix) net.Listener {
+	ll := gateway.NewLimitListener(ln, 0, perIP, log)
 	ll.RejectBanner = []byte{}
 	ll.PerIPExempt = exempt
 	return ll
@@ -770,15 +770,16 @@ func limitHTTPListener(ln net.Listener, log *slog.Logger, exempt []netip.Prefix)
 
 // serveHTTP serves h on addr, over TLS when tlsConf is set (its
 // GetCertificate supplies the certificate), behind the per-client connection
-// cap (see limitHTTPListener).
-func serveHTTP(wg *sync.WaitGroup, errCh chan<- error, log *slog.Logger, name, addr string, h http.Handler, tlsConf *tls.Config, exempt []netip.Prefix) (func(context.Context) error, error) {
+// cap of perIP (see limitHTTPListener).
+func serveHTTP(wg *sync.WaitGroup, errCh chan<- error, log *slog.Logger, name, addr string, h http.Handler, tlsConf *tls.Config, perIP int, exempt []netip.Prefix) (func(context.Context) error, error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
 	srv := newHTTPServer(h, httpReadTimeout)
 	srv.TLSConfig = tlsConf
-	serveHTTPOn(wg, errCh, log, name, srv, limitHTTPListener(ln, log, exempt))
+	log.Info(name+" connection cap", "max_conns_per_ip", perIP)
+	serveHTTPOn(wg, errCh, log, name, srv, limitHTTPListener(ln, log, perIP, exempt))
 	return srv.Shutdown, nil
 }
 
@@ -789,7 +790,7 @@ func serveHTTPOn(wg *sync.WaitGroup, errCh chan<- error, log *slog.Logger, name 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		log.Info(name+" listening", "addr", ln.Addr().String(), "tls", tlsEnabled, "max_conns_per_ip", httpMaxConnsPerIP)
+		log.Info(name+" listening", "addr", ln.Addr().String(), "tls", tlsEnabled)
 		var err error
 		if tlsEnabled {
 			err = srv.ServeTLS(ln, "", "")

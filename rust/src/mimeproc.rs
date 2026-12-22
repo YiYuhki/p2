@@ -24,6 +24,16 @@ pub struct Attachment {
     /// Declared charset (lowercase), if any.
     pub charset: Option<String>,
     pub data: Vec<u8>,
+    /// A message saved as a file (fwd.eml) that [`parse`] has already
+    /// unpacked: its parts are in the same [`Parsed`] (recursively), so
+    /// callers read `data` as raw text only and must not parse it again
+    /// (each enclosing level re-parsing it would cost ~2^depth).
+    pub expanded: bool,
+    /// `data` is a verbatim part of a raw reading the caller scans anyway
+    /// (the raw message given to [`parse_with`] with `raw_scanned`, or an
+    /// enclosing attachment's `data`): with `expanded`, it need not be read
+    /// again, so each byte of nested messages is raw-scanned once.
+    pub in_raw: bool,
 }
 
 /// A decoded text body (or text-like part) to inspect.
@@ -83,6 +93,13 @@ pub fn subject_of(p: &Part) -> String {
 /// up in exactly one of `text_parts`, `attachments`, `uninspectable` or
 /// `encrypted`. Never fails (kept as a Result for API stability).
 pub fn parse(raw: &[u8]) -> Result<Parsed, String> {
+    parse_with(raw, false)
+}
+
+/// [`parse`] for a caller that also scans `raw` itself as text
+/// (`raw_scanned`): attachments found verbatim in it are marked
+/// [`Attachment::in_raw`].
+pub fn parse_with(raw: &[u8], raw_scanned: bool) -> Result<Parsed, String> {
     let root = mimetree::parse(raw);
     let mut out = Parsed {
         subject: subject_of(&root),
@@ -98,7 +115,7 @@ pub fn parse(raw: &[u8]) -> Result<Parsed, String> {
             .saturating_mul(2)
             .clamp(MIN_INTERPRETATION_BYTES, MAX_INTERPRETATION_BYTES),
     };
-    walk(&root, 0, "", &mut out, &mut b);
+    walk(&root, 0, raw_scanned, "", &mut out, &mut b);
     Ok(out)
 }
 
@@ -155,6 +172,7 @@ const MAX_INTERPRETATION_BYTES: usize = 64 << 20;
 fn walk_interpretations(
     part: &Part,
     msg_depth: usize,
+    in_raw: bool,
     prefix: &str,
     out: &mut Parsed,
     b: &mut Budget,
@@ -245,7 +263,16 @@ fn walk_interpretations(
             leaf.extend_from_slice(&raw[head..]);
             p = mimetree::parse(&leaf);
         }
-        walk(&p, msg_depth, &format!("{prefix}(해석 {}) ", n + 1), out, b);
+        // The body is still the original bytes (only the Content-* fields
+        // are rebuilt): as verbatim in the raw reading as before.
+        walk(
+            &p,
+            msg_depth,
+            in_raw,
+            &format!("{prefix}(해석 {}) ", n + 1),
+            out,
+            b,
+        );
     }
     if truncated {
         let why = format!("{prefix}모호한 파트의 해석 수 한도 초과 (일부 해석 미검사)");
@@ -388,13 +415,22 @@ fn param_readings(v: &str) -> Vec<String> {
     }
 }
 
-fn walk(part: &Part, msg_depth: usize, prefix: &str, out: &mut Parsed, b: &mut Budget) {
+/// `in_raw`: `part`'s bytes are verbatim in a raw reading the caller scans
+/// (see [`Attachment::in_raw`]).
+fn walk(
+    part: &Part,
+    msg_depth: usize,
+    in_raw: bool,
+    prefix: &str,
+    out: &mut Parsed,
+    b: &mut Budget,
+) {
     let (mt, params) = part.media_type();
     if let Some(o) = part.opaque() {
         let why = format!("{prefix}{}", opaque_reason(o));
         out.uninspectable.push(why.clone());
         if o == Opaque::Ambiguous {
-            walk_interpretations(part, msg_depth, prefix, out, b);
+            walk_interpretations(part, msg_depth, in_raw, prefix, out, b);
         } else {
             // A parser limit (depth, entity or field count) left the content
             // unread: not a full inspection.
@@ -423,12 +459,14 @@ fn walk(part: &Part, msg_depth: usize, prefix: &str, out: &mut Parsed, b: &mut B
                 });
                 continue;
             }
-            walk(sub, msg_depth, prefix, out, b);
+            walk(sub, msg_depth, in_raw, prefix, out, b);
         }
         return;
     }
     if mt == "message/rfc822" || mt == "message/global" {
-        embedded(&part.decode_body(), msg_depth, prefix, out, b);
+        let data = part.decode_body();
+        let verbatim = in_raw && data == part.raw_body();
+        embedded(&data, msg_depth, verbatim, prefix, out, b);
         return;
     }
     let charset = params
@@ -444,18 +482,23 @@ fn walk(part: &Part, msg_depth: usize, prefix: &str, out: &mut Parsed, b: &mut B
             name = "attachment".into();
         }
         let data = part.decode_body();
-        if looks_like_message(&name, &data) {
+        let expanded = looks_like_message(&name, &data);
+        if expanded {
             // A message saved as a file (fwd.eml) under another declared
             // type: also read as the message a mail client would show, so
             // base64/quoted-printable inner parts are decoded. The raw
-            // reading below stays (a viewer may show it as plain text).
-            embedded(&data, msg_depth, prefix, out, b);
+            // reading below stays (a viewer may show it as plain text);
+            // the inner message's bytes are verbatim in it.
+            embedded(&data, msg_depth, true, prefix, out, b);
         }
+        let in_raw = in_raw && data == part.raw_body();
         out.attachments.push(Attachment {
             filename: format!("{prefix}{name}"),
             content_type: mt,
             charset,
             data,
+            expanded,
+            in_raw,
         });
         return;
     }
@@ -481,6 +524,8 @@ fn walk(part: &Part, msg_depth: usize, prefix: &str, out: &mut Parsed, b: &mut B
                     content_type: "application/octet-stream".into(),
                     charset: None,
                     data: r,
+                    expanded: false,
+                    in_raw: false,
                 });
             }
             for b in blocks {
@@ -493,6 +538,8 @@ fn walk(part: &Part, msg_depth: usize, prefix: &str, out: &mut Parsed, b: &mut B
                     content_type: "application/octet-stream".into(),
                     charset: None,
                     data: b.data,
+                    expanded: false,
+                    in_raw: false,
                 });
             }
             stripped = body.len() != rest.len();
@@ -515,20 +562,31 @@ fn walk(part: &Part, msg_depth: usize, prefix: &str, out: &mut Parsed, b: &mut B
     // Nameless non-text leaf (application/octet-stream, image/*, ...): goes
     // down the attachment path so it is scanned or reported, never skipped.
     let data = part.decode_body();
-    if looks_like_message("", &data) {
-        embedded(&data, msg_depth, prefix, out, b);
+    let expanded = looks_like_message("", &data);
+    if expanded {
+        embedded(&data, msg_depth, true, prefix, out, b);
     }
+    let in_raw = in_raw && data == part.raw_body();
     out.attachments.push(Attachment {
         filename: format!("{prefix}(이름 없는 {mt} 파트)"),
         content_type: mt,
         charset,
         data,
+        expanded,
+        in_raw,
     });
 }
 
 /// An embedded message (message/rfc822 body, or a file that is one): its
 /// Subject and every part, at most [`MAX_EMBEDDED`] messages deep.
-fn embedded(data: &[u8], msg_depth: usize, prefix: &str, out: &mut Parsed, b: &mut Budget) {
+fn embedded(
+    data: &[u8],
+    msg_depth: usize,
+    in_raw: bool,
+    prefix: &str,
+    out: &mut Parsed,
+    b: &mut Budget,
+) {
     if msg_depth >= MAX_EMBEDDED {
         let why = format!("{prefix}첨부 메일 중첩이 너무 깊어 검사할 수 없음");
         out.uninspectable.push(why.clone());
@@ -545,7 +603,7 @@ fn embedded(data: &[u8], msg_depth: usize, prefix: &str, out: &mut Parsed, b: &m
             html: false,
         });
     }
-    walk(&inner, msg_depth + 1, &p, out, b);
+    walk(&inner, msg_depth + 1, in_raw, &p, out, b);
 }
 
 /// Header names that mark the start of an RFC 5322 message.

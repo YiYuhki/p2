@@ -247,6 +247,10 @@ pub struct Portal {
     pub trusted_proxies: Vec<String>,
     pub enum_per_ip_burst: i64,
     pub enum_global_rps: f64,
+    /// Concurrent connections per client address (IPv6: per /64);
+    /// `trusted_proxies` are exempt. 0 = unlimited. Default
+    /// [`crate::http::MAX_HTTP_CONNECTIONS_PER_IP`].
+    pub max_connections_per_ip: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -279,6 +283,10 @@ pub struct InternalApi {
     pub token: String,
     pub admin_token: String,
     pub advertise_url: String,
+    /// Concurrent connections per client address on the ops / internal API
+    /// listener. 0 (the default) = unlimited: callers are token-authenticated
+    /// and often arrive through a service mesh or SNAT from one address.
+    pub max_connections_per_ip: usize,
 }
 
 /// Object storage. The Rust build implements only `type: fs` (S3/MinIO is
@@ -559,6 +567,7 @@ impl Default for InternalApi {
             token: String::new(),
             admin_token: String::new(),
             advertise_url: String::new(),
+            max_connections_per_ip: 0,
         }
     }
 }
@@ -688,6 +697,7 @@ impl Default for Portal {
             trusted_proxies: Vec::new(),
             enum_per_ip_burst: 0,
             enum_global_rps: 0.0,
+            max_connections_per_ip: crate::http::MAX_HTTP_CONNECTIONS_PER_IP,
         }
     }
 }
@@ -1438,6 +1448,30 @@ mod tests {
     }
 
     const BASE: &str = "upstream: {addr: 'mx:25'}\nsmtp: {accepted_domains: [a.com]}\ninternal_api: {listen: ''}\n";
+
+    #[test]
+    fn http_connection_caps() {
+        // Portal: 64 per client by default; the ops / internal API listener
+        // is unlimited (0) by default. Both are known keys (no warning).
+        let cfg = load_str(BASE).unwrap();
+        assert_eq!(cfg.portal.max_connections_per_ip, 64);
+        assert_eq!(cfg.internal_api.max_connections_per_ip, 0);
+        let cfg = load_str(
+            "upstream: {addr: 'mx:25'}\nsmtp: {accepted_domains: [a.com]}\n\
+             portal: {max_connections_per_ip: 0}\ninternal_api: {listen: '', max_connections_per_ip: 500}\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.portal.max_connections_per_ip, 0);
+        assert_eq!(cfg.internal_api.max_connections_per_ip, 500);
+        assert!(
+            !cfg.warnings
+                .iter()
+                .any(|w| w.contains("max_connections_per_ip")),
+            "{:?}",
+            cfg.warnings
+        );
+        assert!(load_str(&format!("{BASE}portal: {{max_connections_per_ip: -1}}\n")).is_err());
+    }
 
     #[test]
     fn utf8_and_env_expansion() {

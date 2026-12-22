@@ -354,7 +354,14 @@ type PortalConfig struct {
 	TLSCertFile string           `yaml:"tls_cert_file"`
 	TLSKeyFile  string           `yaml:"tls_key_file"`
 	Auth        PortalAuthConfig `yaml:"auth"`
+	// MaxConnectionsPerIP caps the concurrent connections of one client (an
+	// IPv4 address or an IPv6 /64; TrustedProxies are exempt). 0 means
+	// unlimited. Default DefaultPortalMaxConnsPerIP.
+	MaxConnectionsPerIP int `yaml:"max_connections_per_ip"`
 }
+
+// DefaultPortalMaxConnsPerIP is the default portal.max_connections_per_ip.
+const DefaultPortalMaxConnsPerIP = 64
 
 // Recipient authentication modes for the download portal.
 const (
@@ -392,6 +399,10 @@ type InternalAPIConfig struct {
 	// (/internal/v1/attachments/{id}/reanalyze) and DLP administration
 	// (/internal/v1/dlp/*). Empty disables them.
 	AdminToken string `yaml:"admin_token"`
+	// MaxConnectionsPerIP caps the concurrent connections of one client.
+	// 0 (the default) means unlimited: callers are token-authenticated and
+	// often arrive through a service mesh or SNAT from one address.
+	MaxConnectionsPerIP int `yaml:"max_connections_per_ip"`
 }
 
 type StorageConfig struct {
@@ -487,14 +498,15 @@ func Default() Config {
 		SPF:   SPFConfig{Timeout: 10 * time.Second},
 		DMARC: DMARCConfig{Timeout: 5 * time.Second},
 		Portal: PortalConfig{
-			Listen:         ":8080",
-			PublicBaseURL:  "http://localhost:8080",
-			LinkTTL:        14 * 24 * time.Hour,
-			TicketTTL:      60 * time.Second,
-			RateLimitRPS:   5,
-			RateLimitBurst: 20,
-			EnumPerIPBurst: 10,
-			EnumGlobalRPS:  20,
+			Listen:              ":8080",
+			PublicBaseURL:       "http://localhost:8080",
+			LinkTTL:             14 * 24 * time.Hour,
+			TicketTTL:           60 * time.Second,
+			RateLimitRPS:        5,
+			RateLimitBurst:      20,
+			EnumPerIPBurst:      10,
+			EnumGlobalRPS:       20,
+			MaxConnectionsPerIP: DefaultPortalMaxConnsPerIP,
 			Auth: PortalAuthConfig{
 				Mode:           AuthNone,
 				SessionTTL:     12 * time.Hour,
@@ -603,6 +615,12 @@ func (c *Config) Validate() error {
 	}
 	if c.SMTP.MaxConcurrentData < 0 {
 		errs = append(errs, errors.New("smtp.max_concurrent_data must not be negative"))
+	}
+	if c.Portal.MaxConnectionsPerIP < 0 {
+		errs = append(errs, errors.New("portal.max_connections_per_ip must not be negative (0 = unlimited)"))
+	}
+	if c.InternalAPI.MaxConnectionsPerIP < 0 {
+		errs = append(errs, errors.New("internal_api.max_connections_per_ip must not be negative (0 = unlimited)"))
 	}
 	if (c.Portal.TLSCertFile == "") != (c.Portal.TLSKeyFile == "") {
 		errs = append(errs, errors.New("portal.tls_cert_file and portal.tls_key_file must be set together"))

@@ -582,8 +582,8 @@ async fn run(cfg_path: &str) -> Result<(), String> {
     let portal_app = secmail::portal::router(portal);
     // Trusted reverse proxies carry many clients' connections: no per-IP cap.
     let portal_conn = secmail::http::ServeOptions {
+        max_per_ip: cfg.portal.max_connections_per_ip,
         per_ip_exempt: secmail::portal::parse_nets(&cfg.portal.trusted_proxies)?,
-        ..Default::default()
     };
     let mut portal_task = if cfg.portal.tls_cert_file.is_empty() {
         eprintln!("portal listening on http://{portal_listen}");
@@ -643,7 +643,13 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         }
     }
     eprintln!("ops HTTP (/metrics, /healthz, /readyz) listening on {ops_listen}");
-    let http_task = tokio::spawn(secmail::http::serve(ops_l, app));
+    // Token-authenticated callers, often behind a mesh / SNAT: no per-IP
+    // cap unless configured.
+    let ops_conn = secmail::http::ServeOptions {
+        max_per_ip: cfg.internal_api.max_connections_per_ip,
+        per_ip_exempt: Vec::new(),
+    };
+    let http_task = tokio::spawn(secmail::http::serve_with(ops_l, app, None, ops_conn));
 
     // Run until Ctrl-C / SIGTERM or a listener fails.
     let term = async {

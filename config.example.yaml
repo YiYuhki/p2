@@ -106,6 +106,7 @@ portal:
   enum_global_rps: 20            # aggregate miss rate across all IPs (defeats distributed guessing)
   trust_proxy_headers: true      # behind a reverse proxy / load balancer
   trusted_proxies: ["10.0.0.10/32"]  # the proxies/LB: only they may set X-Forwarded-For (and the header-mode identity header)
+  # max_connections_per_ip: 64   # concurrent connections per client IP (IPv6 /64); trusted_proxies are exempt; 0 = unlimited
   auth:                          # recipient authentication (see docs/deployment.md)
     mode: otp                    # none | otp | header
     session_secret: ${SECMAIL_SESSION_SECRET}   # >= 32 chars, signs the session cookie
@@ -124,6 +125,7 @@ internal_api:                    # used by the external analysis engine only
   # /metrics (Prometheus), /healthz (liveness), /readyz (DB+storage readiness)
   # are served on this internal listener with no auth — keep it internal-only.
   admin_token: ${SECMAIL_ADMIN_TOKEN}   # admin endpoints (/internal/v1/dlp/*, attachments/{id}/reanalyze); must differ from token
+  # max_connections_per_ip: 0    # concurrent connections per client IP; 0 (default) = unlimited (token-authenticated, often behind a mesh/SNAT)
 
 storage:
   # Rust build (rust/): only `fs` is implemented — `type: s3` is rejected by

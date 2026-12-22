@@ -770,6 +770,11 @@ impl Scanner {
             if !self.opts.scan_attachments || dl.expired() {
                 break;
             }
+            if att.expanded && att.in_raw {
+                // A message unpacked by parse whose bytes are verbatim in
+                // an enclosing attachment's raw reading: already scanned.
+                continue;
+            }
             let loc = format!("첨부 {}", att.filename);
             if let Some(why) = encrypted_payload(&att.data) {
                 rep.encrypted.push(format!("{loc}: {why}"));
@@ -804,8 +809,12 @@ impl Scanner {
             let lname = att.filename.to_ascii_lowercase();
             let ext = lname.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
             let rtf = att.content_type.ends_with("/rtf") || ext == "rtf";
-            let text_like =
-                crate::mimeproc::is_text_like(&att.content_type) || TEXT_EXTS.contains(&ext) || rtf;
+            // A message's raw text is always read: messages verbatim in it
+            // are skipped above.
+            let text_like = crate::mimeproc::is_text_like(&att.content_type)
+                || TEXT_EXTS.contains(&ext)
+                || rtf
+                || att.expanded;
             let data: std::borrow::Cow<[u8]> = if rtf {
                 std::borrow::Cow::Owned(rtf_unescape(&att.data))
             } else {

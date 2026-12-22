@@ -52,16 +52,18 @@ func TestValidation(t *testing.T) {
 		t.Fatal("domains should be normalised")
 	}
 	bad := map[string]string{
-		"no upstream":        "smtp: {accepted_domains: [a.com]}\ninternal_api: {listen: ''}\n",
-		"open relay":         "upstream: {addr: 'mx:25'}\ninternal_api: {listen: ''}\n",
-		"short secret":       base + "portal: {auth: {mode: otp, session_secret: short, otp_from: a@b.c}}\n",
-		"otp without from":   base + "portal: {auth: {mode: otp, session_secret: " + strings.Repeat("x", 32) + "}}\n",
-		"header w/o name":    base + "portal: {auth: {mode: header}}\n",
-		"header w/o proxies": base + "portal: {auth: {mode: header, trusted_header: X-Email}}\n",
-		"xff w/o proxies":    base + "portal: {trust_proxy_headers: true}\n",
-		"bad proxy cidr":     base + "portal: {trusted_proxies: [not-an-ip]}\n",
-		"unknown auth mode":  base + "portal: {auth: {mode: magic}}\n",
-		"weak api token":     "upstream: {addr: 'mx:25'}\nsmtp: {accepted_domains: [a.com]}\ninternal_api: {listen: ':8081', token: x}\n",
+		"no upstream":              "smtp: {accepted_domains: [a.com]}\ninternal_api: {listen: ''}\n",
+		"open relay":               "upstream: {addr: 'mx:25'}\ninternal_api: {listen: ''}\n",
+		"short secret":             base + "portal: {auth: {mode: otp, session_secret: short, otp_from: a@b.c}}\n",
+		"otp without from":         base + "portal: {auth: {mode: otp, session_secret: " + strings.Repeat("x", 32) + "}}\n",
+		"header w/o name":          base + "portal: {auth: {mode: header}}\n",
+		"header w/o proxies":       base + "portal: {auth: {mode: header, trusted_header: X-Email}}\n",
+		"xff w/o proxies":          base + "portal: {trust_proxy_headers: true}\n",
+		"bad proxy cidr":           base + "portal: {trusted_proxies: [not-an-ip]}\n",
+		"unknown auth mode":        base + "portal: {auth: {mode: magic}}\n",
+		"negative portal conn cap": base + "portal: {max_connections_per_ip: -1}\n",
+		"negative api conn cap":    "upstream: {addr: 'mx:25'}\nsmtp: {accepted_domains: [a.com]}\ninternal_api: {listen: '', max_connections_per_ip: -1}\n",
+		"weak api token":           "upstream: {addr: 'mx:25'}\nsmtp: {accepted_domains: [a.com]}\ninternal_api: {listen: ':8081', token: x}\n",
 		"bad encrypted action": base + "outbound: {enabled: true, allowed_clients: [10.0.0.1]}\n" +
 			"dlp: {notify_from: a@b.c, admins: [s@b.c], actions: {high: hold, medium: notify, low: allow, uninspectable: notify, encrypted: magic}}\n",
 		"require_tls without starttls": "upstream: {addr: 'mx:25', require_tls: true}\nsmtp: {accepted_domains: [a.com]}\ninternal_api: {listen: ''}\n",
@@ -90,5 +92,34 @@ func TestEncryptedActionDefaultsToUninspectable(t *testing.T) {
 	}
 	if cfg.DLP.Actions.Encrypted != ActionBlock {
 		t.Fatalf("encrypted should default to uninspectable (block), got %q", cfg.DLP.Actions.Encrypted)
+	}
+}
+
+// The per-IP HTTP connection caps: the portal defaults to
+// DefaultPortalMaxConnsPerIP, the internal API to unlimited (0), and both
+// are configurable (0 = unlimited).
+func TestHTTPConnectionCaps(t *testing.T) {
+	write := func(body string) string {
+		p := filepath.Join(t.TempDir(), "c.yaml")
+		os.WriteFile(p, []byte(body), 0o600)
+		return p
+	}
+	base := "upstream: {addr: 'mx:25'}\nsmtp: {accepted_domains: [a.com]}\n"
+	cfg, err := Load(write(base + "internal_api: {listen: ''}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Portal.MaxConnectionsPerIP != DefaultPortalMaxConnsPerIP || DefaultPortalMaxConnsPerIP != 64 {
+		t.Errorf("portal default %d", cfg.Portal.MaxConnectionsPerIP)
+	}
+	if cfg.InternalAPI.MaxConnectionsPerIP != 0 {
+		t.Errorf("internal API default %d, want 0 (unlimited)", cfg.InternalAPI.MaxConnectionsPerIP)
+	}
+	cfg, err = Load(write(base + "portal: {max_connections_per_ip: 0}\ninternal_api: {listen: '', max_connections_per_ip: 500}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Portal.MaxConnectionsPerIP != 0 || cfg.InternalAPI.MaxConnectionsPerIP != 500 {
+		t.Errorf("configured caps not applied: portal %d, internal API %d", cfg.Portal.MaxConnectionsPerIP, cfg.InternalAPI.MaxConnectionsPerIP)
 	}
 }

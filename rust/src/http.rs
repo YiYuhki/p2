@@ -139,7 +139,8 @@ fn close(code: StatusCode) -> axum::response::Response {
 /// Connection limits of one listener.
 #[derive(Clone, Debug)]
 pub struct ServeOptions {
-    /// Concurrent connections per client address (IPv6: per /64).
+    /// Concurrent connections per client address (IPv6: per /64); 0 =
+    /// unlimited.
     pub max_per_ip: usize,
     /// Peers not subject to `max_per_ip` (trusted reverse proxies, which
     /// carry many clients' connections).
@@ -240,17 +241,18 @@ pub async fn serve_with(
             drop(sock); // over capacity: shed load
             continue;
         };
-        let ip_slot = if opts.per_ip_exempt.iter().any(|n| n.contains(addr.ip())) {
-            None
-        } else {
-            match IpSlot::acquire(&per_ip, ip_key(addr.ip()), opts.max_per_ip) {
-                Some(s) => Some(s),
-                None => {
-                    drop(sock); // this address already holds its share
-                    continue;
+        let ip_slot =
+            if opts.max_per_ip == 0 || opts.per_ip_exempt.iter().any(|n| n.contains(addr.ip())) {
+                None
+            } else {
+                match IpSlot::acquire(&per_ip, ip_key(addr.ip()), opts.max_per_ip) {
+                    Some(s) => Some(s),
+                    None => {
+                        drop(sock); // this address already holds its share
+                        continue;
+                    }
                 }
-            }
-        };
+            };
         let app = router.clone();
         let tls = tls.clone();
         tokio::spawn(async move {
@@ -598,6 +600,27 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(!refused(connect_from("127.0.0.1", addr).await).await);
         assert!(refused(connect_from("127.0.0.2", addr).await).await);
+    }
+
+    /// `max_per_ip: 0` (the ops / internal API default) is unlimited: one
+    /// address (a mesh sidecar, SNAT) may hold more than the portal's cap.
+    #[tokio::test]
+    async fn per_ip_connection_cap_zero_is_unlimited() {
+        let app = Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let opts = ServeOptions {
+            max_per_ip: 0,
+            per_ip_exempt: Vec::new(),
+        };
+        tokio::spawn(serve_with(l, app, None, opts));
+        let mut held = Vec::new();
+        for _ in 0..MAX_HTTP_CONNECTIONS_PER_IP + 8 {
+            held.push(connect_from("127.0.0.1", addr).await);
+        }
+        for (i, s) in held.into_iter().enumerate() {
+            assert!(!refused(s).await, "connection {} refused", i + 1);
+        }
     }
 
     #[test]
