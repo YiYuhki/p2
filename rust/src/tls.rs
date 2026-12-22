@@ -60,14 +60,16 @@ pub fn server_config(cert_file: &str, key_file: &str) -> Result<Arc<ServerConfig
 /// each time a certificate is loaded, e.g. to export the expiry metric.
 pub type OnCertLoad = Arc<dyn Fn(Option<DateTime<Utc>>) + Send + Sync>;
 
-/// How often [`ReloadingCert`] checks the files' modification times.
+/// How often [`ReloadingCert`] checks the files for a change.
 pub const CERT_RELOAD_CHECK: Duration = Duration::from_secs(60);
 
 /// A server certificate resolver that reloads the cert/key files when
-/// either file's modification time changes (checked at most every
-/// `check` interval, on handshakes). A new pair that fails to load (bad
-/// PEM, key not matching the certificate, half-written renewal) is
-/// logged and the previous certificate keeps being served.
+/// either file's modification time or size changes: checked on handshakes at
+/// most every `check` interval, and in the background
+/// ([`ReloadingCert::watch`]), so the expiry metric follows a renewal while
+/// nobody connects. A new pair that fails to load (bad PEM, key not matching
+/// the certificate, half-written renewal) is logged, the previous certificate
+/// keeps being served and the next check tries again.
 pub struct ReloadingCert {
     cert_file: String,
     key_file: String,
@@ -78,7 +80,8 @@ pub struct ReloadingCert {
 
 struct CertState {
     key: Arc<CertifiedKey>,
-    mtimes: (Option<SystemTime>, Option<SystemTime>),
+    /// Of the files the served certificate was loaded from.
+    stamps: [Stamp; 2],
     checked: Instant,
 }
 
@@ -90,8 +93,17 @@ impl std::fmt::Debug for ReloadingCert {
     }
 }
 
-fn mtime(path: &str) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+/// What tells whether a file changed: modification time and size.
+type Stamp = (SystemTime, u64);
+
+fn stamp(path: &str) -> std::io::Result<Stamp> {
+    let m = std::fs::metadata(path)?;
+    Ok((m.modified()?, m.len()))
+}
+
+fn stamps(cert_file: &str, key_file: &str) -> Result<[Stamp; 2], String> {
+    let one = |f: &str| stamp(f).map_err(|e| format!("tls: {f}: {e}"));
+    Ok([one(cert_file)?, one(key_file)?])
 }
 
 fn load_certified_key(cert_file: &str, key_file: &str) -> Result<CertifiedKey, String> {
@@ -116,7 +128,7 @@ impl ReloadingCert {
         check: Duration,
         on_load: Option<OnCertLoad>,
     ) -> Result<Self, String> {
-        let mtimes = (mtime(cert_file), mtime(key_file));
+        let stamps = stamps(cert_file, key_file)?;
         let key = Arc::new(load_certified_key(cert_file, key_file)?);
         if let Some(f) = &on_load {
             f(cert_not_after(&key.cert[0]));
@@ -128,7 +140,7 @@ impl ReloadingCert {
             on_load,
             state: Mutex::new(CertState {
                 key,
-                mtimes,
+                stamps,
                 checked: Instant::now(),
             }),
         })
@@ -138,28 +150,62 @@ impl ReloadingCert {
     pub fn current(&self) -> Arc<CertifiedKey> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.checked.elapsed() >= self.check {
-            st.checked = Instant::now();
-            let mtimes = (mtime(&self.cert_file), mtime(&self.key_file));
-            if mtimes != st.mtimes {
-                // Recorded even when loading fails: retried once either
-                // file changes again (e.g. the key lands after the cert).
-                st.mtimes = mtimes;
-                match load_certified_key(&self.cert_file, &self.key_file) {
-                    Ok(k) => {
-                        eprintln!("tls: reloaded certificate {}", self.cert_file);
-                        st.key = Arc::new(k);
-                        if let Some(f) = &self.on_load {
-                            f(cert_not_after(&st.key.cert[0]));
-                        }
-                    }
-                    Err(e) => eprintln!(
-                        "tls: reloading {} failed, keeping the current certificate: {e}",
-                        self.cert_file
-                    ),
-                }
-            }
+            self.reload(&mut st);
         }
         st.key.clone()
+    }
+
+    fn reload(&self, st: &mut CertState) {
+        st.checked = Instant::now();
+        let file = self.cert_file.as_str();
+        let new = match stamps(&self.cert_file, &self.key_file) {
+            Ok(s) if s == st.stamps => return,
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(
+                    file,
+                    err,
+                    "tls certificate reload: stat failed, keeping the current certificate"
+                );
+                return;
+            }
+        };
+        match load_certified_key(&self.cert_file, &self.key_file) {
+            Ok(k) => {
+                let not_after = cert_not_after(&k.cert[0]);
+                st.key = Arc::new(k);
+                st.stamps = new;
+                tracing::info!(
+                    file,
+                    not_after = not_after.map(|t| t.to_rfc3339()),
+                    "tls certificate reloaded"
+                );
+                if let Some(f) = &self.on_load {
+                    f(not_after);
+                }
+            }
+            // The stamps stay those of the served pair: tried again at the
+            // next check, whatever made it fail.
+            Err(err) => tracing::warn!(
+                file,
+                err,
+                "tls certificate reload failed, keeping the current certificate"
+            ),
+        }
+    }
+
+    /// Checks the files every `check` interval for as long as the
+    /// certificate is in use.
+    async fn watch(this: std::sync::Weak<Self>, check: Duration) {
+        loop {
+            tokio::time::sleep(check).await;
+            let Some(cert) = this.upgrade() else { return };
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut st = cert.state.lock().unwrap_or_else(|e| e.into_inner());
+                cert.reload(&mut st);
+            })
+            .await;
+        }
     }
 }
 
@@ -170,24 +216,38 @@ impl ResolvesServerCert for ReloadingCert {
 }
 
 /// A server config serving `cert_file`/`key_file`, reloaded on change
-/// (see [`ReloadingCert`]).
+/// (see [`ReloadingCert`]), also in the background when called within a
+/// Tokio runtime.
 pub fn reloading_server_config(
     cert_file: &str,
     key_file: &str,
     on_load: Option<OnCertLoad>,
 ) -> Result<Arc<ServerConfig>, String> {
-    let r = ReloadingCert::new(cert_file, key_file, CERT_RELOAD_CHECK, on_load)?;
+    let r = Arc::new(ReloadingCert::new(
+        cert_file,
+        key_file,
+        CERT_RELOAD_CHECK,
+        on_load,
+    )?);
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(ReloadingCert::watch(Arc::downgrade(&r), CERT_RELOAD_CHECK));
+    }
     let cfg = ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
         .with_no_client_auth()
-        .with_cert_resolver(Arc::new(r));
+        .with_cert_resolver(r);
     Ok(Arc::new(cfg))
 }
 
-/// The NotAfter of a DER X.509 certificate (minimal DER walk:
-/// Certificate -> tbsCertificate -> validity), or None if unreadable.
+/// The NotAfter of a DER X.509 certificate, or None if unreadable.
 pub fn cert_not_after(der: &[u8]) -> Option<DateTime<Utc>> {
+    cert_validity(der).map(|v| v.1)
+}
+
+/// NotBefore and NotAfter of a DER X.509 certificate (minimal DER walk:
+/// Certificate -> tbsCertificate -> validity), or None if unreadable.
+fn cert_validity(der: &[u8]) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
     /// Splits one TLV off `b`: (tag, contents, rest).
     fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
         let (&tag, b) = b.split_first()?;
@@ -220,8 +280,14 @@ pub fn cert_not_after(der: &[u8]) -> Option<DateTime<Utc>> {
         rest = tlv(rest)?.2;
     }
     let (_, validity, _) = tlv(rest).filter(|t| t.0 == 0x30)?;
-    let (_, _, after) = tlv(validity)?;
+    let (tag, t, after) = tlv(validity)?;
+    let from = asn1_time(tag, t)?;
     let (tag, t, _) = tlv(after)?;
+    Some((from, asn1_time(tag, t)?))
+}
+
+/// A UTCTime or GeneralizedTime value.
+fn asn1_time(tag: u8, t: &[u8]) -> Option<DateTime<Utc>> {
     let t = std::str::from_utf8(t).ok()?;
     let full = match tag {
         // UTCTime YYMMDDHHMMSSZ: 50..99 -> 19xx (RFC 5280 4.1.2.5.1).
@@ -237,8 +303,168 @@ pub fn cert_not_after(der: &[u8]) -> Option<DateTime<Utc>> {
     Some(naive.and_utc())
 }
 
-/// Client config verifying against the Mozilla root set, or (when `insecure`)
-/// accepting any certificate — for internal upstreams with private CAs.
+/// Where the system's CA certificates are (the places Go's crypto/x509 looks
+/// on Linux): the first bundle that can be read, and every file in the
+/// directories.
+const CA_FILES: [&str; 6] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/tls/cacert.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+const CA_DIRS: [&str; 2] = ["/etc/ssl/certs", "/etc/pki/tls/certs"];
+
+/// The CA certificates of the first readable file of `files` and of all
+/// files in `dirs`, each once.
+fn read_ca_certs(files: &[String], dirs: &[String]) -> Vec<CertificateDer<'static>> {
+    use rustls::pki_types::pem::PemObject;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut add = |pem: &[u8]| {
+        for c in CertificateDer::pem_slice_iter(pem).flatten() {
+            if seen.insert(c.clone()) {
+                out.push(c);
+            }
+        }
+    };
+    if let Some(pem) = files.iter().find_map(|f| std::fs::read(f).ok()) {
+        add(&pem);
+    }
+    for d in dirs {
+        let Ok(entries) = std::fs::read_dir(d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            if let Ok(pem) = std::fs::read(e.path()) {
+                add(&pem);
+            }
+        }
+    }
+    out
+}
+
+/// The CA certificates peers are verified against: the system's, with
+/// `SSL_CERT_FILE` / `SSL_CERT_DIR` in place of its file / directories.
+/// Empty when the system has none and neither is set (the roots compiled in
+/// are used then, so a minimal container works).
+fn system_ca_certs() -> (Vec<CertificateDer<'static>>, bool) {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let (file, dir) = (var("SSL_CERT_FILE"), var("SSL_CERT_DIR"));
+    let set = file.is_some() || dir.is_some();
+    let files = match file {
+        Some(f) => vec![f],
+        None => CA_FILES.map(String::from).to_vec(),
+    };
+    let dirs = match dir {
+        Some(d) => d.split(':').map(String::from).collect(),
+        None => CA_DIRS.map(String::from).to_vec(),
+    };
+    (read_ca_certs(&files, &dirs), set)
+}
+
+/// Verifies peers against `cas`.
+fn verifying_config(cas: &[CertificateDer<'static>], builtin: bool) -> ClientConfig {
+    let mut roots = rustls::RootCertStore::empty();
+    let (added, ignored) = roots.add_parsable_certificates(cas.iter().cloned());
+    if added == 0 && builtin {
+        tracing::warn!("no system CA certificates found; using the compiled-in ones");
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    } else if ignored > 0 {
+        tracing::warn!(ignored, "CA certificates that cannot be used");
+    }
+    let builder = ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .expect("tls versions");
+    let roots = Arc::new(roots);
+    match rustls::client::WebPkiServerVerifier::builder_with_provider(roots.clone(), provider())
+        .build()
+    {
+        Ok(inner) => builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(SystemVerifier {
+                inner,
+                trusted: cas.iter().cloned().collect(),
+            }))
+            .with_no_client_auth(),
+        // Without a single root nothing can be verified: every handshake
+        // fails.
+        Err(_) => builder.with_root_certificates(roots).with_no_client_auth(),
+    }
+}
+
+/// The web PKI verifier, except that a server certificate that is itself one
+/// of the trusted certificates is accepted (for the names it holds, while it
+/// is valid): a self-signed one made by `openssl req -x509` is a CA
+/// certificate, which web PKI refuses as a server's even when it is trusted.
+#[derive(Debug)]
+struct SystemVerifier {
+    inner: Arc<rustls::client::WebPkiServerVerifier>,
+    trusted: std::collections::HashSet<CertificateDer<'static>>,
+}
+
+impl ServerCertVerifier for SystemVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let r = self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        );
+        if r.is_ok() || !self.trusted.contains(end_entity) {
+            return r;
+        }
+        let bad = |e| Err(rustls::Error::InvalidCertificate(e));
+        let secs = now.as_secs() as i64;
+        match cert_validity(end_entity) {
+            Some((from, _)) if secs < from.timestamp() => {
+                return bad(rustls::CertificateError::NotValidYet)
+            }
+            Some((_, to)) if secs > to.timestamp() => {
+                return bad(rustls::CertificateError::Expired)
+            }
+            Some(_) => {}
+            None => return bad(rustls::CertificateError::BadEncoding),
+        }
+        let cert = rustls::server::ParsedCertificate::try_from(end_entity)?;
+        rustls::client::verify_server_name(&cert, server_name)?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// Client config verifying against the system's CA certificates (see
+/// [`system_ca_certs`]), or (when `insecure`) accepting any certificate.
 pub fn client_config(insecure: bool) -> Arc<ClientConfig> {
     static VERIFIED: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     static INSECURE: OnceLock<Arc<ClientConfig>> = OnceLock::new();
@@ -258,14 +484,8 @@ pub fn client_config(insecure: bool) -> Arc<ClientConfig> {
     } else {
         VERIFIED
             .get_or_init(|| {
-                let mut roots = rustls::RootCertStore::empty();
-                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                let cfg = ClientConfig::builder_with_provider(provider())
-                    .with_safe_default_protocol_versions()
-                    .expect("tls versions")
-                    .with_root_certificates(roots)
-                    .with_no_client_auth();
-                Arc::new(cfg)
+                let (cas, chosen) = system_ca_certs();
+                Arc::new(verifying_config(&cas, !chosen))
             })
             .clone()
     }
@@ -360,6 +580,16 @@ mod tests {
         write(b"garbage", b"garbage", 4_000);
         assert_eq!(r.current().cert[0], second.cert[0]);
         assert_eq!(seen.lock().unwrap().len(), 2);
+        // What failed is tried again without the files' stamps moving on.
+        write(c1, k2, 4_500);
+        assert_eq!(r.current().cert[0], second.cert[0]);
+        std::fs::write(&kf, k1).unwrap();
+        set_mtime(&kf, 4_500);
+        assert_eq!(r.current().cert[0], first.cert[0]);
+        // A file missing for a moment is no change.
+        std::fs::remove_file(&kf).unwrap();
+        assert_eq!(r.current().cert[0], first.cert[0]);
+        write(b"garbage", b"garbage", 4_600);
 
         // The check interval bounds how often files are looked at.
         let slow = ReloadingCert::new(
@@ -380,6 +610,93 @@ mod tests {
         let before = slow.current();
         write(c2, k2, 6_000);
         assert!(Arc::ptr_eq(&before, &slow.current()), "not checked yet");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A renewal is picked up while nobody connects.
+    #[tokio::test]
+    async fn reloads_in_the_background() {
+        let dir = std::env::temp_dir().join(format!("secmail-tls-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cf, kf) = (dir.join("cert.pem"), dir.join("key.pem"));
+        std::fs::write(&cf, include_bytes!("../testdata/tls-cert.pem")).unwrap();
+        std::fs::write(&kf, include_bytes!("../testdata/tls-key.pem")).unwrap();
+        let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let l2 = loads.clone();
+        let hook: OnCertLoad = Arc::new(move |_| {
+            l2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let (c, k) = (cf.to_str().unwrap(), kf.to_str().unwrap());
+        let r = Arc::new(ReloadingCert::new(c, k, CERT_RELOAD_CHECK, Some(hook)).unwrap());
+        let every = Duration::from_millis(20);
+        let task = tokio::spawn(ReloadingCert::watch(Arc::downgrade(&r), every));
+        std::fs::write(&kf, include_bytes!("../testdata/tls-key2.pem")).unwrap();
+        std::fs::write(&cf, include_bytes!("../testdata/tls-cert2.pem")).unwrap();
+        for _ in 0..200 {
+            if loads.load(std::sync::atomic::Ordering::SeqCst) == 2 {
+                break;
+            }
+            tokio::time::sleep(every).await;
+        }
+        assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 2);
+        drop(r);
+        let ended = tokio::time::timeout(Duration::from_secs(5), task).await;
+        assert!(ended.is_ok(), "ends with the certificate's use");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Peers are verified against the CA certificates of the files and
+    /// directories given.
+    #[tokio::test]
+    async fn peers_verified_against_the_ca_store() {
+        async fn shake(
+            cert: &[u8],
+            key: &[u8],
+            cas: &[CertificateDer<'static>],
+            name: &str,
+        ) -> bool {
+            let srv = server_config_from_pem(cert, key).unwrap();
+            let (a, b) = tokio::io::duplex(64 << 10);
+            let srv = tokio::spawn(accept(Box::new(a), srv));
+            let name = ServerName::try_from(name.to_string()).unwrap();
+            let cfg = Arc::new(verifying_config(cas, false));
+            let ok = tokio_rustls::TlsConnector::from(cfg)
+                .connect(name, b)
+                .await
+                .is_ok();
+            let _ = srv.await;
+            ok
+        }
+        let dir = std::env::temp_dir().join(format!("secmail-ca-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca: &[u8] = include_bytes!("../testdata/tls-ca.pem");
+        std::fs::write(dir.join("a.pem"), ca).unwrap();
+        std::fs::write(dir.join("again.pem"), ca).unwrap();
+        std::fs::write(dir.join("junk"), b"no certificate").unwrap();
+        let path = |f: &str| dir.join(f).to_str().unwrap().to_string();
+        let none = path("missing");
+        let by_dir = read_ca_certs(std::slice::from_ref(&none), &[none.clone(), path("")]);
+        let by_file = read_ca_certs(&[none, path("a.pem"), path("junk")], &[]);
+        assert_eq!((by_dir.len(), &by_dir), (1, &by_file));
+        let (cert, key): (&[u8], &[u8]) = (
+            include_bytes!("../testdata/tls-signed.pem"),
+            include_bytes!("../testdata/tls-signed-key.pem"),
+        );
+        assert!(shake(cert, key, &by_file, "mail.test").await);
+        assert!(shake(cert, key, &by_file, "127.0.0.1").await);
+        assert!(!shake(cert, key, &by_file, "other.test").await);
+        assert!(!shake(cert, key, &[], "mail.test").await, "no roots");
+        // A self-signed CA certificate served by the host itself is trusted
+        // when it is in the store, for its names only.
+        let (own, own_key): (&[u8], &[u8]) = (
+            include_bytes!("../testdata/tls-cert.pem"),
+            include_bytes!("../testdata/tls-key.pem"),
+        );
+        std::fs::write(dir.join("own.pem"), own).unwrap();
+        let trusted = read_ca_certs(&[path("own.pem")], &[]);
+        assert!(shake(own, own_key, &trusted, "localhost").await);
+        assert!(!shake(own, own_key, &trusted, "mail.test").await);
+        assert!(!shake(own, own_key, &by_file, "localhost").await);
         std::fs::remove_dir_all(&dir).ok();
     }
 

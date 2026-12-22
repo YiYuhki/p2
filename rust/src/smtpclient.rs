@@ -1,6 +1,6 @@
 //! Minimal async SMTP client used to relay to the upstream (internal) mail
 //! server. Port of the Go `internal/smtpclient` (plaintext + the EHLO/MAIL/RCPT/
-//! DATA dialog) with opportunistic or required STARTTLS via tokio-rustls.
+//! DATA dialog) with required STARTTLS via tokio-rustls.
 
 use std::time::Duration;
 
@@ -16,9 +16,10 @@ pub struct Options {
     pub addr: String,
     pub helo_name: String,
     pub timeout: Duration,
-    /// Upgrade with STARTTLS when the server offers it.
+    /// Upgrade with STARTTLS; the connection fails when the server does not
+    /// offer it (never a silent fallback to plain text).
     pub starttls: bool,
-    /// Fail the connection unless STARTTLS succeeds.
+    /// Same as `starttls` (kept for configurations that set it).
     pub require_tls: bool,
     /// Skip certificate verification (private-CA internal upstreams).
     pub insecure_skip_verify: bool,
@@ -41,15 +42,23 @@ impl Default for Options {
 pub enum Error {
     /// Transport failure (connect/read/write) — the caller maps this to a 4xx.
     Transport(String),
-    /// The upstream replied with an SMTP error code; relayed verbatim.
+    /// The upstream replied with an SMTP error code; relayed verbatim (the
+    /// lines of a multi-line reply are separated by "\n").
     Smtp { code: u16, message: String },
+    /// Failed after the whole message, the terminating "." included, may
+    /// have reached the server, without a definite reply: it may have been
+    /// accepted (and be delivered), so it must not simply be sent again.
+    Unknown(String),
 }
 
 impl Error {
     /// The connection is gone: a transport failure, or the 421 a server
     /// sends as it closes the session (e.g. Postfix's idle timeout).
     pub fn connection_lost(&self) -> bool {
-        matches!(self, Error::Transport(_) | Error::Smtp { code: 421, .. })
+        matches!(
+            self,
+            Error::Transport(_) | Error::Unknown(_) | Error::Smtp { code: 421, .. }
+        )
     }
 }
 
@@ -57,18 +66,43 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Transport(e) => write!(f, "smtpclient: {e}"),
-            Error::Smtp { code, message } => write!(f, "{code} {message}"),
+            Error::Smtp { code, message } => {
+                write!(f, "{code} {}", message.replace('\n', " "))
+            }
+            Error::Unknown(e) => write!(f, "smtpclient: delivery result unknown: {e}"),
         }
     }
 }
 
 type Result<T> = std::result::Result<T, Error>;
 
+/// Least time a message body may take to reach the server.
+const BODY_WRITE_MIN: Duration = Duration::from_secs(5 * 60);
+/// Bytes per second a larger body is given time for.
+const BODY_WRITE_RATE: u64 = 10 << 10;
+
+/// How long writing a DATA body of `size` bytes may take in all: a server
+/// that stops reading for a while is waited for, one that stops for good
+/// does not hold the session forever.
+pub fn body_deadline(size: usize) -> Duration {
+    BODY_WRITE_MIN.max(Duration::from_secs(size as u64 / BODY_WRITE_RATE))
+}
+
+/// The final reply to DATA may take this many times [`Options::timeout`]: a
+/// server that is still storing (or scanning) the message must not be given
+/// up on, or it is delivered and then sent again.
+pub const SUBMISSION_FACTOR: u32 = 5;
+
 /// A live SMTP session with the upstream.
 pub struct Client {
     conn: BufReader<BoxIo>,
     timeout: Duration,
+    /// [`body_deadline`], shorter in tests.
+    body_wait: fn(usize) -> Duration,
     helo: String,
+    /// Everything on the connection must be done by then
+    /// ([`Client::set_deadline`]).
+    deadline: Option<tokio::time::Instant>,
     /// EHLO keywords (uppercase) advertised by the server.
     ext: Vec<String>,
     tls: bool,
@@ -87,13 +121,20 @@ impl Client {
         } else {
             opts.helo_name.clone()
         };
-        let stream = timeout(to, TcpStream::connect(&opts.addr))
+        // ":25" means this host, as in Go.
+        let addr = match opts.addr.strip_prefix(':') {
+            Some(port) => format!("localhost:{port}"),
+            None => opts.addr.clone(),
+        };
+        let stream = timeout(to, TcpStream::connect(&addr))
             .await
             .map_err(|_| Error::Transport("connect timed out".into()))?
             .map_err(|e| Error::Transport(e.to_string()))?;
         let mut c = Client {
             conn: BufReader::new(Box::new(stream) as BoxIo),
             timeout: to,
+            body_wait: body_deadline,
+            deadline: None,
             helo,
             ext: Vec::new(),
             tls: false,
@@ -104,15 +145,12 @@ impl Client {
         }
         c.ehlo().await?;
         if opts.starttls || opts.require_tls {
-            if c.has_ext("STARTTLS") {
-                c.starttls(host_of(&opts.addr), opts.insecure_skip_verify)
-                    .await?;
-            } else if opts.require_tls {
+            if !c.has_ext("STARTTLS") {
                 let _ = c.quit().await;
-                return Err(Error::Transport(
-                    "upstream does not offer STARTTLS (require_tls)".into(),
-                ));
+                return Err(Error::Transport("upstream does not offer STARTTLS".into()));
             }
+            c.starttls(host_of(&addr), opts.insecure_skip_verify)
+                .await?;
         }
         Ok(c)
     }
@@ -120,6 +158,11 @@ impl Client {
     /// Whether the session is TLS-protected.
     pub fn is_tls(&self) -> bool {
         self.tls
+    }
+
+    /// Whether the server offers SMTPUTF8 (RFC 6531).
+    pub fn offers_smtputf8(&self) -> bool {
+        self.has_ext("SMTPUTF8")
     }
 
     fn has_ext(&self, kw: &str) -> bool {
@@ -148,7 +191,7 @@ impl Client {
     async fn ehlo(&mut self) -> Result<()> {
         let helo = self.helo.clone();
         self.write_line(&format!("EHLO {helo}")).await?;
-        let (code, lines) = self.read_reply_lines().await?;
+        let (code, lines) = self.read_reply_lines(self.timeout).await?;
         if code == 250 {
             self.ext = lines
                 .iter()
@@ -168,12 +211,33 @@ impl Client {
         }
     }
 
-    pub async fn mail(&mut self, from: &str) -> Result<()> {
-        self.cmd(&format!("MAIL FROM:<{from}>"), 250).await
+    /// Starts a transaction. Messages are passed on as they came, so an
+    /// 8-bit body is announced whenever the server knows about them. With
+    /// `utf8` the transaction is an SMTPUTF8 one: refused here (nothing is
+    /// sent) when the server does not offer it.
+    pub async fn mail(&mut self, from: &str, utf8: bool) -> Result<()> {
+        check_address(from)?;
+        let mut line = format!("MAIL FROM:<{from}>");
+        if self.has_ext("8BITMIME") {
+            line.push_str(" BODY=8BITMIME");
+        }
+        if utf8 {
+            if !self.offers_smtputf8() {
+                return Err(no_smtputf8());
+            }
+            line.push_str(" SMTPUTF8");
+        }
+        self.cmd(&line, 250).await
     }
 
     pub async fn rcpt(&mut self, to: &str) -> Result<()> {
+        check_address(to)?;
         self.cmd(&format!("RCPT TO:<{to}>"), 250).await
+    }
+
+    /// Checks that the server still answers.
+    pub async fn noop(&mut self) -> Result<()> {
+        self.cmd("NOOP", 250).await
     }
 
     /// Sends DATA, the dot-stuffed message, and the terminating "." line.
@@ -195,29 +259,42 @@ impl Client {
     }
 
     /// After [`Client::data_start`]: sends the dot-stuffed message and the
-    /// terminating "." line and waits for the final reply.
+    /// terminating "." line and waits for the final reply. A failure before
+    /// the terminating line was sent is a definite one
+    /// ([`Error::Transport`]); after that the result is
+    /// [`Error::Unknown`] unless the server answered.
     pub async fn data_body(&mut self, msg: &[u8]) -> Result<()> {
         // Dot-stuff in bounded chunks instead of copying the whole message.
+        let until = tokio::time::Instant::now() + (self.body_wait)(msg.len());
         const CHUNK: usize = 64 * 1024;
         let mut st = StuffState::default();
         let mut buf = Vec::with_capacity(CHUNK + 1024);
         for piece in msg.chunks(CHUNK) {
             buf.clear();
             st.stuff_into(piece, &mut buf);
-            self.write_all(&buf).await?;
+            self.write_until(&buf, until).await?;
         }
         buf.clear();
         st.finish(&mut buf);
         if !buf.is_empty() {
-            self.write_all(&buf).await?;
+            self.write_until(&buf, until).await?;
         }
         let end: &[u8] = if msg.is_empty() || st.ends_crlf() {
             b".\r\n"
         } else {
             b"\r\n.\r\n"
         };
-        self.write_all(end).await?;
-        let (code, m) = self.read_reply().await?;
+        let sent = match self.write_until(end, until).await {
+            Ok(()) => {
+                self.read_reply_within(self.timeout * SUBMISSION_FACTOR)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        let (code, m) = sent.map_err(|e| match e {
+            Error::Transport(e) => Error::Unknown(e),
+            e => e,
+        })?;
         if (200..300).contains(&code) {
             Ok(())
         } else {
@@ -238,7 +315,7 @@ impl Client {
     async fn cmd(&mut self, line: &str, want: u16) -> Result<()> {
         self.write_line(line).await?;
         let (code, msg) = self.read_reply().await?;
-        if code == want || (want == 250 && code == 251) {
+        if code == want || (want == 250 && matches!(code, 251 | 252)) {
             Ok(())
         } else {
             Err(Error::Smtp { code, message: msg })
@@ -251,7 +328,23 @@ impl Client {
     }
 
     async fn write_all(&mut self, data: &[u8]) -> Result<()> {
-        timeout(self.timeout, async {
+        let until = tokio::time::Instant::now() + self.timeout;
+        self.write_until(data, until).await
+    }
+
+    /// Bounds everything that follows: past `at` it fails, as a definite
+    /// failure or [`Error::Unknown`] depending on how far the message got.
+    pub fn set_deadline(&mut self, at: tokio::time::Instant) {
+        self.deadline = Some(at);
+    }
+
+    fn limit(&self, until: tokio::time::Instant) -> tokio::time::Instant {
+        self.deadline.map_or(until, |d| d.min(until))
+    }
+
+    async fn write_until(&mut self, data: &[u8], until: tokio::time::Instant) -> Result<()> {
+        let until = self.limit(until);
+        tokio::time::timeout_at(until, async {
             self.conn.write_all(data).await?;
             self.conn.flush().await
         })
@@ -260,25 +353,31 @@ impl Client {
         .map_err(|e| Error::Transport(e.to_string()))
     }
 
-    /// Reads a (possibly multi-line) SMTP reply and returns (code, last text).
+    /// Reads a (possibly multi-line) SMTP reply and returns its code and
+    /// text (lines separated by "\n").
     async fn read_reply(&mut self) -> Result<(u16, String)> {
-        let (code, mut lines) = self.read_reply_lines().await?;
-        Ok((code, lines.pop().unwrap_or_default()))
+        self.read_reply_within(self.timeout).await
+    }
+
+    async fn read_reply_within(&mut self, wait: Duration) -> Result<(u16, String)> {
+        let (code, lines) = self.read_reply_lines(wait).await?;
+        Ok((code, lines.join("\n")))
     }
 
     /// Reads a multi-line reply, returning the code and each line's text.
     /// Lines are read as bytes with a length cap and the code is parsed from
     /// the first three bytes, so arbitrary (non-UTF-8, multibyte) input cannot
     /// panic the parser.
-    async fn read_reply_lines(&mut self) -> Result<(u16, Vec<String>)> {
+    async fn read_reply_lines(&mut self, wait: Duration) -> Result<(u16, Vec<String>)> {
         let mut out = Vec::new();
         let mut line = Vec::new();
         loop {
             if out.len() >= MAX_REPLY_LINES {
                 return Err(Error::Transport("reply has too many lines".into()));
             }
-            let r = timeout(
-                self.timeout,
+            let until = self.limit(tokio::time::Instant::now() + wait);
+            let r = tokio::time::timeout_at(
+                until,
                 read_line_limited(&mut self.conn, &mut line, MAX_REPLY_LINE),
             )
             .await
@@ -295,6 +394,27 @@ impl Client {
                 return Ok((code, out));
             }
         }
+    }
+}
+
+/// Refuses an address that would break the command line it is put in.
+fn check_address(addr: &str) -> Result<()> {
+    if addr.bytes().any(|b| b < b' ' || b == 0x7f) {
+        return Err(Error::Smtp {
+            code: 553,
+            message: "5.1.3 Address contains control characters".into(),
+        });
+    }
+    Ok(())
+}
+
+/// The refusal of mail that needs SMTPUTF8 when the next hop lacks it
+/// (RFC 6531 section 3.2 and RFC 6530 section 9: X.6.7).
+pub fn no_smtputf8() -> Error {
+    Error::Smtp {
+        code: 553,
+        message: "5.6.7 Internationalized mail (SMTPUTF8) is not supported by the next mail server"
+            .into(),
     }
 }
 
@@ -473,7 +593,8 @@ fn host_of(addr: &str) -> &str {
 /// Connects, sends one message and quits. Refuses (553, before
 /// connecting) an invalid sender or any recipient that is not a strict
 /// mailbox — no `%`/`!` routing hacks, stray `@`s or control characters —
-/// so mail we originate cannot be rerouted off-site by the upstream.
+/// so mail we originate cannot be rerouted off-site by the upstream. Once
+/// the message is accepted a failing QUIT is no failure.
 pub async fn send(opts: &Options, from: &str, to: &[String], msg: &[u8]) -> Result<()> {
     if to.is_empty() {
         return Err(Error::Smtp {
@@ -481,7 +602,9 @@ pub async fn send(opts: &Options, from: &str, to: &[String], msg: &[u8]) -> Resu
             message: "no recipients".into(),
         });
     }
-    if !from.is_empty() && !crate::mailbox::valid_mailbox(from) {
+    if !from.is_empty()
+        && !crate::mailbox::split_mailbox(from).is_some_and(|(_, rest)| rest.is_empty())
+    {
         return Err(Error::Smtp {
             code: 553,
             message: format!("invalid sender address {from:?}"),
@@ -494,12 +617,13 @@ pub async fn send(opts: &Options, from: &str, to: &[String], msg: &[u8]) -> Resu
         });
     }
     let mut c = Client::dial(opts).await?;
-    c.mail(from).await?;
+    c.mail(from, false).await?;
     for t in to {
         c.rcpt(t).await?;
     }
     c.data(msg).await?;
-    c.quit().await
+    let _ = c.quit().await;
+    Ok(())
 }
 
 /// Why [`read_data`] failed.
@@ -689,6 +813,62 @@ pub async fn read_data_reserved<R: AsyncBufRead + Unpin, Q: DataReserve>(
     }
 }
 
+/// Reads a BDAT chunk of exactly `size` bytes, appending it to the message
+/// and its reservation in `into`; with None (or once the reservation is
+/// refused: [`DataError::NoBudget`]) it is read and discarded, so the session
+/// stays in sync. Idle timeout and rate floor are those of
+/// [`read_data_reserved`].
+pub async fn read_chunk<R: AsyncBufRead + Unpin, Q: DataReserve>(
+    r: &mut R,
+    size: usize,
+    idle: Option<Duration>,
+    mut into: Option<(&mut Vec<u8>, &mut Q)>,
+) -> std::result::Result<(), DataError> {
+    let mut left = size;
+    let mut no_budget = false;
+    let started = std::time::Instant::now();
+    while left > 0 {
+        let avail = match idle {
+            Some(d) => timeout(d, r.fill_buf())
+                .await
+                .map_err(|_| DataError::Timeout)?,
+            None => r.fill_buf().await,
+        }
+        .map_err(DataError::Io)?;
+        if avail.is_empty() {
+            return Err(DataError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "eof in BDAT",
+            )));
+        }
+        let n = avail.len().min(left);
+        if let Some((out, res)) = &mut into {
+            if res.reserve(out.len() + n).await.is_some() {
+                out.extend_from_slice(&avail[..n]);
+            } else {
+                out.clear();
+                into = None;
+                no_budget = true;
+            }
+        }
+        r.consume(n);
+        left -= n;
+        let elapsed = started.elapsed();
+        if left > 0
+            && elapsed > MIN_RATE_GRACE
+            && ((size - left) as f64) + 65_536.0 < MIN_DATA_RATE * elapsed.as_secs_f64()
+        {
+            return Err(DataError::Abort(
+                "4.4.2 Transfer too slow, closing connection",
+            ));
+        }
+    }
+    if no_budget {
+        return Err(DataError::NoBudget);
+    }
+    Ok(())
+}
+
 /// Reverses [`dot_stuff`]: drops the leading dot of each line that follows a
 /// CRLF (or starts the message). A dot after a bare LF is content.
 #[cfg(test)]
@@ -788,6 +968,109 @@ mod tests {
         })
         .await;
         assert!(matches!(r, Err(Error::Transport(_))));
+    }
+
+    /// A server that answers EHLO with `ext` and a message with `reply` after
+    /// `delay` (None: never reads the message).
+    async fn server(ext: &'static str, reply: Option<(&'static str, Duration)>) -> Options {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut c = BufReader::new(s);
+                    let _ = c.write_all(b"220 hi\r\n").await;
+                    let mut line = String::new();
+                    while c.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let answer = match line.trim_end() {
+                            "DATA" => {
+                                let _ = c.write_all(b"354 go\r\n").await;
+                                let Some((r, delay)) = reply else {
+                                    tokio::time::sleep(Duration::from_secs(60)).await;
+                                    return;
+                                };
+                                let _ = read_data(&mut c, 0).await;
+                                tokio::time::sleep(delay).await;
+                                r
+                            }
+                            l if l.starts_with("EHLO") => ext,
+                            _ => "250 ok\r\n",
+                        };
+                        let _ = c.write_all(answer.as_bytes()).await;
+                        line.clear();
+                    }
+                });
+            }
+        });
+        Options {
+            addr,
+            timeout: Duration::from_millis(300),
+            ..Default::default()
+        }
+    }
+
+    /// Without STARTTLS on offer the connection fails, instead of the mail
+    /// going out in plain text.
+    #[tokio::test]
+    async fn starttls_must_be_offered() {
+        let plain = server(
+            "250-up\r\n250 SIZE\r\n",
+            Some(("250 ok\r\n", Duration::ZERO)),
+        )
+        .await;
+        for (starttls, require_tls) in [(true, false), (false, true)] {
+            let o = Options {
+                starttls,
+                require_tls,
+                ..plain.clone()
+            };
+            let e = match Client::dial(&o).await {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("connected without TLS"),
+            };
+            assert!(e.contains("does not offer STARTTLS"), "{e}");
+            let r = send(&o, "a@b.c", &["d@e.f".into()], b"x\r\n").await;
+            assert!(matches!(r, Err(Error::Transport(_))), "{r:?}");
+        }
+        assert!(send(&plain, "a@b.c", &["d@e.f".into()], b"x\r\n")
+            .await
+            .is_ok());
+    }
+
+    /// The final reply is waited for longer than others; what fails after the
+    /// message was handed over is no definite failure, what fails before is.
+    #[tokio::test]
+    async fn results_of_data() {
+        async fn data(o: &Options, msg: &[u8]) -> Result<()> {
+            let mut c = Client::dial(o).await?;
+            c.body_wait = |_| Duration::from_millis(500);
+            c.mail("a@b.c", false).await?;
+            c.data(msg).await
+        }
+        const EXT: &str = "250 up\r\n";
+        let ms = Duration::from_millis;
+        let slow = server(EXT, Some(("250 ok\r\n", ms(900)))).await;
+        assert!(data(&slow, b"x\r\n").await.is_ok());
+        let late = server(EXT, Some(("250 ok\r\n", ms(4000)))).await;
+        let r = data(&late, b"x\r\n").await;
+        assert!(matches!(r, Err(Error::Unknown(_))), "{r:?}");
+        let no = server(EXT, Some(("554-5.7.1 no\r\n554 5.7.1 way\r\n", ms(0)))).await;
+        match data(&no, b"x\r\n").await {
+            Err(Error::Smtp { code, message }) => {
+                assert_eq!((code, &message[..]), (554, "5.7.1 no\n5.7.1 way"))
+            }
+            r => panic!("{r:?}"),
+        }
+        // Stops reading (TestUpstreamStallsDuringBody): more than the socket
+        // buffers hold.
+        let stalled = server(EXT, None).await;
+        let started = std::time::Instant::now();
+        let r = data(&stalled, &vec![b'x'; 32 << 20]).await;
+        assert!(matches!(r, Err(Error::Transport(_))), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // TestBodyDeadline.
+        assert_eq!(body_deadline(1000), BODY_WRITE_MIN);
+        assert_eq!(body_deadline(100 << 20), Duration::from_secs(10240));
     }
 
     #[tokio::test]

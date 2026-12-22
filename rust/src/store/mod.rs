@@ -149,6 +149,15 @@ pub trait Store: Send + Sync {
     /// a release whose relay outcome is unknown).
     async fn set_hold_reason(&self, id: &str, reason: &str) -> Result<()>;
     async fn list_expired_holds(&self, now: DateTime<Utc>, limit: usize) -> Result<Vec<Hold>>;
+    /// Resolves releases decided before `before` whose outcome was never
+    /// recorded: those marked [`crate::model::HOLD_RELAY_PENDING`] are HELD
+    /// again, those marked [`crate::model::HOLD_RELAYING`] get
+    /// `unknown_reason`. Returns the ids of both.
+    async fn recover_stale_releases(
+        &self,
+        before: DateTime<Utc>,
+        unknown_reason: &str,
+    ) -> Result<(Vec<String>, Vec<String>)>;
 
     async fn record_dlp_event(&self, ev: &DlpEvent) -> Result<()>;
     async fn list_dlp_events(
@@ -550,6 +559,48 @@ pub(crate) mod conformance {
             s.announce_hold(&missing, "t", &event(&missing)).await,
             Err(StoreError::NotFound)
         );
+    }
+
+    pub(crate) async fn stale_releases(s: std::sync::Arc<dyn Store>) {
+        use crate::model::{HOLD_RELAYING, HOLD_RELAY_PENDING};
+        let now = Utc::now();
+        let old = now - Duration::hours(1);
+        let mut ids = Vec::new();
+        for (reason, at) in [
+            (HOLD_RELAY_PENDING, old),
+            (HOLD_RELAYING, old),
+            (HOLD_RELAY_PENDING, now),
+            (HOLD_RELAYING, now),
+            ("", old),
+        ] {
+            let h = hold(&id(), old, Duration::hours(3));
+            s.create_hold(&h).await.unwrap();
+            s.decide_hold(&h.id, HoldStatus::Released, "admin", reason, at)
+                .await
+                .unwrap();
+            ids.push(h.id);
+        }
+        let cutoff = now - Duration::minutes(15);
+        let (reopened, flagged) = s.recover_stale_releases(cutoff, "unknown").await.unwrap();
+        assert!(reopened.contains(&ids[0]) && flagged.contains(&ids[1]));
+        for i in &ids[2..] {
+            assert!(!reopened.contains(i) && !flagged.contains(i));
+        }
+        for (i, status, reason) in [
+            (0, HoldStatus::Held, ""),
+            (1, HoldStatus::Released, "unknown"),
+            (2, HoldStatus::Released, HOLD_RELAY_PENDING),
+            (3, HoldStatus::Released, HOLD_RELAYING),
+            (4, HoldStatus::Released, ""),
+        ] {
+            let h = s.get_hold(&ids[i]).await.unwrap();
+            assert_eq!((h.status, &h.reason[..]), (status, reason), "{i}");
+            assert_eq!(h.decided_at.is_none(), i == 0);
+        }
+        // Leave no HELD hold behind (shared databases list expired ones).
+        s.decide_hold(&ids[0], HoldStatus::Rejected, "test", "cleanup", now)
+            .await
+            .unwrap();
     }
 
     pub(crate) async fn hold_idempotency(s: std::sync::Arc<dyn Store>) {

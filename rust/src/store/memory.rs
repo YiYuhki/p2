@@ -399,6 +399,35 @@ impl Store for Memory {
         Ok(())
     }
 
+    async fn recover_stale_releases(
+        &self,
+        before: DateTime<Utc>,
+        unknown_reason: &str,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let mut g = self.inner.lock().unwrap();
+        let (mut reopened, mut flagged) = (Vec::new(), Vec::new());
+        for h in g.holds.values_mut() {
+            if h.status != HoldStatus::Released || !h.decided_at.is_some_and(|t| t < before) {
+                continue;
+            }
+            match h.reason.as_str() {
+                crate::model::HOLD_RELAY_PENDING => {
+                    h.status = HoldStatus::Held;
+                    h.decided_by.clear();
+                    h.reason.clear();
+                    h.decided_at = None;
+                    reopened.push(h.id.clone());
+                }
+                crate::model::HOLD_RELAYING => {
+                    h.reason = unknown_reason.to_string();
+                    flagged.push(h.id.clone());
+                }
+                _ => {}
+            }
+        }
+        Ok((reopened, flagged))
+    }
+
     async fn list_expired_holds(&self, now: DateTime<Utc>, limit: usize) -> Result<Vec<Hold>> {
         let g = self.inner.lock().unwrap();
         // Same order as Postgres: oldest expiry first.
@@ -652,6 +681,11 @@ mod tests {
     async fn policy_verdicts_not_reused_conformance() {
         crate::store::conformance::policy_verdicts_not_reused(std::sync::Arc::new(Memory::new()))
             .await;
+    }
+
+    #[tokio::test]
+    async fn stale_releases_conformance() {
+        crate::store::conformance::stale_releases(std::sync::Arc::new(Memory::new())).await;
     }
 
     #[tokio::test]
