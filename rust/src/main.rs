@@ -252,9 +252,8 @@ async fn run(cfg_path: &str) -> Result<(), String> {
     }
 
     // ---- security event webhook (MALICIOUS verdicts, DLP decisions) ----
-    let webhook = secmail::webhook::from_config(&cfg.webhook).map(|n| {
-        Arc::new(n.with_dropped_counter(metrics.webhook_dropped.with_label_values(&["queue_full"])))
-    });
+    let webhook = secmail::webhook::from_config(&cfg.webhook)
+        .map(|n| Arc::new(n.with_dropped_counter(metrics.webhook_dropped.clone())));
     if webhook.is_some() {
         // The path/query may carry a token: only scheme and host are logged.
         eprintln!(
@@ -352,6 +351,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             cfg.rewrite.gateway_id.clone(),
             &cfg.rewrite.blocked_extensions,
         )
+        .with_timezone(tz.clone())
         .with_advertise_url(&cfg.internal_api.advertise_url)
         .with_verdict_reuse(cfg.analysis.verdict_reuse_window)
         .with_verdict_handler(verdicts.clone())

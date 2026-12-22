@@ -2412,6 +2412,26 @@ pub struct ExtractResult {
     /// A multipart got a new boundary because a line could pass for its
     /// delimiter (see [`CollisionSink`]): the message was modified.
     pub boundary_changed: bool,
+    /// Why the whole message was extracted as [`ORIGINAL_NAME`]: its own
+    /// structure cannot be told.
+    pub whole: Option<&'static str>,
+}
+
+/// Name of a message quarantined whole.
+pub const ORIGINAL_NAME: &str = "original-message.eml";
+
+/// Why the structure of the message `root` cannot be told (clients would
+/// disagree on it), if so.
+fn unreadable(root: &Part) -> Option<&'static str> {
+    match root.opaque {
+        Some(Opaque::Ambiguous) => Some("conflicting duplicate Content-* headers"),
+        Some(Opaque::Headers) => Some("too many header fields"),
+        Some(_) => Some("too many or too deeply nested parts"),
+        None if !root.is_multipart() && root.mt().starts_with("multipart/") => {
+            Some("multipart without boundary")
+        }
+        None => None,
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3160,7 +3180,16 @@ pub fn extract_until(
         return Ok(res);
     }
     if !root.is_multipart() {
-        if is_attachment(root, &ctx) {
+        ctx.res.whole = unreadable(root);
+        // (One with a blocked name keeps it, and is blocked.)
+        if ctx.res.whole.is_some() && !blocked(&extracted_name(root, blocked)) {
+            ctx.push(Extracted {
+                filename: ORIGINAL_NAME.into(),
+                content_type: "message/rfc822".into(),
+                data: root.to_bytes(),
+            });
+            root.make_multipart_mixed();
+        } else if is_attachment(root, &ctx) {
             ctx.push(extract_leaf(root, ctx.blocked));
             root.make_multipart_mixed();
         } else {

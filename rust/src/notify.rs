@@ -305,7 +305,7 @@ impl Notifier {
         match self.sender.send(to, subject, body).await {
             Ok(()) => true,
             Err(e) => {
-                eprintln!("notify: send notice to {to:?} failed: {e}");
+                tracing::error!(?to, err = e, "send notice failed");
                 false
             }
         }
@@ -440,7 +440,7 @@ impl Notifier {
     {
         if self.pending.fetch_add(1, Ordering::AcqRel) >= MAX_PENDING {
             self.pending.fetch_sub(1, Ordering::AcqRel);
-            eprintln!("notify: too many pending notices; dropping one");
+            tracing::error!("too many pending notices; one is dropped");
             return None;
         }
         let me = self.clone();
@@ -694,7 +694,7 @@ impl Digest {
             tokio::select! {
                 _ = t.tick() => {
                     if let Err(e) = self.send_once().await {
-                        eprintln!("notify: held-mail digest failed: {e}");
+                        tracing::warn!(err = e, "held-mail digest failed");
                     }
                 }
                 r = shutdown.changed() => {

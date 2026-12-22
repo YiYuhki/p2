@@ -58,22 +58,20 @@ impl Policy {
                 .any(|s| s.eq_ignore_ascii_case(addr))
     }
 
-    fn exempt(&self, env: &Envelope, hdr: &Headers) -> bool {
-        // The envelope sender is unauthenticated: the visible From must be
-        // an exempt sender too.
-        if self.is_exempt_sender(&env.mail_from)
+    /// Mail of an exempt sender. The envelope sender is unauthenticated: the
+    /// visible From must be the same address.
+    fn from_exempt_sender(&self, env: &Envelope, hdr: &Headers) -> bool {
+        self.is_exempt_sender(&env.mail_from)
             && hdr
                 .from_addr
                 .as_deref()
-                .is_some_and(|a| self.is_exempt_sender(a))
-        {
-            return true;
-        }
-        // Exempt only when *every* recipient is in an exempt domain.
-        if self.exempt_recipient_domains.is_empty() {
-            return false;
-        }
-        !env.rcpt_to.is_empty()
+                .is_some_and(|a| a.eq_ignore_ascii_case(&env.mail_from))
+    }
+
+    /// *Every* recipient is in an exempt domain.
+    fn to_exempt_domains(&self, env: &Envelope) -> bool {
+        !self.exempt_recipient_domains.is_empty()
+            && !env.rcpt_to.is_empty()
             && env.rcpt_to.iter().all(|r| {
                 let dom = r.rsplit('@').next().unwrap_or("").to_lowercase();
                 self.exempt_recipient_domains.iter().any(|d| {
@@ -245,14 +243,45 @@ impl Service {
 
     /// Where a decision is recorded and announced (cheap to clone into a
     /// detached task).
-    fn effects(&self, policy: &Policy) -> Effects {
+    fn effects(&self) -> Effects {
         Effects {
             store: self.store.clone(),
             notifier: self.notifier.clone(),
             webhook: self.webhook.clone(),
-            dry_run: policy.dry_run,
         }
     }
+
+    fn count(&self, action: &str) {
+        if let Some(m) = &self.metrics {
+            m.outbound_messages.with_label_values(&[action]).inc();
+        }
+    }
+}
+
+/// The refusal of a blocked message, with what was found.
+fn blocked_reply(report: &Report) -> SmtpError {
+    let mut ids: Vec<&str> = Vec::new();
+    for f in &report.findings {
+        if !ids.contains(&f.detector.as_str()) {
+            ids.push(&f.detector);
+        }
+    }
+    for (what, is) in [
+        ("uninspectable", !report.uninspectable.is_empty()),
+        ("incomplete", !report.incomplete.is_empty()),
+        ("encrypted", report.has_encrypted()),
+    ] {
+        if is {
+            ids.push(what);
+        }
+    }
+    SmtpError::new(
+        550,
+        &format!(
+            "5.7.1 Message blocked by data loss prevention policy ({})",
+            ids.join(", ")
+        ),
+    )
 }
 
 /// The event store, webhook and notifier a decision is reported to.
@@ -261,7 +290,6 @@ struct Effects {
     store: Arc<dyn Store>,
     notifier: Option<Arc<Notifier>>,
     webhook: Option<Arc<crate::webhook::Notifier>>,
-    dry_run: bool,
 }
 
 impl Effects {
@@ -272,6 +300,7 @@ impl Effects {
         action: &str,
         report: &Report,
         hold_id: &str,
+        dry_run: bool,
     ) {
         let Some(w) = &self.webhook else {
             return;
@@ -289,7 +318,7 @@ impl Effects {
             subject: subject.to_string(),
             hold_id: hold_id.to_string(),
             summary: report.summary(),
-            dry_run: self.dry_run,
+            dry_run,
             ..Default::default()
         });
     }
@@ -303,7 +332,10 @@ impl Effects {
         hold_id: &str,
     ) {
         let ev = event(env, subject, action, report, hold_id);
-        let _ = self.store.record_dlp_event(&ev).await;
+        if let Err(err) = self.store.record_dlp_event(&ev).await {
+            // Audit only; the decision itself does not depend on it.
+            tracing::error!(from = env.mail_from, action, %err, "record dlp event");
+        }
     }
 
     /// Queues the notices for a flagged message (never blocks the SMTP reply).
@@ -467,6 +499,16 @@ pub fn idempotency_key(env: &Envelope, raw: &[u8]) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn hold_failed(env: &Envelope, err: &dyn std::fmt::Display) {
+    tracing::error!(
+        from = env.mail_from,
+        rcpt = ?env.rcpt_to,
+        action = ACTION_HOLD,
+        %err,
+        "create hold failed"
+    );
+}
+
 /// Stores the message and the hold; returns the hold and a review token for
 /// it (plaintext, only its hash is stored) and whether it is new. When a live
 /// hold with the same idempotency key exists (a client retry of a message
@@ -489,7 +531,10 @@ async fn create_hold(
     storage
         .put_bytes(&key_path, raw.clone())
         .await
-        .map_err(|_| ProcessError::TempFail)?;
+        .map_err(|e| {
+            hold_failed(&env, &e);
+            ProcessError::TempFail
+        })?;
     let token = random_token();
     let now = Utc::now();
     let hold = Hold {
@@ -513,19 +558,21 @@ async fn create_hold(
         Ok(Some(existing)) => {
             // Lost a race with a concurrent delivery of the same message.
             let _ = storage.delete(&hold.storage_key).await;
-            eprintln!(
-                "dlp: duplicate delivery of held message (hold {})",
-                existing.id
-            );
+            tracing::info!(hold = existing.id, "duplicate delivery of held message");
             Ok((existing, token, false))
         }
         Err(crate::store::StoreError::Unknown(e)) => {
             // The hold may be in the database (and the retry of this
             // delivery find it): it must not lose its message.
-            eprintln!("dlp: hold {}: {e}; stored copy kept", hold.id);
+            tracing::error!(
+                hold = hold.id,
+                err = %e,
+                "hold may not have been recorded; stored copy kept"
+            );
             Err(ProcessError::TempFail)
         }
-        Err(_) => {
+        Err(e) => {
+            hold_failed(&env, &e);
             let _ = storage.delete(&hold.storage_key).await;
             Err(ProcessError::TempFail)
         }
@@ -571,12 +618,9 @@ impl MessageProcessor for Service {
     /// text are its only copies) and relayed as is: no per-message copy.
     async fn process_shared(&self, env: &Envelope, raw: Bytes) -> Result<Bytes, ProcessError> {
         let policy = self.policy();
-        let fx = self.effects(&policy);
+        let fx = self.effects();
         let hdr = top_headers(&raw);
-        if policy.exempt(env, &hdr) {
-            let empty = Report::default();
-            fx.record_event(env, &hdr.subject, "exempt", &empty, "")
-                .await;
+        if policy.from_exempt_sender(env, &hdr) {
             return Ok(raw);
         }
         if self.all_internal(&policy, env) {
@@ -599,7 +643,7 @@ impl MessageProcessor for Service {
                     .hold_announced(&h.id)
                     .await
                     .map_err(|_| ProcessError::TempFail)?;
-            eprintln!("dlp: repeat delivery of held message (hold {})", h.id);
+            tracing::info!(hold = h.id, "repeat delivery of held message");
             if done {
                 return Err(ProcessError::Held);
             }
@@ -615,37 +659,87 @@ impl MessageProcessor for Service {
             t if t.is_zero() => MAX_SCAN_WAIT,
             t => (t + SCAN_GRACE).min(MAX_SCAN_WAIT),
         };
+        let started = std::time::Instant::now();
         let scan = tokio::task::spawn_blocking(move || scanner.scan_message(&shared));
         let report = match tokio::time::timeout(wait, scan).await {
             Ok(r) => r.map_err(|_| ProcessError::TempFail)?,
             Err(_) => {
-                eprintln!("dlp: scan exceeded {wait:?}; treating the message as incomplete");
+                tracing::warn!(
+                    ?wait,
+                    "dlp scan took too long; treating the message as incomplete"
+                );
                 timed_out_report(wait)
             }
         };
+        if let Some(m) = &self.metrics {
+            m.dlp_scan_seconds.observe(started.elapsed().as_secs_f64());
+        }
+        if held.is_none()
+            && report.findings.is_empty()
+            && report.uninspectable.is_empty()
+            && report.incomplete.is_empty()
+            && !report.has_encrypted()
+        {
+            // Nothing to record of clean mail.
+            self.count(ACTION_ALLOW);
+            return Ok(raw);
+        }
+        if let Some(m) = &self.metrics {
+            for f in &report.findings {
+                // (A derived escalation is no newly matched value.)
+                if f.detector != "pii_combination" {
+                    m.dlp_findings
+                        .with_label_values(&[f.sev().as_str()])
+                        .inc_by(u64::try_from(f.count).unwrap_or(0));
+                }
+            }
+        }
         // (A message already held stays so, whatever the policy is now.)
+        let exempt = held.is_none() && policy.to_exempt_domains(env);
         let action = match &held {
             Some(_) => ACTION_HOLD.to_string(),
+            None if exempt => ACTION_ALLOW.to_string(),
             None => decide(&report, &policy),
         };
         let subject = hdr.subject;
-
-        if policy.dry_run && held.is_none() {
+        // Dry-run records the decision and relays anyway, so that a policy can
+        // be tuned before it blocks or holds real mail.
+        let dry_run = policy.dry_run && held.is_none() && action != ACTION_ALLOW;
+        self.count(match () {
+            _ if exempt => "exempt",
+            _ if dry_run => "dryrun",
+            _ => &action,
+        });
+        tracing::info!(
+            from = env.mail_from,
+            rcpt = ?env.rcpt_to,
+            action,
+            findings = report.summary(),
+            severity = report.max_severity().as_str(),
+            exempt_recipients = exempt,
+            dry_run,
+            "outbound message inspected"
+        );
+        if dry_run {
             // Would have acted, but dry-run relays regardless (no notices,
             // no hold).
             fx.record_event(env, &subject, &action, &report, "").await;
-            fx.post_webhook(env, &subject, &action, &report, "");
+            fx.post_webhook(env, &subject, &action, &report, "", true);
+            tracing::warn!(
+                from = env.mail_from,
+                rcpt = ?env.rcpt_to,
+                would = action,
+                "dlp dry-run: decision not enforced"
+            );
             return Ok(raw);
         }
         match action.as_str() {
             ACTION_BLOCK => {
                 fx.record_event(env, &subject, &action, &report, "").await;
-                fx.post_webhook(env, &subject, &action, &report, "");
+                fx.post_webhook(env, &subject, &action, &report, "", false);
+                let reply = blocked_reply(&report);
                 fx.notify(env, &subject, report, &action, None);
-                Err(ProcessError::Reject(SmtpError::new(
-                    550,
-                    "Message blocked by data-loss-prevention policy",
-                )))
+                Err(ProcessError::Reject(reply))
             }
             ACTION_HOLD => {
                 // The whole post-decision sequence (store the message and
@@ -683,7 +777,7 @@ impl MessageProcessor for Service {
                         // Its token is valid and its message safe: only the
                         // audit record is missing.
                         Err(e) if new => {
-                            eprintln!("dlp: record event of hold {}: {e}", hold.id);
+                            tracing::error!(hold = hold.id, err = %e, "record dlp event");
                             true
                         }
                         Err(_) => return Err(ProcessError::TempFail),
@@ -692,7 +786,7 @@ impl MessageProcessor for Service {
                         if let Some(m) = metrics {
                             m.holds.with_label_values(&["created"]).inc();
                         }
-                        fx.post_webhook(&env, &subject, &action, &report, &hold.id);
+                        fx.post_webhook(&env, &subject, &action, &report, &hold.id, false);
                         fx.notify(&env, &subject, report, &action, Some((&hold, &token)));
                     }
                     Ok::<(), ProcessError>(())
@@ -700,7 +794,7 @@ impl MessageProcessor for Service {
                 match tokio::time::timeout(POST_SCAN_TIMEOUT, task).await {
                     Ok(r) => r.map_err(|_| ProcessError::TempFail)??,
                     Err(_) => {
-                        eprintln!("dlp: applying the hold exceeded {POST_SCAN_TIMEOUT:?}");
+                        tracing::error!(waited = ?POST_SCAN_TIMEOUT, "applying the hold took too long");
                         return Err(ProcessError::TempFail);
                     }
                 }
@@ -708,7 +802,7 @@ impl MessageProcessor for Service {
             }
             ACTION_NOTIFY => {
                 fx.record_event(env, &subject, &action, &report, "").await;
-                fx.post_webhook(env, &subject, &action, &report, "");
+                fx.post_webhook(env, &subject, &action, &report, "", false);
                 fx.notify(env, &subject, report, &action, None);
                 Ok(raw)
             }
@@ -929,6 +1023,8 @@ mod tests {
     #[tokio::test]
     async fn clean_message_relays() {
         let (svc, store) = service(ACTION_HOLD).await;
+        let m = Arc::new(crate::metrics::Metrics::new());
+        let svc = Arc::into_inner(svc).unwrap().with_metrics(m.clone());
         let out = svc
             .process(
                 &env(),
@@ -940,13 +1036,86 @@ mod tests {
             out,
             b"Subject: hi\r\nContent-Type: text/plain\r\n\r\nhello team\r\n"
         );
-        // An allow event is still recorded.
+        // Nothing is recorded of it.
         let evs = store
             .list_dlp_events(Default::default(), 10, Page::default())
             .await
             .unwrap();
-        assert_eq!(evs.len(), 1);
-        assert_eq!(evs[0].action, "allow");
+        assert!(evs.is_empty());
+        let m = m.render();
+        assert!(m.contains(r#"secmail_outbound_messages_total{action="allow"} 1"#));
+        assert!(m.contains("secmail_dlp_scan_seconds_count 1"));
+    }
+
+    /// TestExemptions, and what is counted and recorded of each decision.
+    #[tokio::test]
+    async fn exemptions_and_decisions_are_recorded_and_counted() {
+        let bot = |to: &str| Envelope {
+            mail_from: "hr-bot@corp.com".into(),
+            rcpt_to: vec![to.into()],
+            ..Default::default()
+        };
+        let to = |r: &[&str]| Envelope {
+            rcpt_to: r.iter().map(|r| r.to_string()).collect(),
+            ..env()
+        };
+        let from_bot = [b"From: HR Bot <hr-bot@corp.com>\r\n", RRN_MSG].concat();
+        let run = |change: fn(&mut Policy), e: Envelope, msg: Vec<u8>| async move {
+            let (svc, store) = service(ACTION_BLOCK).await;
+            let m = Arc::new(crate::metrics::Metrics::new());
+            let svc = Arc::into_inner(svc).unwrap().with_metrics(m.clone());
+            let mut p = (*svc.policy()).clone();
+            p.exempt_senders = vec!["hr-bot@corp.com".into()];
+            p.exempt_recipient_domains = vec!["payroll-partner.com".into()];
+            change(&mut p);
+            svc.reload_policy(p);
+            let r = svc.process(&e, &msg).await;
+            let evs = store
+                .list_dlp_events(Default::default(), 10, Page::default())
+                .await
+                .unwrap();
+            let action = evs.first().map(|e| e.action.clone()).unwrap_or_default();
+            let found = evs.first().is_some_and(|e| {
+                e.severity == "high" && e.findings.as_ref().unwrap().to_string().contains("rrn")
+            });
+            assert!(evs.len() <= 1);
+            assert_eq!(found, !evs.is_empty(), "findings recorded");
+            let m = m.render();
+            let counted: Vec<String> = m
+                .lines()
+                .filter_map(|l| l.strip_prefix("secmail_outbound_messages_total{action=\""))
+                .map(str::to_string)
+                .collect();
+            let high = m.contains(r#"secmail_dlp_findings_total{severity="high"} 1"#);
+            assert_eq!(high, !evs.is_empty(), "findings counted");
+            (r, action, counted.join(","))
+        };
+        let nop = |_: &mut Policy| {};
+        // To an exempt domain: scanned, recorded, relayed.
+        let partner = to(&["a@payroll-partner.com"]);
+        let (r, ev, n) = run(nop, partner, RRN_MSG.to_vec()).await;
+        assert!(r.is_ok());
+        assert_eq!((&ev[..], &n[..]), ("allow", "exempt\"} 1"));
+        // One recipient elsewhere: the policy applies.
+        let mixed = to(&["a@payroll-partner.com", "b@ext.org"]);
+        let (r, ev, n) = run(nop, mixed, RRN_MSG.to_vec()).await;
+        match r {
+            Err(ProcessError::Reject(e)) => {
+                assert_eq!(e.code, 550);
+                let want = "5.7.1 Message blocked by data loss prevention policy (";
+                assert!(e.message.starts_with(want) && e.message.contains("rrn"));
+            }
+            r => panic!("{r:?}"),
+        }
+        assert_eq!((&ev[..], &n[..]), ("block", "block\"} 1"));
+        // Dry run.
+        let (r, ev, n) = run(|p| p.dry_run = true, env(), RRN_MSG.to_vec()).await;
+        assert!(r.is_ok());
+        assert_eq!((&ev[..], &n[..]), ("block", "dryrun\"} 1"));
+        // An exempt sender is not scanned.
+        let (r, ev, n) = run(nop, bot("x@ext.org"), from_bot).await;
+        assert!(r.is_ok());
+        assert_eq!((&ev[..], &n[..]), ("", ""));
     }
 
     #[tokio::test]

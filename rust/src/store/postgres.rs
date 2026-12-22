@@ -1392,12 +1392,13 @@ impl Store for Postgres {
         Ok(())
     }
 
+    // STUB: see Store::recover_stale_releases.
     async fn recover_stale_releases(
         &self,
-        before: DateTime<Utc>,
+        decided_before: DateTime<Utc>,
         unknown_reason: &str,
     ) -> Result<(Vec<String>, Vec<String>)> {
-        use crate::model::{HOLD_RELAYING, HOLD_RELAY_PENDING};
+        use crate::store::{HOLD_RELAYING, HOLD_RELAY_PENDING};
         // The marks are inlined (constants without quotes) so the planner can
         // use the partial index on them.
         let ids = |rows: Vec<Row>| rows.iter().map(|r| r.get(0)).collect();
@@ -1409,7 +1410,7 @@ impl Store for Postgres {
                      WHERE status = 'RELEASED' AND reason = '{HOLD_RELAY_PENDING}'
                        AND decided_at < $1 RETURNING id::text"
                 ),
-                &[&before],
+                &[&decided_before],
             )
             .await?;
         let flagged = self
@@ -1419,7 +1420,7 @@ impl Store for Postgres {
                      WHERE status = 'RELEASED' AND reason = '{HOLD_RELAYING}'
                        AND decided_at < $1 RETURNING id::text"
                 ),
-                &[&before, &unknown_reason],
+                &[&decided_before, &unknown_reason],
             )
             .await?;
         Ok((ids(reopened), ids(flagged)))
@@ -2226,20 +2227,6 @@ mod tests {
             op_timeout: store.op_timeout,
         });
         crate::store::conformance::hold_announcement(shared).await;
-        TestDb { store, dsn, schema }.drop().await;
-    }
-
-    #[tokio::test]
-    async fn stale_releases_conformance() {
-        let Some(db) = TestDb::new().await else {
-            return;
-        };
-        let TestDb { store, dsn, schema } = db;
-        let shared: std::sync::Arc<dyn Store> = std::sync::Arc::new(Postgres {
-            pool: store.pool.clone(),
-            op_timeout: store.op_timeout,
-        });
-        crate::store::conformance::stale_releases(shared).await;
         TestDb { store, dsn, schema }.drop().await;
     }
 

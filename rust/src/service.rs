@@ -37,6 +37,8 @@ pub struct Service {
     public_base_url: String,
     link_ttl: chrono::Duration,
     gateway_id: String,
+    /// Time zone of the expiry shown in the banner.
+    tz: crate::config::DisplayZone,
     /// Swapped as a whole by [`Service::set_blocked_extensions`].
     blocked_extensions: std::sync::RwLock<Arc<std::collections::HashSet<String>>>,
     rewrite: crate::mimetree::Options,
@@ -92,6 +94,7 @@ impl Service {
             } else {
                 gateway_id
             },
+            tz: Default::default(),
             blocked_extensions: std::sync::RwLock::new(extension_set(blocked_extensions)),
             rewrite: crate::mimetree::Options::default(),
             advertise_url: String::new(),
@@ -100,6 +103,12 @@ impl Service {
             reuse_announced: Default::default(),
             max_time: MAX_TIME,
         }
+    }
+
+    /// Shows the links' expiry in `tz` (UTC otherwise).
+    pub fn with_timezone(mut self, tz: crate::config::DisplayZone) -> Self {
+        self.tz = tz;
+        self
     }
 
     /// Swaps the blocked extensions (SIGHUP) for the messages that arrive
@@ -144,14 +153,14 @@ impl Service {
     /// Quarantines attachments and returns the rewritten message. When the
     /// message has no attachments it is relayed unchanged.
     pub async fn quarantine(&self, env: &Envelope, raw: &[u8]) -> Result<Vec<u8>, ProcessError> {
-        Ok(self
+        let q = self
             .quarantine_shared(env, bytes::Bytes::copy_from_slice(raw), false)
-            .await?
-            .unwrap_or_else(|| raw.to_vec()))
+            .await?;
+        Ok(q.with_headers().unwrap_or_else(|| raw.to_vec()))
     }
 
-    /// [`Self::quarantine`] on a shared buffer: `None` when the message is
-    /// relayed unchanged (no copy is made). With `rename_dkim`, the original
+    /// [`Self::quarantine`] on a shared buffer: no copy is made when the
+    /// message is relayed unchanged. With `rename_dkim`, the original
     /// DKIM-Signature fields of a rewritten message are renamed (they no
     /// longer verify) on the same MIME tree before it is serialized.
     pub async fn quarantine_shared(
@@ -159,7 +168,7 @@ impl Service {
         env: &Envelope,
         raw: bytes::Bytes,
         rename_dkim: bool,
-    ) -> Result<Option<Vec<u8>>, ProcessError> {
+    ) -> Result<Quarantined, ProcessError> {
         // MIME parsing / extraction (and below, banner insertion) is CPU-bound
         // and proportional to the message: it runs on the blocking pool.
         let set = self
@@ -184,40 +193,92 @@ impl Service {
         let res = match res {
             Ok(r) => r,
             Err(crate::mimetree::ExtractError::Encrypted) => {
+                tracing::info!(
+                    queue_id = env.queue_id,
+                    from = env.mail_from,
+                    rcpt = ?env.rcpt_to,
+                    "rejected encrypted message by policy"
+                );
                 return Err(ProcessError::Reject(crate::gateway::SmtpError::new(
-                    554,
+                    550,
                     "5.7.1 Encrypted messages are not accepted by policy",
-                )))
+                )));
             }
             Err(crate::mimetree::ExtractError::TimedOut) => {
-                eprintln!("service: message processing took too long; deferring client");
+                took_too_long(env);
                 return Err(ProcessError::TempFail);
             }
         };
+        let mut headers = Headers(String::new());
+        if let Some(err) = res.whole {
+            tracing::warn!(
+                queue_id = env.queue_id,
+                from = env.mail_from,
+                rcpt = ?env.rcpt_to,
+                err,
+                "unparsable MIME structure, quarantining entire message"
+            );
+        }
+        if !res.skipped.is_empty() {
+            tracing::info!(
+                queue_id = env.queue_id,
+                from = env.mail_from,
+                rcpt = ?env.rcpt_to,
+                reason = res.skipped,
+                "message passed through without inspection"
+            );
+            headers.add(
+                "X-SecMail-Notice",
+                &format!("not-inspected; reason={}", res.skipped),
+            );
+        }
+        if res.defanged > 0 {
+            tracing::info!(
+                queue_id = env.queue_id,
+                from = env.mail_from,
+                rcpt = ?env.rcpt_to,
+                lines = res.defanged,
+                "defanged embedded-file begin lines"
+            );
+        }
+        if res.signature_removed {
+            headers.add("X-SecMail-Notice", "signature-removed");
+        }
         if res.attachments.is_empty() {
+            headers.add(
+                "X-SecMail-Processed",
+                &format!("{}; attachments=0", self.gateway_id),
+            );
             if res.defanged == 0 && !res.signature_removed && !res.boundary_changed {
-                return Ok(None);
+                return Ok(Quarantined {
+                    message: None,
+                    headers: headers.0,
+                });
+            }
+            if res.boundary_changed {
+                tracing::warn!(
+                    queue_id = env.queue_id,
+                    from = env.mail_from,
+                    rcpt = ?env.rcpt_to,
+                    "ambiguous MIME delimiter lines, boundary regenerated"
+                );
             }
             // Only defanged (uuencode / yEnc / BinHex begin lines indented,
             // no copy worth quarantining) or given a new boundary: relayed rewritten, without a
             // download banner; a removed signature is still announced.
-            let marker = format!("{}; attachments=0", self.gateway_id);
             let sig_removed = res.signature_removed;
-            return tokio::task::spawn_blocking(move || {
+            let message = tokio::task::spawn_blocking(move || {
                 if sig_removed {
                     crate::mimetree::insert_banner(&mut root, &notice_banner(DEFANG_SIG_NOTICE));
                 }
-                if root.header("mime-version").is_none() {
-                    root.set_header("MIME-Version", "1.0");
-                }
-                root.set_header("X-SecMail-Processed", &marker);
-                if rename_dkim {
-                    root.rename_header("DKIM-Signature", "X-SecMail-Original-DKIM-Signature");
-                }
-                Some(root.to_bytes())
+                finish_tree(root, rename_dkim)
             })
             .await
-            .map_err(|_| ProcessError::TempFail);
+            .map_err(|_| ProcessError::TempFail)?;
+            return Ok(Quarantined {
+                message: Some(message),
+                headers: headers.0,
+            });
         }
         let subject = crate::mimeproc::subject_of(&root);
         let now = Utc::now();
@@ -230,7 +291,7 @@ impl Service {
 
         for a in &res.attachments {
             if std::time::Instant::now() >= deadline {
-                eprintln!("service: message processing took too long; deferring client");
+                took_too_long(env);
                 objects.abort().await;
                 return Err(ProcessError::TempFail);
             }
@@ -270,7 +331,7 @@ impl Service {
 
             let data = bytes::Bytes::copy_from_slice(&a.data);
             if let Err(e) = objects.put(&key, data).await {
-                eprintln!("service: store attachment: {e}");
+                quarantine_failed(env, &e);
                 objects.abort().await;
                 return Err(ProcessError::TempFail);
             }
@@ -309,20 +370,6 @@ impl Service {
                     self.storage.as_ref(),
                     &self.advertise_url,
                 ));
-                self.metrics
-                    .attachments
-                    .with_label_values(&["pending"])
-                    .inc();
-            } else if blocked {
-                self.metrics
-                    .attachments
-                    .with_label_values(&["blocked"])
-                    .inc();
-            } else {
-                self.metrics
-                    .attachments
-                    .with_label_values(&["reused"])
-                    .inc();
             }
             atts.push(att);
         }
@@ -339,12 +386,43 @@ impl Service {
         };
         objects.commit().await;
         if let Err(e) = self.store.create_message(&msg, &atts).await {
-            eprintln!("service: record message {msg_id}: {e}");
+            quarantine_failed(env, &e);
             // When the records may exist, they must not lose their files.
-            if !matches!(e, crate::store::StoreError::Unknown(_)) {
+            if matches!(e, crate::store::StoreError::Unknown(_)) {
+                tracing::error!(
+                    message_id = msg_id,
+                    err = %e,
+                    "message may not have been recorded; attachments kept"
+                );
+            } else {
                 objects.abort().await;
             }
             return Err(ProcessError::TempFail);
+        }
+        for a in &atts {
+            let label = if a.status == Status::Pending {
+                "pending"
+            } else if !reused.contains(&a.id) {
+                tracing::info!(
+                    attachment = a.id,
+                    filename = a.filename,
+                    threat = a.threat_name,
+                    "attachment blocked by file-type policy"
+                );
+                "blocked"
+            } else {
+                tracing::info!(
+                    attachment = a.id,
+                    sha256 = a.sha256,
+                    status = a.status.as_str(),
+                    "verdict reused"
+                );
+                match a.status {
+                    Status::Clean => "reused-clean",
+                    _ => "reused-malicious",
+                }
+            };
+            self.metrics.attachments.with_label_values(&[label]).inc();
         }
         // A job that cannot be queued (queue outage) is not lost: the
         // record stays PENDING with attempts = 1 and the janitor queues it
@@ -376,30 +454,41 @@ impl Service {
             }
         }
 
-        let notice = if res.signature_removed {
-            "원본 메일의 전자서명은 첨부파일 분리로 인해 제거되었습니다."
+        let notice = if res.whole.is_some() {
+            WHOLE_NOTICE
+        } else if res.signature_removed {
+            "첨부파일 분리로 인해 원본 메일의 전자서명(S/MIME/PGP)이 제거되었습니다."
         } else {
             ""
         };
-        let banner = build_banner(&links, now + self.link_ttl, notice);
-        let marker = format!(
-            "{}; attachments={}; id={msg_id}",
-            self.gateway_id,
-            links.len()
+        let expires = self.tz.format(now + self.link_ttl);
+        let banner = build_banner(&links, &expires, notice);
+        headers.add(
+            "X-SecMail-Processed",
+            &format!(
+                "{}; attachments={}; id={msg_id}",
+                self.gateway_id,
+                links.len()
+            ),
         );
-        tokio::task::spawn_blocking(move || {
+        tracing::info!(
+            queue_id = env.queue_id,
+            from = env.mail_from,
+            rcpt = ?env.rcpt_to,
+            message_id = msg_id,
+            count = links.len(),
+            "attachments quarantined"
+        );
+        let message = tokio::task::spawn_blocking(move || {
             crate::mimetree::insert_banner(&mut root, &banner);
-            if root.header("mime-version").is_none() {
-                root.set_header("MIME-Version", "1.0");
-            }
-            root.set_header("X-SecMail-Processed", &marker);
-            if rename_dkim {
-                root.rename_header("DKIM-Signature", "X-SecMail-Original-DKIM-Signature");
-            }
-            Some(root.to_bytes())
+            finish_tree(root, rename_dkim)
         })
         .await
-        .map_err(|_| ProcessError::TempFail)
+        .map_err(|_| ProcessError::TempFail)?;
+        Ok(Quarantined {
+            message: Some(message),
+            headers: headers.0,
+        })
     }
 
     fn reuse_window_std(&self) -> std::time::Duration {
@@ -456,7 +545,7 @@ impl Service {
             Ok(prev) => Some(prev),
             Err(crate::store::StoreError::NotFound) => None,
             Err(e) => {
-                eprintln!("service: verdict reuse lookup failed: {e}");
+                tracing::warn!(err = %e, "verdict reuse lookup failed");
                 None
             }
         }
@@ -489,14 +578,69 @@ impl MessageProcessor for Service {
         env: &Envelope,
         raw: bytes::Bytes,
     ) -> Result<bytes::Bytes, ProcessError> {
-        Ok(
-            match self.quarantine_shared(env, raw.clone(), false).await? {
-                Some(v) => bytes::Bytes::from(v),
-                None => raw,
-            },
-        )
+        let q = self.quarantine_shared(env, raw.clone(), false).await?;
+        Ok(q.with_headers().map_or(raw, bytes::Bytes::from))
     }
 }
+
+/// What [`Service::quarantine_shared`] made of a message.
+pub struct Quarantined {
+    /// The rewritten message; `None` when it is relayed unchanged.
+    pub message: Option<Vec<u8>>,
+    /// The X-SecMail-* fields to put in front of it.
+    pub headers: String,
+}
+
+impl Quarantined {
+    /// The rewritten message with its fields.
+    fn with_headers(self) -> Option<Vec<u8>> {
+        let mut out = self.headers.into_bytes();
+        out.extend_from_slice(&self.message?);
+        Some(out)
+    }
+}
+
+/// Header fields, the one added last first (as trace fields go).
+struct Headers(String);
+
+impl Headers {
+    fn add(&mut self, name: &str, value: &str) {
+        self.0.insert_str(0, &format!("{name}: {value}\r\n"));
+    }
+}
+
+/// Serializes a rewritten message.
+fn finish_tree(mut root: crate::mimetree::Part, rename_dkim: bool) -> Vec<u8> {
+    if root.header("mime-version").is_none() {
+        root.set_header("MIME-Version", "1.0");
+    }
+    if rename_dkim {
+        root.rename_header("DKIM-Signature", "X-SecMail-Original-DKIM-Signature");
+    }
+    root.to_bytes()
+}
+
+fn took_too_long(env: &Envelope) {
+    tracing::error!(
+        queue_id = env.queue_id,
+        from = env.mail_from,
+        rcpt = ?env.rcpt_to,
+        "message processing took too long; deferring client"
+    );
+}
+
+fn quarantine_failed(env: &Envelope, err: &dyn std::fmt::Display) {
+    tracing::error!(
+        queue_id = env.queue_id,
+        from = env.mail_from,
+        rcpt = ?env.rcpt_to,
+        %err,
+        "quarantine failed"
+    );
+}
+
+/// Banner notice of a message quarantined whole.
+const WHOLE_NOTICE: &str = "원본 메일의 구조를 해석할 수 없어 메일 전체를 첨부파일로 보관했습니다.";
 
 /// Final lower-cased extension, with trailing dots/spaces stripped (matches the
 /// blocked-extension gate so "evil.exe." is caught).
@@ -569,12 +713,8 @@ fn short_name(name: &str) -> String {
 }
 
 /// Renders the download banner (text + HTML). Port of the Go `buildBanner`.
-pub fn build_banner(
-    links: &[Link],
-    expires: chrono::DateTime<Utc>,
-    notice: &str,
-) -> crate::mimetree::Banner {
-    let exp = expires.format("%Y-%m-%d %H:%M UTC").to_string();
+/// `exp`: when the links expire, as shown.
+pub fn build_banner(links: &[Link], exp: &str, notice: &str) -> crate::mimetree::Banner {
     let mark = |l: &Link| {
         if l.status == Status::Malicious {
             " [차단됨]"
@@ -714,8 +854,77 @@ mod tests {
         });
         let raw = b"From: a@x.org\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=E\r\n\r\n--E\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--E\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nwQMDAADSAgEA\r\n-----END PGP MESSAGE-----\r\n--E--\r\n";
         match s.quarantine(&Envelope::default(), raw).await {
-            Err(ProcessError::Reject(e)) => assert_eq!(e.code, 554),
+            Err(ProcessError::Reject(e)) => {
+                assert_eq!((e.code, e.message.starts_with("5.7.1 ")), (550, true))
+            }
             other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// A message whose structure cannot be told is quarantined as it is.
+    #[tokio::test]
+    async fn unreadable_message_is_quarantined_whole() {
+        let (s, _store, q) = svc(&["exe".into()]).await;
+        let s = s.with_timezone(crate::config::parse_timezone("Asia/Seoul").unwrap());
+        for head in [
+            "Content-Type: text/plain\r\nContent-Type: text/html",
+            "Content-Type: multipart/mixed",
+        ] {
+            let raw = format!("From: a@x.org\r\nSubject: s\r\n{head}\r\n\r\n--b\r\n\r\nx\r\n");
+            let out = s.quarantine(&Envelope::default(), raw.as_bytes()).await;
+            let out = out.unwrap();
+            let job = q.snapshot().pop().unwrap();
+            assert_eq!(
+                (&job.filename[..], &job.content_type[..]),
+                (crate::mimetree::ORIGINAL_NAME, "message/rfc822")
+            );
+            let kept = s.storage.get(&job.storage.key).await.unwrap();
+            assert_eq!(String::from_utf8_lossy(&kept), raw);
+            let b = bodies(&out);
+            assert!(b.contains(WHOLE_NOTICE) && b.contains(" KST 까지"), "{b}");
+            let o = String::from_utf8_lossy(&out);
+            assert!(o.contains("\r\nSubject: s\r\n") && !o.contains(head), "{o}");
+        }
+        // (Not when one of its names is blocked.)
+        let raw = "Content-Type: a/b; name=x.exe\r\nContent-Type: text/plain\r\n\r\nx\r\n";
+        let out = s.quarantine(&Envelope::default(), raw.as_bytes()).await;
+        let b = bodies(&out.unwrap());
+        assert!(b.contains("x.exe (") && b.contains("[차단됨]"), "{b}");
+    }
+
+    /// What was not inspected, or lost its signature, is marked; all mail
+    /// carries the processed mark.
+    #[tokio::test]
+    async fn notices_and_marks() {
+        let (s, _store, _q) = svc(&[]).await;
+        let s = s.with_rewrite(crate::mimetree::Options {
+            signed_passthrough: true,
+            ..Default::default()
+        });
+        let signed = |text: &str| {
+            format!("From: a@x.org\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=S\r\n\r\n--S\r\nContent-Type: text/plain\r\n\r\n{text}\r\n--S\r\nContent-Type: application/pgp-signature; name=\"signature.asc\"\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\niQEzBAEBCAAdFiEE\r\n-----END PGP SIGNATURE-----\r\n--S--\r\n")
+        };
+        let encrypted = "From: a@x.org\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=E\r\n\r\n--E\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--E\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nwQMDAADSAgEA\r\n-----END PGP MESSAGE-----\r\n--E--\r\n";
+        for (raw, changed, notice) in [
+            ("From: a@x.org\r\n\r\nhi\r\n".to_string(), false, ""),
+            (
+                encrypted.to_string(),
+                false,
+                "not-inspected; reason=encrypted",
+            ),
+            (signed("hi"), false, "not-inspected; reason=signed"),
+            (signed("begin 644 a.exe"), true, "signature-removed"),
+        ] {
+            let q = s
+                .quarantine_shared(&Envelope::default(), raw.clone().into(), false)
+                .await
+                .unwrap();
+            assert_eq!(q.message.is_some(), changed, "{raw}");
+            let mut want = "X-SecMail-Processed: test-gw; attachments=0\r\n".to_string();
+            if !notice.is_empty() {
+                want.push_str(&format!("X-SecMail-Notice: {notice}\r\n"));
+            }
+            assert_eq!(q.headers, want, "{raw}");
         }
     }
 
@@ -727,7 +936,7 @@ mod tests {
             url: "https://x/dl/t?a=1&b=2".into(),
             status: Status::Pending,
         }];
-        let b = build_banner(&links, Utc::now(), "");
+        let b = build_banner(&links, "2026-01-02 03:04 KST", "");
         assert!(b.html.contains("&lt;script&gt;.pdf"));
         assert!(b.html.contains("a=1&amp;b=2"));
         assert!(b.text.contains("<script>.pdf (2.0 KB)"));
@@ -1157,6 +1366,7 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--B--\r\n";
             .quarantine_shared(&Envelope::default(), raw.clone(), true)
             .await
             .unwrap()
+            .message
             .is_none());
         let out = s
             .process_shared(&Envelope::default(), raw.clone())
@@ -1328,6 +1538,7 @@ Content-Type: multipart/related; boundary=\"B\"\r\n\r\n\
             .quarantine_shared(&env, bytes::Bytes::from_static(raw), true)
             .await
             .unwrap()
+            .with_headers()
             .expect("rewritten");
         let o = String::from_utf8_lossy(&out);
         assert!(
@@ -1352,6 +1563,7 @@ Content-Type: multipart/related; boundary=\"B\"\r\n\r\n\
             .quarantine_shared(&env, bytes::Bytes::from_static(raw), false)
             .await
             .unwrap()
+            .with_headers()
             .expect("rewritten");
         let o = String::from_utf8_lossy(&out);
         assert!(o.contains("attachments=0"), "{o}");

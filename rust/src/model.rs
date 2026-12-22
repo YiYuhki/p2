@@ -200,15 +200,6 @@ pub struct AdminAction {
     pub result: String,
 }
 
-/// Reasons a RELEASED hold carries while its relay is in progress, so that a
-/// release abandoned halfway (the process died) is found: with
-/// [`HOLD_RELAY_PENDING`] nothing was handed to the next hop yet and it can
-/// safely be reopened; with [`HOLD_RELAYING`] the next hop may have accepted
-/// the message. (The Go gateway's marks: rows it left behind are recovered
-/// too.)
-pub const HOLD_RELAY_PENDING: &str = "relay pending";
-pub const HOLD_RELAYING: &str = "relaying";
-
 #[cfg(test)]
 mod tests {
     use super::*;

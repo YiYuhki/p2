@@ -51,7 +51,7 @@ impl SmtpMailer {
     /// Builds the RFC 5322 message (base64 UTF-8 body, RFC 2047 subject).
     pub fn build(&self, to: &[String], subject: &str, body: &str, now: DateTime<Utc>) -> Vec<u8> {
         let b64 = base64::engine::general_purpose::STANDARD;
-        let enc = |s: &str| format!("=?UTF-8?B?{}?=", b64.encode(s));
+        let enc = encoded_words;
         let domain = self
             .from
             .rsplit_once('@')
@@ -91,6 +91,25 @@ impl SmtpMailer {
     }
 }
 
+/// `s` as RFC 2047 encoded words of at most 75 characters, folded.
+fn encoded_words(s: &str) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut out = String::new();
+    let mut rest = s;
+    loop {
+        let mut n = rest.len().min(45);
+        while !rest.is_char_boundary(n) {
+            n -= 1;
+        }
+        out.push_str(&format!("=?UTF-8?B?{}?=", b64.encode(&rest[..n])));
+        rest = &rest[n..];
+        if rest.is_empty() {
+            return out;
+        }
+        out.push_str("\r\n ");
+    }
+}
+
 /// Drops (and logs) recipients that are not valid mailboxes, so one bad
 /// address does not sink a whole notice; errors when none remain.
 fn valid_recipients(to: &[String]) -> Result<Vec<String>, String> {
@@ -98,8 +117,11 @@ fn valid_recipients(to: &[String]) -> Result<Vec<String>, String> {
         .iter()
         .cloned()
         .partition(|t| crate::mailbox::valid_mailbox(t));
-    for b in &bad {
-        eprintln!("mailer: skipping invalid recipient address {b:?}");
+    if !bad.is_empty() {
+        tracing::warn!(
+            skipped = ?bad,
+            "notice: skipping recipients that are not plain mailboxes"
+        );
     }
     if ok.is_empty() {
         return Err("mailer: no valid recipient address".into());
@@ -242,10 +264,22 @@ impl VerdictHandler {
             Ok(()) => {
                 let label = format!("{:?}", v.status).to_lowercase();
                 self.metrics.verdicts.with_label_values(&[&label]).inc();
+                tracing::info!(
+                    attachment = v.attachment_id,
+                    status = v.status.as_str(),
+                    threat,
+                    "verdict applied"
+                );
                 self.after_verdict(v, &threat).await;
                 Ok(())
             }
-            Err(StoreError::Conflict) => Ok(()), // idempotent duplicate
+            Err(StoreError::Conflict) => {
+                tracing::info!(
+                    attachment = v.attachment_id,
+                    "verdict ignored (already decided)"
+                );
+                Ok(())
+            }
             Err(StoreError::NotFound) => Err(HandlerError::Permanent("unknown attachment".into())),
             Err(e) => Err(HandlerError::Transient(e.to_string())),
         }
@@ -421,7 +455,7 @@ async fn send_notice(n: Arc<SmtpMailer>, b: NoticeBatch) {
     rcpt.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     for r in &rcpt {
         if let Err(e) = n.send_to(std::slice::from_ref(r), &subj, &body).await {
-            eprintln!("verdict notice send failed: {e}");
+            tracing::warn!(err = e, "verdict notice send failed");
         }
     }
 }
@@ -447,7 +481,7 @@ pub struct Janitor {
     pub advertise_url: String,
     /// Tells the sender/admins when an undecided DLP hold expires.
     pub hold_notifier: Option<Arc<crate::notify::Notifier>>,
-    /// Counts failed re-queues (`secmail_analysis_enqueue_failures_total`),
+    /// Counts failed re-queues (`secmail_enqueue_failures_total`),
     /// analyses given up on (`secmail_verdicts_total{status="error"}`) and
     /// expired holds (`secmail_holds_total`).
     pub metrics: Option<Arc<Metrics>>,
@@ -633,13 +667,13 @@ impl Janitor {
             }
         }
         let expired = self.store.list_expired(now, 500).await.unwrap_or_else(|e| {
-            eprintln!("janitor: list expired attachments: {e}");
+            tracing::error!(err = %e, "janitor: list expired");
             st.errors += 1;
             Vec::new()
         });
         for a in expired {
             if let Err(e) = self.storage.delete(&a.storage_key).await {
-                eprintln!("janitor: delete object {}: {e}", a.id);
+                tracing::error!(attachment = a.id, err = %e, "janitor: delete object");
                 continue;
             }
             if self.store.mark_expired(&a.id, now).await.is_ok() {
@@ -652,7 +686,7 @@ impl Janitor {
             .list_expired_holds(now, 500)
             .await
             .unwrap_or_else(|e| {
-                eprintln!("janitor: list expired holds: {e}");
+                tracing::error!(err = %e, "list expired holds");
                 st.errors += 1;
                 Vec::new()
             });
@@ -681,7 +715,7 @@ impl Janitor {
             let cutoff = now - chrono::Duration::from_std(r).unwrap_or(chrono::Duration::days(365));
             match self.store.prune_audit_events(cutoff).await {
                 Ok(n) => st.pruned = n,
-                Err(e) => eprintln!("janitor: prune audit events: {e}"),
+                Err(e) => tracing::error!(err = %e, "janitor: prune audit events"),
             }
         }
         st
@@ -733,8 +767,8 @@ impl Janitor {
                 uploads = now + STALE_UPLOAD;
                 match self.storage.remove_stale_uploads(now - STALE_UPLOAD).await {
                     Ok(0) => {}
-                    Ok(n) => eprintln!("janitor: removed {n} unfinished upload(s)"),
-                    Err(e) => eprintln!("janitor: unfinished uploads: {e}"),
+                    Ok(n) => tracing::info!(files = n, "janitor: removed unfinished uploads"),
+                    Err(e) => tracing::error!(err = %e, "janitor: unfinished uploads"),
                 }
             }
             tokio::select! {
@@ -970,7 +1004,7 @@ impl crate::portal::HoldReviewer for RelayHoldReviewer {
                 id,
                 HoldStatus::Released,
                 by,
-                crate::model::HOLD_RELAY_PENDING,
+                crate::store::HOLD_RELAY_PENDING,
                 Utc::now(),
             )
             .await?;
@@ -988,7 +1022,7 @@ impl crate::portal::HoldReviewer for RelayHoldReviewer {
             let _inflight = crate::shutdown::global().enter();
             // From here on the next hop may accept the message: a crash must
             // not lead to a reopen (and a second delivery).
-            let relaying = store.set_hold_reason(&h.id, crate::model::HOLD_RELAYING);
+            let relaying = store.set_hold_reason(&h.id, crate::store::HOLD_RELAYING);
             let outcome = match bounded(RELEASE_MARK_TIMEOUT, relaying).await {
                 Ok(()) => {
                     let deadline = tokio::time::Instant::now() + timeout;
@@ -1467,7 +1501,7 @@ mod tests {
         assert_eq!(h.status, HoldStatus::Released);
         assert_eq!(
             h.reason,
-            crate::model::HOLD_RELAYING,
+            crate::store::HOLD_RELAYING,
             "marked while in flight"
         );
         // ...and the relay still completes and records its outcome.
@@ -1740,6 +1774,7 @@ mod tests {
             remote_addr: "192.0.2.1:25".into(),
             helo: "ext.test".into(),
             tls: false,
+            queue_id: "Q1".into(),
         };
         let raw = "From: a@ext.test\r\nSubject: s\r\nMIME-Version: 1.0\r\n\
              Content-Type: multipart/mixed; boundary=\"B\"\r\n\r\n\
@@ -1750,6 +1785,7 @@ mod tests {
         svc.quarantine_shared(&env, bytes::Bytes::from(raw), false)
             .await
             .unwrap()
+            .message
             .expect("quarantined");
         assert_eq!(
             metrics

@@ -84,6 +84,12 @@ pub struct Envelope {
     pub remote_addr: String,
     pub helo: String,
     pub tls: bool,
+    /// Names the message in the logs and in the Received field.
+    pub queue_id: String,
+}
+
+fn new_queue_id() -> String {
+    format!("{:016X}", rand::random::<u64>())
 }
 
 /// Outcome of processing a message before relay.
@@ -815,6 +821,7 @@ impl Backend {
         }
         let raw = Bytes::from(raw);
         let in_bytes = raw.len();
+        let queue_id = env.queue_id.clone();
         // Runs in its own task so it is never cancelled midway (a hold or
         // records may already be committed). The session waits a bounded
         // time so a hung dependency cannot pin DATA slots forever; past that
@@ -868,6 +875,7 @@ impl Backend {
                         self.count_message(250);
                         tracing::info!(
                             direction,
+                            queue_id,
                             from = txn.from,
                             rcpt = ?txn.rcpt,
                             in_bytes,
@@ -1659,6 +1667,7 @@ impl Txn {
             remote_addr: remote.to_string(),
             helo: helo.to_string(),
             tls,
+            queue_id: new_queue_id(),
         }
     }
 
