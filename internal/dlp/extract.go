@@ -1356,7 +1356,7 @@ func (x *extractor) pdf(loc string, data []byte) bool {
 		}
 		return fallback("PDF 해석 실패")
 	}
-	w := x.newText(loc, true)
+	w := x.newPDFText(loc)
 	defer w.close()
 	switch err := x.pdfText(loc, r, w); {
 	case err == errPDFStop:
@@ -1459,9 +1459,9 @@ type pdfFontKey struct {
 type pdfWalk struct {
 	x       *extractor
 	loc     string
-	w       *textWriter
-	fonts   map[pdfFontKey]*pdf.Font // parsed once per font object, whatever it is called
-	forms   map[[2]pdfRef]bool       // Form XObjects (with their resources) already read
+	w       *pdfText
+	fonts   map[pdfFontKey]*pdfFont // parsed once per font object, whatever it is called
+	forms   map[[2]pdfRef]bool      // Form XObjects (with their resources) already read
 	nodes   int
 	cycle   bool // a /Kids or /Parent reference pointed back
 	tooDeep bool // a nesting limit was reported
@@ -1490,7 +1490,7 @@ func (pw *pdfWalk) limit(why string, stop bool) {
 // font ToUnicode maps are measured against the inflate budget before they
 // are interpreted, the text is charged as it is produced, and ctx is
 // checked throughout: one small PDF cannot expand into gigabytes of text.
-func (x *extractor) pdfText(loc string, r *pdf.Reader, w *textWriter) (err error) {
+func (x *extractor) pdfText(loc string, r *pdf.Reader, w *pdfText) (err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			switch e := p.(type) {
@@ -1508,7 +1508,7 @@ func (x *extractor) pdfText(loc string, r *pdf.Reader, w *textWriter) (err error
 			}
 		}
 	}()
-	pw := &pdfWalk{x: x, loc: loc, w: w, fonts: map[pdfFontKey]*pdf.Font{}, forms: map[[2]pdfRef]bool{}}
+	pw := &pdfWalk{x: x, loc: loc, w: w, fonts: map[pdfFontKey]*pdfFont{}, forms: map[[2]pdfRef]bool{}}
 	root := r.Trailer().Key("Root").Key("Pages")
 	pw.pages(root, 0, map[pdfRef]bool{pdfRefOf(root): true})
 	if pw.cycle {
@@ -1586,9 +1586,9 @@ func (pw *pdfWalk) page(p pdf.Value) {
 }
 
 // fontsOf returns the fonts of a resource dictionary by resource name.
-func (pw *pdfWalk) fontsOf(res pdf.Value) map[string]*pdf.Font {
+func (pw *pdfWalk) fontsOf(res pdf.Value) map[string]*pdfFont {
 	fd := res.Key("Font")
-	out := map[string]*pdf.Font{}
+	out := map[string]*pdfFont{}
 	holder := pdfRefOf(fd)
 	for _, name := range fd.Keys() {
 		fv := fd.Key(name)
@@ -1604,7 +1604,7 @@ func (pw *pdfWalk) fontsOf(res pdf.Value) map[string]*pdf.Font {
 			if !pw.x.pdfMeasure(pw.loc, fv.Key("ToUnicode")) {
 				pw.stop()
 			}
-			f = &pdf.Font{V: fv}
+			f = &pdfFont{f: &pdf.Font{V: fv}}
 			pw.fonts[key] = f
 		}
 		out[name] = f
@@ -1613,7 +1613,8 @@ func (pw *pdfWalk) fontsOf(res pdf.Value) map[string]*pdf.Font {
 }
 
 // content interprets a content stream (or array of streams) with the given
-// resources, writing the text shown.
+// resources, writing the text shown with the separators its positions imply
+// (see pdfText and pdfPlace).
 func (pw *pdfWalk) content(strm, res pdf.Value, depth int) {
 	if strm.Kind() != pdf.Stream && strm.Kind() != pdf.Array {
 		return
@@ -1623,18 +1624,36 @@ func (pw *pdfWalk) content(strm, res pdf.Value, depth int) {
 	if !x.pdfMeasure(loc, strm) {
 		pw.stop()
 	}
-	var enc pdf.TextEncoding = pdfNop{}
-	show := func(s string) {
-		if !pw.w.write(s) {
+	at := newPDFPlace()
+	at.spaced = pw.w.spaced
+	brk := func() {
+		at.shown = false
+		if !pw.w.breakText() {
 			pw.stop()
 		}
 	}
-	showEnc := func(raw string) {
-		t := enc.Decode(raw)
+	brk()
+	defer func() { pw.w.breakText() }()
+	show := func(raw string) {
+		t := raw
+		if at.font != nil {
+			t = at.font.decode(raw)
+		}
 		if !utf8.ValidString(t) {
 			t = strings.ToValidUTF8(t, "\uFFFD")
 		}
-		show(stripCellSep(t))
+		t = pdfHyphens(stripCellSep(t))
+		runes := utf8.RuneCountInString(t)
+		if runes > 0 {
+			j := at.joint(runes)
+			if at.spaced && !pw.w.spaced {
+				pw.w.setSpaced()
+			}
+			if !pw.w.show(t, j) {
+				pw.stop()
+			}
+		}
+		at.advance(raw, t, runes)
 	}
 	ops := 0
 	pdf.Interpret(strm, func(stk *pdf.Stack, op string) {
@@ -1647,44 +1666,51 @@ func (pw *pdfWalk) content(strm, res pdf.Value, depth int) {
 			args[i] = stk.Pop()
 		}
 		switch op {
-		case "BT":
-			show("\n")
-		case "T*":
-			show("\n")
 		case "Tf":
 			if len(args) != 2 {
 				panic("bad Tf")
 			}
+			at.font, at.size = nil, args[1].Float64()
 			if f, ok := fonts[args[0].Name()]; ok {
-				enc = f.Encoder()
-			} else {
-				enc = pdfNop{}
+				f.load()
+				at.font = f
 			}
 		case "\"":
 			if len(args) != 3 {
 				panic("bad \" operator")
 			}
-			showEnc(args[2].RawString())
+			at.wordSp, at.charSp = args[0].Float64(), args[1].Float64()
+			at.nextLine()
+			show(args[2].RawString())
 		case "'", "Tj":
 			if len(args) != 1 {
 				panic("bad " + op + " operator")
 			}
-			showEnc(args[0].RawString())
+			if op == "'" {
+				at.nextLine()
+			}
+			show(args[0].RawString())
 		case "TJ":
 			if len(args) != 1 {
 				panic("bad TJ operator")
 			}
 			v := args[0]
 			for i := 0; i < v.Len(); i++ {
-				if e := v.Index(i); e.Kind() == pdf.String {
-					showEnc(e.RawString())
+				switch e := v.Index(i); e.Kind() {
+				case pdf.String:
+					show(e.RawString())
+				case pdf.Integer, pdf.Real:
+					at.kern(e.Float64())
 				}
 			}
 		case "Do":
 			if len(args) == 1 {
+				brk()
 				pw.form(res, args[0].Name(), depth)
-				show("\n")
+				at.spaced = pw.w.spaced
 			}
+		default:
+			at.op(op, args)
 		}
 	})
 }
@@ -1737,8 +1763,3 @@ func (x *extractor) pdfMeasure(loc string, v pdf.Value) bool {
 	n, _ := io.Copy(io.Discard, io.LimitReader(ctxReader{x.ctx, rc}, x.budget+1))
 	return !x.cancelled(loc) && x.charge(loc, n)
 }
-
-// pdfNop passes raw string bytes through (fonts without an encoding).
-type pdfNop struct{}
-
-func (pdfNop) Decode(raw string) string { return raw }

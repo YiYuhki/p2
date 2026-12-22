@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -147,5 +148,24 @@ func TestWaitReadyCancel(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("calls = %d, want 1 (cancel stops retries)", calls)
+	}
+}
+
+// Unknown keys are printed as warnings and do not fail the check.
+func TestValidateConfigWarnsUnknownKeys(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "c.yaml")
+	os.WriteFile(p, []byte("upstream: {addr: '127.0.0.1:25'}\nsmtp: {accepted_domains: [example.com]}\ninternal_api: {listen: ''}\ndlp: {hold_tll: 1h}\n"), 0o600)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stderr
+	os.Stderr = w
+	err = validateConfig([]string{"-config", p})
+	os.Stderr = old
+	w.Close()
+	out, _ := io.ReadAll(r)
+	if err != nil || !strings.Contains(string(out), "warning: ") || !strings.Contains(string(out), "dlp.hold_tll") {
+		t.Fatalf("err %v, stderr %q", err, out)
 	}
 }

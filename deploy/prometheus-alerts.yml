@@ -27,10 +27,15 @@ groups:
           description: "The analyzer may be down; PENDING items hit max_attempts and block downloads."
 
       - alert: SecmailHoldsBacklog
-        # Pending = created - released - rejected - expired, over a long window.
+        # Pending = created minus every event that ends a hold: released_partial
+        # (some recipients refused) and relay_unknown (next hop's answer lost)
+        # end a release too. release_reopened does not: that hold is pending
+        # again and its release was never counted. "or vector(0)": before the
+        # first decision there is no such series, and the difference with
+        # nothing would be nothing instead of the number created.
         expr: >
           sum(secmail_holds_total{event="created"})
-          - sum(secmail_holds_total{event=~"released|rejected|expired"}) > 20
+          - (sum(secmail_holds_total{event=~"released|released_partial|relay_unknown|rejected|expired"}) or vector(0)) > 20
         for: 1h
         labels: { severity: warning }
         annotations:

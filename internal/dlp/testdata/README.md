@@ -14,3 +14,9 @@ them is fake (resident number 900101-1234567 is a made-up test value).
 | rrn-enc.7z, rrn-enc.zip | password-protected 7z / AES-256 zip (password SECRET) |
 
 Regenerate with Pillow, img2pdf, pikepdf and `heif-enc` (see git history).
+
+`pdf/` holds text-layer PDFs by producer. `table-*` is one table of 30 made-up
+people (`Hong…`, resident numbers 600101-1234567, 610202-2234560, …, mobile numbers
+010-2000-3000, 010-2001-3001, …, an amount); `-gs` files were saved again
+through Ghostscript (`gs -sDEVICE=pdfwrite`). `invoice-*`, `prices-*`,
+`figures-*` and `charts-*` are random business figures without personal data.

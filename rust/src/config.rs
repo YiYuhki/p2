@@ -1,5 +1,6 @@
-//! Loads the gateway configuration from a YAML file. `${ENV_VAR}` references are
-//! expanded from the environment before parsing so secrets need not be on disk.
+//! Loads the gateway configuration from a YAML file. `${NAME}` and
+//! `${NAME:-default}` references are expanded from the environment before
+//! parsing so secrets need not be on disk (see [`expand_env`]).
 //! Port of the Go `internal/config` (full feature set).
 
 use std::time::Duration;
@@ -804,7 +805,7 @@ pub fn load(path: &str) -> Result<Config, String> {
 
 /// Like [`load`] but from an in-memory YAML string (for tests).
 pub fn load_str(raw: &str) -> Result<Config, String> {
-    let expanded = expand_env(raw);
+    let expanded = expand_env(raw)?;
     let mut unknown: Vec<String> = Vec::new();
     let de = serde_norway::Deserializer::from_str(&expanded);
     let mut cfg: Config = serde_ignored::deserialize(de, |path| unknown.push(path.to_string()))
@@ -820,23 +821,121 @@ pub fn load_str(raw: &str) -> Result<Config, String> {
     Ok(cfg)
 }
 
-/// Expands `${VAR}` from the environment (unset -> empty), mirroring os.ExpandEnv
-/// for the `${VAR}` form used in the config. Text outside references is copied
-/// as-is (UTF-8 preserved).
-fn expand_env(s: &str) -> String {
+/// Replaces the references to environment variables in the YAML text `s`,
+/// except in comments: `${NAME}` fails when NAME is not set (an empty value
+/// is a value); `${NAME:-default}` stands for the default when it is not set
+/// or empty. Every other `$` is an ordinary character (passwords, regular
+/// expressions). Port of Go `expandEnv`.
+fn expand_env(s: &str) -> Result<String, String> {
     let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(i) = rest.find("${") {
-        let after = &rest[i + 2..];
-        let Some(end) = after.find('}') else {
-            break;
-        };
-        out.push_str(&rest[..i]);
-        out.push_str(&std::env::var(&after[..end]).unwrap_or_default());
-        rest = &after[end + 1..];
+    let mut missing: Vec<String> = Vec::new();
+    let mut comments = CommentFinder::default();
+    for line in s.split_inclusive('\n') {
+        let (mut rest, comment) = line.split_at(comments.comment(line));
+        while let Some(i) = rest.find("${") {
+            out.push_str(&rest[..i]);
+            let Some((name, default, len)) = env_ref(&rest[i..]) else {
+                out.push_str("${");
+                rest = &rest[i + 2..];
+                continue;
+            };
+            match (std::env::var(name), default) {
+                (Ok(v), None) => out.push_str(&v),
+                (Ok(v), Some(_)) if !v.is_empty() => out.push_str(&v),
+                (_, Some(d)) => out.push_str(d),
+                (Err(_), None) => {
+                    if !missing.iter().any(|m| m == name) {
+                        missing.push(name.to_string());
+                    }
+                }
+            }
+            rest = &rest[i + len..];
+        }
+        out.push_str(rest);
+        out.push_str(comment);
     }
-    out.push_str(rest);
-    out
+    if missing.is_empty() {
+        return Ok(out);
+    }
+    Err(format!(
+        "environment variables not set: {} (set them, or write ${{NAME:-default}}, or ${{NAME:-}} for an optional value)",
+        missing.join(", ")
+    ))
+}
+
+/// Parses the `${NAME}` or `${NAME:-default}` that `s` starts with: the name,
+/// the default and the length of the reference.
+fn env_ref(s: &str) -> Option<(&str, Option<&str>, usize)> {
+    let end = s.find('}')?;
+    let inner = s.get(2..end)?;
+    let (name, default) = match inner.split_once(":-") {
+        Some((n, d)) => (n, Some(d)),
+        None => (inner, None),
+    };
+    let ok = !inner.contains('\n')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && name.bytes().next().is_some_and(|b| !b.is_ascii_digit());
+    ok.then_some((name, default, end + 1))
+}
+
+/// Finds the comments of YAML text fed to it line by line.
+#[derive(Default)]
+struct CommentFinder {
+    /// The open quote: `'` or `"`, or 0.
+    quote: u8,
+    /// Inside a block scalar (`|` or `>`): lines indented more than this.
+    block: Option<usize>,
+}
+
+impl CommentFinder {
+    /// Where the comment of `line` starts; its length without one.
+    fn comment(&mut self, line: &str) -> usize {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if let Some(block) = self.block {
+            if line.trim().is_empty() || indent > block {
+                return line.len();
+            }
+            self.block = None;
+        }
+        let b = line.as_bytes();
+        let mut end = b.len();
+        let mut start = true; // a quoted scalar may start here
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            if self.quote == b'"' && c == b'\\' {
+                i += 1;
+            } else if self.quote != 0 {
+                if c == self.quote {
+                    self.quote = 0;
+                }
+            } else if c == b'#' && (i == 0 || matches!(b[i - 1], b' ' | b'\t')) {
+                end = i;
+                break;
+            } else if matches!(c, b'\'' | b'"') && (start || i > 0 && b[i - 1] == c) {
+                self.quote = c;
+            } else if !matches!(c, b' ' | b'\t') {
+                start = b"[{,:-?".contains(&c);
+            }
+            i += 1;
+        }
+        if self.quote == 0 {
+            let mut words = line[..end].split_whitespace();
+            if let Some(last) = words.next_back() {
+                let alone = words.next().is_none();
+                let rest = last.strip_prefix(['|', '>']);
+                if (!alone || indent == 0)
+                    && rest.is_some_and(|r| {
+                        r.bytes()
+                            .all(|c| matches!(c, b'+' | b'-') || c.is_ascii_digit())
+                    })
+                {
+                    self.block = Some(indent);
+                }
+            }
+        }
+        end
+    }
 }
 
 /// The display time zone for times shown to people (portal, notices,
@@ -1004,6 +1103,53 @@ impl Config {
         }
         if (self.portal.tls_cert_file.is_empty()) != (self.portal.tls_key_file.is_empty()) {
             errs.push("portal.tls_cert_file and portal.tls_key_file must be set together".into());
+        }
+        // Zero intervals and lifetimes: the janitor would sweep without a
+        // pause, links, codes and held mail would expire at once. (Negative
+        // durations do not parse.) Settings where 0 means "unlimited", "off"
+        // or "the default" accept it.
+        let otp = self.portal.auth.mode == AUTH_OTP;
+        for (key, bad) in [
+            (
+                "analysis.janitor_interval",
+                self.analysis.janitor_interval.is_zero(),
+            ),
+            ("analysis.timeout", self.analysis.timeout.is_zero()),
+            ("dlp.hold_ttl", self.dlp.hold_ttl.is_zero()),
+            ("portal.link_ttl", self.portal.link_ttl.is_zero()),
+            (
+                "portal.ticket_ttl",
+                self.portal.ticket_ttl.is_some_and(|d| d.is_zero()),
+            ),
+            (
+                "portal.auth.session_ttl",
+                otp && self.portal.auth.session_ttl.is_zero(),
+            ),
+            (
+                "portal.auth.otp_ttl",
+                otp && self.portal.auth.otp_ttl.is_zero(),
+            ),
+        ] {
+            if bad {
+                errs.push(format!("{key} must be positive"));
+            }
+        }
+        if self.portal.rate_limit_rps > 0.0 && self.portal.rate_limit_burst <= 0 {
+            errs.push("portal.rate_limit_burst must be positive when portal.rate_limit_rps is set (every request would be refused)".into());
+        }
+        for (key, v) in [
+            ("smtp.max_recipients", self.smtp.max_recipients),
+            ("smtp.max_line_length", self.smtp.max_line_length),
+            ("smtp.max_connections", self.smtp.max_connections),
+            (
+                "smtp.max_connections_per_ip",
+                self.smtp.max_connections_per_ip,
+            ),
+            ("smtp.max_concurrent_data", self.smtp.max_concurrent_data),
+        ] {
+            if v < 0 {
+                errs.push(format!("{key} must not be negative"));
+            }
         }
         if self.smtp.max_message_bytes <= 0 {
             errs.push(
@@ -1483,7 +1629,117 @@ mod tests {
         .expect("non-ASCII config");
         assert_eq!(cfg.rewrite.gateway_id, "게이트웨이-1/본사");
         assert_eq!(cfg.analysis.notify_from, "알림 <n@a.com>");
-        assert_eq!(expand_env("가${UNSET_SECMAIL_X}나 $5 ${"), "가나 $5 ${");
+    }
+
+    /// The cases of Go TestExpandEnv.
+    #[test]
+    fn env_references() {
+        std::env::set_var("SECMAIL_TEST_SET", "v$1");
+        std::env::set_var("SECMAIL_TEST_EMPTY", "");
+        for (input, want) in [
+            ("a: ${SECMAIL_TEST_SET}", "a: v$1"),
+            ("a: ${SECMAIL_TEST_EMPTY}.", "a: ."),
+            ("a: ${SECMAIL_TEST_NONE:-x y}", "a: x y"),
+            ("a: ${SECMAIL_TEST_NONE:-}", "a: "),
+            ("a: ${SECMAIL_TEST_EMPTY:-d}", "a: d"),
+            ("a: ${SECMAIL_TEST_SET:-d}", "a: v$1"),
+            // Anything else keeps its "$".
+            ("a: pa$word1", "a: pa$word1"),
+            (
+                "a: '\\$100 $$ $5 ${ ${} ${1} ${a b}'",
+                "a: '\\$100 $$ $5 ${ ${} ${1} ${a b}'",
+            ),
+            ("a: ${ ${SECMAIL_TEST_SET}", "a: ${ v$1"),
+            ("가: 나$다", "가: 나$다"),
+            // Comments are not looked at, "#" in values is no comment.
+            (
+                "# ${SECMAIL_TEST_NONE}\na: 1 # ${SECMAIL_TEST_NONE}\n",
+                "# ${SECMAIL_TEST_NONE}\na: 1 # ${SECMAIL_TEST_NONE}\n",
+            ),
+            ("a: 'x # ${SECMAIL_TEST_SET}'", "a: 'x # v$1'"),
+            ("a: \"x \\\" # ${SECMAIL_TEST_SET}\"", "a: \"x \\\" # v$1\""),
+            (
+                "a: it's # ${SECMAIL_TEST_NONE}",
+                "a: it's # ${SECMAIL_TEST_NONE}",
+            ),
+            (
+                "a: |\n  # ${SECMAIL_TEST_SET}\nb: 1 # ${SECMAIL_TEST_NONE}",
+                "a: |\n  # v$1\nb: 1 # ${SECMAIL_TEST_NONE}",
+            ),
+            ("a: x#${SECMAIL_TEST_SET}", "a: x#v$1"),
+        ] {
+            assert_eq!(expand_env(input).as_deref(), Ok(want), "{input}");
+        }
+        let e =
+            expand_env("a: ${SECMAIL_TEST_NONE}\nb: ${SECMAIL_TEST_NONE2} ${SECMAIL_TEST_NONE}")
+                .unwrap_err();
+        assert!(
+            e.contains("not set: SECMAIL_TEST_NONE, SECMAIL_TEST_NONE2 ("),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn zero_and_negative_values() {
+        let otp = "mode: otp, session_secret: 0123456789abcdef0123456789abcdef, otp_from: a@b.c";
+        for (bad, want) in [
+            (
+                "analysis: {janitor_interval: 0s}",
+                "analysis.janitor_interval must be positive",
+            ),
+            (
+                "analysis: {timeout: 0s}",
+                "analysis.timeout must be positive",
+            ),
+            ("dlp: {hold_ttl: 0s}", "dlp.hold_ttl must be positive"),
+            ("portal: {link_ttl: 0s}", "portal.link_ttl must be positive"),
+            (
+                "portal: {ticket_ttl: 0s}",
+                "portal.ticket_ttl must be positive",
+            ),
+            (
+                "portal: {rate_limit_burst: 0}",
+                "portal.rate_limit_burst must be positive",
+            ),
+            ("analysis: {janitor_interval: -1m}", "duration"),
+            (
+                "smtp: {accepted_domains: [a.com], max_line_length: -1}",
+                "smtp.max_line_length must not be negative",
+            ),
+            (
+                "smtp: {accepted_domains: [a.com], max_message_bytes: 0}",
+                "smtp.max_message_bytes must be positive",
+            ),
+        ]
+        .into_iter()
+        .map(|(b, w)| (b.to_string(), w))
+        .chain([
+            (
+                format!("portal: {{auth: {{{otp}, otp_ttl: 0s}}}}"),
+                "portal.auth.otp_ttl must be positive",
+            ),
+            (
+                format!("portal: {{auth: {{{otp}, session_ttl: 0s}}}}"),
+                "portal.auth.session_ttl must be positive",
+            ),
+        ]) {
+            let body = format!(
+                "upstream: {{addr: 'mx:25'}}\ninternal_api: {{listen: ''}}\n{}{bad}\n",
+                if bad.starts_with("smtp:") {
+                    ""
+                } else {
+                    "smtp: {accepted_domains: [a.com]}\n"
+                }
+            );
+            let e = load_str(&body).unwrap_err();
+            assert!(e.contains(want), "{bad}: {e}");
+        }
+        // Zero means unlimited, off or the default here.
+        load_str(&format!(
+            "{BASE}analysis: {{verdict_reuse_window: 0s, audit_retention: 0s}}\nspf: {{timeout: 0s}}\n\
+             portal: {{rate_limit_rps: 0, rate_limit_burst: 0, auth: {{otp_ttl: 0s}}}}\n"
+        ))
+        .unwrap();
     }
 
     #[test]
@@ -1679,6 +1935,12 @@ mod tests {
                 "s3cr3t-s3cr3t-s3cr3t-s3cr3t-s3cr3t-xx",
             ),
             ("${SECMAIL_DATABASE_DSN}", "postgres://u:p@db/secmail"),
+            ("${SECMAIL_STORAGE_KEY}", ""),
+            ("${SECMAIL_S3_ACCESS_KEY}", "ak"),
+            ("${SECMAIL_S3_SECRET_KEY}", "sk"),
+            ("${S3_ACCESS_KEY}", "ak"),
+            ("${S3_SECRET_KEY}", "sk"),
+            ("${SECMAIL_REDIS_PASSWORD}", "pw"),
             ("${MAIL_DOMAIN}", "example.com"),
             ("${PORTAL_BASE_URL}", "https://mail.example.com"),
         ];

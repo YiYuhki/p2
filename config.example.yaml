@@ -1,5 +1,8 @@
 # secmail example configuration.
-# ${VAR} references are expanded from the environment at load time.
+# ${VAR} is replaced by an environment variable at load time; a variable that
+# is not set is an error. ${VAR:-default} uses the default when VAR is not set
+# or empty (${VAR:-} = optional). Any other "$" is kept as written. A key this
+# build does not know is reported as a warning (log, validate-config) and ignored.
 #
 # Hot reload: send SIGHUP to re-read this file and atomically swap the tunable
 # DLP policy without restarting listeners or connections — outbound dlp.actions,
@@ -124,14 +127,14 @@ internal_api:                    # used by the external analysis engine only
   advertise_url: http://secmail-internal.example.com:8081
   # /metrics (Prometheus), /healthz (liveness), /readyz (DB+storage readiness)
   # are served on this internal listener with no auth — keep it internal-only.
-  admin_token: ${SECMAIL_ADMIN_TOKEN}   # admin endpoints (/internal/v1/dlp/*, attachments/{id}/reanalyze); must differ from token
+  admin_token: ${SECMAIL_ADMIN_TOKEN:-}   # empty disables the admin endpoints (/internal/v1/dlp/*, attachments/{id}/reanalyze); must differ from token
   # max_connections_per_ip: 0    # concurrent connections per client IP; 0 (default) = unlimited (token-authenticated, often behind a mesh/SNAT)
 
 storage:
   # Rust build (rust/): only `fs` is implemented — `type: s3` is rejected by
   # `secmail validate-config`; set `type: fs` and `fs.dir` for it.
   type: s3                       # s3 (AWS S3 / MinIO / RustFS / Ceph RGW) | fs
-  encryption_key: ${SECMAIL_STORAGE_KEY}   # 64 hex chars (32 bytes) → AES-256-GCM at rest; empty disables
+  encryption_key: ${SECMAIL_STORAGE_KEY}   # 64 hex chars (32 bytes) → AES-256-GCM at rest; set it to "" to store unencrypted
   # With encryption on, analyzers must read attachments via the content API (direct reads see ciphertext).
   s3:
     endpoint: minio.internal.example.com:9000
@@ -252,7 +255,7 @@ dlp:
 
 webhook:                         # optional: POST security events (DLP decisions, malware verdicts) as JSON
   url: ""                        # e.g. https://siem.internal/secmail ; empty disables
-  secret: ${SECMAIL_WEBHOOK_SECRET}   # optional HMAC-SHA256 secret: X-Secmail-Signature: sha256=HMAC("<X-Secmail-Timestamp>.<body>"); reject stale timestamps
+  secret: ${SECMAIL_WEBHOOK_SECRET:-}   # optional HMAC-SHA256 secret: X-Secmail-Signature: sha256=HMAC("<X-Secmail-Timestamp>.<body>"); reject stale timestamps
   timeout: 5s
   retries: 0                     # extra attempts after the first on a network error or 429/5xx (0 = fire-and-forget)
   backoff: 1s                    # initial retry delay, doubled each attempt

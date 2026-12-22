@@ -59,7 +59,7 @@
       "datasource": "${datasource}",
       "gridPos": { "h": 6, "w": 6, "x": 0, "y": 16 },
       "targets": [
-        { "expr": "sum(secmail_holds_total{event=\"created\"}) - sum(secmail_holds_total{event=~\"released|rejected|expired\"})" }
+        { "expr": "sum(secmail_holds_total{event=\"created\"}) - (sum(secmail_holds_total{event=~\"released|released_partial|relay_unknown|rejected|expired\"}) or vector(0))" }
       ]
     },
     {

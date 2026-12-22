@@ -1,6 +1,6 @@
 // Package config loads the gateway configuration from a YAML file.
-// Values of the form ${ENV_VAR} are expanded from the environment before
-// parsing so secrets never have to be written to disk.
+// References ${NAME} and ${NAME:-default} are expanded from the environment
+// before parsing so secrets never have to be written to disk (see expandEnv).
 package config
 
 import (
@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"reflect"
 	"strings"
 	"time"
 
@@ -37,6 +38,10 @@ type Config struct {
 	Webhook     WebhookConfig     `yaml:"webhook"`
 	DNSBL       DNSBLConfig       `yaml:"dnsbl"`
 	Greylist    GreylistConfig    `yaml:"greylist"`
+
+	// Warnings are findings of Load that do not stop the gateway (unknown
+	// keys). Printed by validate-config and logged at startup.
+	Warnings []string `yaml:"-"`
 }
 
 // DNSBLConfig rejects inbound connections whose client IP is on a DNS block
@@ -551,9 +556,19 @@ func Load(path string) (Config, error) {
 		if err != nil {
 			return cfg, err
 		}
-		expanded := os.ExpandEnv(string(raw))
-		if err := yaml.Unmarshal([]byte(expanded), &cfg); err != nil {
+		expanded, err := expandEnv(string(raw))
+		if err != nil {
+			return cfg, fmt.Errorf("%s: %w", path, err)
+		}
+		var doc yaml.Node
+		if err := yaml.Unmarshal([]byte(expanded), &doc); err != nil {
 			return cfg, fmt.Errorf("parse %s: %w", path, err)
+		}
+		if err := doc.Decode(&cfg); err != nil {
+			return cfg, fmt.Errorf("parse %s: %w", path, err)
+		}
+		for _, k := range unknownKeys(&doc, reflect.TypeFor[Config](), "") {
+			cfg.Warnings = append(cfg.Warnings, "unknown config key "+k+" is ignored")
 		}
 	}
 	return cfg, cfg.Validate()
@@ -616,6 +631,7 @@ func (c *Config) Validate() error {
 	if c.SMTP.MaxConcurrentData < 0 {
 		errs = append(errs, errors.New("smtp.max_concurrent_data must not be negative"))
 	}
+	errs = append(errs, c.checkRanges()...)
 	if c.Portal.MaxConnectionsPerIP < 0 {
 		errs = append(errs, errors.New("portal.max_connections_per_ip must not be negative (0 = unlimited)"))
 	}
@@ -732,4 +748,50 @@ func (c *Config) Validate() error {
 		c.Analysis.MaxAttempts = 1
 	}
 	return errors.Join(errs...)
+}
+
+// checkRanges rejects numbers that would stop a part of the gateway from
+// working: zero or negative intervals (a ticker panics), lifetimes (links,
+// tickets, codes and held mail that expire at once) and limits. Settings
+// where 0 means "unlimited", "off" or "the default" accept it.
+func (c *Config) checkRanges() []error {
+	var errs []error
+	for _, k := range negativeDurations(reflect.ValueOf(*c), "") {
+		errs = append(errs, fmt.Errorf("%s must not be negative", k))
+	}
+	positive := func(key string, bad bool) {
+		if bad {
+			errs = append(errs, fmt.Errorf("%s must be positive", key))
+		}
+	}
+	positive("analysis.janitor_interval", c.Analysis.JanitorInterval == 0)
+	positive("analysis.timeout", c.Analysis.Timeout == 0)
+	positive("dlp.hold_ttl", c.DLP.HoldTTL == 0)
+	positive("portal.link_ttl", c.Portal.LinkTTL == 0)
+	positive("portal.ticket_ttl", c.Portal.TicketTTL == 0)
+	if c.Portal.Auth.Mode == AuthOTP {
+		positive("portal.auth.session_ttl", c.Portal.Auth.SessionTTL == 0)
+		positive("portal.auth.otp_ttl", c.Portal.Auth.OTPTTL == 0)
+	}
+	positive("smtp.max_message_bytes", c.SMTP.MaxMessageBytes <= 0)
+	if c.Outbound.Enabled {
+		positive("outbound.max_message_bytes", c.Outbound.MaxMessageBytes <= 0)
+	}
+	if c.Portal.RateLimitRPS > 0 && c.Portal.RateLimitBurst <= 0 {
+		errs = append(errs, errors.New("portal.rate_limit_burst must be positive when portal.rate_limit_rps is set (every request would be refused)"))
+	}
+	for _, l := range []struct {
+		key string
+		v   int
+	}{
+		{"smtp.max_recipients", c.SMTP.MaxRecipients},
+		{"smtp.max_line_length", c.SMTP.MaxLineLength},
+		{"smtp.max_connections", c.SMTP.MaxConnections},
+		{"smtp.max_connections_per_ip", c.SMTP.MaxConnectionsPerIP},
+	} {
+		if l.v < 0 {
+			errs = append(errs, fmt.Errorf("%s must not be negative", l.key))
+		}
+	}
+	return errs
 }

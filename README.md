@@ -113,7 +113,12 @@ cp config.example.yaml config.yaml   # 환경에 맞게 수정
 개발용으로 `database.type: memory`, `queue.type: memory`, `storage.type: fs`를 쓸 수 있습니다.
 
 ## 설정
-전체 항목은 [config.example.yaml](config.example.yaml) 참고. `${ENV}` 형식으로 비밀값을 환경변수에서 주입합니다.
+전체 항목은 [config.example.yaml](config.example.yaml) 참고. 비밀값은 환경변수에서 주입합니다.
+
+- `${NAME}`: 환경변수 값. 설정되지 않았으면 오류로 시작하지 않습니다(빈 값으로 설정한 것은 빈 값). `${NAME:-기본값}`: 설정되지 않았거나 비어 있으면 기본값(`${NAME:-}`는 선택 항목).
+- 그 밖의 `$`는 그대로 둡니다(`pa$word1`, 정규식 `\$100`). 이전 버전에서 확장되던 `$NAME` 형식은 더 이상 확장하지 않습니다. 주석 안의 참조는 무시합니다.
+- 치환은 YAML 해석 전에 일어납니다. 값에 ` #`, `: ` 등 YAML 특수 문자가 들어갈 수 있으면 `password: "${NAME}"`처럼 따옴표로 감싸세요.
+- 알 수 없는 키(오타 포함)는 무시하되 시작 로그와 `secmail validate-config`에 경고로 표시합니다. 0이나 음수이면 동작이 깨지는 값(`analysis.janitor_interval`, `dlp.hold_ttl`, 링크·티켓·OTP 수명 등)은 오류입니다.
 
 ## 디렉터리
 

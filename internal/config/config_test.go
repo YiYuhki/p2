@@ -26,13 +26,26 @@ func TestParsePrefixesUnmapsIPv4Mapped(t *testing.T) {
 func TestExampleConfigLoads(t *testing.T) {
 	t.Setenv("SECMAIL_INTERNAL_TOKEN", "0123456789abcdef0123")
 	t.Setenv("SECMAIL_SESSION_SECRET", strings.Repeat("s", 32))
-	for _, f := range []string{"../../config.example.yaml", "../../deploy/config.docker.yaml"} {
+	for _, k := range []string{"SECMAIL_STORAGE_KEY", "SECMAIL_S3_ACCESS_KEY", "SECMAIL_S3_SECRET_KEY", "SECMAIL_DATABASE_DSN",
+		"SECMAIL_REDIS_PASSWORD", "S3_ACCESS_KEY", "S3_SECRET_KEY"} {
+		t.Setenv(k, "x")
+	}
+	t.Setenv("SECMAIL_ADMIN_TOKEN", "fedcba9876543210fedc")
+	// As deploy/docker-compose.postfix.yml sets them, without TLS.
+	t.Setenv("MAIL_DOMAIN", "example.com")
+	t.Setenv("MAIL_TIMEZONE", "Asia/Seoul")
+	t.Setenv("PORTAL_BASE_URL", "http://localhost:8080")
+	t.Setenv("MAIL_CONTAINER_IP", "172.29.0.10")
+	for _, f := range []string{"../../config.example.yaml", "../../deploy/config.docker.yaml", "../../deploy/config.postfix.yaml"} {
 		cfg, err := Load(f)
 		if err != nil {
 			t.Fatalf("%s: %v", f, err)
 		}
 		if cfg.Portal.Auth.Mode != AuthOTP {
 			t.Errorf("%s: auth mode %q", f, cfg.Portal.Auth.Mode)
+		}
+		if len(cfg.Warnings) > 0 {
+			t.Errorf("%s: %v", f, cfg.Warnings)
 		}
 	}
 }
@@ -121,5 +134,121 @@ func TestHTTPConnectionCaps(t *testing.T) {
 	}
 	if cfg.Portal.MaxConnectionsPerIP != 0 || cfg.InternalAPI.MaxConnectionsPerIP != 500 {
 		t.Errorf("configured caps not applied: portal %d, internal API %d", cfg.Portal.MaxConnectionsPerIP, cfg.InternalAPI.MaxConnectionsPerIP)
+	}
+}
+
+// loadBody loads body after a minimal valid configuration.
+func loadBody(t *testing.T, body string) (Config, error) {
+	t.Helper()
+	base := "upstream: {addr: 'mx:25'}\ninternal_api: {listen: ''}\n"
+	if !strings.HasPrefix(body, "smtp:") {
+		base += "smtp: {accepted_domains: [a.com]}\n"
+	}
+	p := filepath.Join(t.TempDir(), "c.yaml")
+	if err := os.WriteFile(p, []byte(base+body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return Load(p)
+}
+
+// rust/src/config.rs env_references has the same cases.
+func TestExpandEnv(t *testing.T) {
+	t.Setenv("SECMAIL_TEST_SET", "v$1")
+	t.Setenv("SECMAIL_TEST_EMPTY", "")
+	for in, want := range map[string]string{
+		"a: ${SECMAIL_TEST_SET}":                                     "a: v$1",
+		"a: ${SECMAIL_TEST_EMPTY}.":                                  "a: .",
+		"a: ${SECMAIL_TEST_NONE:-x y}":                               "a: x y",
+		"a: ${SECMAIL_TEST_NONE:-}":                                  "a: ",
+		"a: ${SECMAIL_TEST_EMPTY:-d}":                                "a: d",
+		"a: ${SECMAIL_TEST_SET:-d}":                                  "a: v$1",
+		"a: ${ ${SECMAIL_TEST_SET}":                                  "a: ${ v$1",
+		"a: 'x # ${SECMAIL_TEST_SET}'":                               "a: 'x # v$1'",
+		`a: "x \" # ${SECMAIL_TEST_SET}"`:                            `a: "x \" # v$1"`,
+		"a: x#${SECMAIL_TEST_SET}":                                   "a: x#v$1",
+		"a: |\n  # ${SECMAIL_TEST_SET}\nb: 1 # ${SECMAIL_TEST_NONE}": "a: |\n  # v$1\nb: 1 # ${SECMAIL_TEST_NONE}",
+		// Unchanged: any other "$", and comments.
+		"a: pa$word1":                         "",
+		`a: '\$100 $$ $5 ${ ${} ${1} ${a b}'`: "",
+		"가: 나$다":                              "",
+		"# ${SECMAIL_TEST_NONE}\na: 1 # ${SECMAIL_TEST_NONE}\n": "",
+		"a: it's # ${SECMAIL_TEST_NONE}":                        "",
+	} {
+		if want == "" {
+			want = in
+		}
+		if got, err := expandEnv(in); err != nil || got != want {
+			t.Errorf("%q: got %q, %v, want %q", in, got, err, want)
+		}
+	}
+	_, err := expandEnv("a: ${SECMAIL_TEST_NONE}\nb: ${SECMAIL_TEST_NONE2} ${SECMAIL_TEST_NONE}")
+	if err == nil || !strings.Contains(err.Error(), "not set: SECMAIL_TEST_NONE, SECMAIL_TEST_NONE2 (") {
+		t.Errorf("unset variables: %v", err)
+	}
+}
+
+// Values with "$" arrive as written, and a missing encryption key is an error
+// instead of unencrypted storage.
+func TestLoadKeepsDollars(t *testing.T) {
+	cfg, err := loadBody(t, "redis: {password: pa$word1}\ndlp: {rules: [{id: r, pattern: '\\$100', severity: low}]}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Redis.Password != "pa$word1" || cfg.DLP.Rules[0].Pattern != `\$100` {
+		t.Errorf("password %q, pattern %q", cfg.Redis.Password, cfg.DLP.Rules[0].Pattern)
+	}
+	_, err = loadBody(t, "storage: {encryption_key: ${SECMAIL_TEST_NO_SUCH_KEY}}\n")
+	if err == nil || !strings.Contains(err.Error(), "SECMAIL_TEST_NO_SUCH_KEY") {
+		t.Errorf("missing encryption key: %v", err)
+	}
+}
+
+func TestZeroAndNegativeValues(t *testing.T) {
+	otp := "mode: otp, session_secret: 0123456789abcdef0123456789abcdef, otp_from: a@b.c"
+	for body, want := range map[string]string{
+		"analysis: {janitor_interval: 0s}":                        "analysis.janitor_interval must be positive",
+		"analysis: {janitor_interval: -1m}":                       "analysis.janitor_interval must not be negative",
+		"analysis: {timeout: 0s}":                                 "analysis.timeout must be positive",
+		"dlp: {hold_ttl: 0s}":                                     "dlp.hold_ttl must be positive",
+		"dlp: {ocr: {timeout: -1s}}":                              "dlp.ocr.timeout must not be negative",
+		"portal: {link_ttl: 0s}":                                  "portal.link_ttl must be positive",
+		"portal: {ticket_ttl: 0s}":                                "portal.ticket_ttl must be positive",
+		"portal: {rate_limit_burst: 0}":                           "portal.rate_limit_burst must be positive",
+		"portal: {auth: {" + otp + ", otp_ttl: 0s}}":              "portal.auth.otp_ttl must be positive",
+		"portal: {auth: {" + otp + ", session_ttl: 0s}}":          "portal.auth.session_ttl must be positive",
+		"smtp: {accepted_domains: [a.com], max_line_length: -1}":  "smtp.max_line_length must not be negative",
+		"smtp: {accepted_domains: [a.com], max_message_bytes: 0}": "smtp.max_message_bytes must be positive",
+		"smtp: {accepted_domains: [a.com], read_timeout: -1s}":    "smtp.read_timeout must not be negative",
+	} {
+		if _, err := loadBody(t, body+"\n"); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want %q", body, err, want)
+		}
+	}
+	// Zero means unlimited, off or the default here.
+	if _, err := loadBody(t, "analysis: {verdict_reuse_window: 0s, audit_retention: 0s}\nspf: {timeout: 0s}\n"+
+		"portal: {rate_limit_rps: 0, rate_limit_burst: 0, auth: {otp_ttl: 0s}}\n"); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestUnknownKeysAreWarnings(t *testing.T) {
+	cfg, err := loadBody(t, "bogus_top: {a: 1}\ndlp:\n  hold_tll: 1h\n  min_counts: {kr_mobile: 3}\n  rules:\n    - {id: r, pattern: x, severity: low, patern: y}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"bogus_top (line 4)", "dlp.hold_tll (line 6)", "dlp.rules[0].patern (line 9)"}
+	if len(cfg.Warnings) != len(want) {
+		t.Fatalf("warnings %q", cfg.Warnings)
+	}
+	for i, w := range want {
+		if !strings.Contains(cfg.Warnings[i], w) {
+			t.Errorf("warning %q, want %q", cfg.Warnings[i], w)
+		}
+	}
+	// An empty file has no keys at all (and fails validation, not parsing).
+	p := filepath.Join(t.TempDir(), "empty.yaml")
+	os.WriteFile(p, nil, 0o600)
+	if _, err := Load(p); err == nil || !strings.Contains(err.Error(), "upstream.addr") {
+		t.Errorf("empty file: %v", err)
 	}
 }

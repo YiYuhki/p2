@@ -128,6 +128,9 @@ func run(cfgPath, components string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	for _, w := range cfg.Warnings {
+		log.Warn("config: "+w, "path", cfgPath)
+	}
 	enabled := map[string]bool{}
 	for _, c := range strings.Split(components, ",") {
 		enabled[strings.TrimSpace(c)] = true
@@ -317,6 +320,9 @@ func run(cfgPath, components string, log *slog.Logger) error {
 				if err != nil {
 					log.Error("config reload failed; keeping current policy", "err", err)
 					continue
+				}
+				for _, w := range newCfg.Warnings {
+					log.Warn("config: "+w, "path", cfgPath)
 				}
 				svc.SetBlockedExtensions(newCfg.Rewrite.BlockedExtensions)
 				if outSvc != nil {
@@ -818,13 +824,18 @@ func (g dnsblGate) Gate(ctx context.Context, ip netip.Addr) *smtp.SMTPError {
 // validateConfig loads and validates a config file without starting any
 // listener, for use as a CI / pre-deploy gate: `secmail validate-config -config
 // config.yaml`. ${VAR} references are expanded from the environment exactly as
-// at boot, so the same environment must be present for the check to be faithful.
+// at boot (a variable that is not set is an error), so the same environment must
+// be present for the check to be faithful. Unknown keys are warned about.
 func validateConfig(args []string) error {
 	fs := flag.NewFlagSet("validate-config", flag.ExitOnError)
 	cfgPath := fs.String("config", "config.yaml", "path to YAML config")
 	fs.Parse(args)
-	if _, err := config.Load(*cfgPath); err != nil {
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
 		return fmt.Errorf("invalid config: %w", err)
+	}
+	for _, w := range cfg.Warnings {
+		fmt.Fprintln(os.Stderr, "warning: "+w)
 	}
 	fmt.Printf("%s: OK\n", *cfgPath)
 	return nil

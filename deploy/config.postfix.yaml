@@ -9,8 +9,8 @@ smtp:
   listen: ":25"
   hostname: secmail.${MAIL_DOMAIN}
   accepted_domains: ["${MAIL_DOMAIN}"]
-  tls_cert_file: ${SECMAIL_TLS_CERT}   # empty => inbound STARTTLS off
-  tls_key_file: ${SECMAIL_TLS_KEY}
+  tls_cert_file: ${SECMAIL_TLS_CERT:-}   # empty => inbound STARTTLS off
+  tls_key_file: ${SECMAIL_TLS_KEY:-}
 upstream:
   addr: mail:25               # the real mail server (Postfix backend)
   helo_name: secmail.${MAIL_DOMAIN}
@@ -27,8 +27,8 @@ portal:
   # could then pick its own rate-limit key). Put a TLS proxy in front and set
   # trust_proxy_headers + trusted_proxies (the proxy's address) if you add one.
   trust_proxy_headers: false
-  tls_cert_file: ${SECMAIL_TLS_CERT}   # empty => portal serves plain HTTP
-  tls_key_file: ${SECMAIL_TLS_KEY}
+  tls_cert_file: ${SECMAIL_TLS_CERT:-}   # empty => portal serves plain HTTP
+  tls_key_file: ${SECMAIL_TLS_KEY:-}
   auth:
     mode: otp                  # recipients prove ownership with a mailed code
     session_secret: ${SECMAIL_SESSION_SECRET}

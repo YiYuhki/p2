@@ -241,7 +241,7 @@ Internal API 리스너(`internal_api.listen`, 기본 8081)에서 다음을 인�
 | `secmail_dlp_findings_total{severity}` | DLP 탐지 건수(high/medium/low) |
 | `secmail_dlp_scan_seconds` | 발신 메일 검사 소요시간 히스토그램 |
 | `secmail_external_tool_seconds{tool}` | OCR/변환/압축해제 소요시간(ocr/pdf/heif/archive) |
-| `secmail_holds_total{event}` | 보류 생성/승인/반려/만료 |
+| `secmail_holds_total{event}` | 보류 이벤트: 생성(`created`), 종결(`released`, `released_partial` 일부 수신자 거부, `relay_unknown` 릴레이 결과 불명, `rejected`, `expired`), 중단된 승인의 재개(`release_reopened`, 다시 대기). 대기 건수 = 생성 − 종결 5종 합 |
 | `secmail_portal_requests_total{outcome}` | 포털 토큰 조회 결과(ok/notfound/throttled/denied/error) — notfound·throttled 급증은 토큰 열거 신호 |
 | `secmail_inbound_auth_total{method,result}` | 인바운드 인증 결과(spf/dkim × pass/fail/none/…) — fail·none 급증은 스푸핑 신호 |
 | `secmail_enqueue_failures_total{source}` | 큐(Redis)가 거부한 분석 작업 수(ingest/janitor/reanalyze). 시도 횟수는 소모하지 않고 다음 janitor 주기에 다시 넣음 — 증가가 계속되면 Redis 장애 신호 |
