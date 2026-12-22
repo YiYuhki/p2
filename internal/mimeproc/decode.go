@@ -31,8 +31,9 @@ func (p *Part) DecodeBody() []byte {
 	case "quoted-printable":
 		return decodeQPLenient(p.Body)
 	case "x-uuencode", "x-uue", "uuencode", "x-uu":
-		// The first uuencoded file (its name is in Filename); a body with
-		// no "begin" line is left as it is.
+		// The first non-empty uuencoded file (its name is in Filename;
+		// the other files are quarantined as UUTransferExtraFiles); a body
+		// with no "begin" line is left as it is.
 		if f, ok := firstUU(p.Body); ok {
 			return f.Data
 		}
@@ -56,39 +57,52 @@ func transferEncoding(p *Part) string {
 // decodeQPLenient decodes quoted-printable as Thunderbird does, never
 // stopping at an error (mime/quotedprintable's Reader stops at the first
 // one, e.g. a raw form feed or ESC, which would cut the rest of the text
-// off): "=" and two hex digits (either case) is that byte, "=" followed by
-// optional spaces or tabs and a CRLF, an LF or the end of the body is a
-// soft line break, and every other byte, an invalid "=" sequence included
-// ("=" before a bare CR, say), is passed through as it is.
+// off). On valid input it is mime/quotedprintable's Reader: per line (up
+// to an LF), unencoded trailing spaces, tabs and CRs are removed; a line
+// that then ends in "=" ends in a soft line break, any other line keeps
+// its CRLF or LF; "=" and two hex digits (either case) is that byte.
+// Beyond that, "=" followed by optional spaces or tabs and a bare CR is a
+// soft line break too, and every other byte, an invalid "=" sequence
+// included, is passed through as it is.
 func decodeQPLenient(in []byte) []byte {
 	out := make([]byte, 0, len(in))
-	for i := 0; i < len(in); i++ {
-		c := in[i]
-		if c != '=' {
-			out = append(out, c)
-			continue
+	for len(in) > 0 {
+		line, rest, hasLF := bytes.Cut(in, []byte{'\n'})
+		in = rest
+		hasCR := hasLF && len(line) > 0 && line[len(line)-1] == '\r'
+		line = bytes.TrimRight(line, " \t\r")
+		soft := len(line) > 0 && line[len(line)-1] == '='
+		if soft {
+			line = line[:len(line)-1]
 		}
-		if i+2 < len(in) && isHex(in[i+1]) && isHex(in[i+2]) {
-			out = append(out, unhex(in[i+1])<<4|unhex(in[i+2]))
-			i += 2
-			continue
-		}
-		j := i + 1
-		for j < len(in) && (in[j] == ' ' || in[j] == '\t') {
-			j++
+		for i := 0; i < len(line); i++ {
+			c := line[i]
+			if c != '=' {
+				out = append(out, c)
+				continue
+			}
+			if i+2 < len(line) && isHex(line[i+1]) && isHex(line[i+2]) {
+				out = append(out, unhex(line[i+1])<<4|unhex(line[i+2]))
+				i += 2
+				continue
+			}
+			j := i + 1
+			for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+				j++
+			}
+			if j < len(line) && line[j] == '\r' { // "=" before a bare CR: a soft break
+				i = j
+				continue
+			}
+			out = append(out, c) // invalid: literal "="
 		}
 		switch {
-		case j == len(in): // a soft break at the end of the body
-			i = j
-			continue
-		case in[j] == '\n':
-			i = j
-			continue
-		case j+1 < len(in) && in[j] == '\r' && in[j+1] == '\n':
-			i = j + 1
-			continue
+		case soft || !hasLF:
+		case hasCR:
+			out = append(out, '\r', '\n')
+		default:
+			out = append(out, '\n')
 		}
-		out = append(out, c) // invalid: literal "="
 	}
 	return out
 }
@@ -151,6 +165,36 @@ func toUTF8(charset string, b []byte, bomWins bool) ([]byte, error) {
 		return nil, fmt.Errorf("charset %q does not fit the data", charset)
 	}
 	return out, nil
+}
+
+// CharsetReading is b read in its declared charset the way a mail client
+// (a WHATWG decoder) reads it, never rejecting the result: invalid
+// sequences become U+FFFD however many there are, and a UTF-8/UTF-16 BOM
+// wins (WHATWG BOM sniffing). Unlike ToUTF8 nothing about the data makes
+// it refuse a known charset, so a reading that is mostly U+FFFD, or UTF-16
+// declared on ASCII, is returned too: what such a text shows (a begin line,
+// say) is what the recipient's client shows. nil when there is no charset
+// reading distinct from the bytes (no charset, UTF-8 and ASCII labels) or
+// none at all (unknown labels, WHATWG "replacement" labels). Linear in
+// len(b).
+func CharsetReading(charset string, b []byte) []byte {
+	cs := strings.ToLower(strings.TrimSpace(strings.Trim(strings.TrimSpace(charset), `"`)))
+	switch cs {
+	case "", "utf-8", "utf8", "us-ascii", "ascii":
+		return nil
+	}
+	enc, err := htmlindex.Get(cs)
+	if err != nil || enc == encoding.Replacement {
+		return nil
+	}
+	if hasUTF16BOM(b) || bytes.HasPrefix(b, []byte{0xEF, 0xBB, 0xBF}) {
+		return []byte(CharsetFree(b))
+	}
+	out, _, err := transform.Bytes(enc.NewDecoder(), b)
+	if err != nil {
+		return nil
+	}
+	return out
 }
 
 func hasUTF16BOM(b []byte) bool {

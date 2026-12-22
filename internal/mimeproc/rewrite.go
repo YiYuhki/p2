@@ -12,9 +12,10 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"mime"
-	"mime/quotedprintable"
 	"path"
+	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	_ "golang.org/x/image/bmp"
 	_ "golang.org/x/image/webp"
@@ -126,7 +127,7 @@ func Extract(root *Part, opts Options) (*Result, error) {
 	if !root.IsMultipart() {
 		switch {
 		case isAttachment(root, opts):
-			res.Attachments = append(res.Attachments, extractLeaf(root))
+			res.Attachments = append(res.Attachments, extractLeaves(root)...)
 		case defangText(root, opts, res) == textQuarantine:
 			// Only the content headers go with the body.
 			ent := &Part{Body: root.Body}
@@ -159,11 +160,10 @@ func Extract(root *Part, opts Options) (*Result, error) {
 
 // hasEncodedText reports a text/plain leaf (also the type of a part
 // without a Content-Type; attachments included) with a line at which
-// Thunderbird would open a uuencode, yEnc or BinHex attachment (see
-// HasEncodedLine), in its decoded body or in its body as transmitted
-// (Thunderbird ignores the transfer encoding of an untyped body), or with
-// a uuencode transfer encoding. Attached messages are attachments
-// themselves and not descended.
+// Thunderbird would open a uuencode, yEnc or BinHex attachment in one of
+// its readings (see textHasEncodedReading), or with a uuencode transfer
+// encoding. Attached messages are attachments themselves and not
+// descended.
 func hasEncodedText(p *Part) bool {
 	if p.IsMultipart() {
 		for _, c := range p.Children {
@@ -176,10 +176,26 @@ func hasEncodedText(p *Part) bool {
 	if mt, _ := p.MediaType(); mt != "text/plain" {
 		return false
 	}
-	if isUUTransferEncoding(p) || HasEncodedLine(p.DecodeBody()) {
+	return isUUTransferEncoding(p) || textHasEncodedReading(p)
+}
+
+// textHasEncodedReading reports a line at which Thunderbird would open a
+// uuencode, yEnc or BinHex attachment (see HasEncodedLine) in a leaf's
+// body as transmitted (Thunderbird ignores the transfer encoding of an
+// untyped body), its decoded body, or its decoded body read in the
+// declared charset (CharsetReading: UTF-16, say, whatever ToUTF8 would
+// make of it).
+func textHasEncodedReading(p *Part) bool {
+	if HasEncodedLine(p.Body) {
 		return true
 	}
-	return transferEncoded(p) && HasEncodedLine(p.Body)
+	body := p.DecodeBody()
+	if HasEncodedLine(body) {
+		return true
+	}
+	_, params := p.MediaType()
+	cs := CharsetReading(params["charset"], body)
+	return cs != nil && HasEncodedLine(cs)
 }
 
 // transferEncoded reports a base64 or quoted-printable leaf: its body as
@@ -214,9 +230,12 @@ const (
 // transmitted are defanged too (a space in front of a line changes
 // nothing in base64 and adds a space to the text in quoted-printable),
 // and when that would leave a begin line in the decoded text the part is
-// to be quarantined whole (textQuarantine). Begin lines that only the
-// declared charset reveals (UTF-16) are defanged in the text read in it,
-// and the part is rewritten in UTF-8 quoted-printable. A decoded copy of
+// to be quarantined whole (textQuarantine). When the text read in the
+// declared charset (CharsetReading, UTF-16 say) has a begin line, that
+// text is what is defanged and the part is rewritten in UTF-8
+// quoted-printable. The part as rewritten must have no begin line in any
+// reading (textHasEncodedReading), or it is to be quarantined whole
+// (inserting a space can realign UTF-16, say). A decoded copy of
 // every non-empty block, in every one of those readings, is
 // extracted as an attachment named from its begin line (within the
 // per-message MaxEncodedFiles; the text beyond it goes undecoded into one
@@ -232,15 +251,22 @@ func defangText(p *Part, opts Options, res *Result) textAction {
 	if strings.EqualFold(strings.TrimSpace(params["format"]), "flowed") {
 		prefix += DefangPrefix
 	}
-	// Begin lines that only charset decoding reveals (UTF-16, say): the
-	// text the recipient reads, and what a rewrite such as the banner
-	// writes out as UTF-8, has them. The part is then rewritten in UTF-8.
+	// Begin lines in the charset reading (UTF-16, say): the text the
+	// recipient reads has them, however many the bytes as they are have
+	// and however poorly the charset fits. The part is then rewritten in
+	// UTF-8.
+	// (Not when defanging the bytes defangs that reading too, as in an
+	// ASCII-compatible charset: the part keeps its charset then.) Its
+	// blocks are quarantined either way.
 	text, converted := body, false
-	if conv, ok := charsetRevealsEncoded(params["charset"], body); ok {
+	out, n := DefangEncodedLines(body, prefix)
+	conv := CharsetReading(params["charset"], body)
+	convHas := conv != nil && HasEncodedLine(conv)
+	if convHas && HasEncodedLine(CharsetReading(params["charset"], out)) {
 		text, converted = conv, true
 		cte = "quoted-printable"
+		out, n = DefangEncodedLines(text, prefix)
 	}
-	out, n := DefangEncodedLines(text, prefix)
 	raw := transferEncoded(p) && HasEncodedLine(p.Body)
 	if n == 0 && !raw {
 		return textKept
@@ -271,17 +297,18 @@ func defangText(p *Part, opts Options, res *Result) textAction {
 	if cte == "base64" || cte == "quoted-printable" {
 		// The body as transmitted (the original's begin lines).
 		newBody, m = DefangEncodedLines(newBody, prefix)
-		if m > 0 {
-			q := &Part{Header: hdr, Body: newBody}
-			if HasEncodedLine(q.DecodeBody()) {
-				return textQuarantine
-			}
-		}
+	}
+	// No reading of the part as rewritten may open an attachment.
+	if textHasEncodedReading(&Part{Header: hdr, Body: newBody}) {
+		return textQuarantine
 	}
 	// Decoded copies of the blocks of every reading, each file once.
 	srcs := [][]byte{text}
-	if converted {
+	switch {
+	case converted:
 		srcs = append(srcs, body)
+	case convHas:
+		srcs = append(srcs, conv)
 	}
 	if raw {
 		srcs = append(srcs, p.Body)
@@ -299,43 +326,21 @@ func defangText(p *Part, opts Options, res *Result) textAction {
 	return textDefanged
 }
 
-// charsetRevealsEncoded returns b read in its declared charset (as UTF-8)
-// when that reading has more lines Thunderbird would open an attachment
-// at than the bytes as they are.
-func charsetRevealsEncoded(charset string, b []byte) ([]byte, bool) {
-	switch strings.ToLower(strings.TrimSpace(strings.Trim(strings.TrimSpace(charset), `"`))) {
-	case "", "utf-8", "utf8", "us-ascii", "ascii":
-		return nil, false
-	}
-	conv, err := ToUTF8(charset, b)
-	if err != nil || !mayHaveEncodedLine(conv) {
-		return nil, false
-	}
-	_, have := DefangEncodedLines(b, DefangPrefix)
-	if _, got := DefangEncodedLines(conv, DefangPrefix); got <= have {
-		return nil, false
-	}
-	return conv, true
-}
-
 // quarantineEncoded extracts a decoded copy of every non-empty embedded
 // file in text b, within what is left of the message's MaxEncodedFiles
 // (empty blocks do not count); the text from the first block beyond it is
 // appended undecoded to the OverflowEncodedName blob. The files copied are
 // recorded in seen (when not nil); with skipSeen, one already there (the
 // same block read in the decoded body and in the body as transmitted) is
-// not copied again.
+// not copied again, nor counted against the budget.
 func quarantineEncoded(b []byte, opts Options, res *Result, seen map[[sha256.Size]byte]bool, skipSeen bool) {
 	budget := opts.encoded
 	if budget == nil {
 		budget = &encodedBudget{left: MaxEncodedFiles}
 	}
-	files, more := encodedBlocks(b, budget.left)
-	for _, f := range files {
-		if len(f.Data) == 0 {
-			continue
-		}
-		if seen != nil {
+	var keep func(*EncodedFile) bool
+	if seen != nil {
+		keep = func(f *EncodedFile) bool {
 			h := sha256.New()
 			h.Write([]byte{byte(f.Kind)})
 			h.Write([]byte(f.Name + "\x00"))
@@ -343,9 +348,16 @@ func quarantineEncoded(b []byte, opts Options, res *Result, seen map[[sha256.Siz
 			var k [sha256.Size]byte
 			h.Sum(k[:0])
 			if skipSeen && seen[k] {
-				continue
+				return false
 			}
 			seen[k] = true
+			return true
+		}
+	}
+	files, more := encodedBlocksKeep(b, budget.left, keep)
+	for _, f := range files {
+		if len(f.Data) == 0 {
+			continue
 		}
 		budget.left--
 		res.Attachments = append(res.Attachments, encodedCopy(f))
@@ -569,7 +581,7 @@ func walkSigned(p *Part, opts Options, res *Result) bool {
 		}
 		sub = walk(content, opts, res)
 	case isAttachment(content, opts):
-		res.Attachments = append(res.Attachments, extractLeaf(content))
+		res.Attachments = append(res.Attachments, extractLeaves(content)...)
 		content = nil
 		sub = true
 	default:
@@ -622,7 +634,7 @@ func walkChildren(p *Part, opts Options, res *Result) bool {
 			continue
 		}
 		if isAttachment(c, opts) {
-			res.Attachments = append(res.Attachments, extractLeaf(c))
+			res.Attachments = append(res.Attachments, extractLeaves(c)...)
 			changed = true
 			continue
 		}
@@ -1046,6 +1058,23 @@ var (
 	}
 )
 
+// extractLeaves quarantines an attachment leaf (extractLeaf) and, for a
+// uuencode transfer encoding, a decoded copy of every other non-empty
+// file in its body (UUTransferExtraFiles) and the text beyond
+// MaxEncodedFiles of them, undecoded.
+func extractLeaves(p *Part) []*Extracted {
+	out := []*Extracted{extractLeaf(p)}
+	files, more := UUTransferExtraFiles(p)
+	for _, f := range files {
+		out = append(out, encodedCopy(f))
+	}
+	if more >= 0 {
+		out = append(out, &Extracted{Filename: OverflowEncodedName, Names: []string{OverflowEncodedName},
+			ContentType: "application/octet-stream", Data: p.Body[more:]})
+	}
+	return out
+}
+
 func extractLeaf(p *Part) *Extracted {
 	mt, _ := p.MediaType()
 	name := p.Filename()
@@ -1117,9 +1146,9 @@ func findBodies(p *Part, plain, html **Part) {
 
 func appendToText(p *Part, banner string, isHTML bool) bool {
 	mt, params := p.MediaType()
-	text, err := ToUTF8(params["charset"], p.DecodeBody())
-	if err != nil {
-		return false
+	text, ok := bannerText(params["charset"], p.DecodeBody(), isHTML)
+	if !ok {
+		return false // left byte-identical; the banner goes in its own part
 	}
 	if isHTML {
 		text = insertBeforeBodyEnd(text, []byte(banner))
@@ -1143,6 +1172,44 @@ func appendToText(p *Part, banner string, isHTML bool) bool {
 	return true
 }
 
+// bannerText is a text body as UTF-8 for rewriting with a banner, when it
+// can be read without changing what it says: in its declared charset
+// with no decoding errors (an unknown charset, a WHATWG "replacement"
+// label, invalid bytes or a charset that does not fit are refused); with
+// no charset, a body that is valid UTF-8 (ASCII included) as it is, and
+// HTML in the charset of a <meta> in its first 1024 bytes. Anything else
+// is refused: the part is kept as it is.
+func bannerText(charset string, b []byte, isHTML bool) ([]byte, bool) {
+	if strings.TrimSpace(strings.Trim(strings.TrimSpace(charset), `"`)) == "" {
+		if utf8.Valid(b) {
+			return b, true
+		}
+		if !isHTML {
+			return nil, false
+		}
+		if charset = metaCharset(b[:min(len(b), 1024)]); charset == "" {
+			return nil, false
+		}
+	}
+	out, err := ToUTF8(charset, b)
+	if err != nil || !utf8.Valid(out) ||
+		bytes.Count(out, []byte("\uFFFD")) > bytes.Count(b, []byte("\uFFFD")) {
+		return nil, false
+	}
+	return out, true
+}
+
+var metaCharsetRE = regexp.MustCompile(`(?i)<meta\b[^>]*?\bcharset\s*=\s*["']?\s*([a-z0-9_.:\-]+)`)
+
+// metaCharset is the charset an HTML <meta charset> or <meta
+// http-equiv="Content-Type" content="...; charset=..."> in head names, or "".
+func metaCharset(head []byte) string {
+	if m := metaCharsetRE.FindSubmatch(head); m != nil {
+		return string(m[1])
+	}
+	return ""
+}
+
 func insertBeforeBodyEnd(html, banner []byte) []byte {
 	lower := bytes.ToLower(html)
 	if i := bytes.LastIndex(lower, []byte("</body>")); i >= 0 {
@@ -1154,39 +1221,65 @@ func insertBeforeBodyEnd(html, banner []byte) []byte {
 	return append(html, banner...)
 }
 
-// encodeQP is quoted-printable in CRLF lines. A line of the encoding
-// that would start with '-' (a boundary delimiter of an enclosing
-// multipart, "--M", may be what the text has there after a charset
-// conversion) or that Thunderbird would open an attachment at (a soft line
-// break in front of "begin") gets its first character encoded instead:
-// the text is the same, the encoding has no such line.
+// encodeQP is quoted-printable in CRLF lines of at most 76 characters
+// (CR, LF and CRLF in b are line breaks). A line of the encoding that
+// would start with '-' (a boundary delimiter of an enclosing multipart,
+// "--M", may be what the text has there after a charset conversion) or
+// that Thunderbird would open an attachment at (a soft line break in
+// front of "begin") gets its first character encoded instead: the text is
+// the same, the encoding has no such line.
 func encodeQP(b []byte) []byte {
-	var buf bytes.Buffer
-	w := quotedprintable.NewWriter(&buf)
-	w.Write(b)
-	w.Close()
-	enc := buf.Bytes()
-	var out []byte
-	last := 0
-	forEachLine(enc, func(line []byte, start int) bool {
-		if len(line) == 0 {
-			return true
+	const max = 75 // characters before a soft break's '='
+	out := make([]byte, 0, len(b)+len(b)/8+16)
+	forEachLine(b, func(line []byte, start int) bool {
+		esc := func(i int) bool {
+			c := line[i]
+			if c == ' ' || c == '\t' {
+				return i == len(line)-1 // trailing white space
+			}
+			return c == '=' || c < ' ' || c > '~'
 		}
-		if k, _ := encodedBegin(line); k == 0 && line[0] != '-' {
-			return true
+		width := func(i int) int {
+			if esc(i) {
+				return 3
+			}
+			return 1
 		}
-		if out == nil {
-			out = make([]byte, 0, len(enc)+16)
+		emit := func(from, to int, escFirst bool) {
+			for i := from; i < to; i++ {
+				if c := line[i]; esc(i) || (i == from && escFirst) {
+					out = append(out, '=', upperhex[c>>4], upperhex[c&15])
+				} else {
+					out = append(out, c)
+				}
+			}
 		}
-		out = append(out, enc[last:start]...)
-		out = append(out, '=', upperhex[line[0]>>4], upperhex[line[0]&15])
-		last = start + 1
+		for i := 0; i < len(line); {
+			j, w := i, 0
+			for j < len(line) && w+width(j) <= max {
+				w += width(j)
+				j++
+			}
+			at := len(out)
+			emit(i, j, false)
+			if !esc(i) && (line[i] == '-' || func() bool { k, _ := encodedBegin(out[at:]); return k != 0 }()) {
+				out = out[:at]
+				for w += 2; w > max; j-- {
+					w -= width(j - 1)
+				}
+				emit(i, j, true)
+			}
+			if j < len(line) {
+				out = append(out, '=', '\r', '\n')
+			}
+			i = j
+		}
+		if start+len(line) < len(b) {
+			out = append(out, '\r', '\n')
+		}
 		return true
 	})
-	if out == nil {
-		return enc
-	}
-	return append(out, enc[last:]...)
+	return out
 }
 
 const upperhex = "0123456789ABCDEF"

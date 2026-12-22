@@ -230,10 +230,23 @@ func TestBoundaryCollisionRegenerated(t *testing.T) {
 
 func TestSanitizeFilenameHugeIsFast(t *testing.T) {
 	name := strings.Repeat("가a", 1<<20/4) + ".pdf"
-	start := time.Now()
-	got := SanitizeFilename(name)
-	if d := time.Since(start); d > 100*time.Millisecond {
-		t.Fatalf("SanitizeFilename took %v", d)
+	// Linear work on 1 MiB takes a few milliseconds (quadratic work takes
+	// minutes). The race detector slows it down many times over, and a
+	// loaded machine can stall one run: the best of three is compared
+	// with a limit scaled for the race detector.
+	limit := 100 * time.Millisecond * raceSlowdown
+	var got string
+	best := time.Duration(1<<63 - 1)
+	for range 3 {
+		start := time.Now()
+		got = SanitizeFilename(name)
+		best = min(best, time.Since(start))
+		if best <= limit {
+			break
+		}
+	}
+	if best > limit {
+		t.Fatalf("SanitizeFilename took %v (limit %v)", best, limit)
 	}
 	if len(got) > maxFilenameBytes || !strings.HasSuffix(got, ".pdf") || !strings.HasPrefix(got, "가a") {
 		t.Fatalf("bad truncation: len=%d suffix=%q", len(got), got[len(got)-4:])

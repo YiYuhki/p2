@@ -116,15 +116,51 @@ func (p *Part) uuTransferName() string {
 	return ""
 }
 
-// firstUU is the first uuencoded file in b.
+// firstUU is the first non-empty uuencoded file in b (Thunderbird, given
+// a uuencode transfer encoding, decodes the first one that carries data),
+// else the first empty one.
 func firstUU(b []byte) (EncodedFile, bool) {
 	fs, _ := encodedBlocks(b, MaxEncodedFiles)
-	for _, f := range fs {
-		if f.Kind == EncodedUU {
-			return f, true
+	i := firstUUIndex(fs)
+	if i < 0 {
+		return EncodedFile{}, false
+	}
+	return fs[i], true
+}
+
+// firstUUIndex is the index in fs of the file firstUU picks, or -1.
+func firstUUIndex(fs []EncodedFile) int {
+	first := -1
+	for i, f := range fs {
+		if f.Kind != EncodedUU {
+			continue
+		}
+		if len(f.Data) > 0 {
+			return i
+		}
+		if first < 0 {
+			first = i
 		}
 	}
-	return EncodedFile{}, false
+	return first
+}
+
+// UUTransferExtraFiles returns, for a leaf whose Content-Transfer-Encoding
+// is uuencode, the non-empty embedded files of its body other than the
+// one DecodeBody returns (a body may hold several "begin" blocks), and
+// the offset of the text beyond MaxEncodedFiles files, or -1.
+func UUTransferExtraFiles(p *Part) (files []EncodedFile, more int) {
+	if !isUUTransferEncoding(p) {
+		return nil, -1
+	}
+	fs, more := encodedBlocks(p.Body, MaxEncodedFiles)
+	skip := firstUUIndex(fs)
+	for i, f := range fs {
+		if i != skip && len(f.Data) > 0 {
+			files = append(files, f)
+		}
+	}
+	return files, more
 }
 
 // forEachLine calls f with every line of b (without its line ending) and
@@ -319,6 +355,13 @@ const maxEmptyBlocks = 4
 // more is the offset of the first begin line beyond max non-empty files,
 // or -1. Linear in len(b).
 func encodedBlocks(b []byte, max int) (out []EncodedFile, more int) {
+	return encodedBlocksKeep(b, max, nil)
+}
+
+// encodedBlocksKeep is encodedBlocks where a non-empty file for which keep
+// (when not nil) returns false is left out and does not count against max
+// (a file already quarantined from another reading of the same text).
+func encodedBlocksKeep(b []byte, max int, keep func(*EncodedFile) bool) (out []EncodedFile, more int) {
 	more = -1
 	if !mayHaveEncodedLine(b) {
 		return nil, more
@@ -333,8 +376,10 @@ func encodedBlocks(b []byte, max int) (out []EncodedFile, more int) {
 		cur.WellFormed = cur.Kind != EncodedUU || cur.uuWellFormed()
 		switch {
 		case len(cur.Data) > 0:
-			full++
-			out = append(out, *cur)
+			if keep == nil || keep(cur) {
+				full++
+				out = append(out, *cur)
+			}
 		case len(out) < maxEmptyBlocks*max:
 			out = append(out, *cur)
 		}

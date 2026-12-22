@@ -870,6 +870,16 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 				loc = prefix + "첨부 (이름 없음)"
 			}
 			s.scanFile(rep, st, loc, name, mt, params, p.DecodeBody())
+			// A uuencode transfer encoding: the other files of the body
+			// (the recipient's gateway quarantines them too).
+			extra, _ := mimeproc.UUTransferExtraFiles(p)
+			for _, f := range extra {
+				if f.Kind == mimeproc.EncodedBinHex {
+					continue
+				}
+				fname := mimeproc.SanitizeFilename(f.Name)
+				s.scanFileAs(rep, st, loc+" 내장 첨부 "+fname, fname, "", nil, f.Data, f.WellFormed)
+			}
 		}
 	}
 	walk(root)
@@ -1184,27 +1194,36 @@ func notePGPBlocks(rep *Report, loc string, body []byte) {
 	}
 }
 
-// isMessageData reports whether a message/* body actually looks like a
-// message (header lines first). A part merely labelled message/* with other
-// content is treated as a file and classified by its bytes.
 // bodyEncodedFiles is the embedded files of a body part: those of its
-// decoded text and those of its text as transmitted (see
-// mimeproc.RawEncodedFiles) that are not the same file again.
+// decoded text, of that text read in its declared charset (see
+// mimeproc.CharsetReading: begin lines a UTF-16 reading shows) and of its
+// text as transmitted (see mimeproc.RawEncodedFiles) that are not the
+// same file again.
 func bodyEncodedFiles(p *mimeproc.Part, body []byte) []mimeproc.EncodedFile {
 	fs := mimeproc.EncodedFiles(body)
-	n := len(fs)
-raw:
-	for _, r := range mimeproc.RawEncodedFiles(p) {
-		for _, f := range fs[:n] {
-			if f.Kind == r.Kind && f.Name == r.Name && bytes.Equal(f.Data, r.Data) {
-				continue raw
+	add := func(more []mimeproc.EncodedFile) {
+		n := len(fs)
+	next:
+		for _, r := range more {
+			for _, f := range fs[:n] {
+				if f.Kind == r.Kind && f.Name == r.Name && bytes.Equal(f.Data, r.Data) {
+					continue next
+				}
 			}
+			fs = append(fs, r)
 		}
-		fs = append(fs, r)
 	}
+	_, params := p.MediaType()
+	if cs := mimeproc.CharsetReading(params["charset"], body); cs != nil {
+		add(mimeproc.EncodedFiles(cs))
+	}
+	add(mimeproc.RawEncodedFiles(p))
 	return fs
 }
 
+// isMessageData reports whether a message/* body actually looks like a
+// message (header lines first). A part merely labelled message/* with other
+// content is treated as a file and classified by its bytes.
 func isMessageData(b []byte) bool {
 	head := b[:min(len(b), 1024)]
 	i := bytes.IndexByte(head, ':')

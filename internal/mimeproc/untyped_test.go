@@ -236,7 +236,9 @@ func TestDecodeQPLenient(t *testing.T) {
 		"a= \t\r\nb":     "ab",
 		"end=":           "end",
 		"x=zz y=3":       "x=zz y=3",
-		"x=\ry":          "x=\ry",
+		"x=\ry":          "xy", // "=" before a bare CR: a soft break
+		"x= \ry":         "xy",
+		"a  \r\nb\t\n":   "a\r\nb\n", // unencoded trailing white space
 		"p\x0cq\x1b$B r": "p\x0cq\x1b$B r",
 		"\xed\x95\x9c":   "\xed\x95\x9c",
 	} {
@@ -252,7 +254,7 @@ func TestQPRewriteKeepsText(t *testing.T) {
 	for mid, kept := range map[string]string{
 		"page\x0cbreak":                     "\r\npage\x0cbreak\r\n",
 		"esc \x1b$B kanji":                  "\r\nesc \x1b$B kanji\r\n",
-		"bare =\rcr":                        "\r\nbare =\r",              // the encoder writes a bare CR as CRLF
+		"bare =\rcr":                        "\r\nbare cr\r\n",           // "=" before a bare CR: a soft break
 		"x = \t":                            "\r\nx more important text", // a soft line break
 		"raw \xed\x95\x9c\xea\xb8\x80 utf8": "\r\nraw \xed\x95\x9c\xea\xb8\x80 utf8\r\n",
 	} {
