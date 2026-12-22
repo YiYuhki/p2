@@ -902,7 +902,7 @@ impl Part {
         }
         self.body
             .split(|&c| c == b'\n')
-            .filter_map(|l| uu_begin(trim_eol(l)))
+            .filter_map(|l| uu_begin(trim_eol(l)).map(|(n, _)| n))
             .take(MAX_ATTACHMENTS)
             .collect()
     }
@@ -1309,57 +1309,60 @@ pub(crate) struct UuBlock {
 /// (mimeunty.cpp, mimeenc.cpp); returns the text with the blocks removed,
 /// the decoded files (at most `max`) and, when there are more, the raw
 /// remainder of `data` from the first block beyond `max` onwards
-/// (undecoded). A block opens at a begin line alone (see [`uu_begin`]):
-/// "begin", three or four octal digits, a space and a name (possibly
-/// empty), whatever follows. A prose-like name ("begin 644 lines of text")
-/// needs a data line after it, and the short modes other decoders accept
-/// a data line and an "end" line. The block runs to an end line (see
-/// [`uu_end_line`]), the next begin line or the end of the text; its lines
-/// are decoded leniently (see [`uu_decode_line`]). A file may be empty.
+/// (undecoded). A block opens at a begin line (see [`uu_begin`]). A name
+/// with a file extension needs nothing more; any other name needs a
+/// plausible data line (see [`uu_data_line`]) among the next three
+/// non-blank lines, so prose such as "begin 0600 Monday." stays text. A
+/// block runs to an end line (see [`uu_end_line`]), the next begin line or
+/// the end of the text; one opened by its begin line alone (no plausible
+/// data line follows) also stops before the first prose line (see
+/// [`uu_prose_line`]), which stays in the text. Its lines are decoded
+/// leniently (see [`uu_decode_line`]). A file may be empty. Linear.
 pub(crate) fn split_uuencode(data: &[u8], max: usize) -> (Vec<u8>, Vec<UuBlock>, Option<Vec<u8>>) {
     let mut rest: Vec<u8> = Vec::new();
     let mut blocks: Vec<UuBlock> = Vec::new();
-    if !data.windows(6).any(|w| w == b"begin ") {
+    if !data.windows(6).any(|w| w == b"begin " || w == b"begin\t") {
         return (data.to_vec(), blocks, None);
     }
     let mut cur: Option<UuBlock> = None;
+    // The open block was opened by its begin line alone.
+    let mut weak = false;
     let mut off = 0;
     let lines: Vec<&[u8]> = data.split_inclusive(|&b| b == b'\n').collect();
-    // end_after[i]: an "end" line exists at or after line i; next_text[i]:
-    // the first non-blank line at or after line i (one O(n) pass each, so
-    // the checks below stay linear).
-    let mut end_after = vec![false; lines.len() + 1];
+    // next_text[i]: the first non-blank line at or after line i (one O(n)
+    // pass, so the look-ahead below is O(1) per begin line).
     let mut next_text = vec![lines.len(); lines.len() + 1];
     for i in (0..lines.len()).rev() {
-        let t = trim_eol(lines[i]);
-        end_after[i] = end_after[i + 1] || t.trim_ascii() == b"end";
-        next_text[i] = if t.is_empty() { next_text[i + 1] } else { i };
+        next_text[i] = if trim_eol(lines[i]).is_empty() {
+            next_text[i + 1]
+        } else {
+            i
+        };
     }
+    // A plausible data line among the three non-blank lines after line li.
+    let data_ahead = |li: usize| {
+        let mut j = li + 1;
+        for _ in 0..3 {
+            let k = next_text[j.min(lines.len())];
+            if k >= lines.len() {
+                return false;
+            }
+            if uu_data_line(trim_eol(lines[k])) {
+                return true;
+            }
+            j = k + 1;
+        }
+        false
+    };
     for (li, &line) in lines.iter().enumerate() {
         let start = off;
         off += line.len();
         let t = trim_eol(line);
-        let begin = uu_begin(t).filter(|name| {
-            let mode = uu_mode_len(t);
-            if !(3..=6).contains(&mode) {
-                // A short (1-2 digit) mode is only a uuencode header when a
-                // well-formed data line follows, so prose such as "begin 1
-                // month later" is left alone.
-                lines
-                    .get(li + 1)
-                    .map(|n| uu_data_line(trim_eol(n)))
-                    .unwrap_or(false)
-                    && end_after[li + 1]
-            } else if uu_prose_name(name) {
-                lines
-                    .get(next_text[li + 1])
-                    .map(|n| uu_plausible_data(trim_eol(n)))
-                    .unwrap_or(false)
-            } else {
-                true
-            }
+        let begin = uu_begin(t).and_then(|(name, ext)| {
+            let plausible = data_ahead(li);
+            (ext || plausible).then_some((name, plausible))
         });
-        if let Some(name) = begin {
+        if let Some((name, plausible)) = begin {
             if let Some(b) = cur.take() {
                 blocks.push(b);
             }
@@ -1370,10 +1373,16 @@ pub(crate) fn split_uuencode(data: &[u8], max: usize) -> (Vec<u8>, Vec<UuBlock>,
                 name,
                 data: Vec::new(),
             });
+            weak = !plausible;
             continue;
         }
         match cur.as_mut() {
             None => rest.extend_from_slice(line),
+            Some(_) if weak && uu_prose_line(t) => {
+                // Not data: the block ends here and the text stays.
+                blocks.push(cur.take().unwrap());
+                rest.extend_from_slice(line);
+            }
             Some(b) => {
                 if uu_end_line(t) {
                     if t != b"end" {
@@ -1393,52 +1402,43 @@ pub(crate) fn split_uuencode(data: &[u8], max: usize) -> (Vec<u8>, Vec<UuBlock>,
     (rest, blocks, None)
 }
 
-/// Digits in the mode field of a "begin" line (0 if not one).
-fn uu_mode_len(t: &[u8]) -> usize {
-    t.trim_ascii_start()
-        .strip_prefix(b"begin ")
-        .map(|r| {
-            r.trim_ascii_start()
-                .iter()
-                .take_while(|b| b.is_ascii_digit())
-                .count()
-        })
-        .unwrap_or(0)
-}
-
-/// A uuencoded data line: its length character matches its length.
+/// Looks like a uuencoded data line: a length character in ' '..='`' for
+/// 1 to 45 bytes, a line long enough to hold them, and the characters
+/// that encode them (the first 1 + 4*ceil(n/3)) all in ' '..='`', so no
+/// lowercase letters. Characters beyond them are ignored, as decoders do.
 fn uu_data_line(t: &[u8]) -> bool {
-    let Some(&first) = t.first() else {
+    let uu = |b: &u8| (b' '..=b'`').contains(b);
+    let Some(first) = t.first().filter(|b| uu(b)) else {
         return false;
     };
-    let n = (first.wrapping_sub(b' ') & 63) as usize;
+    let n = ((first - b' ') & 63) as usize;
     if n == 0 || n > 45 {
         return false;
     }
-    // Lenient like client decoders (short lines are padded; MTAs may strip
-    // trailing spaces). Prose is excluded by the character range: lowercase
-    // letters are outside ' '..='`'.
-    let want = 1 + n.div_ceil(3) * 4;
-    (2..=want + 2).contains(&t.len()) && t.iter().all(|&b| (b' '..=b'`').contains(&b))
+    let need = 1 + (n * 4).div_ceil(3);
+    let full = 1 + n.div_ceil(3) * 4;
+    t.len() >= need && t[..full.min(t.len())].iter().all(uu)
 }
 
-/// Looks like uuencoded data, whatever its length: a non-zero length
-/// character and only characters in ' '..='`' (prose has lowercase
-/// letters).
-fn uu_plausible_data(t: &[u8]) -> bool {
-    t.len() >= 2
-        && t[0].wrapping_sub(b' ') & 63 != 0
-        && t.iter().all(|&b| (b' '..=b'`').contains(&b))
+/// A line that is clearly prose, not uuencoded data: lowercase letters and
+/// a space between two words.
+fn uu_prose_line(t: &[u8]) -> bool {
+    t.iter().any(u8::is_ascii_lowercase)
+        && t.windows(3)
+            .any(|w| w[0].is_ascii_alphabetic() && w[1] == b' ' && w[2].is_ascii_alphabetic())
 }
 
-/// A begin-line name that reads like prose ("lines of text"): several
-/// words and no file extension.
-fn uu_prose_name(name: &str) -> bool {
-    let b = name.as_bytes();
-    b.iter().any(|c| c.is_ascii_whitespace())
-        && !b
-            .windows(2)
-            .any(|w| w[0] == b'.' && w[1].is_ascii_alphanumeric())
+/// A begin-line name with a file extension: one token (no whitespace)
+/// whose part after the last dot is 1 to 10 letters or digits, trailing
+/// dots ignored (Windows drops them: "invoice.exe." is invoice.exe).
+fn uu_has_extension(name: &str) -> bool {
+    !name.bytes().any(|b| b.is_ascii_whitespace())
+        && name
+            .trim_end_matches('.')
+            .rsplit_once('.')
+            .is_some_and(|(_, e)| {
+                (1..=10).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
 }
 
 /// A line that closes a uuencoded attachment in Thunderbird
@@ -1467,26 +1467,28 @@ pub(crate) fn has_other_binary_encoding(data: &[u8]) -> bool {
     })
 }
 
-/// "begin 644 name" → name. Thunderbird's form is "begin", three or four
-/// octal digits, a space and the name, which may be empty. Lenient like
-/// the decoders clients use: leading whitespace, tabs and an octal mode of
-/// one to six digits are accepted (see split_uuencode for the extra
-/// conditions on those).
-fn uu_begin(t: &[u8]) -> Option<String> {
-    let r = t.trim_ascii_start().strip_prefix(b"begin")?;
+/// "begin 644 name" → (name, has an extension). Thunderbird's form: at
+/// column 0, "begin", spaces or tabs, three or four octal digits, a space
+/// or tab and the name. An empty name is kept (Thunderbird shows a
+/// nameless attachment) but, having no extension, needs a data line (see
+/// [`split_uuencode`]).
+fn uu_begin(t: &[u8]) -> Option<(String, bool)> {
+    let r = t.strip_prefix(b"begin")?;
     if !matches!(r.first(), Some(b' ' | b'\t')) {
         return None;
     }
     let r = r.trim_ascii_start();
-    let sp = r.iter().position(|&b| b == b' ' || b == b'\t')?;
-    let (mode, name) = (&r[..sp], &r[sp + 1..]);
-    // Lenient decoders (e.g. Python uu) accept short modes; those are only
-    // honoured with a data line and an "end" line (see split_uuencode).
-    if !(1..=6).contains(&mode.len()) || !mode.iter().all(|b| (b'0'..=b'7').contains(b)) {
+    let n = r.iter().take_while(|b| (b'0'..=b'7').contains(b)).count();
+    if !(3..=4).contains(&n) {
+        return None;
+    }
+    let (&sep, name) = r[n..].split_first()?;
+    if sep != b' ' && sep != b'\t' {
         return None;
     }
     let name = String::from_utf8_lossy(name).trim().to_string();
-    (!name.is_empty() || (3..=4).contains(&mode.len())).then_some(name)
+    let ext = uu_has_extension(&name);
+    Some((name, ext))
 }
 
 /// Decodes one uuencoded line into `out` as Thunderbird's decoder does
@@ -4083,9 +4085,7 @@ mod r3_tests {
             ("pgp-ct-name-mismatch", b"From: a@x\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=B\r\n\r\n--B\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--B\r\nContent-Type: application/octet-stream; name=evil.bat\r\nContent-Disposition: attachment; filename=msg.asc\r\n\r\n-----BEGIN PGP MESSAGE-----\r\ncalc.exe\r\n--B--\r\n", &o),
             ("smime-ct-name-mismatch", b"From: a@x\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data; name=evil.exe\r\nContent-Disposition: attachment; filename=smime.p7m\r\nContent-Transfer-Encoding: base64\r\n\r\nME1a\r\n", &o),
             ("inline-image-ct-name", b"From: a@x\r\nContent-Type: multipart/related; boundary=B\r\n\r\n--B\r\nContent-Type: text/html\r\n\r\n<img src=cid:x>\r\n--B\r\nContent-Type: image/png; name=evil.exe\r\nContent-ID: <x>\r\nContent-Disposition: inline; filename=logo.png\r\n\r\n\x89PNG MZ\r\n--B--\r\n", &o),
-            ("uu-5digit-mode", b"From: a@x\r\nSubject: s\r\n\r\nsee\r\nbegin 100644 evil.exe\r\n#35H*\r\n`\r\nend\r\n", &o),
             ("uu-in-qp", b"From: a@x\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nsee\r\nbegin=20644 evil.exe\r\n#35H*\r\n`\r\nend\r\n", &o),
-            ("uu-leading-space", b"From: a@x\r\nSubject: s\r\n\r\nsee\r\n begin 644 evil.exe\r\n#35H*\r\n`\r\nend\r\n", &o),
             ("utf7-name", b"From: a@x\r\nContent-Type: multipart/related; boundary=B\r\n\r\n--B\r\nContent-Type: text/html\r\n\r\n<img src=cid:x>\r\n--B\r\nContent-Type: image/png; name=\"=?utf-7?Q?a+AC4-exe?=\"\r\nContent-ID: <x>\r\n\r\n\x89PNG MZ\r\n--B--\r\n", &o),
             ("signed-uuencode", b"From: a@x\r\nContent-Type: multipart/signed; boundary=B; protocol=\"application/pgp-signature\"\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nsee\r\nbegin 644 evil.exe\r\n#35H*\r\n`\r\nend\r\n--B\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n--B--\r\n", &sp),
             ("report-headers-with-body", b"From: a@x\r\nContent-Type: multipart/report; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nbounce\r\n--B\r\nContent-Type: message/rfc822-headers\r\n\r\nContent-Type: multipart/mixed; boundary=C\r\n\r\n--C\r\nContent-Type: application/octet-stream; name=evil.exe\r\nContent-Transfer-Encoding: base64\r\n\r\nTVo=\r\n--C--\r\n--B--\r\n", &o),
@@ -4120,18 +4120,19 @@ mod r3_tests {
     }
 
     #[test]
-    fn short_mode_with_short_data_line_still_uuencode() {
+    fn short_mode_is_not_uuencode() {
+        // Thunderbird wants three or four mode digits.
         let raw = b"From: a@b.c\r\nContent-Type: text/plain\r\n\r\nhi\r\nbegin 7 evil.exe\r\nM3$%&\r\n`\r\nend\r\n";
         let mut p = parse(raw);
         let r = extract(&mut p, &Options::default()).unwrap();
-        assert_eq!(r.attachments.len(), 1);
+        assert!(r.attachments.is_empty());
     }
 
     #[test]
     fn short_mode_begin_flood_is_linear() {
         let mut body = String::new();
         for _ in 0..200_000 {
-            body.push_str("begin 1 a\r\n#35H*\r\n");
+            body.push_str("begin 1 a\r\n#35H*\r\nbegin 0600 Monday.\r\n\r\n\r\n");
         }
         let raw = format!("From: a@b.c\r\nContent-Type: text/plain\r\n\r\n{body}");
         let t = std::time::Instant::now();
@@ -4213,10 +4214,10 @@ mod r3_tests {
     }
 
     #[test]
-    fn short_mode_uuencode_and_yenc_binhex_extracted() {
+    fn uuencode_and_yenc_binhex_extracted() {
         let opts = Options::default();
         for body in [
-            "hi\r\nbegin 7 evil.exe\r\n#35H*\r\n`\r\nend\r\n",
+            "hi\r\nbegin 644 evil.exe\r\n#35H*\r\n`\r\nend\r\n",
             "hi\r\n=ybegin line=128 size=2 name=evil.exe\r\nxx\r\n=yend size=2\r\n",
             "(This file must be converted with BinHex 4.0)\r\n:abc:\r\n",
         ] {
@@ -4390,9 +4391,9 @@ mod r3_tests {
         for body in [
             "begin 644 invoice.exe\r\n",
             "begin 644 invoice.exe\r\nhello there\r\n",
+            "begin 644 invoice.exe.\r\n",
             "begin 644 \r\n#35H*\r\nend\r\n",
-            "begin 644 my invoice.exe\r\n",
-            "begin 644 my invoice\r\n\r\nM35H*\r\n",
+            "begin 644 my invoice\r\n\r\n#35H*\r\n",
         ] {
             let raw = format!("From: a@b.c\r\nContent-Type: text/plain\r\n\r\nhi\r\n{body}");
             let (n, _, _) = run(raw.as_bytes(), &Options::default());
@@ -4553,5 +4554,150 @@ begin 644 evil.exe\r\n#35H*\r\n`\r\nend\r\n";
         let (names, skipped) = run(signed.as_bytes(), &sp);
         assert_ne!(skipped, "signed");
         assert!(names.iter().any(|s| exe(s)), "{names:?}");
+    }
+}
+
+/// Prose begin lines ("begin 0600 Monday.") are text, not uuencode.
+#[cfg(test)]
+mod uu_prose_tests {
+    use super::*;
+
+    fn exe(n: &str) -> bool {
+        n.to_ascii_lowercase().ends_with(".exe")
+    }
+
+    fn run(raw: &[u8], o: &Options) -> (Vec<Extracted>, String, String) {
+        let mut root = parse(raw);
+        let r = extract_with(&mut root, o, &exe).unwrap();
+        (
+            r.attachments,
+            r.skipped,
+            String::from_utf8_lossy(&root.to_bytes()).into_owned(),
+        )
+    }
+
+    /// Lines that read like prose, not like a uuencode header.
+    const PROSE: &[&str] = &[
+        "begin 0600 Monday.",
+        "begin 1000 sharp",
+        "  begin 644 report.txt",
+        " begin 644 evil.exe",
+        "\tbegin 644 evil.exe",
+        "begin 100644 evil.exe",
+        "begin 7 evil.exe",
+        "begin 2026 strong.",
+        "begin 1200 units/week, see v1.2 notes",
+        "begin 2025 with e.g. new hires",
+    ];
+
+    #[test]
+    fn prose_begin_lines_leave_the_body_alone() {
+        for line in PROSE {
+            let body = format!(
+                "Hi team,\r\n\r\nWe will\r\n{line}\r\nPlease review the plan.\r\n\r\n-- \r\nKim Minsu\r\nACME\r\n"
+            );
+            let raw = format!("From: a@b.c\r\nContent-Type: text/plain\r\n\r\n{body}");
+            let (n, s, out) = run(raw.as_bytes(), &Options::default());
+            assert!(n.is_empty() && s.is_empty(), "{line:?}");
+            assert_eq!(out.as_bytes(), raw.as_bytes(), "{line:?}");
+            let dlp = crate::mimeproc::parse(raw.as_bytes()).unwrap();
+            assert!(
+                dlp.attachments.is_empty() && dlp.uninspectable.is_empty(),
+                "{line:?}"
+            );
+            // A signed message carrying one stays signed and intact.
+            let sp = Options {
+                signed_passthrough: true,
+                ..Default::default()
+            };
+            let signed = format!("From: a@x\r\nContent-Type: multipart/signed; boundary=B; protocol=\"application/pgp-signature\"\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\n{body}--B\r\nContent-Type: application/pgp-signature; name=signature.asc\r\nContent-Disposition: attachment; filename=signature.asc\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\niQEz\r\n-----END PGP SIGNATURE-----\r\n--B--\r\n");
+            let (n, s, out) = run(signed.as_bytes(), &sp);
+            assert!(n.is_empty() && s == "signed", "{line:?}: {s}");
+            assert_eq!(out.as_bytes(), signed.as_bytes(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn begin_in_html_is_not_uuencode() {
+        for html in [
+            "<p><span>We will begin</span></p>\r\nbegin 2026 Q1.</span></p>\r\n<p>thanks</p>\r\n",
+            "<p>x</p>\r\nbegin 644 invoice.exe\r\n#35H*\r\n`\r\nend\r\n",
+        ] {
+            let raw = format!("From: a@b.c\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: text/html\r\n\r\n{html}--B--\r\n");
+            let (n, _, out) = run(raw.as_bytes(), &Options::default());
+            assert!(n.is_empty(), "{html:?}");
+            assert_eq!(out.as_bytes(), raw.as_bytes(), "{html:?}");
+        }
+    }
+
+    #[test]
+    fn extensionless_file_with_data_lines_is_extracted() {
+        for (block, name) in [
+            ("begin 644 data\r\n#35H*\r\n`\r\nend\r\n", "data"),
+            ("begin 644 my file\r\n#35H*\r\n`\r\nend\r\n", "my file"),
+            // Trailing junk on the data line is ignored.
+            ("begin 644 my file\r\n#35H*x\r\n`\r\nend\r\n", "my file"),
+            // One junk line before the data.
+            ("begin 644 my file\r\nx\r\n#35H*\r\n`\r\nend\r\n", "my file"),
+            ("begin 0600 Monday.\r\n\r\n#35H*\r\nend\r\n", "Monday."),
+        ] {
+            let raw = format!(
+                "From: a@b.c\r\nContent-Type: text/plain\r\n\r\nsee below\r\n{block}bye\r\n"
+            );
+            let (n, _, out) = run(raw.as_bytes(), &Options::default());
+            assert_eq!(n.len(), 1, "{block:?}");
+            assert_eq!(n[0].data, b"MZ\n", "{block:?}");
+            assert_eq!(
+                n[0].filename,
+                crate::mimeproc::sanitize_filename(name),
+                "{block:?}"
+            );
+            assert!(!out.contains("#35H*") && out.contains("bye"), "{block:?}");
+        }
+    }
+
+    #[test]
+    fn begin_line_alone_stops_at_prose() {
+        let raw = b"From: a@b.c\r\nContent-Type: text/plain\r\n\r\nhi\r\nbegin 644 invoice.exe\r\n`\r\nhello there, see you\r\n\r\n-- \r\nKim\r\n";
+        let (n, _, out) = run(raw, &Options::default());
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].filename, "invoice.exe");
+        assert!(!out.contains("invoice.exe"), "{out}");
+        assert!(
+            out.contains("hello there, see you\r\n\r\n-- \r\nKim\r\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn data_line_rule() {
+        for (t, ok) in [
+            ("#35H*", true),
+            ("#35H*abc", true),
+            ("#35H* x", true),
+            ("M35H*", false),
+            ("#35h*", false),
+            ("`", false),
+            ("x", false),
+            ("", false),
+            ("Monday.", false),
+            ("SHARP", false),
+        ] {
+            assert_eq!(uu_data_line(t.as_bytes()), ok, "{t:?}");
+        }
+        for (n, ok) in [
+            ("invoice.exe", true),
+            ("invoice.exe.", true),
+            ("v1.2", true),
+            ("strong.", false),
+            ("Monday.", false),
+            ("Q1.</span></p>", false),
+            ("my invoice.exe", false),
+            ("a.toolongextension", false),
+            ("sharp", false),
+            ("", false),
+        ] {
+            assert_eq!(uu_has_extension(n), ok, "{n:?}");
+        }
     }
 }

@@ -3063,6 +3063,34 @@ mod r2_tests {
             "prose",
             b"Content-Type: text/plain\r\n\r\nbegin 644 lines of text\r\nrrn 900101-1234567\r\n",
         );
+        for line in [
+            "begin 0600 Monday.",
+            "begin 1000 sharp",
+            "  begin 644 report.txt",
+            "begin 2026 strong.",
+            "begin 1200 units/week, see v1.2 notes",
+            "begin 2025 with e.g. new hires",
+        ] {
+            let raw = format!("Content-Type: text/plain\r\n\r\nHi,\r\n{line}\r\nrrn 900101-1234567\r\n-- \r\nKim\r\n");
+            assert_rrn(line, raw.as_bytes());
+            assert!(
+                s().scan_message(raw.as_bytes()).uninspectable.is_empty(),
+                "{line}"
+            );
+        }
+        // Text a decoded block swallows is scanned as text too.
+        for block in [
+            "begin 644 a.exe\r\n#35H*\r\nrrn 900101-1234567\r\n",
+            "begin 644 a.exe\r\n`\r\nrrn 900101-1234567\r\nend\r\n",
+            "begin 644 my file\r\n#35H*\r\n RRN 900101-1234567\r\nend\r\n",
+        ] {
+            let raw = format!("Content-Type: text/plain\r\n\r\nsee\r\n{block}");
+            assert_rrn(block, raw.as_bytes());
+        }
+        assert_rrn(
+            "html",
+            b"Content-Type: text/html\r\n\r\n<p>We will</p>\r\nbegin 2026 Q1.</span></p>\r\n<p>rrn 900101-1234567</p>\r\n",
+        );
     }
 
     /// Charsets whose decode hides ASCII data: WHATWG "replacement"

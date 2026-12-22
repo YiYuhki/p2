@@ -524,6 +524,9 @@ fn walk(
     if is_text_like(&mt) {
         let mut body = part.decode_body();
         let mut stripped = false;
+        // The text as it came, when uuencoded blocks were taken out of it:
+        // scanned too, so text a block swallowed is never lost to the DLP.
+        let mut raw_text: Option<Vec<u8>> = None;
         if mt == "text/plain" && mimetree::has_other_binary_encoding(&body) {
             out.uninspectable.push(format!(
                 "{prefix}yEnc/BinHex로 인코딩된 파일이 포함되어 검사할 수 없음"
@@ -562,7 +565,10 @@ fn walk(
                 });
             }
             stripped = body.len() != rest.len();
-            body = rest;
+            let orig = std::mem::replace(&mut body, rest);
+            if stripped {
+                raw_text = Some(orig);
+            }
         }
         let mut text = match decode_text(&body, charset.as_deref()) {
             Decoded::Text(t) => t,
@@ -572,6 +578,11 @@ fn walk(
             Decoded::UnknownCharset(t) | Decoded::Lossy(t) => part.text().unwrap_or(t),
         };
         text = all_readings(text, &body, charset.as_deref());
+        if let Some(raw) = raw_text {
+            let (Decoded::Text(t) | Decoded::UnknownCharset(t) | Decoded::Lossy(t)) =
+                decode_text(&raw, charset.as_deref());
+            add_reading(&mut text, all_readings(t, &raw, charset.as_deref()));
+        }
         if mt == "text/plain" && is_flowed(&params) {
             // RFC 3676: clients join soft-broken lines (and with delsp=yes
             // drop the space), so a value split across lines is one there.

@@ -52,13 +52,15 @@ func (it *lineIter) next() ([]byte, bool) {
 }
 
 // uuBegin parses a uuencode "begin MODE NAME" line as Thunderbird does
-// (mimeunty.cpp MimeUntypedText_uu_begin_line_p): "begin", then three or
-// four octal digits, a space and the name (which may be empty). The begin
-// line alone opens an attachment there, whatever follows it.
-func uuBegin(line []byte) (name string, ok bool) {
+// (mimeunty.cpp MimeUntypedText_uu_begin_line_p): at column 0, "begin",
+// spaces or tabs, three or four octal digits, a space or tab and the name.
+// ext reports a name with a file extension (see uuHasExtension); any other
+// name, an empty one included, only counts with a data line after it (see
+// uuFiles).
+func uuBegin(line []byte) (name string, ext, ok bool) {
 	rest, found := bytes.CutPrefix(line, []byte("begin"))
 	if !found || len(rest) == 0 || (rest[0] != ' ' && rest[0] != '\t') {
-		return "", false
+		return "", false, false
 	}
 	rest = bytes.TrimLeft(rest, " \t")
 	n := 0
@@ -66,31 +68,62 @@ func uuBegin(line []byte) (name string, ok bool) {
 		n++
 	}
 	if n < 3 || n > 4 || n == len(rest) || (rest[n] != ' ' && rest[n] != '\t') {
-		return "", false
+		return "", false, false
 	}
-	return strings.TrimSpace(string(rest[n+1:])), true
+	name = strings.TrimSpace(string(rest[n+1:]))
+	return name, uuHasExtension(name), true
 }
 
-// uuProseName reports a begin-line "name" that reads like prose ("begin
-// 644 lines of text"): several words and no file extension. Such a line
-// only counts when a uuencoded data line follows it (see uuDataFollows).
-func uuProseName(name string) bool {
-	if !strings.ContainsAny(name, " \t") {
+// uuHasExtension reports a begin-line name with a file extension: one
+// token (no whitespace) whose part after the last dot is 1 to 10 letters or
+// digits, trailing dots ignored (Windows drops them: "invoice.exe." is
+// invoice.exe). Prose such as "strong." or "with e.g. new hires" has none.
+func uuHasExtension(name string) bool {
+	if strings.ContainsAny(name, " \t\r\n\v\f") {
 		return false
 	}
-	for i := 0; i+1 < len(name); i++ {
-		if c := name[i+1]; name[i] == '.' && (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+	name = strings.TrimRight(name, ".")
+	i := strings.LastIndexByte(name, '.')
+	if i < 0 || len(name)-i-1 < 1 || len(name)-i-1 > 10 {
+		return false
+	}
+	for _, c := range []byte(name[i+1:]) {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
 			return false
 		}
 	}
 	return true
 }
 
-// uuDataFollows reports whether the next non-blank line of it looks like
-// uuencoded data: a non-zero length character and only characters in
-// ' '..'`' (prose has lowercase letters). it is not advanced.
+// uuDataLine reports a line that looks like uuencoded data: a length
+// character in ' '..'`' for 1 to 45 bytes, a line long enough to hold them,
+// and the characters that encode them (the first 1 + 4*ceil(n/3)) all in
+// ' '..'`', so no lowercase letters. Characters beyond them are ignored,
+// as decoders do.
+func uuDataLine(line []byte) bool {
+	if len(line) == 0 || line[0] < ' ' || line[0] > '`' {
+		return false
+	}
+	n := int((line[0] - ' ') & 0x3f)
+	if n == 0 || n > 45 {
+		return false
+	}
+	if len(line) < 1+(n*4+2)/3 {
+		return false
+	}
+	full := min(1+(n+2)/3*4, len(line))
+	for _, c := range line[:full] {
+		if c < ' ' || c > '`' {
+			return false
+		}
+	}
+	return true
+}
+
+// uuDataFollows reports whether one of the next three non-blank lines of
+// it looks like uuencoded data (see uuDataLine). it is not advanced.
 func uuDataFollows(it lineIter) bool {
-	for {
+	for seen := 0; seen < 3; {
 		line, ok := it.next()
 		if !ok {
 			return false
@@ -98,16 +131,28 @@ func uuDataFollows(it lineIter) bool {
 		if len(line) == 0 {
 			continue
 		}
-		if len(line) < 2 || (line[0]-' ')&0x3f == 0 {
-			return false
+		if uuDataLine(line) {
+			return true
 		}
-		for _, c := range line {
-			if c < ' ' || c > '`' {
-				return false
-			}
-		}
-		return true
+		seen++
 	}
+	return false
+}
+
+// uuProseLine reports a line that is clearly prose, not uuencoded data:
+// lowercase letters and a space between two words.
+func uuProseLine(line []byte) bool {
+	letter := func(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+	lower, words := false, false
+	for i, c := range line {
+		if c >= 'a' && c <= 'z' {
+			lower = true
+		}
+		if c == ' ' && i > 0 && i+1 < len(line) && letter(line[i-1]) && letter(line[i+1]) {
+			words = true
+		}
+	}
+	return lower && words
 }
 
 // uuEndLine reports a line that closes a uuencoded attachment in
@@ -152,10 +197,14 @@ func uuDecodeLine(dst, line []byte) []byte {
 }
 
 // uuFiles decodes up to max uuencoded files in b. As in Thunderbird, a
-// block opens at a begin line alone (see uuBegin; a prose-like name needs
-// a data line after it) and runs to an end line (see uuEndLine), the next
-// begin line or the end of b; its lines are decoded leniently (see
-// uuDecodeLine). A file may be empty.
+// block opens at a begin line (see uuBegin): a name with a file extension
+// needs nothing more, any other name a data line among the next three
+// non-blank lines (see uuDataFollows), so prose such as "begin 0600
+// Monday." is text. A block runs to an end line (see uuEndLine), the next
+// begin line or the end of b; one opened by its begin line alone (no data
+// line follows) also stops before the first prose line (see uuProseLine).
+// Its lines are decoded leniently (see uuDecodeLine). A file may be empty.
+// Linear in len(b).
 func uuFiles(b []byte, max int) []EncodedFile {
 	var out []EncodedFile
 	if max <= 0 {
@@ -163,25 +212,28 @@ func uuFiles(b []byte, max int) []EncodedFile {
 	}
 	it := &lineIter{b: b}
 	var cur *EncodedFile
+	weak := false // cur was opened by its begin line alone
 	for {
 		line, ok := it.next()
 		if !ok {
 			break
 		}
-		if name, ok := uuBegin(line); ok && (!uuProseName(name) || uuDataFollows(*it)) {
-			if cur != nil {
-				if out = append(out, *cur); len(out) >= max {
-					return out
+		if name, ext, ok := uuBegin(line); ok {
+			if data := uuDataFollows(*it); ext || data {
+				if cur != nil {
+					if out = append(out, *cur); len(out) >= max {
+						return out
+					}
 				}
+				cur, weak = &EncodedFile{Name: name}, !data
+				continue
 			}
-			cur = &EncodedFile{Name: name}
-			continue
 		}
 		if cur == nil {
 			continue
 		}
-		if uuEndLine(line) {
-			if string(line) != "end" {
+		if prose := weak && uuProseLine(line); prose || uuEndLine(line) {
+			if !prose && string(line) != "end" {
 				// Thunderbird hands the closing line to the decoder too.
 				cur.Data = uuDecodeLine(cur.Data, line)
 			}
@@ -301,10 +353,10 @@ func EncodedFiles(b []byte) []EncodedFile {
 
 // HasEncodedFile reports whether text b embeds a uuencoded, yEnc or BinHex
 // file the way Thunderbird recognises one: by its begin line alone (see
-// uuBegin, yBegin, HasBinHex), whatever follows. Ordinary text that
-// merely mentions "begin" is not one: the line must be "begin", three or
-// four octal digits and a name, and a prose-like name ("begin 644 lines
-// of text") needs a uuencoded data line after it.
+// uuBegin, yBegin, HasBinHex). Ordinary text that merely mentions "begin"
+// is not one: the line must start with "begin", three or four octal digits
+// and a name, and a name without a file extension ("begin 0600 Monday.",
+// "begin 644 lines of text") needs a uuencoded data line after it.
 func HasEncodedFile(b []byte) bool {
 	if bytes.Contains(b, []byte("=ybegin ")) && len(yEncFiles(b, 1)) > 0 {
 		return true

@@ -243,6 +243,25 @@ func TestLenientEncodedFilesScanned(t *testing.T) {
 			t.Errorf("BinHex not reported: %v", rep.Uninspectable)
 		}
 	}
+	// Text after a prose begin line, or swallowed by a decoded block, is
+	// scanned as text.
+	for _, body := range []string{
+		"Hi,\r\nbegin 0600 Monday.\r\nrrn 900101-1234567\r\n-- \r\nKim\r\n",
+		"Hi,\r\nbegin 1000 sharp\r\nrrn 900101-1234567\r\n",
+		"Hi,\r\n  begin 644 report.txt\r\nrrn 900101-1234567\r\n",
+		"We will\r\nbegin 2026 strong.\r\nrrn 900101-1234567\r\n",
+		"begin 1200 units/week, see v1.2 notes\r\nrrn 900101-1234567\r\n",
+		"begin 2025 with e.g. new hires\r\nrrn 900101-1234567\r\n",
+		"see\r\nbegin 644 a.exe\r\n#35H*\r\nrrn 900101-1234567\r\n",
+		"see\r\nbegin 644 a.exe\r\n`\r\nrrn 900101-1234567\r\nend\r\n",
+	} {
+		if rep := scanMsg(t, "From: a@corp.example\r\nContent-Type: text/plain\r\n\r\n"+body); !hasRRNAt(rep, "본문") {
+			t.Errorf("%q: %+v %v", body, rep.Findings, rep.Uninspectable)
+		}
+	}
+	if rep := scanMsg(t, "From: a@corp.example\r\nContent-Type: text/html\r\n\r\n<p>We will</p>\r\nbegin 2026 Q1.</span></p>\r\n<p>rrn 900101-1234567</p>\r\n"); !hasRRNAt(rep, "본문") {
+		t.Errorf("html: %+v %v", rep.Findings, rep.Uninspectable)
+	}
 	// Prose is left alone.
 	rep := scanMsg(t, "From: a@corp.example\r\nContent-Type: text/plain\r\n\r\nbegin 644 lines of text\r\nWe begin 644 tests.\r\nsee (This file must be converted with BinHex 4.0)\r\n")
 	if len(rep.Findings) != 0 || len(rep.Uninspectable) != 0 {

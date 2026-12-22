@@ -243,9 +243,10 @@ func TestUUEncodeThunderbirdLeniency(t *testing.T) {
 		"begin 644 invoice.exe\n",
 		"begin 644 invoice.exe\nhello there\n",
 		"begin 0755 invoice.exe\r\n\r\n",
-		"begin 644 \n",                  // empty name
-		"begin 644 my invoice.exe\n",    // a name with spaces and an extension
-		"begin 644 my invoice\nM35H*\n", // prose-like name, but data follows
+		"begin 644 invoice.exe.\n",          // a trailing dot Windows drops
+		"begin 644 \n#35H*\n",               // empty name, data follows
+		"begin 644 my invoice.exe\n#35H*\n", // a name with spaces needs data
+		"begin 644 my invoice\n#35H*\n",     // prose-like name, but data follows
 	} {
 		if !HasEncodedFile([]byte(s)) {
 			t.Errorf("begin line not detected: %q", s)
@@ -256,7 +257,7 @@ func TestUUEncodeThunderbirdLeniency(t *testing.T) {
 	if fs := EncodedFiles([]byte("begin 644 a\n#35H*trailing junk\n\n`\nend\n")); len(fs) != 1 || string(fs[0].Data) != "MZ\n" {
 		t.Errorf("trailing: %+v", fs)
 	}
-	if fs := EncodedFiles([]byte("begin 644 a\n#35h*\nend\n")); len(fs) != 1 || len(fs[0].Data) != 3 {
+	if fs := EncodedFiles([]byte("begin 644 a.exe\n#35h*\nend\n")); len(fs) != 1 || len(fs[0].Data) != 3 {
 		t.Errorf("no range check: %+v", fs)
 	}
 	// Several blocks, each closed by its end line.
@@ -331,6 +332,107 @@ func TestBeginInProseIsNotEncodedFile(t *testing.T) {
 		raw := "From: a@b.c\r\nContent-Type: text/plain\r\n\r\n" + strings.ReplaceAll(s, "\n", "\r\n")
 		if _, err := Extract(mustParse(t, []byte(raw)), Options{}); err != nil {
 			t.Errorf("ordinary text %q: %v", s, err)
+		}
+	}
+}
+
+// proseBeginLines read like prose, not like a uuencode header.
+var proseBeginLines = []string{
+	"begin 0600 Monday.",
+	"begin 1000 sharp",
+	"  begin 644 report.txt",
+	" begin 644 evil.exe",
+	"\tbegin 644 evil.exe",
+	"begin 100644 evil.exe",
+	"begin 7 evil.exe",
+	"begin 2026 strong.",
+	"begin 1200 units/week, see v1.2 notes",
+	"begin 2025 with e.g. new hires",
+}
+
+// A prose begin line in an ordinary body opens no uuencode block: nothing
+// is decoded and the message is not quarantined.
+func TestProseBeginLineIsText(t *testing.T) {
+	for _, line := range proseBeginLines {
+		body := "Hi team,\r\n\r\nWe will\r\n" + line + "\r\nPlease review the plan.\r\n\r\n-- \r\nKim Minsu\r\n"
+		if HasEncodedFile([]byte(body)) || len(EncodedFiles([]byte(body))) != 0 {
+			t.Errorf("%q: detected as an encoded file", line)
+		}
+		raw := "From: a@b.c\r\nContent-Type: text/plain\r\n\r\n" + body
+		p := mustParse(t, []byte(raw))
+		res, err := Extract(p, Options{})
+		if err != nil || len(res.Attachments) != 0 {
+			t.Errorf("%q: %v %+v", line, err, res)
+			continue
+		}
+		if out, _ := p.Bytes(); !strings.Contains(string(out), body) {
+			t.Errorf("%q: body changed:\n%s", line, out)
+		}
+		mp := "From: a@b.c\r\nContent-Type: multipart/signed; boundary=B; protocol=\"application/pgp-signature\"\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\n" +
+			body + "--B\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\niQEz\r\n-----END PGP SIGNATURE-----\r\n--B--\r\n"
+		if _, err := Extract(mustParse(t, []byte(mp)), Options{}); err != nil {
+			t.Errorf("%q signed: %v", line, err)
+		}
+	}
+	// Not in HTML either: Thunderbird looks for blocks in text/plain only.
+	for _, html := range []string{
+		"<p>We will</p>\r\nbegin 2026 Q1.</span></p>\r\n<p>thanks</p>\r\n",
+		"<p>x</p>\r\nbegin 644 invoice.exe\r\n#35H*\r\n`\r\nend\r\n",
+	} {
+		raw := "From: a@b.c\r\nContent-Type: multipart/alternative; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: text/html\r\n\r\n" + html + "--B--\r\n"
+		if _, err := Extract(mustParse(t, []byte(raw)), Options{}); err != nil {
+			t.Errorf("html %q: %v", html, err)
+		}
+	}
+	// A part without a Content-Type is text/plain.
+	if _, err := Extract(mustParse(t, []byte("From: a@b.c\r\n\r\nsee\r\nbegin 644 evil.exe\r\n#35H*\r\nend\r\n")), Options{}); !errors.Is(err, ErrEmbeddedFile) {
+		t.Errorf("no Content-Type: want ErrEmbeddedFile, got %v", err)
+	}
+}
+
+// A file whose name has no extension still counts with a data line among
+// the next three non-blank lines (trailing junk ignored, one junk line
+// skipped).
+func TestExtensionlessUUEncodedFile(t *testing.T) {
+	for _, c := range []struct{ block, name string }{
+		{"begin 644 data\n#35H*\n`\nend\n", "data"},
+		{"begin 644 my file\n#35H*\n`\nend\n", "my file"},
+		{"begin 644 my file\n#35H*x\n`\nend\n", "my file"},
+		{"begin 644 my file\nx\n#35H*\n`\nend\n", "my file"},
+		{"begin 0600 Monday.\n\n#35H*\nend\n", "Monday."},
+	} {
+		text := "see below\n" + c.block + "bye\n"
+		fs := EncodedFiles([]byte(text))
+		if len(fs) != 1 || fs[0].Name != c.name || string(fs[0].Data) != "MZ\n" {
+			t.Errorf("%q: %+v", c.block, fs)
+		}
+		raw := "From: a@b.c\r\nContent-Type: text/plain\r\n\r\n" + strings.ReplaceAll(text, "\n", "\r\n")
+		if _, err := Extract(mustParse(t, []byte(raw)), Options{}); !errors.Is(err, ErrEmbeddedFile) {
+			t.Errorf("%q: want ErrEmbeddedFile, got %v", c.block, err)
+		}
+	}
+	// A block opened by its begin line alone stops at the first prose line.
+	fs := EncodedFiles([]byte("hi\nbegin 644 invoice.exe\n`\nhello there, see you\nthanks a lot\n#35H*\nend\n"))
+	if len(fs) != 1 || fs[0].Name != "invoice.exe" || len(fs[0].Data) != 0 {
+		t.Errorf("weak block: %+v", fs)
+	}
+}
+
+func TestUUDataLineAndExtension(t *testing.T) {
+	for line, want := range map[string]bool{
+		"#35H*": true, "#35H*abc": true, "#35H* x": true, "M35H*": false, "#35h*": false,
+		"`": false, "x": false, "": false, "Monday.": false, "SHARP": false,
+	} {
+		if uuDataLine([]byte(line)) != want {
+			t.Errorf("uuDataLine(%q) != %v", line, want)
+		}
+	}
+	for name, want := range map[string]bool{
+		"invoice.exe": true, "invoice.exe.": true, "v1.2": true, "strong.": false, "Monday.": false,
+		"Q1.</span></p>": false, "my invoice.exe": false, "a.toolongextension": false, "sharp": false, "": false,
+	} {
+		if uuHasExtension(name) != want {
+			t.Errorf("uuHasExtension(%q) != %v", name, want)
 		}
 	}
 }

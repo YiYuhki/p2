@@ -123,7 +123,7 @@ func Extract(root *Part, opts Options) (*Result, error) {
 	return res, nil
 }
 
-// embedsEncodedFile reports a text leaf that is not an attachment (it
+// embedsEncodedFile reports a text/plain leaf that is not an attachment (it
 // stays in the message) whose decoded body embeds a uuencoded, yEnc or
 // BinHex file. Attached messages are attachments themselves and not descended.
 func embedsEncodedFile(p *Part, opts Options) bool {
@@ -135,7 +135,9 @@ func embedsEncodedFile(p *Part, opts Options) bool {
 		}
 		return false
 	}
-	if mt, _ := p.MediaType(); !strings.HasPrefix(mt, "text/") || isAttachment(p, opts) {
+	// text/plain only (also the type of a part without a Content-Type):
+	// Thunderbird looks for these blocks there, not in text/html.
+	if mt, _ := p.MediaType(); mt != "text/plain" || isAttachment(p, opts) {
 		return false
 	}
 	return HasEncodedFile(p.DecodeBody())
