@@ -50,7 +50,9 @@ func scanBounded(t *testing.T, raw string) *Report {
 	rep := scanRaw(t, raw)
 	took := time.Since(start)
 	runtime.ReadMemStats(&after)
-	if took > time.Second {
+	// About 0.3s under -race. The allocation bound below is the tight one;
+	// this catches the exponential case (minutes) even on a busy machine.
+	if took > 10*time.Second {
 		t.Errorf("scan of a %d-byte message took %v", len(raw), took)
 	}
 	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 64<<20 {

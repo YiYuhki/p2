@@ -20,7 +20,7 @@ import (
 	"time"
 
 	"golang.org/x/image/font"
-	"golang.org/x/image/font/basicfont"
+	"golang.org/x/image/font/gofont/goregular"
 	"golang.org/x/image/font/opentype"
 	"golang.org/x/image/math/fixed"
 )
@@ -31,15 +31,21 @@ const nanum = "/usr/share/fonts/truetype/nanum/NanumGothic.ttf"
 // Korean TrueType font when available, otherwise the built-in ASCII font.
 func renderText(t *testing.T, lines ...string) image.Image {
 	t.Helper()
-	var face font.Face = basicfont.Face7x13
-	lineH := 20
-	if b, err := os.ReadFile(nanum); err == nil {
-		f, err := opentype.Parse(b)
-		if err == nil {
-			face, _ = opentype.NewFace(f, &opentype.FaceOptions{Size: 28, DPI: 72})
-			lineH = 45
-		}
+	// Go's own font is the fallback (no Hangul, but readable): Tesseract
+	// misreads digits of a small bitmap font.
+	ttf, err := os.ReadFile(nanum)
+	if err != nil {
+		ttf = goregular.TTF
 	}
+	f, err := opentype.Parse(ttf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	face, err := opentype.NewFace(f, &opentype.FaceOptions{Size: 28, DPI: 72})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const lineH = 45
 	img := image.NewRGBA(image.Rect(0, 0, 900, 60+lineH*len(lines)))
 	draw.Draw(img, img.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
 	d := &font.Drawer{Dst: img, Src: image.NewUniform(color.Black), Face: face}
