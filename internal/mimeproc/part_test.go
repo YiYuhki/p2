@@ -3,6 +3,7 @@ package mimeproc
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"runtime"
@@ -283,5 +284,73 @@ func TestRepeatedBoundaryParameter(t *testing.T) {
 	}
 	if ConflictingContentHeaders(same) {
 		t.Fatal("a parameter repeated with the same value is not conflicting")
+	}
+}
+
+// Regression (Rust parity: a 50 MB message of "a:b" lines with no blank line
+// was 10M header fields): textproto.ReadHeader read every field, so such a
+// block cost gigabytes of heap. ScanHeader bounds a block by field count and
+// bytes before anything is parsed.
+func TestScanHeaderLimits(t *testing.T) {
+	fields := func(n int) []byte {
+		var b bytes.Buffer
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&b, "X-F%d: v\r\n continued\r\n", i)
+		}
+		return b.Bytes()
+	}
+	at := fields(MaxHeaderFields)
+	for _, tc := range []struct {
+		name string
+		b    []byte
+		keep int
+		ok   bool
+	}{
+		{"limit, then body", append(append([]byte{}, at...), "\r\nbody"...), len(at), true},
+		{"limit, LF blank line", append(append([]byte{}, at...), "\nbody"...), len(at), true},
+		{"limit, no blank line", at, len(at), true},
+		{"last line without newline", []byte("A: b\r\nC: d"), 10, true},
+		{"one field over", fields(MaxHeaderFields + 1), len(at), false},
+		{"empty", nil, 0, true},
+		{"blank first", []byte("\r\nbody"), 0, true},
+		{"one huge field", append([]byte("A: b\r\nB: "), bytes.Repeat([]byte("x"), MaxHeaderBytes)...), 6, false},
+		{"huge continuation", append([]byte("A: b\r\nB: c\r\n "), bytes.Repeat([]byte("x"), MaxHeaderBytes)...), 6, false},
+		{"exactly MaxHeaderBytes", append(append([]byte("A: "), bytes.Repeat([]byte("x"), MaxHeaderBytes-5)...), "\r\n\r\nbody"...), MaxHeaderBytes, true},
+		{"MaxHeaderBytes+1", append(append([]byte("A: "), bytes.Repeat([]byte("x"), MaxHeaderBytes-4)...), "\r\n\r\nbody"...), 0, false},
+	} {
+		keep, ok := ScanHeader(tc.b)
+		if keep != tc.keep || ok != tc.ok {
+			t.Errorf("%s: ScanHeader = %d, %v; want %d, %v", tc.name, keep, ok, tc.keep, tc.ok)
+		}
+	}
+	// keep is a prefix of whole fields that itself passes.
+	if keep, _ := ScanHeaderLimits(fields(50), 10, MaxHeaderBytes); keep != len(fields(10)) {
+		t.Errorf("keep = %d, want %d", keep, len(fields(10)))
+	}
+}
+
+// A headers-only message far over the limits is refused before parsing, at
+// the top level and inside a multipart, with bounded allocation (scaled down
+// from 50 MB for -race: the scan reads at most MaxHeaderBytes regardless).
+func TestParseOversizedHeaderBounded(t *testing.T) {
+	headersOnly := bytes.Repeat([]byte("a:b\r\n"), 2<<20) // 10 MiB, 2M fields
+	nested := []byte("Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n" + strings.Repeat("A: b\r\n", MaxHeaderFields+1) + "\r\nhi\r\n--x--\r\n")
+	for name, raw := range map[string][]byte{"top level": headersOnly, "part": nested} {
+		if _, err := Parse(raw); !errors.Is(err, ErrHeaderTooLarge) {
+			t.Errorf("%s: err = %v, want ErrHeaderTooLarge", name, err)
+		}
+	}
+	allocs := testing.AllocsPerRun(3, func() { _, _ = Parse(headersOnly) })
+	var m0, m1 runtime.MemStats
+	runtime.ReadMemStats(&m0)
+	_, _ = Parse(headersOnly)
+	runtime.ReadMemStats(&m1)
+	if total := m1.TotalAlloc - m0.TotalAlloc; allocs > 50 || total > 64<<10 {
+		t.Fatalf("10 MiB headers-only: %v allocs, %d bytes (used to be ~2M fields parsed)", allocs, total)
+	}
+	// At the limit it still parses.
+	ok := []byte(strings.Repeat("A: b\r\n", MaxHeaderFields) + "\r\nbody")
+	if p, err := Parse(ok); err != nil || p.Header.Len() != MaxHeaderFields {
+		t.Fatalf("%d fields: %v", MaxHeaderFields, err)
 	}
 }

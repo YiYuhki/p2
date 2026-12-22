@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/yiyuhki/p2/internal/mimeproc"
 )
 
 // arcSet is one ARC instance: its three header fields.
@@ -128,10 +130,14 @@ func setInput(s *arcSet, stripSeal bool) string {
 // Validate evaluates the ARC chain of a message as received (RFC 8617 §5.2)
 // and returns the cv for the next seal: none (no chain), pass or fail. Every
 // ARC-Seal and the latest ARC-Message-Signature are verified against the
-// signers' DNS keys; anything that cannot be verified is a fail.
+// signers' DNS keys; anything that cannot be verified is a fail, including a
+// header block over mimeproc's limits (not read at all).
 func (s *Sealer) Validate(ctx context.Context, raw []byte) string {
 	if s == nil {
 		return CVNone
+	}
+	if _, ok := mimeproc.ScanHeader(raw); !ok {
+		return CVFail
 	}
 	headers, body, ok := split(string(raw))
 	if !ok {

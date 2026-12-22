@@ -148,3 +148,44 @@ func TestReanalyzeAdminEndpoint(t *testing.T) {
 		t.Fatal("reanalyze reachable without admin token")
 	}
 }
+
+// A stale duplicate job (re-queued attempt) used to download the content of
+// an already decided attachment and analyze it for a verdict that could only
+// get 409. Content is now served only while a verdict can still apply:
+// PENDING, or ERROR from the analysis timeout (late verdicts keep working).
+func TestContentOnlyWhileAnalyzable(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		prepare func(st store.Store, id string)
+		code    int
+		late    int // HTTP code of a late CLEAN verdict afterwards
+	}{
+		{"pending", func(store.Store, string) {}, 200, 200},
+		{"timed out", func(st store.Store, id string) {
+			if err := st.MarkTimedOut(ctx, id, nil, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}, 200, 200},
+		{"clean", func(st store.Store, id string) {
+			st.SetVerdict(ctx, id, model.StatusClean, "", nil, time.Now())
+		}, 409, 409},
+		{"malicious", func(st store.Store, id string) {
+			st.SetVerdict(ctx, id, model.StatusMalicious, "x", nil, time.Now())
+		}, 409, 409},
+		{"analyzer error", func(st store.Store, id string) {
+			st.SetVerdict(ctx, id, model.StatusError, "", nil, time.Now())
+		}, 409, 409},
+	} {
+		srv, id, st := setup(t)
+		tc.prepare(st, id)
+		base := srv.URL + "/internal/v1/attachments/" + id
+		code, body := do(t, "GET", base+"/content", secret, "")
+		if code != tc.code || (code == 200 && body != "DOCDATA") {
+			t.Errorf("%s: content %d %q, want %d", tc.name, code, body, tc.code)
+		}
+		if code, _ := do(t, "POST", base+"/verdict", secret, `{"status":"CLEAN"}`); code != tc.late {
+			t.Errorf("%s: late verdict %d, want %d", tc.name, code, tc.late)
+		}
+	}
+}

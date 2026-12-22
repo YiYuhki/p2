@@ -299,13 +299,6 @@ func (p *Processor) authenticate(ctx context.Context, env Envelope, raw []byte) 
 	return authResult{results: joined, dmarcRejects: rejects, dmarcPass: dmarcPass, arcCV: arcCV}
 }
 
-// maxHeaderFields bounds the top-level header block DMARC accepts. No parser
-// the gateway uses caps or drops fields (go-message textproto, mimeproc and
-// go-msgauth read them all), but a receiver or MUA downstream may, so a block
-// with more fields than this — where a later From could be invisible to one
-// party and not another — fails closed (headerPermError).
-const maxHeaderFields = 1000
-
 // headerPermError is the DMARC result for a header block headerFroms rejects.
 // The reject policy makes enforcement refuse it; it never counts as a pass, so
 // such a message is never re-signed with the gateway's key.
@@ -315,11 +308,16 @@ var headerPermError = dmarc.Result{
 
 // headerFroms reads every From header field from a raw message (raw values,
 // before any RFC 2047 decoding), wherever they are in the header block. ok is
-// false when the block does not parse or has more than maxHeaderFields
-// fields: the From set is then not trustworthy.
+// false when the block does not parse or exceeds mimeproc.MaxHeaderFields
+// fields or mimeproc.MaxHeaderBytes bytes (checked before parsing, so a huge
+// block costs no allocation): the From set is then not trustworthy, since a
+// receiver or MUA downstream that caps fields may see a different author.
 func headerFroms(raw []byte) (froms []string, ok bool) {
+	if _, ok := mimeproc.ScanHeader(raw); !ok {
+		return nil, false
+	}
 	h, err := textproto.ReadHeader(bufio.NewReader(bytes.NewReader(raw)))
-	if err != nil || h.Len() > maxHeaderFields {
+	if err != nil {
 		return nil, false
 	}
 	return h.Values("From"), true
@@ -337,7 +335,9 @@ var fromAddrParser = &mail.AddressParser{WordDecoder: &mime.WordDecoder{
 const maxFromDomains = 5
 
 // fromHeaderDomains returns every distinct (lower-cased) addr-spec domain
-// across all From header fields, in order of appearance. Each field is parsed
+// across all From header fields, in order of appearance, stopping at
+// maxFromDomains+1 (enough for evaluateDMARC to fail the message; per-field
+// parsing is bounded by headerFroms' header size limit). Each field is parsed
 // as an address list before RFC 2047 decoding, so an encoded-word cannot
 // smuggle an extra address in or hide one; a field that does not parse falls
 // back to every "@domain" it contains. DMARC evaluates all of them and takes
@@ -353,17 +353,23 @@ func fromHeaderDomains(froms []string) []string {
 			out = append(out, d)
 		}
 	}
+	full := func() bool { return len(out) > maxFromDomains }
 	for _, from := range froms {
+		if full() {
+			break
+		}
 		addrs, err := fromAddrParser.ParseList(from)
 		if err == nil && len(addrs) > 0 {
 			for _, a := range addrs {
-				add(domainPart(a.Address))
+				if add(domainPart(a.Address)); full() {
+					break
+				}
 			}
 			continue
 		}
 		// Malformed: take the domain after every '@'.
 		rest := from
-		for {
+		for !full() {
 			i := strings.IndexByte(rest, '@')
 			if i < 0 {
 				break
@@ -465,8 +471,18 @@ func (p *Processor) received(env Envelope, queueID string) string {
 
 // wholeMessageFallback builds a fresh message that keeps the original
 // top-level headers but carries no content except the banner.
+//
+// An oversized header block (see mimeproc.ScanHeader) keeps only its leading
+// whole fields, with room left for the fields the gateway adds; the rest is
+// dropped (it stays in the quarantined original), so the fallback never
+// parses an unbounded header and its output is within the limits.
 func (p *Processor) wholeMessageFallback(raw []byte) (*mimeproc.Part, error) {
-	h, err := textproto.ReadHeader(bufio.NewReader(bytes.NewReader(raw)))
+	head := raw
+	if _, ok := mimeproc.ScanHeader(raw); !ok {
+		keep, _ := mimeproc.ScanHeaderLimits(raw, fallbackFields, fallbackBytes)
+		head = append(raw[:keep:keep], "\r\n"...) // copies: raw is never modified
+	}
+	h, err := textproto.ReadHeader(bufio.NewReader(bytes.NewReader(head)))
 	if err != nil || h.Len() == 0 {
 		return nil, fmt.Errorf("unreadable header: %v", err)
 	}
@@ -484,6 +500,13 @@ func (p *Processor) wholeMessageFallback(raw []byte) (*mimeproc.Part, error) {
 	}
 	return root, nil
 }
+
+// fallbackFields and fallbackBytes bound the header salvaged from an oversized
+// block, leaving room under mimeproc's limits for the gateway's own fields.
+const (
+	fallbackFields = mimeproc.MaxHeaderFields - 100
+	fallbackBytes  = mimeproc.MaxHeaderBytes - 64<<10
+)
 
 // stripGatewayHeaders removes X-SecMail-* headers supplied by the sender so
 // they cannot spoof a "processed" marker.

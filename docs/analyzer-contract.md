@@ -29,7 +29,8 @@ secmail ──LPUSH job──▶ Redis  secmail:jobs:high / secmail:jobs:normal
   내용을 받는 분석기는 처리 중인 작업이 재큐잉되지 않습니다. 오래 걸리는 분석이면 같은 요청을 다시 보내
   하트비트를 갱신할 수 있습니다.
 - 재큐잉된 작업은 `attempt` 가 증가합니다. 같은 첨부에 대한 중복 작업은 최대 `max_attempts` 개로
-  제한되며, 어느 attempt 의 판정이든 먼저 도착한 것이 반영되고 나머지는 409/무시됩니다.
+  제한되며, 어느 attempt 의 판정이든 먼저 도착한 것이 반영되고 나머지는 409/무시됩니다. 이미 판정된
+  첨부의 작업은 content API가 409를 돌려주므로 분석 전에 건너뛸 수 있습니다(§2).
 - 타임아웃으로 `ERROR` 가 된 첨부(threat `analysis timeout`)에 나중에 `CLEAN`/`MALICIOUS` 판정이
   도착하면 **그대로 반영**됩니다(백로그 때문에 정상 첨부가 영구 차단되지 않도록).
 
@@ -65,6 +66,15 @@ GET /internal/v1/attachments/{id}/content
 Authorization: Bearer <internal_api.token>
 → 200 application/octet-stream  (X-SHA256 헤더 포함)
 ```
+
+| 응답 | 의미 |
+|---|---|
+| 200 | 내용 (상태가 `PENDING`, 또는 타임아웃으로 `ERROR`(threat `analysis timeout`)라 판정을 아직 받을 수 있음) |
+| 404 | 없는 첨부파일 |
+| 409 | 이미 최종 판정됨(`CLEAN`/`MALICIOUS`/분석기가 회신한 `ERROR`) — 재큐잉 등으로 생긴 **중복·지난 작업이므로 분석하지 말고 판정 없이 건너뛰세요** |
+| 410 | 보존 기간 만료(`EXPIRED`) — 역시 건너뛰세요 |
+
+409/410은 판정 회신이 어차피 409가 될 작업을 파일 다운로드·분석 전에 걸러 내기 위한 것입니다. 타임아웃 `ERROR` 첨부는 계속 200으로 내려가므로 늦게 끝난 분석의 `CLEAN`/`MALICIOUS` 판정은 그대로 반영됩니다. ② 오브젝트 스토리지 직접 접근에는 이 확인이 없으니, 필요하면 메타데이터(`GET /internal/v1/attachments/{id}`)의 `status` 로 확인하세요.
 
 **② 오브젝트 스토리지 직접 접근**: `storage.bucket` + `storage.key` (읽기 전용 권한만 부여).
 

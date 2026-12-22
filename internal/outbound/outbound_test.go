@@ -775,3 +775,16 @@ func TestReleaseAllRefusedOrTemporaryReopens(t *testing.T) {
 		}
 	}
 }
+
+// An exempt envelope sender with a header block over mimeproc's limits is
+// not exempt (the From fields are not read; a later From could differ).
+func TestHeaderFromMatchesOversizedHeader(t *testing.T) {
+	ok := "From: hr-bot@example.com\r\n" + strings.Repeat("A: b\r\n", 10) + "\r\nbody\r\n"
+	big := "From: hr-bot@example.com\r\n" + strings.Repeat("A: b\r\n", 1<<20) + "\r\nbody\r\n"
+	if !headerFromMatches([]byte(ok), "hr-bot@example.com") {
+		t.Fatal("control must match")
+	}
+	if headerFromMatches([]byte(big), "hr-bot@example.com") {
+		t.Fatal("oversized header block must not match")
+	}
+}

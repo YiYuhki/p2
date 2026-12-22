@@ -2,7 +2,7 @@
 // engine. It should only be reachable from the analysis network.
 //
 //	GET  /internal/v1/attachments/{id}          metadata
-//	GET  /internal/v1/attachments/{id}/content  raw file bytes
+//	GET  /internal/v1/attachments/{id}/content  raw file bytes (409 once decided, 410 expired)
 //	POST /internal/v1/attachments/{id}/verdict  {"status":"CLEAN|MALICIOUS|ERROR","threat_name":"...","detail":{...}}
 //
 // With an admin token (EnableAttachmentAdmin), also:
@@ -163,6 +163,15 @@ func (a *API) content(w http.ResponseWriter, r *http.Request) {
 	}
 	if att.Status == model.StatusExpired {
 		writeJSON(w, http.StatusGone, errBody("expired"))
+		return
+	}
+	// Only an attachment that can still take a verdict is served: PENDING, or
+	// ERROR from the analysis timeout (a late CLEAN/MALICIOUS still replaces
+	// it). Anything else is decided, so a stale duplicate job (a re-queued
+	// attempt, a redelivered message) is told to skip before it downloads and
+	// analyzes the file for a verdict that would only get 409.
+	if att.Status != model.StatusPending && !(att.Status == model.StatusError && att.TimedOut) {
+		writeJSON(w, http.StatusConflict, errBody("attachment already has a final status"))
 		return
 	}
 	if att.Status == model.StatusPending {

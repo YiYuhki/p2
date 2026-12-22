@@ -21,3 +21,13 @@ func TestVerifyDomainSanitised(t *testing.T) {
 		t.Fatalf("result contains CR/LF: %q", got)
 	}
 }
+
+// go-msgauth reads every header field into memory: a block over mimeproc's
+// limits is a permerror without being read.
+func TestVerifyOversizedHeader(t *testing.T) {
+	raw := strings.Repeat("a:b\r\n", 1<<20)
+	got := VerifyResults([]byte(raw), func(string) ([]string, error) { t.Fatal("lookup"); return nil, nil })
+	if len(got) != 1 || got[0].Value != "permerror" {
+		t.Fatalf("got %+v, want one permerror", got)
+	}
+}

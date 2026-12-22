@@ -211,8 +211,12 @@ func addrIn(addr string, list []string) bool {
 // and every From address (across all From fields) equals the envelope sender.
 // An exempt envelope sender alone is not enough: MAIL FROM is set by whoever
 // talks SMTP, so a user could otherwise send under an exempt bot's envelope
-// with their own From header and bypass DLP.
+// with their own From header and bypass DLP. A header block over mimeproc's
+// limits never matches (and is not parsed).
 func headerFromMatches(raw []byte, mailFrom string) bool {
+	if _, ok := mimeproc.ScanHeader(raw); !ok {
+		return false
+	}
 	h, err := textproto.ReadHeader(bufio.NewReader(bytes.NewReader(raw)))
 	if err != nil {
 		return false

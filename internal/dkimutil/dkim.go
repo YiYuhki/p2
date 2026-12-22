@@ -18,6 +18,7 @@ import (
 	"github.com/emersion/go-msgauth/dkim"
 
 	"github.com/yiyuhki/p2/internal/authres"
+	"github.com/yiyuhki/p2/internal/mimeproc"
 )
 
 // Signer signs outgoing (rewritten) messages.
@@ -116,8 +117,13 @@ func AuthResults(rs []Result) string {
 
 // VerifyResults checks the original DKIM signatures and returns one Result per
 // signature. A nil slice means no signatures were present; a single {temperror}
-// means verification could not run at all.
+// means verification could not run at all. A header block over mimeproc's
+// limits is a single {permerror} without being read (go-msgauth reads every
+// field into memory).
 func VerifyResults(msg []byte, lookup func(string) ([]string, error)) []Result {
+	if _, ok := mimeproc.ScanHeader(msg); !ok {
+		return []Result{{Value: "permerror"}}
+	}
 	opts := &dkim.VerifyOptions{MaxVerifications: 5, LookupTXT: lookup}
 	vs, err := dkim.VerifyWithOptions(bytes.NewReader(msg), opts)
 	if err != nil && len(vs) == 0 {

@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1091,7 +1092,7 @@ func TestInboundDKIMSigningGate(t *testing.T) {
 // "From: ceo@<our domain>" placed after many junk fields was invisible to
 // DMARC, and with an SPF-passing first From plus a rewrite the gateway even
 // re-signed it with d=<our domain>. Go's parsers drop no field, so every From
-// is evaluated wherever it is; a block with more than maxHeaderFields fields
+// is evaluated wherever it is; a block with more than mimeproc.MaxHeaderFields fields
 // is a DMARC permerror that enforcement rejects and that is never re-signed.
 func TestDMARCFromAfterManyHeaderFields(t *testing.T) {
 	res := spfResolver{txt: map[string][]string{
@@ -1189,13 +1190,124 @@ func TestHeaderFromsFieldLimit(t *testing.T) {
 		b.WriteString("From: late@example.com\r\n\r\nbody\r\n")
 		return []byte(b.String())
 	}
-	if got, ok := headerFroms(block(maxHeaderFields)); !ok || len(got) != 1 || got[0] != "late@example.com" {
-		t.Fatalf("%d fields: %q %v", maxHeaderFields, got, ok)
+	if got, ok := headerFroms(block(mimeproc.MaxHeaderFields)); !ok || len(got) != 1 || got[0] != "late@example.com" {
+		t.Fatalf("%d fields: %q %v", mimeproc.MaxHeaderFields, got, ok)
 	}
-	if _, ok := headerFroms(block(maxHeaderFields + 1)); ok {
-		t.Fatalf("%d fields must fail closed", maxHeaderFields+1)
+	if _, ok := headerFroms(block(mimeproc.MaxHeaderFields + 1)); ok {
+		t.Fatalf("%d fields must fail closed", mimeproc.MaxHeaderFields+1)
 	}
 	if _, ok := headerFroms([]byte(" folded first line\r\nFrom: a@example.com\r\n\r\n")); ok {
 		t.Fatal("malformed header block must fail closed")
+	}
+}
+
+// Rust parity: one From field listing 150k distinct domains took 19.5 s
+// there (linear dedupe before the maxFromDomains check). Go deduped with a
+// map, but still parsed and collected every domain (~130 ms, 150k map
+// entries). Collection now stops at maxFromDomains+1, and a From field that
+// large exceeds the header byte limit, so it is a permerror before any parse.
+func TestFromDomainsBounded(t *testing.T) {
+	var list strings.Builder
+	for i := 0; i < 150000; i++ {
+		if i > 0 {
+			list.WriteString(",\r\n ")
+		}
+		fmt.Fprintf(&list, "a@d%d.x", i)
+	}
+	raw := []byte("From: " + list.String() + "\r\nTo: u@example.com\r\n\r\nbody\r\n")
+	if froms, ok := headerFroms(raw); ok || froms != nil {
+		t.Fatalf("%d-byte From field: ok=%v, want a permerror", len(raw), ok)
+	}
+	// Parsed and malformed (fallback '@' scan) fields stop at max+1.
+	many := strings.Join(strings.Split(list.String(), ",\r\n ")[:200], ", ")
+	for name, froms := range map[string][]string{
+		"parsed list":         {many},
+		"malformed 150k":      {"<<" + list.String()},
+		"one domain a field":  strings.Split(many, ", "),
+		"same domain, padded": {"a@one.org, b@one.org", many},
+	} {
+		if got := fromHeaderDomains(froms); len(got) != maxFromDomains+1 {
+			t.Errorf("%s: %d domains, want %d", name, len(got), maxFromDomains+1)
+		}
+	}
+	if a := testing.AllocsPerRun(3, func() { fromHeaderDomains([]string{"<<" + list.String()}) }); a > 50 {
+		t.Errorf("malformed 150k-domain field: %v allocs, want early stop", a)
+	}
+	if got := fromHeaderDomains([]string{"a@one.org, b@one.org", "c@two.org"}); strings.Join(got, ",") != "one.org,two.org" {
+		t.Errorf("small set: %q", got)
+	}
+}
+
+// Rust parity: a 50 MB message with no blank line (all "a:b" lines) was 10M
+// header fields there (1.4 GB RSS). Go was worse: the gateway parsed the
+// block in DKIM, DMARC, the MIME parse and the fallback (13 GB allocated,
+// 10 GB RSS, 13 s). A block over mimeproc's limits is now never parsed: DKIM
+// and DMARC are permerror (rejected under enforcement, never re-signed), ARC
+// fails, and the message is quarantined whole with only a bounded prefix of
+// its header kept, forged X-SecMail-* fields stripped. Scaled to 8 MiB for
+// -race; the work does not depend on the size beyond the limits.
+func TestHeadersOnlyMessageBounded(t *testing.T) {
+	res := spfResolver{txt: map[string][]string{
+		"ext.org":        {"v=spf1 ip4:203.0.113.0/24 -all"},
+		"_dmarc.ext.org": {"v=DMARC1; p=reject"},
+	}}
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	newProc := func(enforce bool) *Processor {
+		return NewProcessor(linkQ{}, ProcessorOptions{
+			Hostname: "gw.example.com", GatewayID: "test-gw", LinkTTL: time.Hour,
+			VerifyDKIM: true, VerifySPF: true, VerifyDMARC: true, EnforceDMARC: enforce,
+			LookupTXT: func(string) ([]string, error) { return nil, errors.New("no key") },
+			SPF:       spfutil.New(res, 0), DMARC: dmarc.New(res, 0),
+			Signer:    dkimutil.NewSigner("example.com", "sel", key),
+			ArcSealer: arc.New("example.com", "arc", "gw.example.com", key),
+		}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}
+	env := Envelope{MailFrom: "sender@ext.org", RcptTo: []string{"user@example.com"},
+		RemoteAddr: "203.0.113.9:2500", Helo: "mail.ext.org"}
+	head := "From: sender@ext.org\r\nX-SecMail-Notice: forged\r\nX-SecMail-Processed: forged\r\nSubject: hi\r\n"
+	for name, raw := range map[string][]byte{
+		"8 MiB of a:b, no blank line": append([]byte(head), bytes.Repeat([]byte("a:b\r\n"), 8<<20/5)...),
+		"1001 fields, then a body":    []byte(head + strings.Repeat("A: b\r\n", mimeproc.MaxHeaderFields) + "\r\nbody\r\n"),
+		"2 MiB field":                 []byte(head + "X-Big: " + strings.Repeat("x", 2<<20) + "\r\n\r\nbody\r\n"),
+	} {
+		proc := newProc(false)
+		var m0, m1 runtime.MemStats
+		runtime.ReadMemStats(&m0)
+		out, err := proc.Process(context.Background(), env, raw)
+		runtime.ReadMemStats(&m1)
+		if err != nil {
+			t.Fatalf("%s: evaluate-only: %v", name, err)
+		}
+		if alloc := m1.TotalAlloc - m0.TotalAlloc; alloc > 16<<20 {
+			t.Errorf("%s: Process allocated %d MiB", name, alloc>>20)
+		}
+		parsed, err := mimeproc.Parse(out)
+		if err != nil {
+			t.Fatalf("%s: output does not parse (%d bytes): %v", name, len(out), err)
+		}
+		ar := parsed.Header.Get("Authentication-Results")
+		for _, want := range []string{"dkim=permerror", "dmarc=permerror", "arc=fail"} {
+			if !strings.Contains(ar, want) {
+				t.Errorf("%s: A-R %q lacks %s", name, ar, want)
+			}
+		}
+		if v := parsed.Header.Values("X-SecMail-Notice"); len(v) != 0 {
+			t.Errorf("%s: forged X-SecMail-Notice kept: %q", name, v)
+		}
+		if v := parsed.Header.Values("X-SecMail-Processed"); len(v) != 1 || !strings.HasPrefix(v[0], "test-gw;") {
+			t.Errorf("%s: X-SecMail-Processed %q", name, v)
+		}
+		if n := len(parsed.Header.Values("DKIM-Signature")); n != 0 {
+			t.Errorf("%s: re-signed with the gateway key (%d)", name, n)
+		}
+		if parsed.Header.Get("Subject") != "hi" || parsed.Header.Get("From") != "sender@ext.org" {
+			t.Errorf("%s: leading header fields not kept", name)
+		}
+
+		_, err = newProc(true).Process(context.Background(), env, raw)
+		var se *smtp.SMTPError
+		if !errors.As(err, &se) || se.Code != 550 {
+			t.Errorf("%s: enforce: %v, want 550", name, err)
+		}
 	}
 }

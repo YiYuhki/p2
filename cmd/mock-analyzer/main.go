@@ -87,7 +87,7 @@ func main() {
 		}
 		v, ok := analyze(ctx, job, base, *apiToken, *delay)
 		if !ok {
-			log.Warn("transient fetch failure; leaving the job for the stale sweep", "attachment", job.AttachmentID)
+			log.Warn("no verdict sent (transient fetch failure, left for the stale sweep; or a stale job for a decided/expired attachment)", "attachment", job.AttachmentID)
 			continue
 		}
 		log.Info("analyzed", "attachment", job.AttachmentID, "file", job.Filename, "status", v.Status)
@@ -127,12 +127,16 @@ func underBase(base *url.URL, target string) bool {
 // errTransient marks fetch failures worth retrying (network, 5xx, 429).
 var errTransient = errors.New("transient")
 
-// analyze returns ok=false on a transient fetch failure: no verdict is sent
-// and secmail's stale-job sweep re-queues the job.
+// errStale marks a job whose attachment no longer takes a verdict (409: already
+// decided, 410: expired), e.g. a duplicate of a re-queued attempt.
+var errStale = errors.New("stale job")
+
+// analyze returns ok=false on a transient fetch failure (no verdict is sent
+// and secmail's stale-job sweep re-queues the job) and for a stale job.
 func analyze(ctx context.Context, job model.Job, base *url.URL, tok string, delay time.Duration) (model.Verdict, bool) {
 	v := model.Verdict{AttachmentID: job.AttachmentID}
 	data, err := fetch(ctx, job, base, tok)
-	if errors.Is(err, errTransient) || (err != nil && ctx.Err() != nil) {
+	if errors.Is(err, errTransient) || errors.Is(err, errStale) || (err != nil && ctx.Err() != nil) {
 		return v, false
 	}
 	if err != nil {
@@ -172,6 +176,9 @@ func fetch(ctx context.Context, job model.Job, base *url.URL, tok string) ([]byt
 	if resp.StatusCode != http.StatusOK {
 		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
 			return nil, fmt.Errorf("%w: content: HTTP %d", errTransient, resp.StatusCode)
+		}
+		if resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusGone {
+			return nil, fmt.Errorf("%w: content: HTTP %d", errStale, resp.StatusCode)
 		}
 		return nil, fmt.Errorf("content: HTTP %d", resp.StatusCode)
 	}

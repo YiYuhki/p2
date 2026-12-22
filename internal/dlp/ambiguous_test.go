@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yiyuhki/p2/internal/mimeproc"
 )
 
 func readSigFixture(t *testing.T, name string) []byte {
@@ -170,14 +172,16 @@ func TestForgedSignaturePartScanned(t *testing.T) {
 // the budgets never limited that work: a 1 MB message with 8 parts of 4100
 // Content-Type fields that differ only in an unused parameter took seconds.
 // Field values are now parsed once, deduplicated and capped per field before
-// they are combined.
+// they are combined. (Each part stays within mimeproc.MaxHeaderFields: a
+// part over it fails the parse and is escalated, see
+// TestOversizedPartHeaderEscalates.)
 func TestAmbiguousManyFieldValuesFast(t *testing.T) {
 	probe := func(param string) string {
 		var b strings.Builder
 		b.WriteString("From: a@corp.example\nContent-Type: multipart/mixed; boundary=\"M\"\n\n")
-		for p := 0; p < 8; p++ {
+		for p := 0; p < 34; p++ {
 			b.WriteString("--M\n")
-			for i := 0; i < 4100; i++ {
+			for i := 0; i < mimeproc.MaxHeaderFields-2; i++ {
 				fmt.Fprintf(&b, "Content-Type: text/plain; "+param+"\n", p, i)
 			}
 			b.WriteString("Content-Transfer-Encoding: 7bit\nContent-Transfer-Encoding: base64\n\n")
@@ -214,5 +218,24 @@ func TestAmbiguousManyFieldValuesFast(t *testing.T) {
 		if _, ok := ids(rep.Findings)["kr_rrn"]; !ok {
 			t.Errorf("%s: base64 interpretation not scanned: %+v", tc.param, rep.Findings)
 		}
+	}
+}
+
+// A part header over mimeproc.MaxHeaderFields (here 4100 Content-Type fields,
+// which used to be parsed in full) is not parsed: the message is escalated
+// and scanned as raw text.
+func TestOversizedPartHeaderEscalates(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("From: a@corp.example\r\nContent-Type: multipart/mixed; boundary=\"M\"\r\n\r\n--M\r\n")
+	for i := 0; i <= mimeproc.MaxHeaderFields; i++ {
+		fmt.Fprintf(&b, "Content-Type: text/plain; x=%d\r\n", i)
+	}
+	b.WriteString("\r\n주민번호 900101-1234567\r\n--M--\r\n")
+	rep := newScanner(t).ScanMessage(context.Background(), []byte(b.String()))
+	if !rep.Escalated {
+		t.Fatalf("oversized part header not escalated: %v", rep.Uninspectable)
+	}
+	if _, ok := ids(rep.Findings)["kr_rrn"]; !ok {
+		t.Errorf("raw text not scanned: %+v", rep.Findings)
 	}
 }

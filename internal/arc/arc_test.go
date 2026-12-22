@@ -270,3 +270,13 @@ func TestNonRSAKeyRejected(t *testing.T) {
 		t.Fatal("parseKey must reject a non-RSA key")
 	}
 }
+
+// A header block over mimeproc's limits is not parsed: the chain is a fail.
+func TestValidateOversizedHeader(t *testing.T) {
+	k, _ := rsa.GenerateKey(rand.Reader, 2048)
+	gw := New("gw.example", "s", "gw.example", k)
+	raw := "From: a@ext.org\r\n" + strings.Repeat("a:b\r\n", 1<<20) + "\r\nbody\r\n"
+	if cv := gw.Validate(context.Background(), []byte(raw)); cv != CVFail {
+		t.Fatalf("cv=%s, want fail", cv)
+	}
+}

@@ -28,12 +28,62 @@ const (
 	// forcing an allocation). Hitting the cap fails the parse, so the processor
 	// quarantines the whole message instead — mail is still delivered.
 	maxParts = 10000
+
+	// MaxHeaderFields and MaxHeaderBytes bound one entity's header block.
+	// go-message's textproto.ReadHeader (and go-msgauth's DKIM reader) read
+	// every field with no limit, at roughly 100 bytes of allocation per field:
+	// a 50 MB message of "a:b" lines with no blank line was 10M fields and
+	// gigabytes of heap. A block over either limit is refused before it is
+	// parsed (ErrHeaderTooLarge), so callers fail closed.
+	MaxHeaderFields = 1000
+	MaxHeaderBytes  = 1 << 20
 )
 
 var (
-	ErrTooDeep      = errors.New("mimeproc: MIME nesting too deep")
-	ErrTooManyParts = errors.New("mimeproc: too many MIME parts")
+	ErrTooDeep        = errors.New("mimeproc: MIME nesting too deep")
+	ErrTooManyParts   = errors.New("mimeproc: too many MIME parts")
+	ErrHeaderTooLarge = errors.New("mimeproc: header block too large")
 )
+
+// ScanHeader checks the header block at the start of b against
+// MaxHeaderFields and MaxHeaderBytes without allocating, reading at most
+// MaxHeaderBytes of b. A field is a line that does not start with SP/HT (the
+// count is never below what a parser sees); the block ends at the first empty
+// line or at the end of b. keep is the length of the longest prefix of whole
+// fields within both limits (the whole field lines when ok), so a caller can
+// salvage a bounded header from an oversized block.
+func ScanHeader(b []byte) (keep int, ok bool) {
+	return ScanHeaderLimits(b, MaxHeaderFields, MaxHeaderBytes)
+}
+
+// ScanHeaderLimits is ScanHeader with explicit limits.
+func ScanHeaderLimits(b []byte, maxFields, maxBytes int) (keep int, ok bool) {
+	lim := min(len(b), maxBytes)
+	fields, pos := 0, 0
+	for pos < len(b) {
+		if b[pos] == '\n' || (b[pos] == '\r' && pos+1 < len(b) && b[pos+1] == '\n') {
+			return pos, true // the blank line ending the block
+		}
+		if b[pos] != ' ' && b[pos] != '\t' {
+			keep = pos // the previous field is complete
+			if fields++; fields > maxFields {
+				return keep, false
+			}
+		}
+		if pos >= lim {
+			return keep, false
+		}
+		i := bytes.IndexByte(b[pos:lim], '\n')
+		if i < 0 {
+			if lim < len(b) {
+				return keep, false
+			}
+			return len(b), true // last line, no newline
+		}
+		pos += i + 1
+	}
+	return pos, true
+}
 
 // Part is one node of the MIME tree.
 type Part struct {
@@ -112,6 +162,9 @@ type parser struct {
 // readHeader parses the header block at the start of b and returns it with
 // the number of bytes it occupied.
 func (ps *parser) readHeader(b []byte) (textproto.Header, int, error) {
+	if _, ok := ScanHeader(b); !ok {
+		return textproto.Header{}, 0, ErrHeaderTooLarge
+	}
 	ps.rd.Reset(b)
 	if ps.br == nil {
 		ps.br = bufio.NewReader(&ps.rd)
