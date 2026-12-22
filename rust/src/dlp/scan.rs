@@ -1492,9 +1492,13 @@ fn card_spans(s: &str) -> Vec<(usize, usize)> {
                 if !prefix_ok || !valid_card(&d) {
                     continue;
                 }
-                let joined = |g: usize, sep: CardSep| len(g) >= 3 && styles.contains(&sep);
-                if (k > 0 && joined(k - 1, seps[k - 1]))
-                    || (k + n < chain.len() && joined(k + n, seps[k + n - 1]))
+                // A group before it (3+ digits) or after it (4+ digits: a
+                // trailing 3-digit group is a CVV, "4111 … 1111 123") in the
+                // same separator style continues a number table.
+                let joined =
+                    |g: usize, sep: CardSep, min: usize| len(g) >= min && styles.contains(&sep);
+                if (k > 0 && joined(k - 1, seps[k - 1], 3))
+                    || (k + n < chain.len() && joined(k + n, seps[k + n - 1], 4))
                 {
                     continue;
                 }
@@ -1745,6 +1749,8 @@ mod tests {
             "카드번호 4111-1111-1111-1111",
             "카드번호 4111 1111 1111 1111",
             "카드번호 4111 1111 1111 1111 12/27 123",
+            "카드번호 4111 1111 1111 1111 123", // trailing CVV
+            "카드 4111.1111.1111.1111.123",
             "카드번호: 4111 1111 1111 1111 12/27",
             "card 4111 1111 1111 1111 exp 12/27",
             "Card number 4111 1111 1111 1111 3 payments",
@@ -1773,7 +1779,6 @@ mod tests {
             "4111 1111 1111 1111 1234 5678",
             "카드 0000 4111 1111 1111 1111",
             "카드 4111-1111-1111-1111-1111",
-            "카드 4111.1111.1111.1111.123",
             // Looser forms need a card keyword.
             "id 4111\t1111\t1111\t1111",
             "id 4111.1111.1111.1111",
