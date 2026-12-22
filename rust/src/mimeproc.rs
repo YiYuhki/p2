@@ -896,6 +896,41 @@ pub fn decode_text(data: &[u8], charset: Option<&str>) -> Decoded {
     decode_text_with(data, charset, true)
 }
 
+/// Charset labels mail clients send that the WHATWG label list
+/// (encoding_rs) lacks, with the label of the encoding they mean.
+const CHARSET_ALIASES: [(&str, &str); 13] = [
+    ("cp949", "euc-kr"),
+    ("ms949", "euc-kr"),
+    ("x-windows-949", "euc-kr"),
+    ("uhc", "euc-kr"),
+    ("cp932", "shift_jis"),
+    ("ms932", "shift_jis"),
+    ("cp936", "gbk"),
+    ("euc-cn", "gbk"),
+    ("cp950", "big5"),
+    ("cp874", "windows-874"),
+    ("latin-1", "windows-1252"),
+    ("x-cp949", "euc-kr"),
+    ("ks_c_5601", "euc-kr"),
+];
+
+/// A charset label (surrounding quotes and whitespace removed) with the
+/// [`CHARSET_ALIASES`] resolved to a label encoding_rs knows; any other
+/// label is returned trimmed, as it is.
+pub(crate) fn charset_label(label: &str) -> String {
+    let l = label.trim().trim_matches(['"', '\'']).trim();
+    CHARSET_ALIASES
+        .iter()
+        .find(|(a, _)| l.eq_ignore_ascii_case(a))
+        .map_or_else(|| l.to_string(), |(_, to)| (*to).to_string())
+}
+
+/// The encoding a charset label names ([`charset_label`] aliases included);
+/// None for a label encoding_rs does not know.
+pub(crate) fn charset_encoding(label: &str) -> Option<&'static encoding_rs::Encoding> {
+    encoding_rs::Encoding::for_label(charset_label(label).as_bytes())
+}
+
 /// [`decode_text`]; `bom`: whether a byte-order mark overrides the declared
 /// charset (bodies and files). Header values (encoded words, RFC 2231
 /// parameters) are decoded with `bom` false: per their declared charset, an
@@ -909,7 +944,7 @@ fn decode_text_with(data: &[u8], charset: Option<&str>, bom: bool) -> Decoded {
     }
     let mut unknown = false;
     if let Some(cs) = charset {
-        let cs = cs.trim().trim_matches('"').to_ascii_lowercase();
+        let cs = charset_label(cs).to_ascii_lowercase();
         let ascii = matches!(
             cs.as_str(),
             "us-ascii" | "ascii" | "us_ascii" | "ansi_x3.4-1968"
@@ -928,7 +963,7 @@ fn decode_text_with(data: &[u8], charset: Option<&str>, bom: bool) -> Decoded {
                 return Decoded::Text(enc.decode_without_bom_handling(data).0.into_owned());
             }
         } else if !ascii {
-            match Encoding::for_label(cs.as_bytes()) {
+            match charset_encoding(&cs) {
                 // Declared UTF-8 that is: NULs (UTF-16-like padding) do not
                 // turn it into UTF-16.
                 Some(enc) if enc == UTF_8 => {
@@ -1030,11 +1065,20 @@ pub fn add_reading(text: &mut String, other: String) {
 }
 
 /// Every reading of text bytes the DLP inspects, in one string: the declared
-/// reading (`primary`), the [`charset_free`] one when a charset is declared,
-/// and the plain ones ([`add_plain_readings`]).
+/// reading (`primary`), the [`charset_free`] one when a charset is declared
+/// (and, when a byte-order mark steered the declared reading, the one the
+/// label alone gives), and the plain ones ([`add_plain_readings`]).
 pub fn all_readings(mut primary: String, data: &[u8], charset: Option<&str>) -> String {
-    if charset.is_some() {
+    if let Some(cs) = charset {
         add_reading(&mut primary, charset_free(data));
+        if encoding_rs::Encoding::for_bom(data).is_some() {
+            // The BOM steered the declared reading: what a client that
+            // follows the label instead shows.
+            add_reading(
+                &mut primary,
+                decode_text_with(data, Some(cs), false).into_string(),
+            );
+        }
     }
     add_plain_readings(&mut primary, data);
     primary
@@ -1630,5 +1674,35 @@ JVBERi0xLjQK\r\n--B--\r\n";
         let p = parse(raw).unwrap();
         assert!(p.attachments.is_empty());
         assert!(p.text_parts[0].text.contains("900101-1234567"));
+    }
+
+    /// Charset aliases outside the WHATWG list resolve for inspection too.
+    #[test]
+    fn charset_aliases_resolve() {
+        let (euc, _, _) = encoding_rs::EUC_KR.encode("주민등록번호");
+        for cs in ["cp949", "MS949", "x-windows-949", "uhc"] {
+            match decode_text(&euc, Some(cs)) {
+                Decoded::Text(t) => assert_eq!(t, "주민등록번호", "{cs}"),
+                _ => panic!("{cs}"),
+            }
+        }
+        assert_eq!(charset_label("\"Latin-1\""), "windows-1252");
+        assert_eq!(charset_encoding("cp932"), Some(encoding_rs::SHIFT_JIS));
+        assert_eq!(charset_encoding("cp936"), Some(encoding_rs::GBK));
+        assert_eq!(charset_encoding("euc-cn"), Some(encoding_rs::GBK));
+        assert_eq!(charset_encoding("cp950"), Some(encoding_rs::BIG5));
+        assert_eq!(charset_encoding("cp874"), Some(encoding_rs::WINDOWS_874));
+    }
+
+    /// A byte-order mark steers the declared reading; the label-directed
+    /// one (what a client ignoring the BOM shows) is inspected too.
+    #[test]
+    fn label_reading_beside_the_bom() {
+        let mut data = vec![0xFF, 0xFE];
+        for u in "주민등록번호".encode_utf16() {
+            data.extend_from_slice(&u.to_be_bytes());
+        }
+        let t = decode_text_all(&data, Some("utf-16be")).into_string();
+        assert!(t.contains("주민등록번호"), "{t:?}");
     }
 }

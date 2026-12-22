@@ -174,9 +174,13 @@ impl Service {
             }
             // Only defanged (uuencode / yEnc / BinHex begin lines indented,
             // no copy worth quarantining): relayed rewritten, without a
-            // banner.
+            // download banner; a removed signature is still announced.
             let marker = format!("{}; attachments=0", self.gateway_id);
+            let sig_removed = res.signature_removed;
             return tokio::task::spawn_blocking(move || {
+                if sig_removed {
+                    crate::mimetree::insert_banner(&mut root, &notice_banner(DEFANG_SIG_NOTICE));
+                }
                 if root.header("mime-version").is_none() {
                     root.set_header("MIME-Version", "1.0");
                 }
@@ -564,6 +568,25 @@ pub fn build_banner(
     }
     t.push_str(&format!("\r\n링크 유효기간: {exp} 까지\r\n{rule}"));
     crate::mimetree::Banner { text: t, html: h }
+}
+
+/// The signature-removed notice of a message relayed with no attachment
+/// split off (only its body rewritten: defanged begin lines, a new
+/// boundary inside the signed content).
+const DEFANG_SIG_NOTICE: &str =
+    "원본 메일의 전자서명은 보안 게이트웨이의 본문 처리(내장 파일 무력화 등)로 인해 제거되었습니다.";
+
+/// A banner carrying only `notice` (no download links), styled like
+/// [`build_banner`].
+fn notice_banner(notice: &str) -> crate::mimetree::Banner {
+    let rule = "-".repeat(60);
+    crate::mimetree::Banner {
+        text: format!("{rule}\r\n[보안 메일 게이트웨이] {notice}\r\n{rule}"),
+        html: format!(
+            "\r\n<div style=\"margin:24px 0 0 0;padding:12px 16px;border:1px solid #c7d2fe;border-left:4px solid #4f46e5;border-radius:6px;background:#f5f7ff;font-family:'Malgun Gothic','Apple SD Gothic Neo',Arial,sans-serif;font-size:14px;color:#b45309;\">&#128274; 보안 메일 게이트웨이 &middot; {}</div>",
+            html_escape(notice)
+        ),
+    }
 }
 
 /// Announcement key of a reused verdict: the content, the recipients and
@@ -1233,6 +1256,30 @@ Content-Type: multipart/related; boundary=\"B\"\r\n\r\n\
         assert!(
             o.contains("attachments=0") && o.contains("X-SecMail-Original-DKIM-Signature"),
             "{o}"
+        );
+        assert!(queue.snapshot().is_empty());
+    }
+
+    /// Defang-only, but the signature had to go: the message carries the
+    /// signature-removed notice (no download links).
+    #[tokio::test]
+    async fn defanged_only_signed_message_announces_the_removed_signature() {
+        let (s, _store, queue) = svc(&["exe".into()]).await;
+        let env = Envelope::default();
+        let raw = b"From: a@ext.org\r\nSubject: s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=S\r\n\r\n--S\r\nContent-Type: text/plain\r\n\r\nClasses\r\nbegin 0600 Monday.\r\n--S\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\niQEz\r\n-----END PGP SIGNATURE-----\r\n--S--\r\n";
+        let out = s
+            .quarantine_shared(&env, bytes::Bytes::from_static(raw), false)
+            .await
+            .unwrap()
+            .expect("rewritten");
+        let o = String::from_utf8_lossy(&out);
+        assert!(o.contains("attachments=0"), "{o}");
+        assert!(!o.contains("multipart/signed"), "{o}");
+        let b = bodies(&out);
+        assert!(b.contains(DEFANG_SIG_NOTICE), "{b}");
+        assert!(
+            b.contains(" begin 0600 Monday.") && !b.contains("/dl/"),
+            "{b}"
         );
         assert!(queue.snapshot().is_empty());
     }
