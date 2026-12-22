@@ -35,15 +35,15 @@ import (
 func (x *extractor) pdfImages(loc string, data []byte) {
 	o := x.img
 	n, counted, unsupported := 0, 0, 0
-	for i := 0; ; {
-		if x.cancelled(loc) {
-			break
-		}
-		dict, raw, next, ok := nextPDFImage(data, i)
+	scan := newPDFImageScan(data, func() bool { return x.cancelled(loc) })
+	for {
+		dict, raw, ok := scan.next()
 		if !ok {
+			if scan.work < 0 {
+				x.limit(loc, "PDF 이미지 탐색 한도 초과 (일부 미검사)")
+			}
 			break
 		}
-		i = next
 		n++
 		if !o.ocr {
 			w, h := pdfInt(dict, reWidth, -1), pdfInt(dict, reHeight, -1)
@@ -70,7 +70,9 @@ func (x *extractor) pdfImages(loc string, data []byte) {
 		if w, h, err := imageSize(img); err != nil || !iconSized(w, h, o.minPixels) {
 			x.imgDecoded++
 		}
-		x.addImage(label, img)
+		if !x.addImage(label, img) {
+			break
+		}
 	}
 	if counted > 0 && !o.ocr {
 		x.problem(loc, fmt.Sprintf("이미지 %d개 (OCR 비활성화로 검사 불가)", counted))
@@ -87,27 +89,51 @@ func iconSized(w, h, minPixels int) bool {
 	return w*h < minPixels || w < 40 || h < 16
 }
 
-// nextPDFImage finds the first image XObject stream at or after data[i:]:
-// its dictionary, its raw (still encoded) bytes and where to continue.
-func nextPDFImage(data []byte, i int) (dict, raw []byte, next int, ok bool) {
-	for {
-		k := bytes.Index(data[i:], []byte("stream"))
-		if k < 0 {
-			return nil, nil, 0, false
+// pdfImageScan finds the image XObject streams of a PDF.
+type pdfImageScan struct {
+	data []byte
+	i    int
+	stop func() bool
+	// noEnd: no "endstream" follows, for any stream from here on.
+	noEnd bool
+	// work bounds the bytes looked at: the dictionary of a stream is searched
+	// for in what precedes it, and every "stream" may be one.
+	work int
+}
+
+func newPDFImageScan(data []byte, stop func() bool) *pdfImageScan {
+	return &pdfImageScan{data: data, stop: stop, work: 64*len(data) + 64<<20}
+}
+
+// next returns the dictionary of the next image and its raw (still encoded)
+// bytes.
+func (s *pdfImageScan) next() (dict, raw []byte, ok bool) {
+	data := s.data
+	for n := 1; s.work >= 0; n++ {
+		if n%256 == 1 && s.stop() {
+			return nil, nil, false
 		}
-		pos := i + k
-		i = pos + 6
+		k := bytes.Index(data[s.i:], []byte("stream"))
+		if k < 0 {
+			return nil, nil, false
+		}
+		pos := s.i + k
+		s.i = pos + 6
 		if pos >= 3 && string(data[pos-3:pos]) == "end" {
 			continue
 		}
-		objStart := bytes.LastIndex(data[max(0, pos-4096):pos], []byte(" obj"))
+		before := data[max(0, pos-4096):pos]
+		s.work -= len(before) / 4 // faster than the expressions
+		objStart := bytes.LastIndex(before, []byte(" obj"))
 		if objStart < 0 {
 			continue
 		}
-		dict := data[max(0, pos-4096)+objStart : pos]
+		dict := before[objStart:]
+		s.work -= len(dict)
 		if !reImageSubtype.Match(dict) {
 			continue
 		}
+		s.work -= 2 * len(dict)
 		body := pos + 6
 		if body < len(data) && data[body] == '\r' {
 			body++
@@ -120,14 +146,20 @@ func nextPDFImage(data []byte, i int) (dict, raw []byte, next int, ok bool) {
 			end = -1 // indirect length: fall back to endstream
 		}
 		if end <= body || end > len(data) {
+			if s.noEnd {
+				continue
+			}
 			e := bytes.Index(data[body:], []byte("endstream"))
 			if e < 0 {
+				s.noEnd = true
 				continue
 			}
 			end = body + e
 		}
-		return dict, data[body:end], end, true
+		s.i = end
+		return dict, data[body:end], true
 	}
+	return nil, nil, false
 }
 
 var (
@@ -150,7 +182,7 @@ func pdfInt(dict []byte, re *regexp.Regexp, def int) int {
 	if err != nil {
 		return def
 	}
-	return n
+	return min(n, 1<<30) // the product of any two fits, three times
 }
 
 var reFilterName = regexp.MustCompile(`/(\w+)`)

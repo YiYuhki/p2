@@ -17,8 +17,9 @@ type ProcLimits struct {
 
 // DefaultProcLimits bounds the untrusted converters/extractors. Generous
 // enough for large scans, tight enough to stop a decompression bomb or a
-// malicious file from exhausting the host.
-var DefaultProcLimits = ProcLimits{AddressSpaceMB: 2048, CPUSeconds: 120, OutputFileMB: 512}
+// malicious file from exhausting the host. On a machine with less than 8 GiB
+// a tool may take a quarter of the memory, at least 1 GiB.
+var DefaultProcLimits = ProcLimits{AddressSpaceMB: int(min(max(SystemMemory()>>22, 1024), 2048)), CPUSeconds: 120, OutputFileMB: 512}
 
 // prlimitPath is empty when prlimit is not installed; the process-group kill
 // and context timeout still apply, only the memory/CPU caps are skipped.

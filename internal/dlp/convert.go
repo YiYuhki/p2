@@ -1,7 +1,6 @@
 package dlp
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"github.com/yiyuhki/p2/internal/metrics"
@@ -62,30 +61,29 @@ func DetectConverter(heif, pdftoppm, pdftotext string, scaleTo, maxPages, maxPro
 	}
 }
 
-func (c *Converter) acquire(ctx context.Context) (func(), error) {
-	if c.sem == nil {
-		return func() {}, nil
-	}
-	select {
-	case c.sem <- struct{}{}:
-		return func() { <-c.sem }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
+func (c *Converter) acquire(ctx context.Context) (func(), error) { return acquireSlot(ctx, c.sem) }
+
+// maxToolOutput bounds the text taken from an external tool.
+const maxToolOutput = 32 << 20
+
+// errToolOutput is returned with the first maxToolOutput bytes.
+var errToolOutput = fmt.Errorf("output too large")
 
 func run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	defer metrics.Time(toolLabel(name))()
 	cmd := sandboxCmd(ctx, DefaultProcLimits, nil, name, args...)
-	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
+	out, errb := &cappedBuffer{max: maxToolOutput}, &cappedBuffer{max: 64 << 10}
+	cmd.Stdout, cmd.Stderr = out, errb
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("%s: %v: %s", filepath.Base(name), err, firstLine(errb.String()))
+		return nil, fmt.Errorf("%s: %v: %s", filepath.Base(name), err, firstLine(errb.buf.String()))
 	}
-	return out.Bytes(), nil
+	if out.overflow {
+		return out.buf.Bytes(), errToolOutput
+	}
+	return out.buf.Bytes(), nil
 }
 
 func firstLine(s string) string {
@@ -96,18 +94,18 @@ func firstLine(s string) string {
 	return s
 }
 
-// workDir writes data into a fresh private temp directory.
-func workDir(name string, data []byte) (dir, path string, err error) {
-	dir, err = os.MkdirTemp("", "secmail-conv-*")
+// workDir writes data into a fresh private temp directory (see tempWorkDir).
+func workDir(name string, data []byte) (dir, path string, remove func(), err error) {
+	dir, remove, err = tempWorkDir()
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 	path = filepath.Join(dir, name)
 	if err := os.WriteFile(path, data, 0o600); err != nil {
-		os.RemoveAll(dir)
-		return "", "", err
+		remove()
+		return "", "", nil, err
 	}
-	return dir, path, nil
+	return dir, path, remove, nil
 }
 
 // pngsIn returns the PNG files written into dir, in page order.
@@ -120,8 +118,17 @@ func pngsIn(dir, prefix string) ([][]byte, error) {
 		return n
 	}
 	sort.Slice(files, func(i, j int) bool { return num(files[i]) < num(files[j]) })
+	if len(files) > maxImages {
+		files = files[:maxImages]
+	}
 	var out [][]byte
+	total := int64(0)
 	for _, f := range files {
+		if fi, err := os.Stat(f); err != nil || total+fi.Size() > DefaultMaxImageInflate {
+			return out, fmt.Errorf("images too large")
+		} else {
+			total += fi.Size()
+		}
 		b, err := os.ReadFile(f)
 		if err != nil {
 			return nil, err
@@ -142,11 +149,11 @@ func (c *Converter) HEIF(ctx context.Context, data []byte) ([][]byte, error) {
 		return nil, err
 	}
 	defer release()
-	dir, in, err := workDir("in.heic", data)
+	dir, in, remove, err := workDir("in.heic", data)
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(dir)
+	defer remove()
 	if _, err := run(ctx, c.HEIFCmd, in, filepath.Join(dir, "out.png")); err != nil {
 		return nil, err
 	}
@@ -168,18 +175,19 @@ func (c *Converter) PDF(ctx context.Context, data []byte, withText bool) (pages 
 		return nil, "", err
 	}
 	defer release()
-	dir, in, err := workDir("in.pdf", data)
+	dir, in, remove, err := workDir("in.pdf", data)
 	if err != nil {
 		return nil, "", err
 	}
-	defer os.RemoveAll(dir)
+	defer remove()
 	scale, maxPages := c.ScaleTo, c.maxPages()
 	if scale <= 0 {
 		scale = 2400
 	}
 	if withText && c.PDFToTextCmd != "" {
-		if out, terr := run(ctx, c.PDFToTextCmd, "-l", strconv.Itoa(maxPages), "-enc", "UTF-8", in, "-"); terr == nil {
-			text = string(out)
+		out, terr := run(ctx, c.PDFToTextCmd, "-l", strconv.Itoa(maxPages), "-enc", "UTF-8", in, "-")
+		if text = string(out); terr == errToolOutput {
+			return nil, text, terr
 		}
 	}
 	if _, err := run(ctx, c.PDFToPPMCmd, "-scale-to", strconv.Itoa(scale), "-gray", "-png",

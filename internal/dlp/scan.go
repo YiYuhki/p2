@@ -147,8 +147,9 @@ func chunkOverlapFor(ds []*Detector) int {
 	return max(minChunkOverlap, 2*(span+2*contextWindow))
 }
 
-// builtinOverlap is chunkOverlapFor(Builtin()), used by Extract.
-var builtinOverlap = chunkOverlapFor(Builtin())
+// builtinOverlap is chunkOverlapFor(Builtin()), used by Extract. (Not worked
+// out at startup: parser children do without the detectors.)
+var builtinOverlap = sync.OnceValue(func() int { return chunkOverlapFor(Builtin()) })
 
 // Finding aggregates matches of one detector in one location.
 type Finding struct {
@@ -234,8 +235,27 @@ func (r *Report) Summary() string {
 
 // ScanText runs every detector over one piece of text.
 func (s *Scanner) ScanText(loc, text string) []Finding {
+	return s.scanText(loc, text, func() bool { return false })
+}
+
+// scanText is ScanText until stop. Long text is scanned in overlapping
+// chunks, as textWriter makes them.
+func (s *Scanner) scanText(loc, text string, stop func() bool) []Finding {
 	ts := s.newTextScan(loc)
-	ts.feed(text, 0, len(text))
+	size := max(s.opts.Limits.MaxTextPerFile, 2*s.overlap)
+	from, lo := 0, 0 // the chunk, and the first byte it owns
+	for len(text)-from > size && !stop() {
+		hi := from + size - s.overlap/2
+		ts.feed(text[from:from+size], lo-from, hi-from)
+		from += size - s.overlap
+		for from > 0 && !utf8.RuneStart(text[from]) {
+			from--
+		}
+		lo = hi
+	}
+	if !stop() {
+		ts.feed(text[from:], lo-from, len(text)-from)
+	}
 	return ts.findings()
 }
 
@@ -360,7 +380,8 @@ func (ds *detectorScan) hold(h uint64, key string) {
 		ds.pendingSeen = map[uint64]struct{}{}
 	}
 	ds.pendingSeen[h] = struct{}{}
-	ds.pending = append(ds.pending, key)
+	// (Not a part of the chunk, which it would keep in memory.)
+	ds.pending = append(ds.pending, strings.Clone(key))
 }
 
 // forget takes back a counted value.
@@ -471,7 +492,7 @@ func (ts *textScan) feed(text string, lo, hi int) {
 					if ds.headed == nil {
 						ds.headed = map[string]struct{}{}
 					}
-					addTracked(ds.headed, key)
+					addTracked(ds.headed, strings.Clone(key))
 					return
 				case ctxPending:
 					ds.hold(h, key)
@@ -765,13 +786,21 @@ func isASCIILetter(c byte) bool { return c|0x20 >= 'a' && c|0x20 <= 'z' }
 // ScanMessage scans subject, bodies and (optionally) attachments and images.
 func (s *Scanner) ScanMessage(ctx context.Context, raw []byte) *Report {
 	rep := &Report{}
+	mem := scanMemory.lease()
+	defer mem.close()
+	ctx = withLease(ctx, mem)
+	if !mem.acquire(ctx, messageCopies*int64(len(raw))) {
+		rep.Uninspectable = append(rep.Uninspectable, "검사 메모리 대기 시간 초과: 미검사 (엄격한 조치 적용)")
+		rep.Escalated = true
+		return rep
+	}
 	root, err := mimeproc.Parse(raw)
 	if err != nil {
 		// Encoded parts (base64, quoted-printable) are not decoded by a raw
 		// text scan, so this is not a full inspection: escalate.
 		rep.Uninspectable = append(rep.Uninspectable, "메일 구조 해석 실패: 원문 전체를 텍스트로 검사 (엄격한 조치 적용)")
 		rep.Escalated = true
-		rep.Findings = append(rep.Findings, s.ScanText("메일 원문", decodeText(raw))...)
+		rep.Findings = append(rep.Findings, s.scanText("메일 원문", decodeText(raw), func() bool { return ctx.Err() != nil })...)
 		return rep
 	}
 	st := newScanState(ctx, len(raw))
@@ -798,6 +827,10 @@ func (s *Scanner) ScanMessage(ctx context.Context, raw []byte) *Report {
 	sort.SliceStable(rep.Findings, func(i, j int) bool { return rep.Findings[i].Sev() > rep.Findings[j].Sev() })
 	return rep
 }
+
+// messageCopies are the copies of a message a scan makes at a time: decoded
+// parts, and the readings of a body.
+const messageCopies = 4
 
 // TestRule compiles a candidate dlp.rules pattern and reports what it would
 // match in sample text, masked, to help an operator tune a custom rule. It
@@ -1057,7 +1090,7 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 		return
 	}
 	if subj := root.Header.Get("Subject"); subj != "" {
-		rep.Findings = append(rep.Findings, s.ScanText(prefix+"제목", stripCellSep(mimeproc.DecodeHeaderAll(subj)))...)
+		rep.Findings = append(rep.Findings, s.scanText(prefix+"제목", stripCellSep(mimeproc.DecodeHeaderAll(subj)), st.done)...)
 	}
 	bodyN := 0
 	var walk func(p *mimeproc.Part)
@@ -1097,7 +1130,7 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 					// cannot be parsed here: what it would show (e.g.
 					// encoded subparts) is not inspected.
 					st.malformed = true
-					rep.Findings = append(rep.Findings, s.ScanText(prefix+"모호한 파트", decodeText(p.Raw))...)
+					rep.Findings = append(rep.Findings, s.scanText(prefix+"모호한 파트", decodeText(p.Raw), st.done)...)
 					continue
 				}
 				walk(ap)
@@ -1114,8 +1147,8 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 				// it and the part as transmitted.
 				walk(p.Children[0])
 				sig := p.Children[1]
-				rep.Findings = append(rep.Findings, s.ScanText(prefix+"서명", mimeproc.SignatureText(sig.DecodeBody()))...)
-				rep.Findings = append(rep.Findings, s.ScanText(prefix+"서명 (원문)", decodeText(sig.Body))...)
+				rep.Findings = append(rep.Findings, s.scanText(prefix+"서명", mimeproc.SignatureText(sig.DecodeBody()), st.done)...)
+				rep.Findings = append(rep.Findings, s.scanText(prefix+"서명 (원문)", decodeText(sig.Body), st.done)...)
 				return
 			}
 			for _, c := range p.Children {
@@ -1135,7 +1168,7 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 			body := p.DecodeBody()
 			text := mimeproc.JoinReadings(textReadings(mt, params, body, mt == "text/html"))
 			bodyN++
-			rep.Findings = append(rep.Findings, s.ScanText(prefix+"본문", text)...)
+			rep.Findings = append(rep.Findings, s.scanText(prefix+"본문", text, st.done)...)
 			notePGPBlocks(rep, prefix+"본문", []byte(text))
 			// uuencoded / yEnc files in the text, decoded as leniently as
 			// Thunderbird decodes them (clients show them as
@@ -1159,13 +1192,13 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 				// Too deep to unpack: scan it as text rather than skip it,
 				// and say it was not fully inspected.
 				rep.Uninspectable = append(rep.Uninspectable, prefix+label+": 첨부 메일 중첩이 너무 깊음 (본문만 텍스트로 검사)")
-				rep.Findings = append(rep.Findings, s.ScanText(prefix+"첨부 "+label, decodeText(p.DecodeBody()))...)
+				rep.Findings = append(rep.Findings, s.scanText(prefix+"첨부 "+label, decodeText(p.DecodeBody()), st.done)...)
 				return
 			}
 			inner, err := mimeproc.Parse(p.DecodeBody())
 			if err != nil {
 				rep.Uninspectable = append(rep.Uninspectable, prefix+label+": 해석 실패")
-				rep.Findings = append(rep.Findings, s.ScanText(prefix+"첨부 "+label, decodeText(p.DecodeBody()))...)
+				rep.Findings = append(rep.Findings, s.scanText(prefix+"첨부 "+label, decodeText(p.DecodeBody()), st.done)...)
 				return
 			}
 			s.scanEntity(rep, inner, prefix+"첨부 "+label+" > ", depth+1, st)
@@ -1548,7 +1581,7 @@ func (s *Scanner) scanEncodedFiles(rep *Report, st *scanState, locPrefix string,
 		loc := locPrefix + fname
 		switch {
 		case decodedIsText(f.Data):
-			rep.Findings = append(rep.Findings, s.ScanText(loc, decodeText(f.Data))...)
+			rep.Findings = append(rep.Findings, s.scanText(loc, decodeText(f.Data), st.done)...)
 		case s.opts.ScanAttachments:
 			// A block that is not encoder output (prose after a
 			// line that looks like "begin") is inspected all the
@@ -1572,7 +1605,7 @@ func (s *Scanner) scanFrame(rep *Report, st *scanState, prefix string, p *mimepr
 		}
 		loc := prefix + "본문 (" + fr.label + ")"
 		text := decodeText(fr.b)
-		rep.Findings = append(rep.Findings, s.ScanText(loc, text)...)
+		rep.Findings = append(rep.Findings, s.scanText(loc, text, st.done)...)
 		notePGPBlocks(rep, loc, []byte(text))
 		s.scanEncodedFiles(rep, st, loc+" 내장 첨부 ", mimeproc.EncodedFiles(fr.b))
 		if s.opts.ScanAttachments && mimeproc.HasBinHex(fr.b) {
@@ -1660,7 +1693,7 @@ func (s *Scanner) ocrImages(ctx context.Context, rep *Report, images []Image) {
 		if w*h < o.MinPixels || w < 40 || h < 16 {
 			continue // icons, bullets, spacer images
 		}
-		if w*h > o.MaxPixels {
+		if tooManyPixels(w, h, o.MaxPixels) {
 			rep.Uninspectable = append(rep.Uninspectable, im.Location+": 이미지가 너무 큼 (OCR 생략)")
 			continue
 		}
@@ -1707,6 +1740,12 @@ func (s *Scanner) ocrImages(ctx context.Context, rep *Report, images []Image) {
 			if errors.Is(r.err, context.DeadlineExceeded) || errors.Is(r.err, context.Canceled) {
 				why = "OCR 시간 한도 초과"
 			}
+			var dead errChild
+			if errors.As(r.err, &dead) {
+				// Not an image that cannot be read, but one that took too much.
+				why += " (" + dead.why + ", 엄격한 조치 적용)"
+				rep.Escalated = true
+			}
 			rep.Uninspectable = append(rep.Uninspectable, todo[i].Location+": "+why)
 			continue
 		}
@@ -1751,7 +1790,7 @@ func (s *Scanner) convertImages(ctx context.Context, rep *Report, images []Image
 			cctx, cancel := context.WithTimeout(ctx, o.Timeout)
 			pngs, err := conv.HEIF(cctx, im.Data)
 			cancel()
-			if err != nil {
+			if err != nil || !holdAll(ctx, pngs) {
 				rep.Uninspectable = append(rep.Uninspectable, im.Location+": HEIC/AVIF 변환 실패")
 				continue
 			}
@@ -1777,7 +1816,15 @@ func (s *Scanner) convertImages(ctx context.Context, rep *Report, images []Image
 			pages, text, err := conv.PDF(cctx, im.Data, im.NeedText)
 			cancel()
 			if text != "" {
-				rep.Findings = append(rep.Findings, s.ScanText(im.Location, text)...)
+				rep.Findings = append(rep.Findings, s.scanText(im.Location, text, func() bool { return ctx.Err() != nil })...)
+			}
+			if errors.Is(err, errToolOutput) {
+				rep.Uninspectable = append(rep.Uninspectable, im.Location+": PDF 텍스트 한도 초과 (일부 미검사)")
+				rep.Escalated = true
+				continue
+			}
+			if err == nil && !holdAll(ctx, pages) {
+				err = ctx.Err()
 			}
 			if err != nil {
 				if text == "" {
@@ -1802,4 +1849,13 @@ func (s *Scanner) convertImages(ctx context.Context, rep *Report, images []Image
 		}
 	}
 	return out
+}
+
+// holdAll takes memory for converted images until the end of the scan.
+func holdAll(ctx context.Context, images [][]byte) bool {
+	n := 0
+	for _, b := range images {
+		n += len(b)
+	}
+	return leaseFrom(ctx).acquire(ctx, int64(n))
 }

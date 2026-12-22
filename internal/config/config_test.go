@@ -210,6 +210,9 @@ func TestZeroAndNegativeValues(t *testing.T) {
 		"analysis: {janitor_interval: -1m}":                       "analysis.janitor_interval must not be negative",
 		"analysis: {timeout: 0s}":                                 "analysis.timeout must be positive",
 		"dlp: {hold_ttl: 0s}":                                     "dlp.hold_ttl must be positive",
+		"dlp: {scan_memory_mb: -1}":                               "dlp.scan_memory_mb must not be negative",
+		"dlp: {parser_timeout: -1s}":                              "dlp.parser_timeout must not be negative",
+		"outbound: {max_concurrent_per_sender: -1}":               "outbound.max_concurrent_per_sender must not be negative",
 		"dlp: {ocr: {timeout: -1s}}":                              "dlp.ocr.timeout must not be negative",
 		"portal: {link_ttl: 0s}":                                  "portal.link_ttl must be positive",
 		"portal: {ticket_ttl: 0s}":                                "portal.ticket_ttl must be positive",
@@ -250,5 +253,13 @@ func TestUnknownKeysAreWarnings(t *testing.T) {
 	os.WriteFile(p, nil, 0o600)
 	if _, err := Load(p); err == nil || !strings.Contains(err.Error(), "upstream.addr") {
 		t.Errorf("empty file: %v", err)
+	}
+}
+
+func TestSenderSlots(t *testing.T) {
+	for _, c := range []struct{ set, slots, want int }{{0, 32, 8}, {0, 0, 8}, {0, 2, 1}, {5, 32, 5}} {
+		if got := (OutboundConfig{MaxConcurrentPerSender: c.set}).SenderSlots(c.slots); got != c.want {
+			t.Errorf("%+v: %d", c, got)
+		}
 	}
 }

@@ -531,6 +531,13 @@ async fn run(cfg_path: &str) -> Result<(), String> {
                 // beyond the global ones.
                 max_connections_per_ip: usize::MAX,
                 max_data_per_ip: usize::MAX,
+                max_data_per_sender: match cfg.outbound.max_concurrent_per_sender {
+                    n if n > 0 => n as usize,
+                    _ => match cfg.smtp.max_concurrent_data {
+                        n if n > 0 => (n as usize / 4).max(1),
+                        _ => secmail::gateway::DEFAULT_MAX_CONCURRENT_DATA / 4,
+                    },
+                },
                 ..limits(&cfg, &budget)
             },
         ));

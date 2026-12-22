@@ -25,6 +25,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -251,6 +252,19 @@ func run(cfgPath, components string, log *slog.Logger) error {
 	// ---- outbound DLP ----
 	var outSvc *outbound.Service
 	if cfg.Outbound.Enabled {
+		if n := dlp.RemoveStaleTemp(); n > 0 {
+			log.Warn("removed attachments a crashed process left in the temporary directory", "directories", n)
+		}
+		scanMemory := dlp.SetScanMemory(int64(cfg.DLP.ScanMemoryMB) << 20)
+		parsers := dlp.SetParserLimits(dlp.ParserLimits{Procs: cfg.DLP.ParserProcesses, MemoryMB: cfg.DLP.ParserMemoryMB,
+			Timeout: cfg.DLP.ParserTimeout})
+		if os.Getenv("GOMEMLIMIT") == "" {
+			// Collect garbage more often rather than use memory the parsers and
+			// external tools need (soft: nothing fails above it).
+			debug.SetMemoryLimit(max(dlp.SystemMemory()/2, 256<<20))
+		}
+		log.Info("dlp limits", "system_memory_mb", dlp.SystemMemory()>>20, "scan_memory_mb", scanMemory>>20,
+			"parser_processes", parsers.Procs, "parser_memory_mb", parsers.MemoryMB, "parser_timeout", parsers.Timeout.String())
 		rules := make([]dlp.Rule, 0, len(cfg.DLP.Rules))
 		for _, r := range cfg.DLP.Rules {
 			rules = append(rules, dlp.Rule(r))
@@ -455,8 +469,9 @@ func run(cfgPath, components string, log *slog.Logger) error {
 				DataTimeout:    cfg.SMTP.DataTimeout,
 				// Clients are the few allow-listed internal servers: only the
 				// global processing cap applies, not the per-client one.
-				MaxConcurrentData:      cfg.SMTP.MaxConcurrentData,
-				MaxConcurrentDataPerIP: cfg.SMTP.MaxConcurrentData,
+				MaxConcurrentData:          cfg.SMTP.MaxConcurrentData,
+				MaxConcurrentDataPerIP:     cfg.SMTP.MaxConcurrentData,
+				MaxConcurrentDataPerSender: cfg.Outbound.SenderSlots(cfg.SMTP.MaxConcurrentData),
 			}, log)
 			// No per-IP cap: clients are the allow-listed internal servers.
 			shut, err := startSMTP(&wg, errCh, log, smtpParams{

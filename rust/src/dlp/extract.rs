@@ -15,6 +15,7 @@
 
 use std::io::{Cursor, Read};
 
+use super::memory::{Hold, Lease, MemBudget};
 use super::scan::{decode_entities, TEXT_EXTS};
 
 /// Extraction bounds. Whenever one of them stops extraction the part is
@@ -81,6 +82,12 @@ impl Deadline {
             at: (!timeout.is_zero()).then(|| std::time::Instant::now() + timeout),
             hit: Default::default(),
         }
+    }
+
+    /// The time left (None: no deadline).
+    pub fn left(&self) -> Option<std::time::Duration> {
+        self.at
+            .map(|at| at.saturating_duration_since(std::time::Instant::now()))
     }
 
     /// The deadline has passed (remembered, see [`Deadline::hit`]).
@@ -167,7 +174,9 @@ impl TextSink for Collect {
 pub fn extract(loc: &str, data: &[u8], lim: &Limits) -> Extracted {
     let mut budget = lim.message_budget(data.len() as u64);
     let mut c = Collect::default();
-    let mut x = extract_budgeted(loc, data, lim, &mut budget, &Deadline::default(), &mut c);
+    let mem = MemBudget::new(u64::MAX).lease();
+    let dl = Deadline::default();
+    let mut x = extract_budgeted(loc, data, lim, &mut budget, &dl, &mem, &mut c);
     x.texts = c.done;
     x
 }
@@ -175,26 +184,33 @@ pub fn extract(loc: &str, data: &[u8], lim: &Limits) -> Extracted {
 /// [`extract`] drawing on a caller's inflate `budget` (shared by all the
 /// attachments of one message), which is reduced by what was inflated, and
 /// handing the text to `sink` as it is read. Stops (incomplete) once
-/// `deadline` has passed.
+/// `deadline` has passed. The data it unpacks takes memory from `mem`.
 pub fn extract_budgeted(
     loc: &str,
     data: &[u8],
     lim: &Limits,
     budget: &mut u64,
     deadline: &Deadline,
+    mem: &Lease,
     sink: &mut dyn TextSink,
 ) -> Extracted {
     let mut x = Extractor {
         lim,
         deadline,
+        mem,
         budget: *budget,
         archive_left: (data.len() as u64)
             .saturating_mul(lim.max_ratio)
             .max(ARCHIVE_RATIO_FLOOR),
         sink,
         out: Extracted::default(),
+        unlisted: 0,
     };
     x.zip(loc, data, 0);
+    if x.unlisted > 0 {
+        let more = format!("{loc}: 그 밖의 검사 불가 항목 {}개", x.unlisted);
+        x.out.problems.push(more);
+    }
     *budget = x.budget;
     x.out
 }
@@ -202,15 +218,45 @@ pub fn extract_budgeted(
 struct Extractor<'a> {
     lim: &'a Limits,
     deadline: &'a Deadline,
+    /// Memory for what is unpacked.
+    mem: &'a Lease,
     /// Inflate budget left for the message.
     budget: u64,
     /// Inflate allowance left for this archive (its ratio cap).
     archive_left: u64,
     sink: &'a mut dyn TextSink,
     out: Extracted,
+    /// Problems past [`MAX_PROBLEMS`].
+    unlisted: usize,
+}
+
+/// Problems listed for one attachment; the others are counted.
+const MAX_PROBLEMS: usize = 1000;
+
+/// Entries of the directory of a ZIP file, which is read whole (a few hundred
+/// bytes of memory for 46 bytes that compress to nothing).
+/// [`Limits::max_entries`] of them are read.
+const MAX_DIRECTORY: usize = 100_000;
+
+/// Plain text entries from this size on are read twice, first to look at them
+/// and then piece by piece, instead of being held in memory.
+const STREAM_MIN: u64 = 1 << 20;
+
+/// An unpacked entry, and the memory it takes.
+struct Entry<'a> {
+    data: Vec<u8>,
+    _hold: Hold<'a>,
+}
+
+impl std::ops::Deref for Entry<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.data
+    }
 }
 
 type Archive<'d> = zip::ZipArchive<Cursor<&'d [u8]>>;
+type ArchiveEntry<'z, 'd> = zip::read::ZipFile<'z, Cursor<&'d [u8]>>;
 
 /// Entry name as a location label: control characters dropped, bounded.
 fn label(name: &str) -> String {
@@ -226,17 +272,22 @@ enum ReadErr {
     Limit(String),
 }
 
-impl Extractor<'_> {
+impl<'a> Extractor<'a> {
     fn problem(&mut self, loc: &str, why: &str) {
+        if self.out.problems.len() >= MAX_PROBLEMS {
+            self.unlisted += 1;
+            return;
+        }
         self.out.problems.push(format!("{loc}: {why}"));
     }
 
     /// A limit or the deadline kept part of the content from being
     /// inspected (incomplete: escalated by the policy).
     fn limit(&mut self, loc: &str, why: &str) {
-        let p = format!("{loc}: {why}");
-        self.out.problems.push(p.clone());
-        self.out.incomplete.push(p);
+        self.problem(loc, why);
+        if self.out.incomplete.len() < MAX_PROBLEMS {
+            self.out.incomplete.push(format!("{loc}: {why}"));
+        }
     }
 
     fn read_failed(&mut self, loc: &str, e: ReadErr) {
@@ -261,7 +312,54 @@ impl Extractor<'_> {
 
     /// Reads entry `i` within the message budget, the archive's ratio cap
     /// and the entry's ratio cap.
-    fn read(&mut self, za: &mut Archive<'_>, i: usize) -> Result<Vec<u8>, ReadErr> {
+    fn read(&mut self, za: &mut Archive<'_>, i: usize) -> Result<Entry<'a>, ReadErr> {
+        let (f, allowed) = self.open(za, i)?;
+        let size = f.size();
+        let mut f = f.take(allowed + 1);
+        let mut hold = self.memory(0)?;
+        let mut data = Vec::new();
+        // The declared size may lie: the caps are enforced on what inflates.
+        loop {
+            let len = data.len() as u64;
+            let mut more = (len / 2).max(64 << 10);
+            if size > len && size <= allowed {
+                more = (size - len + 1).min(16 << 20); // what it says is left
+            }
+            if !hold.grow(len + more, self.deadline) {
+                self.deadline.expired();
+                return Err(ReadErr::Limit(MEMORY_MSG.into()));
+            }
+            data.reserve_exact(more as usize);
+            let n = (&mut f)
+                .take(more)
+                .read_to_end(&mut data)
+                .map_err(|e| ReadErr::Broken(format!("압축 해제 실패 ({e})")))?;
+            if (n as u64) < more {
+                break;
+            }
+            if self.deadline.expired() {
+                return Err(ReadErr::Limit(DEADLINE_MSG.into()));
+            }
+        }
+        self.charge(data.len() as u64, allowed)?;
+        Ok(Entry { data, _hold: hold })
+    }
+
+    /// Takes `n` bytes of the memory all scans share, waiting for them until
+    /// the deadline.
+    fn memory(&self, n: usize) -> Result<Hold<'a>, ReadErr> {
+        self.mem.hold(n as u64, self.deadline).ok_or_else(|| {
+            self.deadline.expired();
+            ReadErr::Limit(MEMORY_MSG.into())
+        })
+    }
+
+    /// Entry `i`, and how many bytes may be inflated of it.
+    fn open<'z, 'd>(
+        &self,
+        za: &'z mut Archive<'d>,
+        i: usize,
+    ) -> Result<(ArchiveEntry<'z, 'd>, u64), ReadErr> {
         if self.budget == 0 {
             return Err(ReadErr::Limit(BUDGET_MSG.into()));
         }
@@ -278,13 +376,12 @@ impl Extractor<'_> {
             .compressed_size()
             .saturating_mul(self.lim.max_ratio)
             .max(RATIO_FLOOR);
-        let allowed = entry.min(self.budget).min(self.archive_left);
-        let mut b = Vec::new();
-        // The declared size may lie: the caps are enforced on what inflates.
-        f.take(allowed + 1)
-            .read_to_end(&mut b)
-            .map_err(|e| ReadErr::Broken(format!("압축 해제 실패 ({e})")))?;
-        if b.len() as u64 > allowed {
+        Ok((f, entry.min(self.budget).min(self.archive_left)))
+    }
+
+    /// Charges `n` inflated bytes of an entry that was allowed `allowed`.
+    fn charge(&mut self, n: u64, allowed: u64) -> Result<(), ReadErr> {
+        if n > allowed {
             if allowed == self.archive_left {
                 self.archive_left = 0;
                 return Err(ReadErr::Limit(BOMB_MSG.into()));
@@ -299,9 +396,116 @@ impl Extractor<'_> {
                 "파일 압축률 한도 초과 (zip bomb 의심, 나머지 미검사)".into(),
             ));
         }
-        self.budget -= b.len() as u64;
-        self.archive_left -= b.len() as u64;
-        Ok(b)
+        self.budget -= n;
+        self.archive_left -= n;
+        Ok(())
+    }
+
+    /// Reads entry `i` piece by piece if it is a long plain text (UTF-8 or
+    /// EUC-KR) that [`Self::file`] would read as such and nothing else; false
+    /// if it is to be read whole.
+    fn stream(
+        &mut self,
+        za: &mut Archive<'_>,
+        i: usize,
+        loc: &str,
+        name: &str,
+    ) -> Result<bool, ReadErr> {
+        if name.to_ascii_lowercase().ends_with("html")
+            || matches!(ext_of(name).as_str(), "htm" | "xhtml")
+        {
+            return Ok(false);
+        }
+        let (mut f, allowed) = self.open(za, i)?;
+        if f.size() < STREAM_MIN {
+            return Ok(false);
+        }
+        let mut head = vec![0; 64 << 10];
+        let n = read_full(&mut f, &mut head)?;
+        head.truncate(n);
+        if is_zip(&head)
+            || encoding_rs::Encoding::for_bom(&head).is_some()
+            || super::scan::encrypted_payload(&head).is_some()
+            || crate::mimeproc::looks_like_message(name, &head)
+            || head.contains(&0)
+        {
+            return Ok(false);
+        }
+        // Look at all of it: does it decode, and what does it hold?
+        let mut f = Read::take(head.as_slice().chain(f), allowed + 1);
+        let mut utf8 = Decoding::new(encoding_rs::UTF_8);
+        let mut euc_kr = Decoding::new(encoding_rs::EUC_KR);
+        let (mut size, mut armor) = (0u64, Vec::new());
+        let mut buf = vec![0; PIECE];
+        loop {
+            let n = read_full(&mut f, &mut buf)?;
+            let b = &buf[..n];
+            let last = n < buf.len();
+            for d in [&mut utf8, &mut euc_kr] {
+                if !d.errors {
+                    d.decode(b, last);
+                }
+            }
+            // (Only looked for in the first MiB; anywhere will do.)
+            armor.extend_from_slice(b);
+            let pgp = super::scan::PGP_ARMOR.as_bytes();
+            if b.contains(&0)
+                || utf8.errors && euc_kr.errors
+                || armor.windows(pgp.len()).any(|w| w == pgp)
+            {
+                return Ok(false);
+            }
+            armor.drain(..armor.len().saturating_sub(pgp.len()));
+            size += n as u64;
+            if last {
+                break;
+            }
+            if self.deadline.expired() {
+                return Err(ReadErr::Limit(DEADLINE_MSG.into()));
+            }
+        }
+        drop(f);
+        self.charge(size, allowed)?;
+        // The readings of [`crate::mimeproc::decode_text_all`].
+        let readings: &[_] = if !utf8.errors {
+            &[encoding_rs::UTF_8]
+        } else {
+            &[encoding_rs::EUC_KR, encoding_rs::UTF_8]
+        };
+        self.sink.begin(loc);
+        let done = self.stream_readings(za, i, readings, &mut buf);
+        self.sink.end();
+        done.map(|()| true)
+    }
+
+    fn stream_readings(
+        &mut self,
+        za: &mut Archive<'_>,
+        i: usize,
+        readings: &[&'static encoding_rs::Encoding],
+        buf: &mut [u8],
+    ) -> Result<(), ReadErr> {
+        for (k, enc) in readings.iter().enumerate() {
+            if k > 0 {
+                self.sink.text("\n");
+            }
+            let mut d = Decoding::new(enc);
+            let mut f = za
+                .by_index(i)
+                .map_err(|e| ReadErr::Broken(format!("압축 해제 실패 ({e})")))?;
+            loop {
+                let n = read_full(&mut f, buf)?;
+                d.decode(&buf[..n], n < buf.len());
+                self.sink.text(&super::scan::normalize_text(&d.text, false));
+                if n < buf.len() {
+                    break;
+                }
+                if self.deadline.expired() {
+                    return Err(ReadErr::Limit(DEADLINE_MSG.into()));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A ZIP archive or ZIP-packaged document at nesting `depth`. The depth
@@ -311,6 +515,10 @@ impl Extractor<'_> {
     fn zip(&mut self, loc: &str, data: &[u8], depth: usize) {
         if depth >= self.lim.max_depth {
             return self.limit(loc, DEPTH_MSG);
+        }
+        let entries = count_of(data, b"PK\x01\x02");
+        if entries > MAX_DIRECTORY.max(self.lim.max_entries) {
+            return self.limit(loc, "압축파일 내 파일 수 한도 초과 (나머지 미검사)");
         }
         let mut za = match zip::ZipArchive::new(Cursor::new(data)) {
             Ok(z) => z,
@@ -344,7 +552,12 @@ impl Extractor<'_> {
                     .push(format!("{sub}: 암호가 설정된 압축파일"));
                 continue;
             }
-            match self.read(&mut za, i) {
+            let read = match self.stream(&mut za, i, &sub, &name) {
+                Ok(true) => continue,
+                Ok(false) => self.read(&mut za, i),
+                Err(e) => Err(e),
+            };
+            match read {
                 Ok(b) => self.file(&sub, &name, &b, depth + 1, true),
                 Err(e) => {
                     self.read_failed(&sub, e);
@@ -382,8 +595,13 @@ impl Extractor<'_> {
         if unpack && is_msg {
             self.message(loc, data, depth);
         }
-        let lname = name.to_ascii_lowercase();
-        let ext = lname.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+        let ext = ext_of(name);
+        let ext = ext.as_str();
+        // The readings, what is joined of them and normalized, are copies.
+        let _copies = match self.memory(4 * data.len()) {
+            Ok(h) => h,
+            Err(e) => return self.read_failed(loc, e),
+        };
         // Every reading of the bytes (declared none: the heuristic and the
         // plain ones); an HTML file as the browser renders it and its source.
         let html = ext == "html" || ext == "htm" || ext == "xhtml";
@@ -409,6 +627,10 @@ impl Extractor<'_> {
         if depth >= self.lim.max_depth {
             return self.limit(loc, DEPTH_MSG);
         }
+        let _copies = match self.memory(3 * data.len()) {
+            Ok(h) => h,
+            Err(e) => return self.read_failed(loc, e),
+        };
         let Ok(m) = crate::mimeproc::parse_with(data, true) else {
             return;
         };
@@ -448,7 +670,7 @@ impl Extractor<'_> {
             if za.by_index_raw(i).ok()?.size() > MAX_MARKER {
                 return None;
             }
-            self.read(za, i).ok()
+            Some(self.read(za, i).ok()?.data)
         };
         if let Some(b) = marker("[Content_Types].xml") {
             let t = String::from_utf8_lossy(&b);
@@ -508,6 +730,10 @@ impl Extractor<'_> {
         let shared = match &table {
             Some((_, Ok(b))) => shared_strings(b, &|| deadline.expired()),
             _ => StringTable::default(),
+        };
+        let _table = match self.memory(shared.data.capacity() + 8 * shared.ends.capacity()) {
+            Ok(h) => h,
+            Err(e) => return self.read_failed(loc, e),
         };
         for i in 0..n.min(self.lim.max_entries) {
             let (raw_name, is_dir, encrypted) = match za.by_index_raw(i) {
@@ -588,6 +814,63 @@ impl Extractor<'_> {
     }
 }
 
+/// How much of a long text is read at a time.
+const PIECE: usize = 256 << 10;
+
+/// Decodes text piece by piece.
+struct Decoding {
+    decoder: encoding_rs::Decoder,
+    text: String,
+    errors: bool,
+}
+
+impl Decoding {
+    fn new(enc: &'static encoding_rs::Encoding) -> Self {
+        Decoding {
+            decoder: enc.new_decoder_without_bom_handling(),
+            text: String::new(),
+            errors: false,
+        }
+    }
+
+    /// Decodes the next piece into `text`.
+    fn decode(&mut self, b: &[u8], last: bool) {
+        self.text.clear();
+        let max = self.decoder.max_utf8_buffer_length(b.len());
+        self.text.reserve(max.unwrap_or(4 * b.len() + 16));
+        let (_, _, errors) = self.decoder.decode_to_string(b, &mut self.text, last);
+        self.errors |= errors;
+    }
+}
+
+/// Reads until `buf` is full or the end.
+fn read_full(r: &mut dyn Read, buf: &mut [u8]) -> Result<usize, ReadErr> {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) => return Err(ReadErr::Broken(format!("압축 해제 실패 ({e})"))),
+        }
+    }
+    Ok(n)
+}
+
+/// How often `what` occurs in `data`.
+fn count_of(data: &[u8], what: &[u8; 4]) -> usize {
+    data.windows(4).filter(|w| w == what).count()
+}
+
+/// The lower-case extension of a file name, or "".
+fn ext_of(name: &str) -> String {
+    let name = name.to_ascii_lowercase();
+    name.rsplit_once('.')
+        .map(|(_, e)| e.to_string())
+        .unwrap_or_default()
+}
+
+/// No memory became free before the deadline.
+const MEMORY_MSG: &str = "검사 메모리 대기 시간 초과 (나머지 미검사)";
 /// Archives nested deeper than [`Limits::max_depth`].
 const DEPTH_MSG: &str = "압축 중첩 한도 초과 (나머지 미검사)";
 /// The message's inflate budget ran out.
@@ -1462,8 +1745,10 @@ pub(crate) mod tests {
             deadline: &Deadline::default(),
             budget: 1 << 30,
             archive_left: 1 << 30,
+            mem: &MemBudget::new(1 << 30).lease(),
             sink: &mut c,
             out: Extracted::default(),
+            unlisted: 0,
         };
         x.zip("a", &z, 0);
         assert!(
@@ -1668,7 +1953,8 @@ pub(crate) mod tests {
         std::thread::sleep(std::time::Duration::from_millis(1));
         let mut budget = 1 << 20;
         let mut c = Collect::default();
-        let x = extract_budgeted("a", &z, &Limits::default(), &mut budget, &dl, &mut c);
+        let mem = MemBudget::new(1 << 30).lease();
+        let x = extract_budgeted("a", &z, &Limits::default(), &mut budget, &dl, &mem, &mut c);
         assert!(c.done.is_empty());
         assert_eq!(x.incomplete.len(), 1, "{x:?}");
         assert!(x.incomplete[0].contains("검사 시간"), "{x:?}");
@@ -1720,6 +2006,61 @@ pub(crate) mod tests {
         let x = extract("deck.pptx", &build_zip(&entries), &Limits::default());
         assert_eq!(x.texts.len(), 1);
         assert!(x.problems.is_empty() && x.incomplete.is_empty(), "{x:?}");
+    }
+
+    /// A long text read piece by piece gives the text it gives read whole.
+    #[test]
+    fn streamed_text_is_the_same() {
+        let mut text = String::new();
+        for i in 0..40_000 {
+            text.push_str(["주민번호 900101-1234567\n", "a\tb ", "한글 문장 ", "x "][i % 4]);
+            if i % 997 == 0 {
+                text.push_str(&"가".repeat(i));
+            }
+        }
+        assert!(text.len() as u64 > STREAM_MIN);
+        let (euc_kr, _, _) = encoding_rs::EUC_KR.encode(&text);
+        let mut broken = text.clone().into_bytes();
+        broken.extend(b"\xff\xff\xff 010");
+        let armor = format!("{text}{}\n", super::super::scan::PGP_ARMOR);
+        for (what, name, data, streams) in [
+            ("utf-8", "a.txt", text.as_bytes(), true),
+            ("euc-kr", "a.csv", &*euc_kr, true),
+            ("neither", "a.txt", &broken, false),
+            ("a page", "a.html", text.as_bytes(), false),
+            ("armor", "a.txt", armor.as_bytes(), false),
+            ("nul", "a.txt", &[text.as_bytes(), b"\0"].concat(), false),
+        ] {
+            let z = build_zip(&[(name, data)]);
+            let lim = Limits::default();
+            let run = |stream: bool| {
+                let (mut c, dl) = (Collect::default(), Deadline::default());
+                let mem = MemBudget::new(1 << 30).lease();
+                let mut x = Extractor {
+                    lim: &lim,
+                    deadline: &dl,
+                    budget: 1 << 30,
+                    archive_left: 1 << 30,
+                    mem: &mem,
+                    sink: &mut c,
+                    out: Extracted::default(),
+                    unlisted: 0,
+                };
+                let mut za = zip::ZipArchive::new(Cursor::new(&z[..])).unwrap();
+                let streamed = stream && matches!(x.stream(&mut za, 0, "a", name), Ok(true));
+                if !streamed {
+                    let b = x.read(&mut za, 0).ok().unwrap();
+                    x.file("a", name, &b, 1, true);
+                }
+                let left = x.budget;
+                (streamed, left, x.out.problems, c.done)
+            };
+            let (streamed, left, problems, got) = run(true);
+            let (_, whole_left, whole_problems, want) = run(false);
+            assert_eq!(streamed, streams, "{what}");
+            assert_eq!((left, problems), (whole_left, whole_problems), "{what}");
+            assert!(got == want, "{what}: the texts differ");
+        }
     }
 
     #[test]

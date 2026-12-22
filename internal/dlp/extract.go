@@ -58,7 +58,7 @@ const DefaultMaxImageInflate = 256 << 20
 func DefaultLimits() Limits {
 	return Limits{MaxDepth: 5, MaxEntries: 10000, MaxInflate: 200 << 20,
 		MaxMessageInflate: DefaultMaxMessageInflate, MaxImageInflate: DefaultMaxImageInflate,
-		MaxTextPerFile: 10 << 20}
+		MaxTextPerFile: 1 << 20}
 }
 
 // inflateRatio scales an attachment's inflate budget with its compressed
@@ -123,10 +123,16 @@ type extractor struct {
 	over       bool // the budget ran out (reported once)
 	stopped    bool // ctx ended the extraction
 	images     []Image
+	// onImage takes the images instead (in a parser child).
+	onImage func(Image)
+	// mem is the memory of the scan, of the process-wide budget.
+	mem  *memLease
+	head []byte // the start of the entry looked at (see member)
 	// problems are parts left unread (formats, parse errors, limits);
 	// truncated is set on top of that when a limit left content unread or
 	// the context ended the extraction (see Extracted.Truncated).
 	problems  []string
+	unlisted  int // problems beyond maxProblems
 	encrypted []string
 	unknown   bool // the top-level file matched no readable format
 	truncated bool
@@ -172,8 +178,10 @@ func Extract(location, filename string, data []byte, lim Limits) Extracted {
 	if left <= 0 {
 		left = DefaultMaxMessageInflate
 	}
-	ex := extract(context.Background(), location, filename, data, lim, attachmentBudget(lim, len(data), left),
-		builtinOverlap, extractImageOpts, sink)
+	mem := scanMemory.lease()
+	defer mem.close()
+	ex := extract(withLease(context.Background(), mem), location, filename, data, lim, attachmentBudget(lim, len(data), left),
+		builtinOverlap(), extractImageOpts, sink)
 	ex.Texts = texts
 	return ex
 }
@@ -194,11 +202,14 @@ func extract(ctx context.Context, location, filename string, data []byte, lim Li
 func extractTyped(ctx context.Context, location, filename, mt string, params map[string]string, data []byte,
 	lim Limits, budget int64, overlap int, img pdfImageOpts, sink textSink) Extracted {
 	x := &extractor{ctx: ctx, lim: lim, sink: sink, overlap: max(overlap, minChunkOverlap),
-		budget: budget, start: budget, size: len(data), img: img, imgLeft: lim.MaxImageInflate}
+		budget: budget, start: budget, size: len(data), img: img, imgLeft: lim.MaxImageInflate, mem: leaseFrom(ctx)}
 	if x.imgLeft <= 0 {
 		x.imgLeft = DefaultMaxImageInflate
 	}
 	x.fileTyped(location, filename, mt, params, data, 0)
+	if x.unlisted > 0 {
+		x.problems = append(x.problems, fmt.Sprintf("%s: 그 밖의 검사 불가 항목 %d개", location, x.unlisted))
+	}
 	used := min(max(x.start-x.budget, 0), x.start)
 	return Extracted{Images: x.images, Problems: x.problems, Encrypted: x.encrypted,
 		Unknown: x.unknown, Truncated: x.truncated, Inflated: used, OverBudget: x.over}
@@ -211,10 +222,53 @@ func ExtractText(location, filename string, data []byte, lim Limits) ([]Text, []
 	return e.Texts, e.Problems
 }
 
-func (x *extractor) addImage(loc string, b []byte) {
-	if len(x.images) < maxImages { // hard cap; the scanner applies MaxImages
-		x.images = append(x.images, Image{Location: loc, Data: b})
+// addImage keeps b for the OCR stage; false when ctx ended while it waited
+// for memory.
+func (x *extractor) addImage(loc string, b []byte) bool {
+	if len(x.images) >= maxImages { // hard cap; the scanner applies MaxImages
+		return true
 	}
+	return x.keepImage(Image{Location: loc, Data: b})
+}
+
+// keepImage takes memory for the image until the end of the scan.
+func (x *extractor) keepImage(im Image) bool {
+	if x.onImage != nil {
+		x.onImage(im)
+		im.Data = nil
+	}
+	if !x.hold(im.Location, int64(len(im.Data))) {
+		return false
+	}
+	x.images = append(x.images, im)
+	return true
+}
+
+// hold takes n bytes of the memory all scans share, waiting for them until
+// ctx ends (false, recorded). They are given back by drop, or at the end of
+// the scan.
+func (x *extractor) hold(loc string, n int64) bool {
+	return x.mem.acquire(x.ctx, n) || !x.cancelled(loc)
+}
+
+func (x *extractor) drop(n int64) { x.mem.release(n) }
+
+// maxLabel bounds the characters of an entry name in a location: names may
+// be 64 KB long, in every level of an archive and for each of its entries.
+const maxLabel = 200
+
+// under is the location of the entry called name below loc.
+func under(loc, name string) string {
+	if len(name) > maxLabel {
+		n := 0
+		for i := range name {
+			if n++; n > maxLabel {
+				name = name[:i] + "…"
+				break
+			}
+		}
+	}
+	return loc + " > " + name
 }
 
 func isHEIF(b []byte) bool {
@@ -320,7 +374,15 @@ func (x *extractor) add(loc, s string) {
 	w.close()
 }
 
+// maxProblems bounds the problems listed for one attachment; the others are
+// counted.
+const maxProblems = 1000
+
 func (x *extractor) problem(loc, why string) {
+	if len(x.problems) >= maxProblems {
+		x.unlisted++
+		return
+	}
 	x.problems = append(x.problems, loc+": "+why)
 }
 
@@ -429,6 +491,9 @@ func (x *extractor) read(loc string, r io.Reader) (b []byte, ok bool, err error)
 
 // locked records a part that requires a password to open.
 func (x *extractor) locked(loc, why string) {
+	if len(x.encrypted) >= maxProblems {
+		return
+	}
 	x.encrypted = append(x.encrypted, loc+": "+why)
 }
 
@@ -442,12 +507,23 @@ func (x *extractor) file(loc, name string, data []byte, depth int) (known bool) 
 // fileTyped is file for data declared with media type mt and Content-Type
 // parameters params ("" and nil for none; see extractTyped).
 func (x *extractor) fileTyped(loc, name, mt string, params map[string]string, data []byte, depth int) (known bool) {
+	known = true
+	x.guarded(loc, func() { known = x.classify(loc, name, mt, params, data, depth) })
+	return known
+}
+
+// guarded runs f, which gives untrusted data to a parser, and records a
+// panic.
+func (x *extractor) guarded(loc string, f func()) {
 	defer func() {
-		if r := recover(); r != nil { // third-party parsers on hostile input
+		if r := recover(); r != nil {
 			x.problem(loc, fmt.Sprintf("분석 중 오류 (%v)", r))
-			known = true
 		}
 	}()
+	f()
+}
+
+func (x *extractor) classify(loc, name, mt string, params map[string]string, data []byte, depth int) bool {
 	ext := strings.ToLower(path.Ext(name))
 	switch {
 	case bytes.HasPrefix(data, []byte("PK\x03\x04")) || bytes.HasPrefix(data, []byte("PK\x05\x06")):
@@ -455,8 +531,7 @@ func (x *extractor) fileTyped(loc, name, mt string, params map[string]string, da
 	case bytes.HasPrefix(data, oleMagic):
 		x.ole(loc, data, depth)
 	case bytes.HasPrefix(data, []byte("%PDF")):
-		x.pdf(loc, data)
-		x.pdfImages(loc, data)
+		x.pdfIsolated(loc, data)
 	case bytes.HasPrefix(data, []byte{0x1f, 0x8b}):
 		x.gzip(loc, name, data, depth)
 	case bytes.HasPrefix(data, []byte("BZh")) && len(data) > 4 && data[3] >= '1' && data[3] <= '9':
@@ -476,7 +551,7 @@ func (x *extractor) fileTyped(loc, name, mt string, params map[string]string, da
 			x.text(loc, name, mt, params, data, depth)
 		}
 	case isHEIF(data):
-		x.images = append(x.images, Image{Location: loc, Data: data, Kind: KindHEIF,
+		x.keepImage(Image{Location: loc, Data: data, Kind: KindHEIF,
 			Reason: "HEIC/AVIF 이미지 (변환 도구 없음, 검사 불가)"})
 	case looksLikeMessage(ext, data):
 		// A message attached as a plain file (octet-stream, text/plain, an
@@ -604,13 +679,24 @@ func declaredUTF16Text(mt string, params map[string]string, ext string, data []b
 // files of their own.
 func (x *extractor) text(loc, name, mt string, params map[string]string, data []byte, depth int) {
 	ext := strings.ToLower(path.Ext(name))
-	rs := textReadings(mt, params, data, isHTMLType(mt) || isHTMLName(ext))
+	html := isHTMLType(mt) || isHTMLName(ext)
+	if !html && params["charset"] == "" && !strings.EqualFold(strings.TrimSpace(params["format"]), "flowed") &&
+		x.longText(loc, ext, data) {
+		return
+	}
+	// The readings, and what is joined of them, are copies.
+	copies := int64(textCopies * len(data))
+	if !x.hold(loc, copies) {
+		return
+	}
+	defer func() { x.drop(copies) }()
+	rs := textReadings(mt, params, data, html)
 	t := mimeproc.JoinReadings(rs)
 	if ext == ".tsv" {
 		// Tab-separated cells: a cell boundary, not a separator inside
 		// one value (see cellSep). Rows end with one too, so an empty first
 		// cell does not join a row to the one before.
-		t = strings.NewReplacer("\t", cellSep, "\n", cellSep+"\n").Replace(t)
+		t = tsvCells.Replace(t)
 	}
 	x.add(loc, t)
 	if mimeproc.HasBinHex(data) {
@@ -625,18 +711,19 @@ func (x *extractor) text(loc, name, mt string, params map[string]string, data []
 			return
 		}
 		fname := mimeproc.SanitizeFilename(f.Name)
+		sub := under(loc, fname)
 		if decodedIsText(f.Data) {
 			// Too short to be a file, or text: scanned as text, never
 			// reported as uninspectable (a prose "begin" line decodes to
 			// a few junk bytes).
-			x.add(loc+" > "+fname, decodeText(f.Data))
+			x.add(sub, decodeText(f.Data))
 			continue
 		}
 		if depth+1 >= x.lim.MaxDepth {
-			x.tooDeep(loc + " > " + fname)
+			x.tooDeep(sub)
 			return
 		}
-		x.file(loc+" > "+fname, fname, f.Data, depth+1)
+		x.file(sub, fname, f.Data, depth+1)
 	}
 }
 
@@ -653,31 +740,19 @@ func decodedIsText(b []byte) bool {
 
 // ---- ZIP: plain archives and OOXML / HWPX / ODF documents ----
 
-// readZip reads one zip entry within the budget. stop is set when the
-// budget or ctx ended the walk; b is nil (and the problem recorded) when
-// only this entry could not be read.
-func (x *extractor) readZip(loc string, f *zip.File) (b []byte, stop bool) {
-	if x.exhausted(loc) {
-		return nil, true
-	}
-	rc, err := f.Open()
-	if err != nil {
-		x.problem(loc, "압축 해제 실패")
-		return nil, false
-	}
-	defer rc.Close()
-	b, ok, err := x.read(loc, rc)
-	if !ok {
-		return nil, true
-	}
-	if err != nil {
-		x.problem(loc, "압축 해제 실패")
-		return nil, false
-	}
-	return b, false
-}
+// maxZipDirectory bounds the entries of the directory of a zip file, which is
+// read whole (a few hundred bytes of memory for 46 bytes that compress to
+// nothing). MaxEntries of them are read.
+const maxZipDirectory = 100_000
+
+// tsvCells makes the cells of tab-separated text cells.
+var tsvCells = strings.NewReplacer("\t", cellSep, "\n", cellSep+"\n")
 
 func (x *extractor) zip(loc string, data []byte, depth int) {
+	if bytes.Count(data, []byte("PK\x01\x02")) > max(maxZipDirectory, x.lim.MaxEntries) {
+		x.tooMany(loc, "압축파일")
+		return
+	}
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		x.problem(loc, "손상된 압축파일")
@@ -705,17 +780,17 @@ func (x *extractor) zip(loc string, data []byte, depth int) {
 			x.tooMany(loc, "압축파일")
 			return
 		}
-		sub := loc + " > " + f.Name
+		sub := under(loc, f.Name)
 		if f.Flags&0x1 != 0 {
 			x.locked(sub, "암호가 설정된 압축파일")
 			continue
 		}
-		b, stop := x.readZip(sub, f)
+		stop, err := x.entry(sub, f.Name, f.Open, func(b []byte, _ error) { x.file(sub, f.Name, b, depth+1) })
 		if stop {
 			return
 		}
-		if b != nil {
-			x.file(sub, f.Name, b, depth+1)
+		if err != nil {
+			x.problem(sub, "압축 해제 실패")
 		}
 	}
 }
@@ -743,20 +818,22 @@ func (x *extractor) officeZip(loc string, zr *zip.Reader, depth int) {
 	defer w.close()
 	// The string table of a workbook is needed to read its sheets, which
 	// usually come first.
-	var table []byte
-	var tableFile *zip.File
+	shared := &stringTable{}
 	for _, f := range zr.File {
 		if n := strings.ToLower(f.Name); strings.HasSuffix(n, "/sharedstrings.xml") {
-			b, stop := x.readZip(loc+" > "+f.Name, f)
+			held, stop := x.xmlPart(under(loc, f.Name), f, true, 2, func(r io.Reader, _ int, _ bool) int64 {
+				shared = sharedStrings(r, func() bool { return x.cancelled(loc) })
+				return shared.size()
+			})
+			defer x.drop(held)
 			if stop {
 				return
 			}
-			table, tableFile = b, f
 			break
 		}
 	}
-	shared := sharedStrings(table, func() bool { return x.cancelled(loc) })
 	examined := 0
+	table := true // the first string table was charged above
 	for _, f := range zr.File {
 		if x.cancelled(loc) {
 			return
@@ -773,28 +850,36 @@ func (x *extractor) officeZip(loc string, zr *zip.Reader, depth int) {
 			x.tooMany(loc, "문서")
 			return
 		}
-		sub := loc + " > " + f.Name
-		b, stop := table, false
-		if f != tableFile {
-			b, stop = x.readZip(sub, f)
+		sub := under(loc, f.Name)
+		if kind == officeXML {
+			charge := !table || !strings.HasSuffix(n, "/sharedstrings.xml")
+			table = table && charge
+			_, stop := x.xmlPart(sub, f, charge, 0, func(r io.Reader, size int, sheet bool) int64 {
+				out := x.xmlOut(loc, w, size)
+				if sheet {
+					xmlTextShared(out, r, shared)
+				} else {
+					xmlText(out, r)
+				}
+				w.write("\n")
+				return 0
+			})
+			if stop {
+				return
+			}
+			continue
 		}
+		stop, err := x.entry(sub, f.Name, f.Open, func(b []byte, _ error) {
+			if len(b) > 0 {
+				x.officeBinary(sub, f.Name, n, b, depth, kind == officeQuiet)
+			}
+		})
 		if stop {
 			return
 		}
-		if len(b) == 0 {
-			continue
+		if err != nil {
+			x.problem(sub, "압축 해제 실패")
 		}
-		if kind == officeXML {
-			out := x.xmlOut(loc, w, len(b))
-			if bytes.Contains(b, []byte("sheetData")) {
-				xmlTextShared(out, b, shared)
-			} else {
-				xmlText(out, b)
-			}
-			w.write("\n")
-			continue
-		}
-		x.officeBinary(sub, f.Name, n, b, depth, kind == officeQuiet)
 	}
 }
 
@@ -879,6 +964,7 @@ type xmlOut struct {
 	write func(string) bool
 	stop  func() bool
 	grow  func(n int) bool
+	keep  func(n int) bool // takes memory for n bytes; n < 0 gives it back
 }
 
 // xmlOut writes to w within the budget. A sheet of n bytes of XML may grow by
@@ -906,6 +992,12 @@ func (x *extractor) xmlOut(loc string, w *textWriter, n int) xmlOut {
 			return false
 		}
 		return true
+	}, keep: func(n int) bool {
+		if n < 0 {
+			x.drop(int64(-n))
+			return true
+		}
+		return x.hold(loc, int64(n))
 	}}
 }
 
@@ -920,8 +1012,8 @@ const (
 	xmlStopEvery = 1 << 12
 )
 
-func xmlText(out xmlOut, b []byte) {
-	xmlTextShared(out, b, nil)
+func xmlText(out xmlOut, r io.Reader) {
+	xmlTextShared(out, r, nil)
 }
 
 // maxSharedCell is the longest shared string (bytes) repeated in the cells
@@ -942,6 +1034,9 @@ type stringTable struct {
 	ends []uint32 // the end of each string in data
 }
 
+// size is the memory the table takes.
+func (t *stringTable) size() int64 { return int64(cap(t.data) + 4*cap(t.ends)) }
+
 func (t *stringTable) get(i int) (string, bool) {
 	if i < 0 || i >= len(t.ends) {
 		return "", false
@@ -955,10 +1050,10 @@ func (t *stringTable) get(i int) (string, bool) {
 
 // sharedStrings reads the string table of a workbook ("" for a string
 // over maxSharedCell) until stop. Line breaks in a cell do not end its row.
-func sharedStrings(b []byte, stop func() bool) *stringTable {
+func sharedStrings(r io.Reader, stop func() bool) *stringTable {
 	out := &stringTable{}
 	inCell := strings.NewReplacer("\n", "\v", "\r", "\v", "\t", "\v", cellSep, "")
-	d := xml.NewDecoder(bytes.NewReader(b))
+	d := xml.NewDecoder(r)
 	d.Strict = false
 	var cur strings.Builder
 	in := false
@@ -1002,8 +1097,9 @@ func cellColumn(ref string) int {
 // worksheet, whose rows are written as they are displayed: one cellSep after
 // each cell, gaps included, shared strings in place of their index, and
 // formulas after the sheet, apart from the values computed from them.
-func xmlTextShared(out xmlOut, b []byte, shared *stringTable) {
+func xmlTextShared(out xmlOut, r io.Reader, shared *stringTable) {
 	var formulas, value strings.Builder
+	kept := 0 // of formulas, taken with out.keep
 	col, inCell, inValue, inFormula, isShared, hasValue := 0, false, false, false, false, false
 	if shared != nil {
 		defer func() {
@@ -1012,11 +1108,15 @@ func xmlTextShared(out xmlOut, b []byte, shared *stringTable) {
 			}
 			out.write("\n")
 			out.write(formulas.String())
+			formulas.Reset()
+			if kept > 0 {
+				out.keep(-kept)
+			}
 		}()
 	}
 	alive := true
 	write := func(s string) { alive = alive && out.write(s) }
-	d := xml.NewDecoder(bytes.NewReader(b))
+	d := xml.NewDecoder(r)
 	d.Strict = false
 	for n := 1; alive; n++ {
 		// Raw: no stack of open elements, which unclosed ones would grow, and
@@ -1030,7 +1130,12 @@ func xmlTextShared(out xmlOut, b []byte, shared *stringTable) {
 			text := plainSeparators(stripCellSep(string(t)))
 			switch {
 			case inFormula:
-				formulas.WriteString(text)
+				// The builder grows by doubling, and copies.
+				if formulas.WriteString(text); 3*formulas.Len() > kept {
+					n := max(2*kept, 3*formulas.Len(), 1<<20)
+					alive = alive && out.keep(n-kept)
+					kept = n
+				}
 			case inValue && value.Len()+len(text) <= maxIndexLen:
 				value.WriteString(text)
 			case inValue: // longer than any index: not one
@@ -1115,14 +1220,14 @@ func xmlTextShared(out xmlOut, b []byte, shared *stringTable) {
 
 // ---- OLE compound files: HWP 5, legacy Office, encrypted OOXML ----
 
-func (x *extractor) ole(loc string, data []byte, depth int) {
+// oleRead hands the streams of a compound file to use. It runs in a child
+// (oleStreams): the library keeps several times the size of the directory,
+// and follows it recursively.
+func (x *extractor) oleRead(loc string, data []byte, use func(key string, b []byte)) error {
 	doc, err := mscfb.New(bytes.NewReader(data))
 	if err != nil {
-		x.problem(loc, "손상된 문서")
-		return
+		return errors.New("손상된 문서")
 	}
-	streams := map[string][]byte{}
-	var order []string
 	for f, err := doc.Next(); err == nil; f, err = doc.Next() {
 		if f.Size <= 0 {
 			continue
@@ -1135,14 +1240,31 @@ func (x *extractor) ole(loc string, data []byte, depth int) {
 		// streams are not bounded by the file size.
 		b, ok, err := x.read(loc, io.LimitReader(f, f.Size))
 		if !ok {
-			return
+			return nil
 		}
 		if err != nil {
 			continue
 		}
-		key := strings.Join(append(append([]string{}, f.Path...), f.Name), "/")
-		streams[key] = b
-		order = append(order, key)
+		key := ""
+		for _, dir := range f.Path[:min(len(f.Path), 16)] {
+			key += dir + "/"
+		}
+		use(strings.ReplaceAll(key+f.Name, "\x00", ""), b)
+	}
+	return nil
+}
+
+func (x *extractor) ole(loc string, data []byte, depth int) {
+	list, held, ok := x.oleStreams(loc, data)
+	if !ok {
+		return
+	}
+	defer func() { x.drop(held) }()
+	streams := map[string][]byte{}
+	var order []string
+	for _, s := range list {
+		streams[s.key] = s.data
+		order = append(order, s.key)
 	}
 	if _, ok := streams["EncryptedPackage"]; ok {
 		x.locked(loc, "암호가 설정된 문서")
@@ -1165,7 +1287,7 @@ func (x *extractor) ole(loc string, data []byte, depth int) {
 		b := streams[k]
 		if strings.HasSuffix(k, "Ole10Native") {
 			if name, inner, ok := ole10Native(b); ok {
-				x.embedded(loc+" > "+name, name, inner, depth)
+				x.embedded(under(loc, name), name, inner, depth)
 				continue
 			}
 		}
@@ -1173,7 +1295,12 @@ func (x *extractor) ole(loc string, data []byte, depth int) {
 			x.embedded(loc+" > "+k, k, b, depth)
 			continue
 		}
+		copies := int64(2 * len(b))
+		if !x.hold(loc, copies) {
+			return
+		}
 		w.write(printableRuns(b) + "\n")
+		x.drop(copies)
 	}
 }
 
@@ -1257,23 +1384,25 @@ func (x *extractor) hwp(loc string, fh []byte, streams map[string][]byte, order 
 		if !strings.HasPrefix(k, "BodyText/Section") {
 			continue
 		}
-		b := streams[k]
-		if compressed {
-			r := flate.NewReader(bytes.NewReader(b))
-			d, ok, err := x.read(loc, r)
-			r.Close()
-			if !ok {
-				break
-			}
-			if err != nil && len(d) == 0 {
+		body := func(b []byte, err error) {
+			if err != nil && len(b) == 0 {
 				x.problem(loc, "HWP 본문 해제 실패")
-				continue
+				return
 			}
-			b = d
+			copies := int64(3 * len(b))
+			if !x.hold(loc, copies) {
+				return
+			}
+			var sb strings.Builder
+			hwpRecords(&sb, b)
+			w.write(sb.String())
+			x.drop(copies)
 		}
-		var sb strings.Builder
-		hwpRecords(&sb, b)
-		w.write(sb.String())
+		if !compressed {
+			body(streams[k], nil)
+		} else if x.whole(loc, inflater(streams[k]), body) {
+			break
+		}
 	}
 	w.close()
 
@@ -1284,29 +1413,36 @@ func (x *extractor) hwp(loc string, fh []byte, streams map[string][]byte, order 
 			continue
 		}
 		b := streams[k]
-		if compressed {
-			r := flate.NewReader(bytes.NewReader(b))
-			d, ok, err := x.read(loc, r)
-			r.Close()
-			if !ok {
-				break
-			}
+		if !compressed {
+			x.hwpBinary(loc, k, b, depth)
+		} else if x.whole(loc, inflater(b), func(d []byte, err error) {
 			if err == nil || len(d) > 0 {
 				b = d
 			}
+			x.hwpBinary(loc, k, b, depth)
+		}) {
+			break
 		}
-		switch {
-		case isImage(b):
-			x.addImage(loc+" > "+k, b)
-		case len(b) > 4 && bytes.HasPrefix(b[4:], oleMagic):
-			// An embedded OLE object (BINxxxx.OLE): a length, then the
-			// compound file.
-			x.embedded(loc+" > "+k, k, b[4:], depth)
-		case isContainer(b):
-			x.embedded(loc+" > "+k, k, b, depth)
-		case isTextLike("", b):
-			x.add(loc+" > "+k, decodeText(b))
-		}
+	}
+}
+
+func inflater(b []byte) func() (io.ReadCloser, error) {
+	return func() (io.ReadCloser, error) { return flate.NewReader(bytes.NewReader(b)), nil }
+}
+
+// hwpBinary reads one picture or object (BinData/...) of an HWP document.
+func (x *extractor) hwpBinary(loc, k string, b []byte, depth int) {
+	switch {
+	case isImage(b):
+		x.addImage(loc+" > "+k, b)
+	case len(b) > 4 && bytes.HasPrefix(b[4:], oleMagic):
+		// An embedded OLE object (BINxxxx.OLE): a length, then the
+		// compound file.
+		x.embedded(loc+" > "+k, k, b[4:], depth)
+	case isContainer(b):
+		x.embedded(loc+" > "+k, k, b, depth)
+	case isTextLike("", b):
+		x.add(loc+" > "+k, decodeText(b))
 	}
 }
 
@@ -1407,12 +1543,13 @@ func printableRuns(b []byte) string {
 // addPDFRender queues the whole PDF for poppler (once per location).
 func (x *extractor) addPDFRender(loc string, data []byte, reason string, needText bool) {
 	for i := range x.images {
-		if x.images[i].Kind == KindPDF && x.images[i].Location == loc {
+		// (Another file of an archive may have the same name.)
+		if im := &x.images[i]; im.Kind == KindPDF && im.Location == loc && (im.Data == nil || &im.Data[0] == &data[0]) {
 			x.images[i].NeedText = x.images[i].NeedText || needText
 			return
 		}
 	}
-	x.images = append(x.images, Image{Location: loc, Data: data, Kind: KindPDF, Reason: reason, NeedText: needText})
+	x.keepImage(Image{Location: loc, Data: data, Kind: KindPDF, Reason: reason, NeedText: needText})
 }
 
 // pdf extracts the text layer. When the built-in parser cannot open the file
@@ -1513,6 +1650,7 @@ const (
 	maxPDFTreeDepth = 64      // page tree levels, /Parent steps
 	maxPDFNodes     = 1 << 17 // page tree nodes
 	maxPDFFormDepth = 12      // Form XObjects drawn inside each other
+	maxPDFSteps     = 1 << 32 // see pdfFont.cost
 )
 
 // pdfRef identifies a PDF object: the reference a value was read through,
@@ -1548,6 +1686,7 @@ type pdfWalk struct {
 	w       *pdfText
 	fonts   map[pdfFontKey]*pdfFont // parsed once per font object, whatever it is called
 	forms   map[[2]pdfRef]bool      // Form XObjects (with their resources) already read
+	steps   int                     // left for the parser's decoding of character maps
 	nodes   int
 	cycle   bool // a /Kids or /Parent reference pointed back
 	tooDeep bool // a nesting limit was reported
@@ -1594,7 +1733,7 @@ func (x *extractor) pdfText(loc string, r *pdf.Reader, w *pdfText) (err error) {
 			}
 		}
 	}()
-	pw := &pdfWalk{x: x, loc: loc, w: w, fonts: map[pdfFontKey]*pdfFont{}, forms: map[[2]pdfRef]bool{}}
+	pw := &pdfWalk{x: x, loc: loc, w: w, steps: maxPDFSteps, fonts: map[pdfFontKey]*pdfFont{}, forms: map[[2]pdfRef]bool{}}
 	root := r.Trailer().Key("Root").Key("Pages")
 	pw.pages(root, 0, map[pdfRef]bool{pdfRefOf(root): true})
 	if pw.cycle {
@@ -1723,7 +1862,10 @@ func (pw *pdfWalk) content(strm, res pdf.Value, depth int) {
 	show := func(raw string) {
 		t := raw
 		if at.font != nil {
-			t = at.font.decode(raw)
+			if pw.steps -= at.font.cost * len(raw); pw.steps < 0 {
+				pw.limit("PDF 글꼴 문자표 해석 한도 초과 (일부 미검사)", true)
+			}
+			t = at.font.decode(raw, func(n int) bool { return int64(n) <= x.budget && !x.cancelled(loc) })
 		}
 		if !utf8.ValidString(t) {
 			t = strings.ToValidUTF8(t, "\uFFFD")
@@ -1759,6 +1901,9 @@ func (pw *pdfWalk) content(strm, res pdf.Value, depth int) {
 			at.font, at.size = nil, args[1].Float64()
 			if f, ok := fonts[args[0].Name()]; ok {
 				f.load()
+				if f.uni != nil && f.uni.over {
+					pw.limit("PDF 글꼴 문자표 크기 한도 초과 (일부 미검사)", false)
+				}
 				at.font = f
 			}
 		case "\"":

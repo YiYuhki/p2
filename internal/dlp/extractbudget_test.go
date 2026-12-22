@@ -240,7 +240,7 @@ func TestExtractStopsOnContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	data := zipFiles(t, map[string][]byte{"a.txt": []byte(testRRN)})
-	ex := extract(ctx, "첨부 a.zip", "a.zip", data, DefaultLimits(), 1<<20, builtinOverlap, extractImageOpts,
+	ex := extract(ctx, "첨부 a.zip", "a.zip", data, DefaultLimits(), 1<<20, builtinOverlap(), extractImageOpts,
 		func(string) func(string, int, int, bool) { return func(string, int, int, bool) {} })
 	if !ex.Truncated || len(ex.Problems) == 0 {
 		t.Fatalf("cancelled extraction not truncated: %+v", ex)
@@ -252,9 +252,9 @@ func TestExtractStopsOnContext(t *testing.T) {
 // bulk thresholds applied per chunk.
 func TestChunkOverlapAndAdditiveCounts(t *testing.T) {
 	lim := smallLimits()
-	size := max(lim.MaxTextPerFile, 2*builtinOverlap)
+	size := max(lim.MaxTextPerFile, 2*builtinOverlap())
 	jwt := "eyJ" + strings.Repeat("a", 3000) + ".eyJ" + strings.Repeat("b", 3000) + ".sig" + strings.Repeat("c", 20)
-	for _, at := range []int{size - 2000, size - builtinOverlap/2 - 100, size - builtinOverlap + 50} {
+	for _, at := range []int{size - 2000, size - builtinOverlap()/2 - 100, size - builtinOverlap() + 50} {
 		data := strings.Repeat("x ", at/2) + jwt + "\n" + strings.Repeat("y ", size)
 		rep := scanWith(t, lim, attachmentsMail(map[string][]byte{"t.txt": []byte(data)}))
 		if f, ok := ids(rep.Findings)["jwt"]; !ok || f.Count != 1 {
@@ -268,7 +268,7 @@ func TestChunkOverlapAndAdditiveCounts(t *testing.T) {
 		for i := 0; i < 4; i++ {
 			fmt.Fprintf(&b, "연락처 010-%04d-%04d\n", c, 1000+i)
 		}
-		b.WriteString(strings.Repeat("z", size-builtinOverlap/2))
+		b.WriteString(strings.Repeat("z", size-builtinOverlap()/2))
 	}
 	rep := scanWith(t, lim, attachmentsMail(map[string][]byte{"p.txt": []byte(b.String())}))
 	if f, ok := ids(rep.Findings)["kr_mobile"]; !ok || f.Count != 12 {
