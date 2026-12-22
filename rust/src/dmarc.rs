@@ -51,6 +51,8 @@ impl<R: Resolver> Evaluator<R> {
         dkim: &[Signature],
     ) -> Result {
         let from = sanitize(from_domain.trim()).to_ascii_lowercase();
+        // (The names mail software takes it for, "ｖictim.com" as well.)
+        let from = crate::dns::to_ascii(&from).unwrap_or(from);
         if from.is_empty() {
             return mk("dmarc=none".into(), "none", "");
         }
@@ -334,6 +336,30 @@ mod tests {
             .await;
         assert_eq!(r.verdict, "temperror");
         assert_eq!(r.policy, "reject");
+    }
+
+    /// A From domain that cannot exist, below one that can: the
+    /// organizational domain's policy applies.
+    #[tokio::test]
+    async fn impossible_from_domains_get_the_organizational_policy() {
+        let e = Evaluator::new(
+            Static::default().with_txt("_dmarc.victim.com", &["v=DMARC1; p=reject"]),
+            Duration::from_secs(1),
+        );
+        for from in [
+            "a..victim.com",
+            ".victim.com",
+            &format!("{}.victim.com", "a".repeat(64)),
+            "-x.victim.com",
+            "\u{ff56}ictim.com",
+        ] {
+            let r = e.evaluate(from, "none", "", &[]).await;
+            assert_eq!(
+                (&r.verdict[..], &r.policy[..]),
+                ("fail", "reject"),
+                "{from}"
+            );
+        }
     }
 
     #[tokio::test]

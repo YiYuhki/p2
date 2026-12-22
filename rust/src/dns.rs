@@ -57,13 +57,44 @@ impl<T: Resolver + ?Sized> Resolver for std::sync::Arc<T> {
     }
 }
 
-fn fqdn(name: &str) -> String {
-    let n = name.trim();
-    if n.ends_with('.') {
-        n.to_string()
-    } else {
-        format!("{n}.")
+/// `name` in ASCII (IDNA for labels with other letters); None when it is no
+/// domain name.
+pub fn to_ascii(name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_ascii() {
+        return Some(name.to_ascii_lowercase());
     }
+    let n = hickory_resolver::proto::rr::Name::from_utf8(name).ok()?;
+    Some(n.to_ascii().to_ascii_lowercase())
+}
+
+/// Whether a name can exist in the DNS, by the rules of Go's resolver: labels
+/// of 1 to 63 letters, digits, "-" and "_", not starting or ending with "-",
+/// 253 characters in all, and not only digits.
+fn is_domain_name(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    name.len() <= 253
+        && name.bytes().any(|b| !b.is_ascii_digit() && b != b'.')
+        && name.split('.').all(|l| {
+            (1..=63).contains(&l.len())
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
+/// The name to ask for. One that cannot exist is not found, never a temporary
+/// failure: names come from the mail being checked, and a sender could
+/// otherwise turn a DMARC failure into a "try again later" at will.
+fn lookup_name(name: &str) -> Result<hickory_resolver::proto::rr::Name> {
+    let ascii = to_ascii(name)
+        .filter(|n| is_domain_name(n))
+        .ok_or(DnsError::NotFound)?;
+    let mut n =
+        hickory_resolver::proto::rr::Name::from_ascii(&ascii).map_err(|_| DnsError::NotFound)?;
+    n.set_fqdn(true);
+    Ok(n)
 }
 
 /// hickory-resolver backed implementation using the system configuration
@@ -105,7 +136,11 @@ fn classify(e: hickory_resolver::net::NetError) -> DnsError {
 impl Resolver for Hickory {
     async fn txt(&self, name: &str) -> Result<Vec<String>> {
         use hickory_resolver::proto::rr::RData;
-        let l = self.inner.txt_lookup(fqdn(name)).await.map_err(classify)?;
+        let l = self
+            .inner
+            .txt_lookup(lookup_name(name)?)
+            .await
+            .map_err(classify)?;
         let out: Vec<String> = l
             .answers()
             .iter()
@@ -126,13 +161,21 @@ impl Resolver for Hickory {
     }
 
     async fn ip(&self, name: &str) -> Result<Vec<IpAddr>> {
-        let l = self.inner.lookup_ip(fqdn(name)).await.map_err(classify)?;
+        let l = self
+            .inner
+            .lookup_ip(lookup_name(name)?)
+            .await
+            .map_err(classify)?;
         Ok(l.iter().collect())
     }
 
     async fn mx(&self, name: &str) -> Result<Vec<String>> {
         use hickory_resolver::proto::rr::RData;
-        let l = self.inner.mx_lookup(fqdn(name)).await.map_err(classify)?;
+        let l = self
+            .inner
+            .mx_lookup(lookup_name(name)?)
+            .await
+            .map_err(classify)?;
         let mut v: Vec<(u16, String)> = l
             .answers()
             .iter()
@@ -185,6 +228,10 @@ impl Static {
     fn key(name: &str) -> String {
         name.trim().trim_end_matches('.').to_ascii_lowercase()
     }
+    /// The key of a name asked for.
+    fn asked(name: &str) -> Result<String> {
+        Ok(Self::key(&lookup_name(name)?.to_ascii()))
+    }
     fn check_temp(&self, k: &str) -> Result<()> {
         if self.temp.iter().any(|t| Self::key(t) == k) {
             return Err(DnsError::Temp("servfail".into()));
@@ -235,17 +282,17 @@ fn found<T: Clone>(m: &HashMap<String, Vec<T>>, k: &str) -> Result<Vec<T>> {
 #[async_trait]
 impl Resolver for Static {
     async fn txt(&self, name: &str) -> Result<Vec<String>> {
-        let k = Self::key(name);
+        let k = Self::asked(name)?;
         self.check_temp(&k)?;
         found(&self.txt, &k)
     }
     async fn ip(&self, name: &str) -> Result<Vec<IpAddr>> {
-        let k = Self::key(name);
+        let k = Self::asked(name)?;
         self.check_temp(&k)?;
         found(&self.ip, &k)
     }
     async fn mx(&self, name: &str) -> Result<Vec<String>> {
-        let k = Self::key(name);
+        let k = Self::asked(name)?;
         self.check_temp(&k)?;
         found(&self.mx, &k)
     }
@@ -261,12 +308,59 @@ impl Resolver for Static {
 /// The organizational (registrable) domain per the Public Suffix List, or ""
 /// when the name is itself a public suffix or invalid.
 pub fn org_domain(domain: &str) -> String {
-    let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    psl::domain_str(&d).map(str::to_string).unwrap_or_default()
+    let d = to_ascii(domain).unwrap_or_else(|| domain.trim().to_ascii_lowercase());
+    let d = d.trim_end_matches('.');
+    psl::domain_str(d).map(str::to_string).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn impossible_names_are_not_found() {
+        use super::*;
+        let long = "a".repeat(64);
+        let total = format!("{}victim.com", "abcdefg.".repeat(31));
+        let bad = [
+            "",
+            ".",
+            "a..victim.com",
+            ".victim.com",
+            &format!("{long}.victim.com"),
+            &format!("{long}._domainkey.victim.com"),
+            &total,
+            "a\\._domainkey.victim.com",
+            "a\\9.victim.com",
+            "a b.victim.com",
+            "-a.victim.com",
+            "a-.victim.com",
+            "1.2.3.4",
+            "a\u{0}.victim.com",
+        ];
+        for n in bad {
+            assert_eq!(lookup_name(n), Err(DnsError::NotFound), "{n:?}");
+            let r = Static::default().with_temp(n);
+            assert_eq!(r.txt(n).await, Err(DnsError::NotFound), "{n:?}");
+        }
+        for (n, want) in [
+            (
+                "Sel_1._domainkey.Victim.com",
+                "sel_1._domainkey.victim.com.",
+            ),
+            ("_dmarc.\u{d68c}\u{c0ac}.kr", "_dmarc.xn--vf4b131b.kr."),
+            ("1.2.0.192.zen.example.", "1.2.0.192.zen.example."),
+        ] {
+            assert_eq!(lookup_name(n).unwrap().to_ascii(), want);
+        }
+        for (d, org) in [
+            ("a..victim.com", "victim.com"),
+            (".victim.com", "victim.com"),
+            (&format!("{long}.victim.com"), "victim.com"),
+            ("\u{ff56}ictim.com", "victim.com"),
+        ] {
+            assert_eq!(org_domain(d), org, "{d:?}");
+        }
+    }
+
     use super::*;
 
     #[test]

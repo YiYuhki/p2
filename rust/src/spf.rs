@@ -226,6 +226,24 @@ impl<R: Resolver> Checker<R> {
     }
 
     async fn matches(&self, cx: &mut Ctx<'_>, domain: &str, mech: &str, depth: u32) -> Eval<bool> {
+        let spec = mech.split('/').next().unwrap_or("");
+        if !client_named(spec) {
+            return self.mechanism(cx, domain, mech, depth).await;
+        }
+        let limit = self.timeout / 3;
+        match tokio::time::timeout(limit, self.mechanism(cx, domain, mech, depth)).await {
+            Ok(Err(Abort::Temp)) | Err(_) => Ok(false),
+            Ok(r) => r,
+        }
+    }
+
+    async fn mechanism(
+        &self,
+        cx: &mut Ctx<'_>,
+        domain: &str,
+        mech: &str,
+        depth: u32,
+    ) -> Eval<bool> {
         let (name, arg) = match mech.find([':', '/']) {
             Some(i) => (&mech[..i], &mech[i..]),
             None => (mech, ""),
@@ -303,7 +321,12 @@ impl<R: Resolver> Checker<R> {
                 bump(cx)?;
                 if cx.names.is_none() {
                     cx.names = Some(Vec::new());
-                    let names = match self.resolver.ptr(cx.ip).await {
+                    // All of it is asked of the client's own DNS, which must
+                    // not use up the time of the rest.
+                    let until = tokio::time::Instant::now() + self.timeout / 3;
+                    let late = || DnsError::Temp("timed out".into());
+                    let names = tokio::time::timeout_at(until, self.resolver.ptr(cx.ip)).await;
+                    let names = match names.unwrap_or_else(|_| Err(late())) {
                         Ok(n) => n,
                         Err(DnsError::NotFound) => {
                             void(cx)?;
@@ -316,7 +339,8 @@ impl<R: Resolver> Checker<R> {
                     };
                     let mut valid = Vec::new();
                     for n in names.into_iter().take(MAX_MX_PTR) {
-                        let ips = self.resolver.ip(&n).await.unwrap_or_default();
+                        let ips = tokio::time::timeout_at(until, self.resolver.ip(&n)).await;
+                        let ips = ips.unwrap_or_else(|_| Err(late())).unwrap_or_default();
                         let me = cx.ip.to_canonical();
                         if ips.iter().any(|i| i.to_canonical() == me) {
                             valid.push(n);
@@ -439,6 +463,16 @@ impl<R: Resolver> Checker<R> {
         }
         Ok(out)
     }
+}
+
+/// Whether a domain-spec ends in a macro the client fills in (HELO name, local
+/// part, its own name): the lookup goes to a zone of its choosing, whose
+/// failure must not make the result a temporary one.
+fn client_named(spec: &str) -> bool {
+    let macro_ = spec
+        .strip_suffix('}')
+        .and_then(|s| s.rfind("%{").map(|i| &s[i + 2..]));
+    macro_.is_some_and(|m| m.starts_with(['h', 'H', 'l', 'L', 'p', 'P']))
 }
 
 /// Applies a macro transformer: `[digits][r][delimiters]`.
@@ -613,6 +647,56 @@ mod tests {
         assert_eq!(host(&c, "100.64.0.1", "example.com").await, Value::Pass);
         assert_eq!(host(&c, "9.9.9.9", "example.com").await, Value::Fail);
         assert_eq!(host(&c, "100.64.0.1", "sub.example.com").await, Value::Pass);
+    }
+
+    /// What the client's own DNS answers, or does not, never makes a result
+    /// temporary.
+    #[tokio::test]
+    async fn client_dns_failures_are_no_temperror() {
+        /// PTR and everything below attacker.net never answer.
+        struct Stalling(Static);
+        #[async_trait]
+        impl Resolver for Stalling {
+            async fn txt(&self, n: &str) -> crate::dns::Result<Vec<String>> {
+                self.0.txt(n).await
+            }
+            async fn ip(&self, n: &str) -> crate::dns::Result<Vec<IpAddr>> {
+                if n.ends_with("attacker.net") {
+                    std::future::pending::<()>().await;
+                }
+                self.0.ip(n).await
+            }
+            async fn mx(&self, n: &str) -> crate::dns::Result<Vec<String>> {
+                self.0.mx(n).await
+            }
+            async fn ptr(&self, _: IpAddr) -> crate::dns::Result<Vec<String>> {
+                std::future::pending().await
+            }
+        }
+        let r = Static::default()
+            .with_txt("ptr.com", &["v=spf1 ptr a:ok.ptr.com -all"])
+            .with_ip("ok.ptr.com", &["192.0.2.9"])
+            .with_txt("exists.com", &["v=spf1 exists:%{h} -all"])
+            .with_txt(
+                "exists2.com",
+                &["v=spf1 exists:%{i}.%{h}._e.exists2.com -all"],
+            )
+            .with_temp("evil.example");
+        let c = Checker::new(Stalling(r), Duration::from_millis(600));
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        for (domain, helo) in [
+            ("ptr.com", "x"),
+            ("exists.com", "attacker.net"),
+            ("exists.com", "evil.example"),
+            ("exists2.com", "a b"),
+            ("exists2.com", &"a".repeat(64)),
+        ] {
+            let r = c.check(ip, helo, &format!("ceo@{domain}")).await;
+            assert_eq!(r.value, "fail", "{domain} {helo}");
+        }
+        // Nor does a HELO name that cannot exist.
+        let r = c.check(ip, "a\\9.ptr.com", "").await;
+        assert_eq!(r.value, "none");
     }
 
     /// The client's names count when they resolve back to it and are the
