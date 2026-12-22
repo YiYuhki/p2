@@ -139,14 +139,8 @@ impl Extractor<'_> {
             Ok(z) => z,
             Err(_) => return self.problem(loc, "손상된 압축파일"),
         };
-        let office = za.file_names().any(|n| {
-            matches!(
-                n.as_deref(),
-                Ok("[Content_Types].xml" | "mimetype" | "META-INF/manifest.xml")
-            )
-        });
-        if office {
-            return self.office(loc, &mut za);
+        if self.is_office_package(&mut za) {
+            return self.office(loc, &mut za, depth);
         }
         if depth >= self.lim.max_depth {
             return self.problem(loc, "압축 중첩 한도 초과");
@@ -196,6 +190,15 @@ impl Extractor<'_> {
         if is_zip(data) {
             return self.zip(loc, data, depth);
         }
+        if let Some(why) = super::scan::encrypted_payload(data) {
+            self.out.encrypted.push(format!("{loc}: {why}"));
+            return;
+        }
+        if String::from_utf8_lossy(&data[..data.len().min(1 << 20)])
+            .contains(super::scan::PGP_ARMOR)
+        {
+            self.out.encrypted.push(format!("{loc}: PGP 암호화 메시지"));
+        }
         let lname = name.to_ascii_lowercase();
         let ext = lname.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
         match crate::mimeproc::decode_text(data, None) {
@@ -205,29 +208,69 @@ impl Extractor<'_> {
         }
     }
 
+    /// The archive really is an OOXML package (a `[Content_Types].xml`
+    /// content-types document) or an ODF / HWPX package (a `mimetype` entry
+    /// naming an ODF or HWPX media type). A marker name alone is not enough:
+    /// anything else is inspected as a plain archive.
+    fn is_office_package(&mut self, za: &mut Archive<'_>) -> bool {
+        const MAX_MARKER: u64 = 64 << 10;
+        let mut marker = |name: &str| -> Option<Vec<u8>> {
+            let i = za.index_for_name(name)?;
+            let f = za.by_index(i).ok()?;
+            if f.size() > MAX_MARKER {
+                return None;
+            }
+            let mut b = Vec::new();
+            f.take(MAX_MARKER).read_to_end(&mut b).ok()?;
+            Some(b)
+        };
+        if let Some(b) = marker("[Content_Types].xml") {
+            let t = String::from_utf8_lossy(&b);
+            if t.contains("<Types")
+                && t.contains("http://schemas.openxmlformats.org/package/2006/content-types")
+            {
+                return true;
+            }
+        }
+        if let Some(b) = marker("mimetype") {
+            let t = String::from_utf8_lossy(&b);
+            let t = t.trim();
+            if t.starts_with("application/vnd.oasis.opendocument.")
+                || t == "application/hwp+zip"
+                || t == "application/haansofthwpx"
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Text of the XML parts of an OOXML / ODF / HWPX package
     /// (word/document.xml, xl/sharedStrings.xml + sheets, ppt/slides/*.xml,
-    /// headers, notes, ...). Pictures are skipped (no OCR in this build).
-    fn office(&mut self, loc: &str, za: &mut Archive<'_>) {
+    /// headers, notes, ...). Every other part is inspected too: embedded
+    /// documents, archives and text go through the normal extraction path
+    /// (depth, entry and inflate limits apply); real images (by magic bytes)
+    /// are skipped (no OCR in this build); anything else is reported as
+    /// uninspectable.
+    fn office(&mut self, loc: &str, za: &mut Archive<'_>, depth: usize) {
         let mut text = String::new();
+        let mut text_full = false;
         let n = za.len();
         for i in 0..n.min(self.lim.max_entries) {
-            let (name, encrypted) = match za.by_index_raw(i) {
+            let (raw_name, is_dir, encrypted) = match za.by_index_raw(i) {
                 Ok(f) => match f.name() {
-                    Ok(name) => (name.to_ascii_lowercase(), f.encrypted()),
-                    Err(_) => continue,
+                    Ok(name) => (name.into_owned(), f.is_dir(), f.encrypted()),
+                    Err(_) => {
+                        self.problem(loc, "손상된 문서 항목");
+                        continue;
+                    }
                 },
-                Err(_) => continue,
+                Err(_) => {
+                    self.problem(loc, "손상된 문서 항목");
+                    continue;
+                }
             };
-            if !name.ends_with(".xml")
-                || name.contains("_rels/")
-                || name.contains("theme")
-                || name.contains("styles")
-                || name.starts_with("[content_types]")
-                || name.contains("settings")
-                || name.contains("fonttable")
-                || name.contains("manifest")
-            {
+            if is_dir {
                 continue;
             }
             if encrypted {
@@ -236,18 +279,31 @@ impl Extractor<'_> {
                     .push(format!("{loc}: 암호가 설정된 문서"));
                 return;
             }
-            match self.read(za, i) {
-                Ok(b) => {
-                    xml_text(&mut text, &b);
-                    text.push('\n');
-                }
-                Err(e) => {
-                    self.problem(loc, &e);
-                    return;
-                }
+            let name = raw_name.to_ascii_lowercase();
+            if name == "mimetype" {
+                continue; // already checked by is_office_package
             }
-            if text.len() > self.lim.max_text_per_file {
-                break;
+            let xml = name.ends_with(".xml") || name.ends_with(".rels");
+            if xml && text_full {
+                continue;
+            }
+            let sub = format!("{loc} > {}", label(&raw_name));
+            let b = match self.read(za, i) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.problem(if xml { loc } else { &sub }, &e);
+                    if self.budget == 0 {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            if xml {
+                xml_text(&mut text, &b);
+                text.push('\n');
+                text_full = text.len() > self.lim.max_text_per_file;
+            } else if !is_image(&b) {
+                self.file(&sub, &raw_name, &b, depth + 1);
             }
         }
         if n > self.lim.max_entries {
@@ -255,6 +311,22 @@ impl Extractor<'_> {
         }
         self.add(loc, text);
     }
+}
+
+/// The data is a raster/vector picture (by magic bytes): PNG, JPEG, GIF,
+/// BMP, TIFF, WebP, EMF or WMF.
+fn is_image(d: &[u8]) -> bool {
+    d.starts_with(b"\x89PNG\r\n\x1a\n")
+        || d.starts_with(b"\xff\xd8\xff")
+        || d.starts_with(b"GIF87a")
+        || d.starts_with(b"GIF89a")
+        || (d.starts_with(b"BM") && d.len() > 14)
+        || d.starts_with(b"II*\0")
+        || d.starts_with(b"MM\0*")
+        || (d.len() >= 12 && &d[..4] == b"RIFF" && &d[8..12] == b"WEBP")
+        || (d.len() >= 44 && d[..4] == [1, 0, 0, 0] && &d[40..44] == b" EMF")
+        || d.starts_with(&[0xd7, 0xcd, 0xc6, 0x9a])
+        || (d.len() >= 18 && (d.starts_with(&[1, 0, 9, 0]) || d.starts_with(&[2, 0, 9, 0])))
 }
 
 /// Separator emitted after an element (by local name) in OOXML/ODF/HWPX.
@@ -317,7 +389,7 @@ pub fn xml_text(out: &mut String, b: &[u8]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
     use zip::write::SimpleFileOptions;
@@ -428,6 +500,95 @@ mod tests {
         let x = extract("a", &z, &Limits::default());
         assert_eq!(x.encrypted.len(), 1, "{x:?}");
         assert!(x.texts.is_empty());
+    }
+
+    #[test]
+    fn office_marker_names_alone_do_not_make_an_office_package() {
+        let s = crate::dlp::Scanner::new(crate::dlp::Options::default()).unwrap();
+        let csv = "이름,주민번호\n김,900101-1234567\n".as_bytes();
+        for marker in ["mimetype", "[Content_Types].xml", "META-INF/manifest.xml"] {
+            let z = build_zip(&[(marker, b"x"), ("명단.csv", csv)]);
+            let x = extract("a.zip", &z, &Limits::default());
+            assert!(
+                x.texts
+                    .iter()
+                    .any(|(l, t)| l == "a.zip > 명단.csv" && t.contains("900101")),
+                "{marker}: {x:?}"
+            );
+            let rep = s.scan_message(&mail_with("a.zip", "application/zip", &z));
+            assert!(
+                rep.findings.iter().any(|f| f.detector == "kr_rrn"),
+                "{marker}: {rep:?}"
+            );
+        }
+        // A real ODF mimetype does make it a package.
+        let odt = build_zip(&[
+            ("mimetype", b"application/vnd.oasis.opendocument.text"),
+            (
+                "content.xml",
+                "<office:text><text:p>900101-1234567</text:p></office:text>".as_bytes(),
+            ),
+        ]);
+        let x = extract("b.odt", &odt, &Limits::default());
+        assert_eq!(x.texts.len(), 1, "{x:?}");
+        assert_eq!(x.texts[0].0, "b.odt");
+        assert!(x.problems.is_empty(), "{x:?}");
+    }
+
+    #[test]
+    fn office_non_xml_parts_are_inspected() {
+        let inner_xlsx = build_zip(&[
+            ("[Content_Types].xml", CT),
+            (
+                "xl/sharedStrings.xml",
+                b"<sst><si><t>inner 900101-1234567</t></si></sst>",
+            ),
+        ]);
+        let png = [0x89u8, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0];
+        let docx = build_zip(&[
+            ("[Content_Types].xml", CT),
+            (
+                "word/document.xml",
+                b"<w:document><w:p><w:t>hello</w:t></w:p></w:document>",
+            ),
+            ("word/media/image1.png", &png),
+            ("word/embeddings/명단.csv", "김,900101-1234567\n".as_bytes()),
+            ("word/embeddings/Book1.xlsx", &inner_xlsx),
+            (
+                "word/embeddings/oleObject1.bin",
+                &[
+                    0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0xff, 0x00, 0x80,
+                ],
+            ),
+            // A fake "image" whose bytes are not a picture.
+            ("word/media/image2.png", "900101-1234567".as_bytes()),
+        ]);
+        let x = extract("a.docx", &docx, &Limits::default());
+        let has = |loc: &str| {
+            x.texts
+                .iter()
+                .any(|(l, t)| l == loc && t.contains("900101"))
+        };
+        assert!(has("a.docx > word/embeddings/명단.csv"), "{x:?}");
+        assert!(
+            has("a.docx > word/embeddings/Book1.xlsx"),
+            "nested office document: {x:?}"
+        );
+        assert!(has("a.docx > word/media/image2.png"), "{x:?}");
+        assert!(x
+            .texts
+            .iter()
+            .any(|(l, t)| l == "a.docx" && t.contains("hello")));
+        assert_eq!(x.problems.len(), 1, "{:?}", x.problems);
+        assert!(x.problems[0].contains("oleObject1.bin"), "{:?}", x.problems);
+        // Nesting limits still apply to embedded archives.
+        let mut z = build_zip(&[("t.txt", b"x")]);
+        for i in 0..4 {
+            z = build_zip(&[(&format!("l{i}.zip"), &z)]);
+        }
+        let docx = build_zip(&[("[Content_Types].xml", CT), ("word/embeddings/x.zip", &z)]);
+        let x = extract("a.docx", &docx, &Limits::default());
+        assert!(x.problems.iter().any(|p| p.contains("중첩 한도")), "{x:?}");
     }
 
     fn mail_with(name: &str, ct: &str, data: &[u8]) -> Vec<u8> {

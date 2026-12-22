@@ -36,6 +36,15 @@ impl Memory {
         Memory::default()
     }
 
+    /// Moves an attachment's analysis time (tests).
+    #[cfg(test)]
+    pub fn backdate_analysis(&self, id: &str, at: DateTime<Utc>) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        let a = g.atts.get_mut(id).ok_or(StoreError::NotFound)?;
+        a.analyzed_at = Some(at);
+        Ok(())
+    }
+
     /// Number of recorded download events (tests).
     pub fn download_count(&self) -> usize {
         self.inner.lock().unwrap().downloads.len()
@@ -129,6 +138,11 @@ impl Store for Memory {
                 continue;
             }
             if a.status != Status::Clean && a.status != Status::Malicious {
+                continue;
+            }
+            // Only original analyses: a reused verdict never seeds another
+            // reuse, so the window runs from the original analysis.
+            if super::is_reused(a) {
                 continue;
             }
             if best

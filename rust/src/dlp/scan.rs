@@ -546,6 +546,12 @@ impl Scanner {
                 .extend(self.scan_text("제목", &normalize_text(&parsed.subject, false)));
         }
         for tp in &parsed.text_parts {
+            // Inline PGP: the ciphertext is encrypted; the text around it is
+            // still scanned.
+            if tp.text.contains(PGP_ARMOR) {
+                rep.encrypted
+                    .push(format!("{}: PGP 암호화 메시지", tp.location));
+            }
             rep.findings
                 .extend(self.scan_text(&tp.location, &normalize_text(&tp.text, tp.html)));
         }
@@ -554,6 +560,15 @@ impl Scanner {
                 break;
             }
             let loc = format!("첨부 {}", att.filename);
+            if let Some(why) = encrypted_payload(&att.data) {
+                rep.encrypted.push(format!("{loc}: {why}"));
+                continue;
+            }
+            if String::from_utf8_lossy(&att.data[..att.data.len().min(1 << 20)]).contains(PGP_ARMOR)
+            {
+                // Armored PGP (.asc/.pgp text): encrypted, and scanned as text.
+                rep.encrypted.push(format!("{loc}: PGP 암호화 메시지"));
+            }
             if super::extract::is_zip(&att.data) {
                 // ZIP archives and OOXML documents (docx/xlsx/pptx, ...).
                 let x = super::extract::extract(&loc, &att.data, &self.opts.limits);
@@ -597,6 +612,38 @@ impl Scanner {
         rep.findings.sort_by_key(|f| std::cmp::Reverse(f.sev()));
         rep
     }
+}
+
+/// Start of an ASCII-armored OpenPGP message.
+pub(crate) const PGP_ARMOR: &str = "-----BEGIN PGP MESSAGE-----";
+
+/// Why binary `data` is ciphertext: OpenPGP session-key + encrypted-data
+/// packets (.gpg/.pgp) or a CMS enveloped / authEnveloped ContentInfo
+/// (S/MIME .p7m, DER or base64).
+pub(crate) fn encrypted_payload(data: &[u8]) -> Option<&'static str> {
+    if crate::mimetree::is_pgp_encrypted_packets(data) {
+        return Some("PGP 암호화 파일");
+    }
+    if crate::mimetree::is_cms_enveloped(data) {
+        return Some("S/MIME 암호화 데이터");
+    }
+    // A .p7m saved as base64 text.
+    let head: Vec<u8> = data
+        .iter()
+        .take(64)
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if head.starts_with(b"MI") {
+        use base64::Engine;
+        let n = head.len() / 4 * 4;
+        if let Ok(d) = base64::engine::general_purpose::STANDARD.decode(&head[..n]) {
+            if crate::mimetree::is_cms_enveloped(&d) {
+                return Some("S/MIME 암호화 데이터");
+            }
+        }
+    }
+    None
 }
 
 /// File extensions scanned as text whatever their declared type.
@@ -1418,8 +1465,127 @@ name,ssn\r\nkim,900101-1234567\r\n--B--\r\n";
         let raw = b"From: a@x\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: application/octet-stream\r\n\r\n\xff\xff\x00\x01\xff\xff\x02\x03\r\n--B--\r\n";
         assert_eq!(s.scan_message(raw).uninspectable.len(), 1);
         // Opaque ciphertext is reported as encrypted.
-        let raw = b"From: a@x\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data\r\nContent-Transfer-Encoding: base64\r\n\r\nMIAG\r\n";
+        let raw = b"From: a@x\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data\r\nContent-Transfer-Encoding: base64\r\n\r\nMIAGCSqGSIb3DQEHA6CAMIA=\r\n";
         assert!(s.scan_message(raw).has_encrypted());
+    }
+
+    #[test]
+    fn pgp_and_smime_ciphertext_is_encrypted_not_text_or_uninspectable() {
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let s = scanner();
+        let pkts = [0xc1u8, 0x03, 0x03, 0x00, 0x00, 0xd2, 0x02, 0x01, 0x00];
+        let armor = format!(
+            "-----BEGIN PGP MESSAGE-----\r\n\r\n{}\r\n-----END PGP MESSAGE-----\r\n",
+            b64(&pkts)
+        );
+        // PGP/MIME whose data part does not pass the strict structure check
+        // (no ESK packet): still encrypted, never "text allowed".
+        let fake = format!(
+            "-----BEGIN PGP MESSAGE-----\r\n\r\n{}\r\n-----END PGP MESSAGE-----\r\n",
+            b64(&[0xcb, 0x01, 0x62])
+        );
+        for data in [&armor, &fake] {
+            let raw = format!("From: a@x\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=E\r\n\r\n--E\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--E\r\nContent-Type: application/octet-stream\r\n\r\n{data}--E--\r\n");
+            let rep = s.scan_message(raw.as_bytes());
+            assert!(rep.has_encrypted(), "{rep:?}");
+            assert!(rep.uninspectable.is_empty(), "{rep:?}");
+        }
+        // Inline PGP in a text body; the surrounding text is still scanned.
+        let raw =
+            format!("From: a@x\r\nContent-Type: text/plain\r\n\r\nRRN 900101-1234567\r\n{armor}");
+        let rep = s.scan_message(raw.as_bytes());
+        assert!(rep.has_encrypted() && has_rrn(&rep), "{rep:?}");
+        // Binary .gpg and armored .pgp attachments.
+        for (name, data) in [
+            ("a.gpg", pkts.to_vec()),
+            ("b.pgp", armor.clone().into_bytes()),
+        ] {
+            let raw = format!("From: a@x\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: application/octet-stream; name={name}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--B--\r\n", b64(&data));
+            let rep = s.scan_message(raw.as_bytes());
+            assert!(rep.has_encrypted(), "{name}: {rep:?}");
+            assert!(rep.uninspectable.is_empty(), "{name}: {rep:?}");
+        }
+        // S/MIME enveloped / authEnveloped data under any name (.p7m) is
+        // encrypted, not uninspectable.
+        let env = [
+            0x30u8, 0x80, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x03, 0xa0,
+            0x80,
+        ];
+        let auth = [
+            0x30u8, 0x80, 0x06, 0x0b, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x01,
+            0x17, 0xa0,
+        ];
+        for (ct, name, data) in [
+            (
+                "application/pkcs7-mime; smime-type=enveloped-data",
+                "report.p7m",
+                &env[..],
+            ),
+            (
+                "application/pkcs7-mime; smime-type=authEnveloped-data",
+                "smime.p7m",
+                &auth[..],
+            ),
+            ("application/octet-stream", "x.p7m", &env[..]),
+        ] {
+            let raw = format!("From: a@x\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: {ct}; name={name}\r\nContent-Disposition: attachment; filename={name}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--B--\r\n", b64(data));
+            let rep = s.scan_message(raw.as_bytes());
+            assert!(rep.has_encrypted(), "{name}: {rep:?}");
+            assert!(rep.uninspectable.is_empty(), "{name}: {rep:?}");
+        }
+        // Inside a ZIP too.
+        let z =
+            super::super::extract::tests::build_zip(&[("doc.p7m", &env[..]), ("k.gpg", &pkts[..])]);
+        let x = super::super::extract::extract("a.zip", &z, &Default::default());
+        assert_eq!(x.encrypted.len(), 2, "{x:?}");
+        assert!(x.problems.is_empty(), "{x:?}");
+    }
+
+    #[test]
+    fn conflicting_content_headers_are_scanned_under_every_reading() {
+        use base64::Engine;
+        let s = scanner();
+        let enc = base64::engine::general_purpose::STANDARD.encode("주민번호 900101-1234567");
+        for (a, b) in [("7bit", "base64"), ("base64", "7bit")] {
+            let raw = format!("From: a@x\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: {a}\r\nContent-Transfer-Encoding: {b}\r\n\r\n{enc}\r\n--B--\r\n");
+            let rep = s.scan_message(raw.as_bytes());
+            assert!(has_rrn(&rep), "{a}/{b}: {rep:?}");
+            assert!(!rep.uninspectable.is_empty(), "still uninspectable");
+        }
+        // Conflicting Content-Type (text vs image) and a duplicate parameter.
+        let raw = format!("From: a@x\r\nContent-Type: image/png\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n");
+        assert!(has_rrn(&s.scan_message(raw.as_bytes())));
+        let raw = format!("From: a@x\r\nContent-Type: text/plain; charset=utf-8; charset=ascii\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n");
+        let rep = s.scan_message(raw.as_bytes());
+        assert!(has_rrn(&rep) && !rep.uninspectable.is_empty(), "{rep:?}");
+        // Ambiguous multipart: its children are read under each boundary.
+        let raw = format!("From: a@x\r\nContent-Type: multipart/mixed; boundary=X\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n--B--\r\n");
+        assert!(has_rrn(&s.scan_message(raw.as_bytes())));
+    }
+
+    #[test]
+    fn detached_signatures_and_pgp_control_parts_are_not_uninspectable() {
+        let s = scanner();
+        let smime = b"From: a@x\r\nContent-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; micalg=sha-256; boundary=S\r\n\r\n--S\r\nContent-Type: text/plain\r\n\r\nhello\r\n--S\r\nContent-Type: application/pkcs7-signature; name=smime.p7s\r\nContent-Disposition: attachment; filename=smime.p7s\r\nContent-Transfer-Encoding: base64\r\n\r\nMIAGCSqGSIb3DQEHAqCAMIACAQEx\r\n--S--\r\n";
+        let rep = s.scan_message(smime);
+        assert!(
+            rep.uninspectable.is_empty() && !rep.has_encrypted(),
+            "{rep:?}"
+        );
+        let pgp = b"From: a@x\r\nContent-Type: multipart/signed; protocol=\"application/pgp-signature\"; micalg=pgp-sha256; boundary=S\r\n\r\n--S\r\nContent-Type: text/plain\r\n\r\nhello\r\n--S\r\nContent-Type: application/pgp-signature; name=signature.asc\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\niQEz\r\n-----END PGP SIGNATURE-----\r\n--S--\r\n";
+        let rep = s.scan_message(pgp);
+        assert!(rep.uninspectable.is_empty(), "{rep:?}");
+        // A binary "signature" that is not signedData, or in the wrong
+        // place, is still reported.
+        let fake = String::from_utf8_lossy(smime)
+            .replace("MIAGCSqGSIb3DQEHAqCAMIACAQEx", "gIGCg4SFhoeIiYqL");
+        assert!(!s.scan_message(fake.as_bytes()).uninspectable.is_empty());
+        // PGP/MIME control part: only the ciphertext counts.
+        let raw = b"From: a@x\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=E\r\n\r\n--E\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--E\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nywFi\r\n-----END PGP MESSAGE-----\r\n--E--\r\n";
+        let rep = s.scan_message(raw);
+        assert!(rep.uninspectable.is_empty(), "{rep:?}");
+        assert!(rep.has_encrypted());
     }
 
     #[test]

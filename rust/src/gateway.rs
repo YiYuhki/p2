@@ -105,8 +105,15 @@ pub trait MessageProcessor: Send + Sync {
 /// Default global budget of DATA bytes being processed at once, all
 /// listeners together (`smtp.max_inflight_bytes`).
 pub const DEFAULT_MAX_INFLIGHT_BYTES: usize = 512 << 20;
-/// How long a received message waits for budget before 452.
-const BUDGET_WAIT: Duration = Duration::from_secs(5);
+/// How long a message waits for budget (in total, while it is read) before
+/// 452.
+const BUDGET_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(5)
+};
+/// Smallest step by which a message's reservation grows while it is read.
+const BUDGET_CHUNK: usize = 64 << 10;
 
 /// A budget of message bytes in flight (received and being processed or
 /// relayed). Processing makes a few copies of a message (MIME tree, rewritten
@@ -152,6 +159,105 @@ impl ByteBudget {
     /// Bytes currently free.
     pub fn available(&self) -> usize {
         self.sem.available_permits() * 1024
+    }
+
+    /// An empty reservation that grows as a message is read (see
+    /// [`Reservation`]); `cap` (0 = none) bounds read-ahead growth.
+    fn reservation(&self, cap: usize, wait: Duration) -> Reservation {
+        Reservation {
+            budget: self.clone(),
+            permit: None,
+            cap,
+            deadline: Instant::now() + wait,
+        }
+    }
+}
+
+/// A message's share of the [`ByteBudget`], reserved incrementally while
+/// DATA is read so the budget bounds received bytes, not only processed
+/// ones. All waits of one reservation share one deadline.
+struct Reservation {
+    budget: ByteBudget,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    cap: usize,
+    deadline: Instant,
+}
+
+impl Reservation {
+    fn held_kib(&self) -> u32 {
+        self.permit
+            .as_ref()
+            .map(|p| p.num_permits() as u32)
+            .unwrap_or(0)
+    }
+
+    /// Bytes covered (unbounded once the whole budget is held: a message
+    /// larger than the budget is still processed, alone).
+    fn covered(&self) -> usize {
+        let held = self.held_kib();
+        if held >= self.budget.total_kib {
+            usize::MAX
+        } else {
+            held as usize * 1024
+        }
+    }
+
+    fn add(&mut self, p: tokio::sync::OwnedSemaphorePermit) {
+        match self.permit.as_mut() {
+            Some(have) => have.merge(p),
+            None => self.permit = Some(p),
+        }
+    }
+
+    /// Grows the reservation to cover `bytes`, reading ahead (doubling, at
+    /// least [`BUDGET_CHUNK`], within `cap`) when the budget has room now.
+    async fn grow(&mut self, bytes: usize) -> Option<usize> {
+        if bytes <= self.covered() {
+            return Some(self.covered());
+        }
+        let held = self.held_kib();
+        let mut ahead = bytes
+            .max(held as usize * 2048)
+            .max(bytes.saturating_add(BUDGET_CHUNK));
+        if self.cap > 0 {
+            ahead = ahead.min(self.cap.max(bytes));
+        }
+        let ahead = self.budget.kib(ahead);
+        if ahead > held {
+            if let Ok(p) = self.budget.sem.clone().try_acquire_many_owned(ahead - held) {
+                self.add(p);
+                return Some(self.covered());
+            }
+        }
+        let need = self.budget.kib(bytes).saturating_sub(held);
+        if need == 0 {
+            return Some(self.covered());
+        }
+        let wait = self.deadline.saturating_duration_since(Instant::now());
+        match timeout(wait, self.budget.sem.clone().acquire_many_owned(need)).await {
+            Ok(Ok(p)) => {
+                self.add(p);
+                Some(self.covered())
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns what was reserved beyond `bytes` (read-ahead) to the budget.
+    fn trim_to(&mut self, bytes: usize) {
+        let keep = self.budget.kib(bytes);
+        if let Some(p) = self.permit.as_mut() {
+            let held = p.num_permits() as u32;
+            if held > keep {
+                drop(p.split((held - keep) as usize));
+            }
+        }
+    }
+}
+
+impl smtpclient::DataReserve for Reservation {
+    async fn reserve(&mut self, bytes: usize) -> Option<usize> {
+        self.grow(bytes).await
     }
 }
 
@@ -665,10 +771,12 @@ impl Backend {
                         }
                     };
                     let mut bad_param = None;
+                    let mut declared = None;
                     for (k, v) in &params {
                         match (k.as_str(), v) {
                             ("SIZE", Some(v)) => match v.parse::<u64>() {
                                 Ok(n) => {
+                                    declared = usize::try_from(n).ok();
                                     let max = self.opts.max_message_bytes as u64;
                                     if max > 0 && n > max {
                                         bad_param = Some((
@@ -733,6 +841,7 @@ impl Backend {
                     match res {
                         Ok(()) => {
                             txn.from = addr;
+                            txn.size = declared;
                             txn.mail_ok = true;
                             txn.open = true;
                             conn.reply(250, "2.1.0 OK").await?;
@@ -839,6 +948,23 @@ impl Backend {
                             continue;
                         }
                     };
+                    // Global in-flight budget, reserved as the message is
+                    // read (up front for a declared SIZE): the message and
+                    // the copies processing makes of it must fit, or the
+                    // client retries.
+                    let mut budget = self
+                        .inflight
+                        .reservation(self.opts.max_message_bytes, BUDGET_WAIT);
+                    if let Some(n) = txn.size.filter(|&n| n > 0) {
+                        let max = self.opts.max_message_bytes;
+                        let n = if max > 0 { n.min(max) } else { n };
+                        if budget.grow(n).await.is_none() {
+                            txn.abort().await;
+                            conn.reply(452, "4.3.1 Insufficient system resources, please retry")
+                                .await?;
+                            continue;
+                        }
+                    }
                     conn.reply(354, "Start mail input; end with <CRLF>.<CRLF>")
                         .await?;
                     let remaining = deadline
@@ -846,10 +972,11 @@ impl Backend {
                         .min(lim.data);
                     let read = timeout(
                         remaining,
-                        smtpclient::read_data_timeout(
+                        smtpclient::read_data_reserved(
                             &mut conn.io,
                             self.opts.max_message_bytes,
                             Some(lim.read),
+                            &mut budget,
                         ),
                     )
                     .await;
@@ -861,6 +988,14 @@ impl Backend {
                                 b.shrink_to_fit();
                             }
                             Bytes::from(b)
+                        }
+                        Ok(Err(DataError::NoBudget)) => {
+                            // Drained through the terminator: still in sync.
+                            drop(budget);
+                            txn.abort().await;
+                            conn.reply(452, "4.3.1 Insufficient system resources, please retry")
+                                .await?;
+                            continue;
                         }
                         Ok(Err(DataError::TooLarge)) => {
                             // The rest of the message was drained, so the
@@ -897,18 +1032,17 @@ impl Backend {
                             break;
                         }
                     };
-                    // Global in-flight budget: the message and the copies
-                    // processing makes of it must fit, or the client retries.
-                    let _budget = match self.inflight.acquire(raw.len(), BUDGET_WAIT).await {
-                        Some(p) => p,
-                        None => {
-                            drop(raw);
-                            txn.abort().await;
-                            conn.reply(452, "4.3.1 Insufficient system resources, please retry")
-                                .await?;
-                            continue;
-                        }
-                    };
+                    // An empty message reserved nothing yet; read-ahead
+                    // beyond the message goes back to the budget.
+                    if budget.grow(raw.len().max(1)).await.is_none() {
+                        drop(raw);
+                        txn.abort().await;
+                        conn.reply(452, "4.3.1 Insufficient system resources, please retry")
+                            .await?;
+                        continue;
+                    }
+                    budget.trim_to(raw.len());
+                    let _budget = budget;
                     let env = Envelope {
                         mail_from: txn.from.clone(),
                         rcpt_to: txn.rcpt.clone(),
@@ -1019,6 +1153,8 @@ struct Txn {
     mail_ok: bool,
     /// An upstream transaction may be open (needs RSET before reuse).
     open: bool,
+    /// The SIZE= the client declared on MAIL, if any.
+    size: Option<usize>,
 }
 
 impl Txn {
@@ -1026,6 +1162,7 @@ impl Txn {
         self.from.clear();
         self.rcpt.clear();
         self.mail_ok = false;
+        self.size = None;
     }
 
     /// Clears local state and RSETs the upstream if a transaction is open there.
@@ -1508,6 +1645,67 @@ mod tests {
         // The relayed message's reservation is returned.
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(budget.available(), 4 << 10);
+    }
+
+    #[tokio::test]
+    async fn inflight_budget_bounds_bytes_while_reading() {
+        let (up, rec) = fake_upstream().await;
+        let budget = ByteBudget::new(256 << 10);
+        let mut o = inbound(up);
+        o.inflight = Some(budget.clone());
+        let addr = start(o).await;
+        // Another message holds most of the budget.
+        let held = budget
+            .acquire(200 << 10, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let (mut r, mut w) = session(&addr).await;
+        // A declared SIZE that does not fit is deferred before any data.
+        assert_eq!(
+            cmd(&mut r, &mut w, "MAIL FROM:<a@ext.org> SIZE=100000").await,
+            250
+        );
+        assert_eq!(cmd(&mut r, &mut w, "RCPT TO:<user@example.com>").await, 250);
+        let (code, msg) = {
+            w.write_all(b"DATA\r\n").await.unwrap();
+            read_reply(&mut r).await
+        };
+        assert_eq!(code, 452, "{msg}");
+        assert!(msg.starts_with("4.3.1"), "{msg}");
+        // Undeclared: the reservation grows with the data and runs out while
+        // reading; the rest is drained so the session stays in sync.
+        assert_eq!(cmd(&mut r, &mut w, "MAIL FROM:<a@ext.org>").await, 250);
+        assert_eq!(cmd(&mut r, &mut w, "RCPT TO:<user@example.com>").await, 250);
+        assert_eq!(cmd(&mut r, &mut w, "DATA").await, 354);
+        let mut big = b"Subject: big\r\n\r\n".to_vec();
+        for _ in 0..2000 {
+            big.extend_from_slice(b"0123456789012345678901234567890123456789\r\n");
+        }
+        big.extend_from_slice(b".\r\n");
+        let writer = tokio::spawn(async move {
+            w.write_all(&big).await.unwrap();
+            w
+        });
+        let (code, msg) = read_reply(&mut r).await;
+        assert_eq!(code, 452, "{msg}");
+        assert!(budget.available() <= 56 << 10);
+        let mut w = writer.await.unwrap();
+        assert_eq!(cmd(&mut r, &mut w, "NOOP").await, 250, "in sync");
+        assert!(rec.data.lock().unwrap().is_empty());
+        // With the budget back, the same message relays and is returned.
+        drop(held);
+        assert_eq!(cmd(&mut r, &mut w, "MAIL FROM:<a@ext.org>").await, 250);
+        assert_eq!(cmd(&mut r, &mut w, "RCPT TO:<user@example.com>").await, 250);
+        assert_eq!(cmd(&mut r, &mut w, "DATA").await, 354);
+        let mut big = b"Subject: big\r\n\r\n".to_vec();
+        for _ in 0..2000 {
+            big.extend_from_slice(b"0123456789012345678901234567890123456789\r\n");
+        }
+        big.extend_from_slice(b".\r\n");
+        w.write_all(&big).await.unwrap();
+        assert_eq!(read_reply(&mut r).await.0, 250);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(budget.available(), 256 << 10);
     }
 
     #[tokio::test]
@@ -2061,6 +2259,102 @@ mod r2_tests {
                 assert!(rep.starts_with("250"), "second MAIL failed: {rep}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn nested_mail_resets_upstream_and_is_greylisted_again() {
+        struct Log(Mutex<Vec<(String, String)>>);
+        impl Greylister for Log {
+            fn allow(&self, _ip: &str, from: &str, to: &str) -> bool {
+                self.0.lock().unwrap().push((from.into(), to.into()));
+                !from.starts_with("grey")
+            }
+        }
+        let (up, log) = strict_upstream().await;
+        let gl = Arc::new(Log(Mutex::new(Vec::new())));
+        let backend = Arc::new(Backend::new(
+            Arc::new(Pass),
+            BackendOptions {
+                recipient_domains: vec!["example.com".into()],
+                sender_domains: vec![],
+                upstream: crate::smtpclient::Options {
+                    addr: up,
+                    timeout: Duration::from_secs(5),
+                    ..Default::default()
+                },
+                greylist: Some(gl.clone()),
+                ..Default::default()
+            },
+        ));
+        let gw = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = gw.local_addr().unwrap();
+        tokio::spawn(backend.serve(gw));
+        let (r, mut w) = tokio::io::split(TcpStream::connect(addr).await.unwrap());
+        let mut r = BufReader::new(r);
+        line(&mut r).await;
+        async fn c(
+            r: &mut BufReader<tokio::io::ReadHalf<TcpStream>>,
+            w: &mut tokio::io::WriteHalf<TcpStream>,
+            cmd: &str,
+        ) -> String {
+            w.write_all(format!("{cmd}\r\n").as_bytes()).await.unwrap();
+            line(r).await
+        }
+        assert!(c(&mut r, &mut w, "EHLO c").await.starts_with("250"));
+        // RCPT without an accepted MAIL.
+        assert!(c(&mut r, &mut w, "RCPT TO:<u@example.com>")
+            .await
+            .starts_with("503"));
+        assert!(c(&mut r, &mut w, "MAIL FROM:<a@x.org>")
+            .await
+            .starts_with("250"));
+        assert!(c(&mut r, &mut w, "RCPT TO:<u@example.com>")
+            .await
+            .starts_with("250"));
+        // A nested MAIL (no RSET): the upstream transaction is reset first,
+        // so the upstream envelope is the new one.
+        assert!(c(&mut r, &mut w, "MAIL FROM:<grey@x.org>")
+            .await
+            .starts_with("250"));
+        // The new envelope is greylisted on its own sender...
+        assert!(c(&mut r, &mut w, "RCPT TO:<u@example.com>")
+            .await
+            .starts_with("451"));
+        // ...and the earlier recipient is not carried over into it.
+        assert!(c(&mut r, &mut w, "DATA").await.starts_with("503"));
+        let ups = log.lock().unwrap().clone();
+        let mails: Vec<usize> = ups
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.starts_with("MAIL"))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(mails.len(), 2, "{ups:?}");
+        assert!(
+            ups[mails[0]..mails[1]]
+                .iter()
+                .any(|l| l.starts_with("RSET")),
+            "{ups:?}"
+        );
+        assert!(ups.iter().all(|l| !l.contains("503")), "{ups:?}");
+        assert_eq!(
+            gl.0.lock().unwrap().clone(),
+            vec![
+                ("a@x.org".to_string(), "u@example.com".to_string()),
+                ("grey@x.org".to_string(), "u@example.com".to_string()),
+            ]
+        );
+        // A rejected MAIL leaves no transaction: RCPT gets 503.
+        let (r2, mut w2) = tokio::io::split(TcpStream::connect(addr).await.unwrap());
+        let mut r2 = BufReader::new(r2);
+        line(&mut r2).await;
+        w2.write_all(b"EHLO c\r\nMAIL FROM:<a@x.org>\r\nMAIL FROM:<bad> SIZE=x\r\nRCPT TO:<u@example.com>\r\n")
+            .await
+            .unwrap();
+        assert!(line(&mut r2).await.starts_with("250"));
+        assert!(line(&mut r2).await.starts_with("250"));
+        assert!(line(&mut r2).await.starts_with("501"));
+        assert!(line(&mut r2).await.starts_with("503"));
     }
 
     #[tokio::test]

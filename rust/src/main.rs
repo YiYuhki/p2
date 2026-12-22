@@ -225,9 +225,15 @@ async fn run(cfg_path: &str) -> Result<(), String> {
     }
 
     // ---- security event webhook (MALICIOUS verdicts, DLP decisions) ----
-    let webhook = secmail::webhook::from_config(&cfg.webhook).map(Arc::new);
+    let webhook = secmail::webhook::from_config(&cfg.webhook).map(|n| {
+        Arc::new(n.with_dropped_counter(metrics.webhook_dropped.with_label_values(&["queue_full"])))
+    });
     if webhook.is_some() {
-        eprintln!("webhook enabled: {}", cfg.webhook.url);
+        // The path/query may carry a token: only scheme and host are logged.
+        eprintln!(
+            "webhook enabled: {}",
+            secmail::webhook::redacted_url(&cfg.webhook.url)
+        );
     }
 
     // ---- analysis queue ----
@@ -318,6 +324,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         )
         .with_advertise_url(&cfg.internal_api.advertise_url)
         .with_verdict_reuse(cfg.analysis.verdict_reuse_window)
+        .with_verdict_handler(verdicts.clone())
         .with_rewrite(secmail::mimetree::Options {
             keep_inline_images: cfg.rewrite.keep_inline_images,
             signed_passthrough: cfg.rewrite.signed_policy == config::POLICY_PASSTHROUGH,

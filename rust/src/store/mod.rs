@@ -75,6 +75,8 @@ pub trait Store: Send + Sync {
         detail: Option<Json>,
         at: DateTime<Utc>,
     ) -> Result<()>;
+    /// The newest original (not itself reused, see [`is_reused`])
+    /// CLEAN/MALICIOUS verdict for `sha256` analyzed at or after `since`.
     async fn find_reusable_verdict(&self, sha256: &str, since: DateTime<Utc>)
         -> Result<Attachment>;
     /// Bumps attempts/queued_at of a still-PENDING attachment. `Conflict` when
@@ -134,6 +136,18 @@ pub trait Store: Send + Sync {
 
     async fn record_admin_action(&self, a: AdminAction) -> Result<()>;
     async fn list_admin_actions(&self, limit: usize, page: Page) -> Result<Vec<AdminAction>>;
+}
+
+/// Key of a reused verdict's detail naming the original analysis row.
+pub const REUSED_FROM: &str = "reused_from";
+
+/// The attachment's verdict was copied from another row (its detail carries
+/// [`REUSED_FROM`]) rather than produced by an analysis.
+pub fn is_reused(a: &Attachment) -> bool {
+    a.verdict_detail
+        .as_ref()
+        .and_then(|d| d.get(REUSED_FROM))
+        .is_some()
 }
 
 /// Orders by (time DESC, id DESC): row (a) sorts before (b).

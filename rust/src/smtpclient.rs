@@ -474,6 +474,28 @@ pub enum DataError {
     Abort(&'static str),
     /// Transport error or premature EOF (stream position unknown).
     Io(std::io::Error),
+    /// The [`DataReserve`] could not reserve room for the message. As with
+    /// [`DataError::TooLarge`] the rest was drained through the terminator,
+    /// so the session is still in sync (the caller may reply 452).
+    NoBudget,
+}
+
+/// Reserves memory for a message while it is being read: called with the
+/// bytes buffered so far whenever they grow past what was reserved.
+pub trait DataReserve {
+    /// Ensures room for at least `bytes` and returns the room now reserved
+    /// in total (at least `bytes`); `None` when it cannot be had (the
+    /// message is then drained and [`DataError::NoBudget`] returned).
+    fn reserve(&mut self, bytes: usize) -> impl std::future::Future<Output = Option<usize>> + Send;
+}
+
+/// No reservation (always room).
+pub struct Unreserved;
+
+impl DataReserve for Unreserved {
+    async fn reserve(&mut self, _bytes: usize) -> Option<usize> {
+        Some(usize::MAX)
+    }
 }
 
 impl std::fmt::Display for DataError {
@@ -483,6 +505,7 @@ impl std::fmt::Display for DataError {
             DataError::Timeout => write!(f, "timed out reading message"),
             DataError::Abort(m) => write!(f, "aborted: {m}"),
             DataError::Io(e) => write!(f, "reading message: {e}"),
+            DataError::NoBudget => write!(f, "no memory budget for message"),
         }
     }
 }
@@ -513,6 +536,20 @@ pub async fn read_data_timeout<R: AsyncBufRead + Unpin>(
     max_bytes: usize,
     idle: Option<Duration>,
 ) -> std::result::Result<Vec<u8>, DataError> {
+    read_data_reserved(r, max_bytes, idle, &mut Unreserved).await
+}
+
+/// Like [`read_data_timeout`], reserving memory through `res` as the
+/// buffered message grows ([`DataReserve::reserve`] is called whenever the
+/// buffered bytes exceed what it last granted).
+pub async fn read_data_reserved<R: AsyncBufRead + Unpin, Q: DataReserve>(
+    r: &mut R,
+    max_bytes: usize,
+    idle: Option<Duration>,
+    res: &mut Q,
+) -> std::result::Result<Vec<u8>, DataError> {
+    let mut reserved = 0usize;
+    let mut no_budget = false;
     let mut out: Vec<u8> = Vec::new();
     // The current line: fully buffered while within the limit, otherwise only
     // its first few bytes (enough to recognise the "." terminator).
@@ -574,11 +611,24 @@ pub async fn read_data_timeout<R: AsyncBufRead + Unpin>(
             out = Vec::new();
             cur.truncate(4);
         }
+        if !too_large && out.len() + cur_len > reserved {
+            if let Some(n) = res.reserve(out.len() + cur_len).await {
+                reserved = n.max(out.len() + cur_len);
+            } else {
+                // Drain the rest as for an oversized message.
+                too_large = true;
+                no_budget = true;
+                out = Vec::new();
+                cur.truncate(4);
+            }
+        }
         if !done {
             continue;
         }
         if bol && cur_len == 3 && cur == b".\r\n" {
-            return if too_large {
+            return if no_budget {
+                Err(DataError::NoBudget)
+            } else if too_large {
                 Err(DataError::TooLarge)
             } else {
                 Ok(out)
@@ -749,6 +799,47 @@ mod tests {
         let r = read_data(&mut input, 100).await;
         assert!(matches!(r, Err(DataError::TooLarge)), "{r:?}");
         assert_eq!(input, b"NEXT\r\n");
+    }
+
+    #[tokio::test]
+    async fn read_data_reserves_as_it_buffers_and_drains_without_budget() {
+        /// Grants up to `limit` bytes, recording each request.
+        struct Upto {
+            limit: usize,
+            asks: Vec<usize>,
+        }
+        impl DataReserve for Upto {
+            async fn reserve(&mut self, bytes: usize) -> Option<usize> {
+                self.asks.push(bytes);
+                (bytes <= self.limit).then_some(bytes)
+            }
+        }
+        let mut msg = Vec::new();
+        for _ in 0..100 {
+            msg.extend_from_slice(b"0123456789012345678901234567890123456789\r\n");
+        }
+        msg.extend_from_slice(b".\r\nNEXT\r\n");
+        let mut input: &[u8] = &msg;
+        let mut q = Upto {
+            limit: 1000,
+            asks: Vec::new(),
+        };
+        let r = read_data_reserved(&mut input, 0, None, &mut q).await;
+        assert!(matches!(r, Err(DataError::NoBudget)), "{r:?}");
+        assert_eq!(input, b"NEXT\r\n", "drained through the terminator");
+        // Reserved before buffering past the grant, never after the refusal.
+        assert!(q.asks.iter().all(|&a| a <= 1042), "{:?}", q.asks);
+        let mut input: &[u8] = &msg;
+        let mut q = Upto {
+            limit: usize::MAX,
+            asks: Vec::new(),
+        };
+        let out = read_data_reserved(&mut input, 0, None, &mut q)
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 4200);
+        // The last ask covers the terminator line too (before it is recognised).
+        assert_eq!(q.asks.last(), Some(&4203));
     }
 
     #[tokio::test]

@@ -24,6 +24,7 @@ pub struct Metrics {
     pub portal_requests: IntCounterVec,
     pub inbound_auth: IntCounterVec,
     pub tls_cert_expiry: GaugeVec,
+    pub webhook_dropped: IntCounterVec,
 }
 
 impl Default for Metrics {
@@ -113,6 +114,13 @@ impl Metrics {
             r
         )
         .unwrap();
+        let webhook_dropped = register_int_counter_vec_with_registry!(
+            "secmail_webhook_events_dropped_total",
+            "Security webhook events not queued for delivery, by reason.",
+            &["reason"],
+            r
+        )
+        .unwrap();
 
         Metrics {
             registry: r,
@@ -127,6 +135,7 @@ impl Metrics {
             portal_requests,
             inbound_auth,
             tls_cert_expiry,
+            webhook_dropped,
         }
     }
 

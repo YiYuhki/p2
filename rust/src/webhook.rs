@@ -11,7 +11,8 @@
 //! The HTTP transport is behind the [`Transport`] trait so the retry/backoff/DLQ
 //! logic is testable without a network; [`HttpTransport`] is the production
 //! HTTP/1.1 (and HTTPS) client. Deliveries block (retries sleep), so
-//! [`Notifier::send`] runs them on the blocking pool.
+//! [`Notifier::send`] queues them for a few dedicated delivery threads
+//! (bounded queue; never the Tokio blocking pool).
 
 use std::time::Duration;
 
@@ -86,9 +87,35 @@ pub trait DeadLetter: Send + Sync {
     fn fail(&self, event: &Event, body: &[u8], last_err: &str);
 }
 
+/// Events waiting for delivery, beyond which new events are dropped.
+pub const QUEUE_CAPACITY: usize = 1000;
+/// Delivery worker threads per notifier.
+pub const WORKERS: usize = 4;
+/// Retries per event, whatever `webhook.retries` says.
+pub const MAX_RETRIES: u32 = 10;
+/// Longest single backoff sleep.
+pub const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// Total backoff per event; retries stop once it would be exceeded.
+pub const MAX_TOTAL_BACKOFF: Duration = Duration::from_secs(300);
+
 /// Posts events to a configured URL. Construct with [`Notifier::new`]; a
 /// disabled notifier (empty URL) is represented as `None`.
+///
+/// [`Notifier::send`] only queues: a bounded queue ([`QUEUE_CAPACITY`]) is
+/// drained by a fixed number of dedicated delivery threads ([`WORKERS`]),
+/// so retries and their backoff never occupy the Tokio blocking pool. When
+/// the queue is full the event is dropped, counted and dead-lettered.
 pub struct Notifier {
+    d: std::sync::Arc<Delivery>,
+    capacity: usize,
+    workers: usize,
+    queue: std::sync::OnceLock<std::sync::mpsc::SyncSender<Event>>,
+    dropped: std::sync::atomic::AtomicU64,
+    dropped_metric: Option<prometheus::IntCounter>,
+}
+
+/// The delivery half shared with the worker threads.
+struct Delivery {
     url: String,
     secret: Vec<u8>,
     retries: u32,
@@ -100,9 +127,14 @@ pub struct Notifier {
 
 /// Tuning options (zero values give fire-and-forget: one attempt, no DLQ).
 pub struct Options {
+    /// Retries after the first attempt (capped at [`MAX_RETRIES`]).
     pub retries: u32,
     pub backoff: Duration,
     pub dlq: Option<Box<dyn DeadLetter>>,
+    /// Queue length (0 = [`QUEUE_CAPACITY`]).
+    pub queue_capacity: usize,
+    /// Delivery threads (0 = [`WORKERS`]).
+    pub workers: usize,
 }
 
 impl Default for Options {
@@ -111,6 +143,8 @@ impl Default for Options {
             retries: 0,
             backoff: Duration::from_secs(1),
             dlq: None,
+            queue_capacity: QUEUE_CAPACITY,
+            workers: WORKERS,
         }
     }
 }
@@ -129,28 +163,109 @@ impl Notifier {
         let backoff = if opts.backoff.is_zero() {
             Duration::from_secs(1)
         } else {
-            opts.backoff
+            opts.backoff.min(MAX_BACKOFF)
         };
+        let nonzero = |v: usize, d: usize| if v == 0 { d } else { v };
         Some(Notifier {
-            url: url.to_string(),
-            secret: secret.as_bytes().to_vec(),
-            retries: opts.retries,
-            backoff,
-            transport,
-            dlq: opts.dlq,
-            sleep: Box::new(std::thread::sleep),
+            d: std::sync::Arc::new(Delivery {
+                url: url.to_string(),
+                secret: secret.as_bytes().to_vec(),
+                retries: opts.retries.min(MAX_RETRIES),
+                backoff,
+                transport,
+                dlq: opts.dlq,
+                sleep: Box::new(std::thread::sleep),
+            }),
+            capacity: nonzero(opts.queue_capacity, QUEUE_CAPACITY),
+            workers: nonzero(opts.workers, WORKERS),
+            queue: std::sync::OnceLock::new(),
+            dropped: std::sync::atomic::AtomicU64::new(0),
+            dropped_metric: None,
         })
+    }
+
+    /// Counts dropped events (queue full) in `c` as well.
+    pub fn with_dropped_counter(mut self, c: prometheus::IntCounter) -> Self {
+        self.dropped_metric = Some(c);
+        self
     }
 
     #[cfg(test)]
     pub fn with_sleep(mut self, sleep: Box<dyn Fn(Duration) + Send + Sync>) -> Self {
-        self.sleep = sleep;
+        std::sync::Arc::get_mut(&mut self.d)
+            .expect("with_sleep before the first send")
+            .sleep = sleep;
         self
     }
 
-    /// Delivers `event`, attempting up to `1 + retries` times with exponential
-    /// backoff; on final failure it hands the event to the dead-letter sink.
-    pub fn deliver(&self, mut event: Event) {
+    /// Events dropped so far because the delivery queue was full.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Delivers `event` on the calling thread, attempting up to
+    /// `1 + retries` times with exponential backoff (each sleep at most
+    /// [`MAX_BACKOFF`], all of them at most [`MAX_TOTAL_BACKOFF`]); on final
+    /// failure it hands the event to the dead-letter sink.
+    pub fn deliver(&self, event: Event) {
+        self.d.deliver(event)
+    }
+
+    /// Queues `event` for background delivery: never blocks the caller.
+    /// A full queue drops the event (counted and dead-lettered).
+    pub fn send(self: &std::sync::Arc<Self>, mut event: Event) {
+        if event.at.is_none() {
+            event.at = Some(Utc::now());
+        }
+        let tx = self.queue.get_or_init(|| self.start());
+        match tx.try_send(event) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(ev))
+            | Err(std::sync::mpsc::TrySendError::Disconnected(ev)) => {
+                let n = self
+                    .dropped
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                if let Some(c) = &self.dropped_metric {
+                    c.inc();
+                }
+                if n.is_power_of_two() {
+                    eprintln!("webhook: delivery queue full; {n} event(s) dropped so far");
+                }
+                if let Some(dlq) = &self.d.dlq {
+                    let body = serde_json::to_vec(&ev).unwrap_or_default();
+                    dlq.fail(&ev, &body, "webhook delivery queue full");
+                }
+            }
+        }
+    }
+
+    /// Starts the delivery threads; they exit once the notifier (the
+    /// queue's sender) is dropped and the queue is drained.
+    fn start(&self) -> std::sync::mpsc::SyncSender<Event> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Event>(self.capacity);
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        for i in 0..self.workers {
+            let (d, rx) = (self.d.clone(), rx.clone());
+            let spawned = std::thread::Builder::new()
+                .name(format!("secmail-webhook-{i}"))
+                .spawn(move || loop {
+                    let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    match next {
+                        Ok(ev) => d.deliver(ev),
+                        Err(_) => return,
+                    }
+                });
+            if let Err(e) = spawned {
+                eprintln!("webhook: cannot start delivery thread: {e}");
+            }
+        }
+        tx
+    }
+}
+
+impl Delivery {
+    fn deliver(&self, mut event: Event) {
         if event.at.is_none() {
             event.at = Some(Utc::now());
         }
@@ -159,11 +274,16 @@ impl Notifier {
             Err(_) => return,
         };
         let mut delay = self.backoff;
+        let mut slept = Duration::ZERO;
         let mut last_err = String::new();
         for attempt in 0..=self.retries {
             if attempt > 0 {
+                if slept + delay > MAX_TOTAL_BACKOFF {
+                    break;
+                }
                 (self.sleep)(delay);
-                delay *= 2;
+                slept += delay;
+                delay = (delay * 2).min(MAX_BACKOFF);
             }
             // Signed per attempt so a retry carries a fresh timestamp.
             let sig = if self.secret.is_empty() {
@@ -192,22 +312,6 @@ impl Notifier {
     }
 }
 
-impl Notifier {
-    /// Delivers `event` in the background (blocking pool when inside a
-    /// Tokio runtime, a thread otherwise): never delays the caller.
-    pub fn send(self: &std::sync::Arc<Self>, event: Event) {
-        let n = self.clone();
-        match tokio::runtime::Handle::try_current() {
-            Ok(h) => {
-                h.spawn_blocking(move || n.deliver(event));
-            }
-            Err(_) => {
-                std::thread::spawn(move || n.deliver(event));
-            }
-        }
-    }
-}
-
 /// Builds the configured notifier (`webhook.*`), or `None` when no URL is
 /// set.
 pub fn from_config(cfg: &crate::config::Webhook) -> Option<Notifier> {
@@ -226,6 +330,7 @@ pub fn from_config(cfg: &crate::config::Webhook) -> Option<Notifier> {
             retries: u32::try_from(cfg.retries).unwrap_or(0),
             backoff: cfg.backoff,
             dlq,
+            ..Default::default()
         },
     )
 }
@@ -291,6 +396,28 @@ pub fn parse_url(u: &str) -> Result<Url, String> {
         port,
         path,
     })
+}
+
+/// `scheme://host[:port]` of a webhook URL, for logs: the path and query
+/// (which may carry a token) are left out.
+pub fn redacted_url(u: &str) -> String {
+    match parse_url(u) {
+        Ok(p) => {
+            let scheme = if p.tls { "https" } else { "http" };
+            let host = if p.host.contains(':') {
+                format!("[{}]", p.host)
+            } else {
+                p.host
+            };
+            let default = if p.tls { 443 } else { 80 };
+            if p.port == default {
+                format!("{scheme}://{host}")
+            } else {
+                format!("{scheme}://{host}:{}", p.port)
+            }
+        }
+        Err(_) => "(invalid url)".into(),
+    }
 }
 
 /// Minimal blocking HTTP/1.1 POST client (`Connection: close`), with TLS
@@ -637,6 +764,114 @@ mod tests {
     }
 
     #[test]
+    fn retries_and_total_backoff_are_capped() {
+        let hits = Arc::new(AtomicU32::new(0));
+        let slept = Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
+        let t = Seq {
+            outcomes: vec![503],
+            hits: hits.clone(),
+        };
+        let rec = slept.clone();
+        let n = Notifier::new(
+            "http://x",
+            "",
+            Box::new(t),
+            Options {
+                retries: 1000,
+                backoff: Duration::from_secs(30),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_sleep(Box::new(move |d| rec.lock().unwrap().push(d)));
+        n.deliver(Event::default());
+        let hits = hits.load(Ordering::SeqCst);
+        assert!(hits <= 1 + MAX_RETRIES, "{hits} attempts");
+        let slept = slept.lock().unwrap();
+        assert!(slept.iter().all(|d| *d <= MAX_BACKOFF), "{slept:?}");
+        assert!(slept.iter().sum::<Duration>() <= MAX_TOTAL_BACKOFF);
+        assert_eq!(hits as usize, slept.len() + 1);
+    }
+
+    /// Blocks every post until released; records the delivering thread.
+    struct Gate {
+        open: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        threads: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl Transport for Gate {
+        fn post(&self, _u: &str, _b: &[u8], _s: Option<&Signature>) -> PostOutcome {
+            self.threads.lock().unwrap().push(
+                std::thread::current()
+                    .name()
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+            let (m, c) = &*self.open;
+            let mut g = m.lock().unwrap();
+            while !*g {
+                g = c.wait(g).unwrap();
+            }
+            PostOutcome::Ok
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn send_is_bounded_and_uses_dedicated_threads() {
+        let open = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let threads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dn = Arc::new(AtomicU32::new(0));
+        let m = crate::metrics::Metrics::new();
+        let n = Arc::new(
+            Notifier::new(
+                "http://x",
+                "",
+                Box::new(Gate {
+                    open: open.clone(),
+                    threads: threads.clone(),
+                }),
+                Options {
+                    queue_capacity: 5,
+                    workers: 2,
+                    dlq: Some(Box::new(CapDlq { n: dn.clone() })),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .with_dropped_counter(m.webhook_dropped.with_label_values(&["queue_full"])),
+        );
+        // Two in flight (both workers stuck), five queued, the rest dropped.
+        for _ in 0..2 {
+            n.send(Event::default());
+        }
+        for _ in 0..100 {
+            if threads.lock().unwrap().len() == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for _ in 0..10 {
+            n.send(Event::default());
+        }
+        assert_eq!(n.dropped(), 5);
+        assert_eq!(dn.load(Ordering::SeqCst), 5, "dropped events dead-lettered");
+        assert!(m
+            .render()
+            .contains(r#"secmail_webhook_events_dropped_total{reason="queue_full"} 5"#));
+        // Release: everything queued is delivered, on the webhook threads.
+        *open.0.lock().unwrap() = true;
+        open.1.notify_all();
+        for _ in 0..200 {
+            if threads.lock().unwrap().len() == 7 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let t = threads.lock().unwrap();
+        assert_eq!(t.len(), 7);
+        assert!(t.iter().all(|n| n.starts_with("secmail-webhook-")), "{t:?}");
+    }
+
+    #[test]
     fn signature_is_hmac_over_timestamp_and_body() {
         let body = b"{\"type\":\"t\"}";
         let s = sign(b"s3cr3t", 1_700_000_000, body);
@@ -716,6 +951,20 @@ mod tests {
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains("\"action\":\"block\"") && content.contains("status 502"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn redacted_url_keeps_only_scheme_and_host() {
+        assert_eq!(
+            redacted_url("https://hooks.example.com/services/T0/B0/s3cr3tT0ken?k=v"),
+            "https://hooks.example.com"
+        );
+        assert_eq!(
+            redacted_url("http://10.0.0.5:8088/hook/abc"),
+            "http://10.0.0.5:8088"
+        );
+        assert_eq!(redacted_url("http://[::1]:9/x"), "http://[::1]:9");
+        assert_eq!(redacted_url("ftp://x/secret"), "(invalid url)");
     }
 
     #[test]

@@ -393,7 +393,7 @@ fn scan_attachment(r: &Row) -> Result<Attachment> {
         token_hash: r.try_get(7).map_err(other)?,
         status: parse_status(&status)?,
         threat_name: r.try_get(9).map_err(other)?,
-        verdict_detail: r.try_get(10).map_err(other)?,
+        verdict_detail: verdict_detail(r)?,
         attempts: r.try_get(11).map_err(other)?,
         created_at: r.try_get(12).map_err(other)?,
         updated_at: r.try_get(13).map_err(other)?,
@@ -403,6 +403,21 @@ fn scan_attachment(r: &Row) -> Result<Attachment> {
         download_count: r.try_get(17).map_err(other)?,
         last_downloaded_at: r.try_get(18).map_err(other)?,
     })
+}
+
+/// The verdict detail of an attachment row. The detail is informational
+/// (the status is authoritative), so a stored document that no longer
+/// decodes (e.g. nested past serde_json's recursion limit by older verdict
+/// reuse) reads as `None` instead of making the whole row unreadable.
+fn verdict_detail(r: &Row) -> Result<Option<Json>> {
+    match r.try_get::<_, Option<Json>>(10) {
+        Ok(d) => Ok(d),
+        Err(e) => {
+            let id: String = r.try_get(0).unwrap_or_default();
+            eprintln!("store: attachment {id}: unreadable verdict_detail ignored: {e}");
+            Ok(None)
+        }
+    }
 }
 
 fn scan_hold(r: &Row) -> Result<Hold> {
@@ -633,6 +648,8 @@ impl Store for Postgres {
         let sql = format!(
             "SELECT {ATTACHMENT_COLS} FROM attachments
              WHERE sha256 = $1 AND analyzed_at >= $2 AND status IN ('CLEAN', 'MALICIOUS')
+               AND NOT COALESCE(jsonb_typeof(verdict_detail) = 'object'
+                                AND verdict_detail ? 'reused_from', false)
              ORDER BY analyzed_at DESC LIMIT 1"
         );
         self.one_attachment(&sql, &[&sha256, &since]).await
@@ -711,7 +728,20 @@ impl Store for Postgres {
             "SELECT {ATTACHMENT_COLS} FROM attachments
              WHERE status <> 'EXPIRED' AND expires_at < $1 ORDER BY expires_at LIMIT $2"
         );
-        self.attachments(&sql, &[&now, &limit_param(limit)]).await
+        // Decoded row by row: one row that fails to decode is logged and
+        // skipped instead of stopping expiry for every other attachment.
+        let rows = self.query(&sql, &[&now, &limit_param(limit)]).await?;
+        Ok(rows
+            .iter()
+            .filter_map(|r| match scan_attachment(r) {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    let id: String = r.try_get(0).unwrap_or_default();
+                    eprintln!("store: list_expired: skipping unreadable attachment {id}: {e}");
+                    None
+                }
+            })
+            .collect())
     }
 
     async fn mark_expired(&self, id: &str, at: DateTime<Utc>) -> Result<()> {
@@ -1324,6 +1354,126 @@ mod tests {
             .unwrap();
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].id, pending);
+        db.drop().await;
+    }
+
+    #[tokio::test]
+    async fn reused_verdicts_never_seed_reuse() {
+        let Some(db) = TestDb::new().await else {
+            return;
+        };
+        let s = &db.store;
+        let mid = id();
+        let (orig, reused) = (id(), id());
+        s.create_message(
+            &message(&mid),
+            &[
+                att(&orig, &mid, "r1", Status::Pending),
+                att(&reused, &mid, "r1", Status::Pending),
+            ],
+        )
+        .await
+        .unwrap();
+        let now = Utc::now();
+        s.set_verdict(&orig, Status::Clean, "", None, now - Duration::hours(3))
+            .await
+            .unwrap();
+        // A recent copy of that verdict does not renew the window.
+        s.set_verdict(
+            &reused,
+            Status::Clean,
+            "",
+            Some(json!({"reused_from": orig})),
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s.find_reusable_verdict("r1", now - Duration::hours(1))
+                .await
+                .err(),
+            Some(StoreError::NotFound)
+        );
+        // Within the original's window the original itself is returned.
+        assert_eq!(
+            s.find_reusable_verdict("r1", now - Duration::hours(4))
+                .await
+                .unwrap()
+                .id,
+            orig
+        );
+        db.drop().await;
+    }
+
+    #[tokio::test]
+    async fn undecodable_detail_does_not_block_reads_or_expiry() {
+        let Some(db) = TestDb::new().await else {
+            return;
+        };
+        let s = &db.store;
+        let mid = id();
+        let (deep, ok) = (id(), id());
+        s.create_message(
+            &message(&mid),
+            &[
+                att(&deep, &mid, "d1", Status::Pending),
+                att(&ok, &mid, "d2", Status::Pending),
+            ],
+        )
+        .await
+        .unwrap();
+        // Nested past serde_json's recursion limit (as chained reuse of an
+        // older build produced).
+        let mut v = json!({"engine": "x"});
+        for _ in 0..200 {
+            v = json!({"reused_from": "x", "original": v});
+        }
+        let deep_json = serde_json::to_string(&v).unwrap();
+        s.execute(
+            "UPDATE attachments SET status = 'CLEAN', verdict_detail = $2::text::jsonb,
+                    analyzed_at = now()
+             WHERE id = $1::text::uuid",
+            &[&deep, &deep_json],
+        )
+        .await
+        .unwrap();
+        let a = s.get_attachment(&deep).await.unwrap();
+        assert_eq!(a.status, Status::Clean);
+        assert_eq!(a.verdict_detail, None);
+        // An unknown status makes a row undecodable altogether: it is
+        // skipped, the others are still listed.
+        let (bad_mid, bad) = (id(), id());
+        s.create_message(
+            &message(&bad_mid),
+            &[att(&bad, &bad_mid, "d3", Status::Pending)],
+        )
+        .await
+        .unwrap();
+        s.execute(
+            "ALTER TABLE attachments DROP CONSTRAINT IF EXISTS attachments_status_check",
+            &[],
+        )
+        .await
+        .unwrap();
+        s.execute(
+            "UPDATE attachments SET status = 'BOGUS', expires_at = now() - interval '1 day'
+             WHERE id = $1::text::uuid",
+            &[&bad],
+        )
+        .await
+        .unwrap();
+        let later = Utc::now() + Duration::hours(2);
+        let mut got: Vec<String> = s
+            .list_expired(later, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        got.sort();
+        let mut want = vec![deep.clone(), ok.clone()];
+        want.sort();
+        assert_eq!(got, want);
         db.drop().await;
     }
 

@@ -43,6 +43,8 @@ pub struct Service {
     /// Reuse a CLEAN/MALICIOUS verdict for identical content analyzed within
     /// this window (`analysis.verdict_reuse_window`; zero disables).
     verdict_reuse_window: Option<chrono::Duration>,
+    /// Post-verdict handling (webhook, recipient notice) for reused verdicts.
+    verdicts: Option<Arc<crate::janitor::VerdictHandler>>,
 }
 
 impl Service {
@@ -77,6 +79,7 @@ impl Service {
             rewrite: crate::mimetree::Options::default(),
             advertise_url: String::new(),
             verdict_reuse_window: None,
+            verdicts: None,
         }
     }
 
@@ -86,6 +89,13 @@ impl Service {
         self.verdict_reuse_window = (!window.is_zero())
             .then(|| chrono::Duration::from_std(window).ok())
             .flatten();
+        self
+    }
+
+    /// Gives reused verdicts the same post-verdict handling as analyzed ones
+    /// (the `inbound_verdict` webhook for MALICIOUS, recipient notices).
+    pub fn with_verdict_handler(mut self, h: Arc<crate::janitor::VerdictHandler>) -> Self {
+        self.verdicts = Some(h);
         self
     }
 
@@ -154,6 +164,7 @@ impl Service {
         let mut atts: Vec<Attachment> = Vec::new();
         let mut links: Vec<Link> = Vec::new();
         let mut jobs: Vec<Job> = Vec::new();
+        let mut reused: Vec<String> = Vec::new();
 
         for a in &res.attachments {
             let id = uuid::Uuid::new_v4().to_string();
@@ -171,10 +182,14 @@ impl Service {
             } else {
                 match self.reusable_verdict(&sha256, now).await {
                     Some(prev) => {
+                        // The store only returns original analyses, so
+                        // `prev` is the root: the detail stays flat (a
+                        // pointer to the root, never a copy of its detail).
                         detail = Some(serde_json::json!({
-                            "reused_from": prev.id,
-                            "original": prev.verdict_detail,
+                            crate::store::REUSED_FROM: prev.id,
+                            "original_analyzed_at": prev.analyzed_at,
                         }));
+                        reused.push(id.clone());
                         (prev.status, prev.threat_name, Some(now))
                     }
                     None => (Status::Pending, String::new(), None),
@@ -250,6 +265,11 @@ impl Service {
         }
         for job in jobs {
             let _ = self.queue.enqueue(job, Priority::High).await;
+        }
+        if let Some(h) = &self.verdicts {
+            for a in atts.iter().filter(|a| reused.contains(&a.id)) {
+                h.announce_recorded(&a.id, a.status, &a.threat_name).await;
+            }
         }
 
         let notice = if res.signature_removed {
@@ -462,7 +482,7 @@ mod tests {
             encrypted_reject: true,
             ..Default::default()
         });
-        let raw = b"From: a@x.org\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=E\r\n\r\n--E\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--E\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--E--\r\n";
+        let raw = b"From: a@x.org\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=E\r\n\r\n--E\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--E\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nwQMDAADSAgEA\r\n-----END PGP MESSAGE-----\r\n--E--\r\n";
         match s.quarantine(&Envelope::default(), raw).await {
             Err(ProcessError::Reject(e)) => assert_eq!(e.code, 554),
             other => panic!("unexpected {other:?}"),
@@ -608,15 +628,20 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--B--\r\n";
         let out = s.quarantine(&env, MSG).await.unwrap();
         assert!(queue.snapshot().is_empty(), "reused: not queued");
         assert!(!bodies(&out).is_empty());
-        let now_att = store
-            .find_reusable_verdict(&sha, Utc::now() - chrono::Duration::seconds(30))
-            .await
-            .unwrap();
-        assert_ne!(now_att.id, prior);
+        // The copy is not a reuse source itself: only the original matches.
+        assert_eq!(
+            store
+                .find_reusable_verdict(&sha, Utc::now() - chrono::Duration::hours(2))
+                .await
+                .unwrap()
+                .id,
+            prior
+        );
+        let now_att = newest_copy(&store, &prior).await;
         assert_eq!(now_att.status, Status::Clean);
         let d = now_att.verdict_detail.unwrap();
         assert_eq!(d["reused_from"], prior.as_str());
-        assert_eq!(d["original"]["engine"], "x");
+        assert!(d.get("original").is_none(), "flat detail: {d}");
 
         // Outside the window (or disabled) the attachment is analyzed again.
         let (s, store, queue) = svc(&[]).await;
@@ -629,6 +654,155 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--B--\r\n";
         seed(store.clone(), Utc::now()).await;
         s.quarantine(&env, MSG).await.unwrap();
         assert_eq!(queue.snapshot().len(), 1);
+    }
+
+    /// The attachment (other than `prior`) carrying a reused verdict.
+    async fn newest_copy(store: &Memory, prior: &str) -> Attachment {
+        let mut all = Vec::new();
+        // Copies expire with their links; list them via a far-future sweep.
+        for a in store
+            .list_expired(Utc::now() + chrono::Duration::days(365), 1000)
+            .await
+            .unwrap()
+        {
+            if a.id != prior && crate::store::is_reused(&a) {
+                all.push(a);
+            }
+        }
+        all.sort_by_key(|a| a.created_at);
+        all.pop().expect("a reused copy")
+    }
+
+    async fn seed_verdict(
+        store: &Memory,
+        data: &[u8],
+        status: Status,
+        threat: &str,
+        at: chrono::DateTime<Utc>,
+    ) -> String {
+        let prior = Attachment {
+            id: uuid::Uuid::new_v4().to_string(),
+            message_id: uuid::Uuid::new_v4().to_string(),
+            filename: "old.pdf".into(),
+            content_type: "application/pdf".into(),
+            size: data.len() as i64,
+            sha256: sha256_hex(data),
+            storage_key: "k0".into(),
+            token_hash: uuid::Uuid::new_v4().to_string(),
+            status: Status::Pending,
+            threat_name: String::new(),
+            verdict_detail: None,
+            attempts: 1,
+            created_at: at,
+            updated_at: at,
+            queued_at: at,
+            analyzed_at: None,
+            expires_at: at + chrono::Duration::days(1),
+            download_count: 0,
+            last_downloaded_at: None,
+        };
+        let m = Message {
+            id: prior.message_id.clone(),
+            message_id: String::new(),
+            mail_from: String::new(),
+            rcpt_to: vec![],
+            subject: String::new(),
+            remote_addr: String::new(),
+            received_at: Some(at),
+            attachment_count: 1,
+        };
+        store
+            .create_message(&m, std::slice::from_ref(&prior))
+            .await
+            .unwrap();
+        store
+            .set_verdict(&prior.id, status, threat, None, at)
+            .await
+            .unwrap();
+        prior.id
+    }
+
+    #[tokio::test]
+    async fn chained_reuse_stays_flat_and_window_does_not_slide() {
+        let env = Envelope {
+            mail_from: "a@ext.org".into(),
+            rcpt_to: vec!["b@example.com".into()],
+            ..Default::default()
+        };
+        let (s, store, queue) = svc(&[]).await;
+        let s = s.with_verdict_reuse(std::time::Duration::from_secs(2 * 3600));
+        let prior = seed_verdict(
+            &store,
+            b"%PDF-1.4\n",
+            Status::Clean,
+            "",
+            Utc::now() - chrono::Duration::minutes(90),
+        )
+        .await;
+        // Many reuses in a row: each copy points at the root, flat.
+        for _ in 0..200 {
+            s.quarantine(&env, MSG).await.unwrap();
+        }
+        assert!(queue.snapshot().is_empty());
+        let copy = newest_copy(&store, &prior).await;
+        let d = copy.verdict_detail.unwrap();
+        assert_eq!(d["reused_from"], prior.as_str());
+        assert!(d.as_object().unwrap().values().all(|v| !v.is_object()));
+        // Once the original leaves the window the content is analyzed again,
+        // however recent the copies are.
+        let (s, store, queue) = svc(&[]).await;
+        let s = s.with_verdict_reuse(std::time::Duration::from_secs(3600));
+        let prior = seed_verdict(
+            &store,
+            b"%PDF-1.4\n",
+            Status::Clean,
+            "",
+            Utc::now() - chrono::Duration::minutes(59),
+        )
+        .await;
+        s.quarantine(&env, MSG).await.unwrap();
+        assert!(queue.snapshot().is_empty(), "within the window: reused");
+        // Age the original past the window; the fresh copy must not extend it.
+        store
+            .backdate_analysis(&prior, Utc::now() - chrono::Duration::minutes(61))
+            .unwrap();
+        s.quarantine(&env, MSG).await.unwrap();
+        assert_eq!(queue.snapshot().len(), 1, "window measured from original");
+    }
+
+    #[tokio::test]
+    async fn reused_malicious_verdict_is_announced() {
+        let env = Envelope {
+            mail_from: "a@ext.org".into(),
+            rcpt_to: vec!["b@example.com".into()],
+            ..Default::default()
+        };
+        let (s, store, queue) = svc(&[]).await;
+        let cap = Arc::new(crate::webhook::Capture::default());
+        let handler = Arc::new(
+            crate::janitor::VerdictHandler::new(store.clone(), Arc::new(Metrics::new()))
+                .with_webhook(Some(cap.notifier())),
+        );
+        let s = s
+            .with_verdict_reuse(std::time::Duration::from_secs(3600))
+            .with_verdict_handler(handler);
+        seed_verdict(
+            &store,
+            b"%PDF-1.4\n",
+            Status::Malicious,
+            "Eicar",
+            Utc::now() - chrono::Duration::minutes(5),
+        )
+        .await;
+        let out = s.quarantine(&env, MSG).await.unwrap();
+        assert!(queue.snapshot().is_empty());
+        assert!(bodies(&out).contains("[차단됨]"));
+        let got = cap.wait(1).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0]["type"], "inbound_verdict");
+        assert_eq!(got[0]["status"], "MALICIOUS");
+        assert_eq!(got[0]["threat"], "Eicar");
+        assert_eq!(got[0]["mail_from"], "a@ext.org");
     }
 
     #[tokio::test]

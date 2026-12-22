@@ -480,6 +480,12 @@ impl Part {
         self.opaque
     }
 
+    /// The entity's raw body (still transfer-encoded; for an opaque
+    /// multipart, its children unparsed).
+    pub fn raw_body(&self) -> &[u8] {
+        &self.body
+    }
+
     /// Child entities of a multipart (empty for leaves).
     pub fn children(&self) -> &[Part] {
         &self.children
@@ -1218,8 +1224,37 @@ fn signature_ok(p: &Part, blocked: &dyn Fn(&str) -> bool) -> bool {
             .starts_with(b"-----BEGIN PGP SIGNATURE-----")
             && body.is_ascii()
     } else {
-        body.first() == Some(&0x30)
+        cms_content_type_is(&body, OID_SIGNED_DATA)
     }
+}
+
+/// A detached signature that is the second child of a multipart/signed
+/// (see [`signature_ok`]): signature data, not content.
+pub fn is_detached_signature(signed: &Part, idx: usize) -> bool {
+    signed.media_type().0 == "multipart/signed"
+        && signed.children.len() == 2
+        && idx == 1
+        && signature_ok(&signed.children[1], &|_| false)
+}
+
+/// The PGP/MIME control part (the "Version: 1" application/pgp-encrypted
+/// first child of a multipart/encrypted).
+pub fn is_pgp_control_part(enc: &Part, idx: usize) -> bool {
+    let (mt, params) = enc.media_type();
+    let Some(c) = enc.children.get(idx) else {
+        return false;
+    };
+    mt == "multipart/encrypted"
+        && idx == 0
+        && params
+            .get("protocol")
+            .map(|p| p.trim().eq_ignore_ascii_case("application/pgp-encrypted"))
+            .unwrap_or(false)
+        && !c.is_multipart()
+        && c.opaque.is_none()
+        && c.media_type().0 == "application/pgp-encrypted"
+        && c.decode_body().len() < 1024
+        && String::from_utf8_lossy(&c.decode_body()).trim() == "Version: 1"
 }
 
 /// True only for content that is genuinely opaque ciphertext:
@@ -1227,9 +1262,13 @@ fn signature_ok(p: &Part, blocked: &dyn Fn(&str) -> bool) -> bool {
 /// - PGP/MIME (RFC 3156): multipart/encrypted with
 ///   protocol="application/pgp-encrypted", exactly an application/pgp-encrypted
 ///   control part containing "Version: 1" and an application/octet-stream part
-///   whose (decoded) body is an ASCII-armored "-----BEGIN PGP MESSAGE-----";
-/// - S/MIME enveloped-data / authEnveloped-data whose decoded body is a DER
-///   SEQUENCE (0x30) and whose filename, if any, is smime.p7m.
+///   whose (decoded) body is an ASCII-armored "PGP MESSAGE" that dearmors to
+///   PKESK/SKESK packets followed by encrypted data (SEIPD/AEAD/SED), see
+///   [`is_pgp_encrypted_packets`] (literal or compressed data does not count);
+/// - S/MIME enveloped-data / authEnveloped-data whose decoded body is a CMS
+///   ContentInfo with the envelopedData / authEnvelopedData contentType OID
+///   directly after the outer SEQUENCE ([`is_cms_enveloped`]) and whose
+///   filename, if any, is smime.p7m.
 ///
 /// Anything else claiming to be "encrypted" (pkcs7 signed-data, a text part in
 /// a multipart/encrypted, a named executable) is inspected / extracted
@@ -1258,10 +1297,9 @@ pub fn is_opaque_encrypted(p: &Part) -> bool {
             ctl.media_type().0 == "application/pgp-encrypted"
                 && String::from_utf8_lossy(&ctl.decode_body()).contains("Version: 1")
                 && data.media_type().0 == "application/octet-stream"
-                && data
-                    .decode_body()
-                    .trim_ascii_start()
-                    .starts_with(b"-----BEGIN PGP MESSAGE-----")
+                && dearmor_pgp_message(&data.decode_body())
+                    .map(|b| is_pgp_encrypted_packets(&b))
+                    .unwrap_or(false)
         }
         "application/pkcs7-mime" | "application/x-pkcs7-mime" => {
             let enveloped = params
@@ -1275,18 +1313,179 @@ pub fn is_opaque_encrypted(p: &Part) -> bool {
                 .safe_names()
                 .iter()
                 .all(|n| n.eq_ignore_ascii_case("smime.p7m"));
-            !p.is_multipart() && enveloped && names_ok && p.decode_body().first() == Some(&0x30)
+            !p.is_multipart() && enveloped && names_ok && is_cms_enveloped(&p.decode_body())
         }
         _ => false,
     }
+}
+
+/// DER/BER of the envelopedData OID 1.2.840.113549.1.7.3 (tag, length, value).
+const OID_ENVELOPED_DATA: &[u8] = &[
+    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x03,
+];
+/// DER/BER of the signedData OID 1.2.840.113549.1.7.2.
+const OID_SIGNED_DATA: &[u8] = &[
+    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
+];
+/// DER/BER of the authEnvelopedData OID 1.2.840.113549.1.9.16.1.23.
+const OID_AUTH_ENVELOPED_DATA: &[u8] = &[
+    0x06, 0x0b, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x01, 0x17,
+];
+
+/// The data is a CMS ContentInfo whose contentType (the first element,
+/// directly after the outer SEQUENCE header) is envelopedData or
+/// authEnvelopedData.
+pub fn is_cms_enveloped(d: &[u8]) -> bool {
+    cms_content_type_is(d, OID_ENVELOPED_DATA) || cms_content_type_is(d, OID_AUTH_ENVELOPED_DATA)
+}
+
+/// The data is a CMS ContentInfo whose contentType (directly after the
+/// outer SEQUENCE header) is the encoded `oid`.
+fn cms_content_type_is(d: &[u8], oid: &[u8]) -> bool {
+    if d.len() < 2 || d[0] != 0x30 {
+        return false;
+    }
+    // Definite short, definite long (1-4 length octets) or indefinite form.
+    let hdr = match d[1] {
+        0x80 => 2,
+        n if n < 0x80 => 2,
+        n if (0x81..=0x84).contains(&n) => 2 + usize::from(n & 0x7f),
+        _ => return false,
+    };
+    d.get(hdr..).map(|r| r.starts_with(oid)).unwrap_or(false)
+}
+
+/// The binary payload of an ASCII-armored "PGP MESSAGE" block (armor
+/// headers and the CRC line skipped), or None when the text is not one.
+pub fn dearmor_pgp_message(d: &[u8]) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let t = std::str::from_utf8(d).ok()?;
+    let t = t.trim_start();
+    let rest = t.strip_prefix("-----BEGIN PGP MESSAGE-----")?;
+    let end = rest.find("-----END PGP MESSAGE-----")?;
+    let mut lines = rest[..end].lines();
+    // The rest of the BEGIN line must be empty.
+    if !lines.next()?.trim().is_empty() {
+        return None;
+    }
+    // Armor headers ("Key: value") up to the first blank line, if any.
+    let body: Vec<&str> = lines.collect();
+    let start = if body.first().map(|l| l.contains(": ")).unwrap_or(false) {
+        body.iter().position(|l| l.trim().is_empty())? + 1
+    } else {
+        0
+    };
+    let mut b64 = String::new();
+    for l in &body[start..] {
+        let l = l.trim();
+        if l.starts_with('=') {
+            break; // CRC-24 checksum line
+        }
+        b64.push_str(l);
+    }
+    let out = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    (!out.is_empty()).then_some(out)
+}
+
+/// One OpenPGP packet header: (tag, header length, body length; None for
+/// an indeterminate / partial length).
+fn pgp_packet(d: &[u8]) -> Option<(u8, usize, Option<usize>)> {
+    let h = *d.first()?;
+    if h & 0x80 == 0 {
+        return None;
+    }
+    if h & 0x40 != 0 {
+        // New format.
+        let tag = h & 0x3f;
+        let l0 = usize::from(*d.get(1)?);
+        Some(match l0 {
+            0..=191 => (tag, 2, Some(l0)),
+            192..=223 => (
+                tag,
+                3,
+                Some(((l0 - 192) << 8) + usize::from(*d.get(2)?) + 192),
+            ),
+            255 => {
+                let b = d.get(2..6)?;
+                (
+                    tag,
+                    6,
+                    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize),
+                )
+            }
+            _ => (tag, 2, None), // partial body length
+        })
+    } else {
+        // Old format.
+        let tag = (h >> 2) & 0x0f;
+        Some(match h & 3 {
+            0 => (tag, 2, Some(usize::from(*d.get(1)?))),
+            1 => {
+                let b = d.get(1..3)?;
+                (tag, 3, Some(usize::from(u16::from_be_bytes([b[0], b[1]]))))
+            }
+            2 => {
+                let b = d.get(1..5)?;
+                (
+                    tag,
+                    5,
+                    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize),
+                )
+            }
+            _ => (tag, 1, None),
+        })
+    }
+}
+
+/// OpenPGP packets of an encrypted message: one or more PKESK (1) / SKESK
+/// (3) session-key packets followed by encrypted data (SEIPD 18, AEAD 20 or
+/// legacy SED 9). Literal, compressed or signed data does not count.
+pub fn is_pgp_encrypted_packets(d: &[u8]) -> bool {
+    let mut i = 0;
+    let mut esk = 0;
+    while let Some((tag, hl, len)) = d.get(i..).and_then(pgp_packet) {
+        match tag {
+            1 | 3 => {
+                let Some(len) = len else {
+                    return false; // ESK packets have definite lengths
+                };
+                esk += 1;
+                i = match i.checked_add(hl + len) {
+                    Some(n) if n < d.len() => n,
+                    _ => return false,
+                };
+            }
+            9 | 18 | 20 => return esk > 0,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Any entity in the tree carries a blocked name (Content-Disposition
 /// filename or Content-Type name), or a text leaf embeds a uuencoded file
 /// with a blocked name.
 fn any_blocked_name(p: &Part, blocked: &dyn Fn(&str) -> bool) -> bool {
+    any_blocked_name_in(p, blocked, 0)
+}
+
+/// Embedded messages searched for blocked names; deeper ones count as
+/// blocked (they cannot be checked).
+const MAX_BLOCKED_SEARCH_DEPTH: usize = 3;
+
+fn any_blocked_name_in(p: &Part, blocked: &dyn Fn(&str) -> bool, msg_depth: usize) -> bool {
     if p.safe_names().iter().any(|n| blocked(n)) {
         return true;
+    }
+    let mt = p.media_type().0;
+    if !p.is_multipart() && p.opaque.is_none() && (mt == "message/rfc822" || mt == "message/global")
+    {
+        // An attached message: its own attachments count too.
+        if msg_depth >= MAX_BLOCKED_SEARCH_DEPTH {
+            return true;
+        }
+        let inner = parse(&p.decode_body());
+        return any_blocked_name_in(&inner, blocked, msg_depth + 1);
     }
     if !p.is_multipart() && p.opaque.is_none() && p.media_type().0 == "text/plain" {
         let body = p.decode_body();
@@ -1303,7 +1502,9 @@ fn any_blocked_name(p: &Part, blocked: &dyn Fn(&str) -> bool) -> bool {
             return true;
         }
     }
-    p.children.iter().any(|c| any_blocked_name(c, blocked))
+    p.children
+        .iter()
+        .any(|c| any_blocked_name_in(c, blocked, msg_depth))
 }
 
 /// A multipart/signed with exactly the content part and one acceptable
@@ -2044,7 +2245,7 @@ pub(crate) mod tests {
 
     #[test]
     fn encrypted_policy() {
-        let raw = b"From: a@x.com\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data\r\nContent-Transfer-Encoding: base64\r\n\r\nMIAG\r\n";
+        let raw = b"From: a@x.com\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data\r\nContent-Transfer-Encoding: base64\r\n\r\nMIAGCSqGSIb3DQEHA6CAMIA=\r\n";
         let mut p = parse(raw);
         assert_eq!(
             extract(
@@ -2160,6 +2361,83 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn encrypted_passthrough_validates_structure_strictly() {
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        // S/MIME: the OID must directly follow the outer SEQUENCE.
+        let env = [
+            0x30, 0x80, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x03, 0xa0,
+        ];
+        assert!(is_cms_enveloped(&env));
+        let mut long = vec![0x30, 0x82, 0x01, 0x00];
+        long.extend_from_slice(OID_AUTH_ENVELOPED_DATA);
+        assert!(is_cms_enveloped(&long));
+        // The OID somewhere later (e.g. inside a signed-data) does not count.
+        let mut buried = vec![0x30, 0x80, 0x02, 0x01, 0x00];
+        buried.extend_from_slice(OID_ENVELOPED_DATA);
+        assert!(!is_cms_enveloped(&buried));
+        assert!(!is_cms_enveloped(&[0x30, 0x03, 0x02, 0x01, 0x00]));
+        let smime = |body: &[u8]| {
+            format!("From: a@x\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data; name=smime.p7m\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n", b64(body))
+        };
+        assert!(is_opaque_encrypted(&parse(smime(&env).as_bytes())));
+        assert!(!is_opaque_encrypted(&parse(smime(&buried).as_bytes())));
+
+        // PGP: PKESK/SKESK then SEIPD/AEAD/SED; nothing else.
+        let pkesk_seipd = [0xc1, 0x03, 0x03, 0x00, 0x00, 0xd2, 0x02, 0x01, 0x00];
+        let skesk_aead = [0xc3, 0x02, 0x04, 0x09, 0xd4, 0x01, 0x01];
+        let old_pkesk_sed = [0x84, 0x02, 0x03, 0x00, 0xa4, 0x01, 0x00];
+        let literal = [0xcb, 0x05, 0x62, 0x00, 0x00, 0x00, 0x00];
+        let compressed = [0xc8, 0x02, 0x01, 0x00];
+        let esk_then_literal = [0xc1, 0x03, 0x03, 0x00, 0x00, 0xcb, 0x01, 0x62];
+        let data_only = [0xd2, 0x02, 0x01, 0x00];
+        for (good, pkts) in [
+            (true, &pkesk_seipd[..]),
+            (true, &skesk_aead[..]),
+            (true, &old_pkesk_sed[..]),
+            (false, &literal[..]),
+            (false, &compressed[..]),
+            (false, &esk_then_literal[..]),
+            (false, &data_only[..]),
+        ] {
+            assert_eq!(is_pgp_encrypted_packets(pkts), good, "{pkts:02x?}");
+            let raw = format!(
+                "From: a@x\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=E\r\n\r\n--E\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--E\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\nComment: x\r\n\r\n{}\r\n=abcd\r\n-----END PGP MESSAGE-----\r\n--E--\r\n",
+                b64(pkts)
+            );
+            assert_eq!(
+                is_opaque_encrypted(&parse(raw.as_bytes())),
+                good,
+                "{pkts:02x?}"
+            );
+        }
+        // Armor that does not decode is not ciphertext.
+        assert!(dearmor_pgp_message(
+            b"-----BEGIN PGP MESSAGE-----\r\n\r\n!!!\r\n-----END PGP MESSAGE-----"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn signed_passthrough_checks_names_inside_attached_messages() {
+        let blocked = |n: &str| n.to_ascii_lowercase().ends_with(".exe");
+        let raw = b"From: a@x\r\nContent-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=S\r\n\r\n--S\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n--M\r\nContent-Type: text/plain\r\n\r\nfwd\r\n--M\r\nContent-Type: message/rfc822\r\n\r\nFrom: b@y\r\nContent-Type: multipart/mixed; boundary=I\r\n\r\n--I\r\nContent-Type: application/octet-stream; name=\"evil.exe\"\r\n\r\nMZ\r\n--I--\r\n--M--\r\n--S\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\niQEz\r\n-----END PGP SIGNATURE-----\r\n--S--\r\n";
+        let opts = Options {
+            signed_passthrough: true,
+            ..Default::default()
+        };
+        let mut root = parse(raw);
+        let res = extract_with(&mut root, &opts, &blocked).unwrap();
+        assert_ne!(res.skipped, "signed", "blocked name inside message/rfc822");
+        assert!(!res.attachments.is_empty());
+        // Without a blocked name inside, the signed message passes through.
+        let clean = String::from_utf8_lossy(raw).replace("evil.exe", "notes.txt");
+        let mut root = parse(clean.as_bytes());
+        let res = extract_with(&mut root, &opts, &blocked).unwrap();
+        assert_eq!(res.skipped, "signed");
+    }
+
+    #[test]
     fn only_enveloped_pkcs7_is_opaque() {
         let raw = b"From: a@x\r\nContent-Type: application/pkcs7-mime; smime-type=signed-data; name=smime.p7m\r\nContent-Transfer-Encoding: base64\r\n\r\nMIAG\r\n";
         let mut p = parse(raw);
@@ -2182,7 +2460,7 @@ pub(crate) mod tests {
         assert!(!out.contains("evil.exe"));
     }
 
-    const PGP_ENC: &str = "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=E\r\n\r\n--E\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--E\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--E--\r\n";
+    const PGP_ENC: &str = "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=E\r\n\r\n--E\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--E\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nwQMDAADSAgEA\r\n-----END PGP MESSAGE-----\r\n--E--\r\n";
 
     #[test]
     fn nested_encrypted_container_is_extracted_or_rejected() {
@@ -2303,7 +2581,7 @@ mod r2_tests {
         };
         let cases: &[(&str, &[u8], &Options)] = &[
             ("pgp-encrypted-root", b"From: a@x\r\nContent-Type: multipart/encrypted; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhello\r\n--B\r\nContent-Type: application/octet-stream; name=evil.exe\r\nContent-Disposition: attachment; filename=evil.exe\r\n\r\nMZ\r\n--B--\r\n", &d),
-            ("pgp-proto-but-named-exe", b"From: a@x\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=B\r\n\r\n--B\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--B\r\nContent-Type: application/octet-stream; name=evil.exe\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n--B--\r\n", &d),
+            ("pgp-proto-but-named-exe", b"From: a@x\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=B\r\n\r\n--B\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--B\r\nContent-Type: application/octet-stream; name=evil.exe\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nwQMDAADSAgEA\r\n-----END PGP MESSAGE-----\r\n--B--\r\n", &d),
             ("smime-env-root", b"From: a@x\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data; name=evil.exe\r\nContent-Disposition: attachment; filename=evil.exe\r\n\r\nMZ\r\n", &d),
             ("signed-sigpart", b"From: a@x\r\nContent-Type: multipart/signed; boundary=B; protocol=\"application/pkcs7-signature\"\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhello\r\n--B\r\nContent-Type: application/pkcs7-signature; name=evil.exe\r\nContent-Disposition: attachment; filename=evil.exe\r\n\r\nMZ\r\n--B--\r\n", &d),
             ("signed-sigpart-nested", b"From: a@x\r\nContent-Type: multipart/mixed; boundary=A\r\n\r\n--A\r\nContent-Type: multipart/signed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhello\r\n--B\r\nContent-Type: application/pgp-signature; name=evil.exe\r\n\r\nMZ\r\n--B--\r\n--A--\r\n", &d),
@@ -2341,7 +2619,7 @@ mod r2_tests {
     fn opaque_encryption_requires_real_ciphertext() {
         let d = Options::default();
         // Well-formed PGP/MIME and S/MIME enveloped-data pass through.
-        let pgp = b"From: a@x\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=E\r\n\r\n--E\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--E\r\nContent-Type: application/octet-stream; name=encrypted.asc\r\n\r\n-----BEGIN PGP MESSAGE-----\r\nhQEMA\r\n-----END PGP MESSAGE-----\r\n--E--\r\n";
+        let pgp = b"From: a@x\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=E\r\n\r\n--E\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--E\r\nContent-Type: application/octet-stream; name=encrypted.asc\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nwQMDAADSAgEA\r\n-----END PGP MESSAGE-----\r\n--E--\r\n";
         let (n, s, out) = run(pgp, &d);
         assert!(n.is_empty() && s == "encrypted");
         assert_eq!(out.as_bytes(), pgp);

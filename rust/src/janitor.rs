@@ -248,6 +248,20 @@ impl VerdictHandler {
         }
     }
 
+    /// Runs the post-verdict handling (the `inbound_verdict` webhook for
+    /// MALICIOUS, the recipient notice) for a verdict that was recorded
+    /// without analysis, e.g. copied from an identical attachment by verdict
+    /// reuse. The attachment and its message must already be stored.
+    pub async fn announce_recorded(&self, attachment_id: &str, status: Status, threat: &str) {
+        let v = Verdict {
+            attachment_id: attachment_id.to_string(),
+            status,
+            threat_name: threat.to_string(),
+            detail: None,
+        };
+        self.after_verdict(&v, threat).await;
+    }
+
     async fn after_verdict(&self, v: &Verdict, threat: &str) {
         let webhook = self
             .webhook
@@ -461,6 +475,8 @@ pub struct SweepStats {
     pub expired: usize,
     pub holds_expired: usize,
     pub pruned: i64,
+    /// Store listings that failed this sweep (each is logged).
+    pub errors: usize,
 }
 
 impl Janitor {
@@ -468,68 +484,85 @@ impl Janitor {
         let mut st = SweepStats::default();
         let timeout = chrono::Duration::from_std(self.analysis_timeout)
             .unwrap_or(chrono::Duration::minutes(10));
-        if let Ok(stale) = self.store.list_stale_pending(now - timeout, 500).await {
-            for mut a in stale {
-                if a.attempts >= self.max_attempts {
-                    let detail =
-                        serde_json::json!({"reason": "analysis timeout", "attempts": a.attempts});
-                    match self
-                        .store
-                        .set_verdict(&a.id, Status::Error, "", Some(detail), now)
-                        .await
-                    {
-                        Ok(()) | Err(StoreError::Conflict) => st.gave_up += 1,
-                        Err(e) => eprintln!("janitor: mark error {}: {e}", a.id),
-                    }
-                    continue;
-                }
-                match self.store.mark_requeued(&a.id, now).await {
-                    Ok(()) => {}
-                    // A verdict landed since the listing: nothing to re-queue.
-                    Err(StoreError::Conflict) => continue,
-                    Err(e) => {
-                        eprintln!("janitor: requeue {}: {e}", a.id);
-                        continue;
-                    }
-                }
-                a.attempts += 1;
+        let stale = self
+            .store
+            .list_stale_pending(now - timeout, 500)
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("janitor: list stale pending: {e}");
+                st.errors += 1;
+                Vec::new()
+            });
+        for mut a in stale {
+            if a.attempts >= self.max_attempts {
+                let detail =
+                    serde_json::json!({"reason": "analysis timeout", "attempts": a.attempts});
                 match self
-                    .queue
-                    .enqueue(
-                        job_for(&a, self.storage.as_ref(), &self.advertise_url),
-                        Priority::Normal,
-                    )
+                    .store
+                    .set_verdict(&a.id, Status::Error, "", Some(detail), now)
                     .await
                 {
-                    Ok(()) => st.requeued += 1,
-                    Err(e) => eprintln!("janitor: enqueue {}: {e}", a.id),
+                    Ok(()) | Err(StoreError::Conflict) => st.gave_up += 1,
+                    Err(e) => eprintln!("janitor: mark error {}: {e}", a.id),
                 }
+                continue;
             }
-        }
-        if let Ok(expired) = self.store.list_expired(now, 500).await {
-            for a in expired {
-                if let Err(e) = self.storage.delete(&a.storage_key).await {
-                    eprintln!("janitor: delete object {}: {e}", a.id);
+            match self.store.mark_requeued(&a.id, now).await {
+                Ok(()) => {}
+                // A verdict landed since the listing: nothing to re-queue.
+                Err(StoreError::Conflict) => continue,
+                Err(e) => {
+                    eprintln!("janitor: requeue {}: {e}", a.id);
                     continue;
                 }
-                if self.store.mark_expired(&a.id, now).await.is_ok() {
-                    st.expired += 1;
-                }
+            }
+            a.attempts += 1;
+            match self
+                .queue
+                .enqueue(
+                    job_for(&a, self.storage.as_ref(), &self.advertise_url),
+                    Priority::Normal,
+                )
+                .await
+            {
+                Ok(()) => st.requeued += 1,
+                Err(e) => eprintln!("janitor: enqueue {}: {e}", a.id),
             }
         }
-        if let Ok(holds) = self.store.list_expired_holds(now, 500).await {
-            for h in holds {
-                if self
-                    .store
-                    .decide_hold(&h.id, HoldStatus::Expired, "system", "hold expired", now)
-                    .await
-                    .is_ok()
-                {
-                    let _ = self.storage.delete(&h.storage_key).await;
-                    st.holds_expired += 1;
-                    if let Some(n) = &self.hold_notifier {
-                        n.hold_expired(&h);
-                    }
+        let expired = self.store.list_expired(now, 500).await.unwrap_or_else(|e| {
+            eprintln!("janitor: list expired attachments: {e}");
+            st.errors += 1;
+            Vec::new()
+        });
+        for a in expired {
+            if let Err(e) = self.storage.delete(&a.storage_key).await {
+                eprintln!("janitor: delete object {}: {e}", a.id);
+                continue;
+            }
+            if self.store.mark_expired(&a.id, now).await.is_ok() {
+                st.expired += 1;
+            }
+        }
+        let holds = self
+            .store
+            .list_expired_holds(now, 500)
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("janitor: list expired holds: {e}");
+                st.errors += 1;
+                Vec::new()
+            });
+        for h in holds {
+            if self
+                .store
+                .decide_hold(&h.id, HoldStatus::Expired, "system", "hold expired", now)
+                .await
+                .is_ok()
+            {
+                let _ = self.storage.delete(&h.storage_key).await;
+                st.holds_expired += 1;
+                if let Some(n) = &self.hold_notifier {
+                    n.hold_expired(&h);
                 }
             }
         }

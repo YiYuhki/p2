@@ -83,8 +83,11 @@ pub fn parse(raw: &[u8]) -> Result<Parsed, String> {
     };
     // uuencoded files share the per-message entity budget (and the
     // attachment cap) with MIME entities, as in quarantine extraction.
-    let mut uu_budget = mimetree::MAX_ATTACHMENTS;
-    walk(&root, 0, "", &mut out, &mut uu_budget);
+    let mut b = Budget {
+        uu: mimetree::MAX_ATTACHMENTS,
+        variants: MAX_INTERPRETATIONS,
+    };
+    walk(&root, 0, "", &mut out, &mut b);
     Ok(out)
 }
 
@@ -106,11 +109,99 @@ fn opaque_reason(o: Opaque) -> String {
     }
 }
 
-fn walk(part: &Part, msg_depth: usize, prefix: &str, out: &mut Parsed, uu_budget: &mut usize) {
+/// Per-message budgets of [`walk`].
+struct Budget {
+    /// uuencoded files (shared with MIME entities).
+    uu: usize,
+    /// Interpretations of ambiguous entities left to inspect.
+    variants: usize,
+}
+
+/// Interpretations of ambiguous entities inspected per message.
+const MAX_INTERPRETATIONS: usize = 64;
+/// Distinct values of one Content-* field tried per ambiguous entity.
+const MAX_FIELD_VALUES: usize = 4;
+
+/// Inspects an entity with conflicting Content-* fields under every
+/// combination of their values (as different clients would read it), so
+/// e.g. "CTE: 7bit" followed by "CTE: base64" cannot hide base64 content.
+/// The entity stays uninspectable; this only adds what each reading shows.
+fn walk_interpretations(
+    part: &Part,
+    msg_depth: usize,
+    prefix: &str,
+    out: &mut Parsed,
+    b: &mut Budget,
+) {
+    let values = |name: &str| -> Vec<Option<String>> {
+        let mut v: Vec<String> = Vec::new();
+        for h in part.headers(name) {
+            if !v.contains(&h) && v.len() < MAX_FIELD_VALUES {
+                v.push(h);
+            }
+        }
+        if v.is_empty() {
+            vec![None]
+        } else {
+            v.into_iter().map(Some).collect()
+        }
+    };
+    let (cts, ctes, cds) = (
+        values("content-type"),
+        values("content-transfer-encoding"),
+        values("content-disposition"),
+    );
+    let mut n = 0;
+    for ct in &cts {
+        for cte in &ctes {
+            for cd in &cds {
+                if b.variants == 0 {
+                    out.uninspectable
+                        .push(format!("{prefix}모호한 파트의 해석 수 한도 초과"));
+                    return;
+                }
+                b.variants -= 1;
+                n += 1;
+                let mut raw = Vec::new();
+                for (h, v) in [
+                    ("Content-Type", ct),
+                    ("Content-Transfer-Encoding", cte),
+                    ("Content-Disposition", cd),
+                ] {
+                    if let Some(v) = v {
+                        raw.extend_from_slice(format!("{h}: {v}\r\n").as_bytes());
+                    }
+                }
+                let head = raw.len();
+                raw.extend_from_slice(b"\r\n");
+                raw.extend_from_slice(part.raw_body());
+                let mut p = mimetree::parse(&raw);
+                if p.opaque() == Some(Opaque::Ambiguous) {
+                    // Still ambiguous (duplicate parameters): read the body
+                    // as one text leaf under this transfer encoding.
+                    let mut leaf = Vec::new();
+                    if let Some(v) = cte {
+                        leaf.extend_from_slice(
+                            format!("Content-Transfer-Encoding: {v}\r\n").as_bytes(),
+                        );
+                    }
+                    leaf.extend_from_slice(&raw[head..]);
+                    p = mimetree::parse(&leaf);
+                }
+                walk(&p, msg_depth, &format!("{prefix}(해석 {n}) "), out, b);
+            }
+        }
+    }
+}
+
+fn walk(part: &Part, msg_depth: usize, prefix: &str, out: &mut Parsed, b: &mut Budget) {
     let (mt, params) = part.media_type();
     if let Some(o) = part.opaque() {
         out.uninspectable
             .push(format!("{prefix}{}", opaque_reason(o)));
+        if o == Opaque::Ambiguous {
+            walk_interpretations(part, msg_depth, prefix, out, b);
+        }
         return;
     }
     if mimetree::is_opaque_encrypted(part) {
@@ -118,8 +209,13 @@ fn walk(part: &Part, msg_depth: usize, prefix: &str, out: &mut Parsed, uu_budget
         return;
     }
     if part.is_multipart() {
-        for sub in part.children() {
-            walk(sub, msg_depth, prefix, out, uu_budget);
+        for (i, sub) in part.children().iter().enumerate() {
+            // Detached signatures and the PGP/MIME control part are
+            // protocol data, not content.
+            if mimetree::is_detached_signature(part, i) || mimetree::is_pgp_control_part(part, i) {
+                continue;
+            }
+            walk(sub, msg_depth, prefix, out, b);
         }
         return;
     }
@@ -139,7 +235,7 @@ fn walk(part: &Part, msg_depth: usize, prefix: &str, out: &mut Parsed, uu_budget
                 html: false,
             });
         }
-        walk(&inner, msg_depth + 1, &p, out, uu_budget);
+        walk(&inner, msg_depth + 1, &p, out, b);
         return;
     }
     let charset = params
@@ -172,8 +268,8 @@ fn walk(part: &Part, msg_depth: usize, prefix: &str, out: &mut Parsed, uu_budget
         }
         if mt == "text/plain" {
             // uuencoded files inside the text are attachments to recipients.
-            let (rest, blocks, remainder) = mimetree::split_uuencode(&body, *uu_budget);
-            *uu_budget = uu_budget.saturating_sub(blocks.len());
+            let (rest, blocks, remainder) = mimetree::split_uuencode(&body, b.uu);
+            b.uu = b.uu.saturating_sub(blocks.len());
             if let Some(r) = remainder {
                 out.uninspectable.push(format!(
                     "{prefix}uuencode 파일이 {}개를 초과하여 나머지를 검사할 수 없음",
@@ -761,7 +857,7 @@ JVBERi0xLjQK\r\n--B--\r\n";
 --B\r\nContent-Type: application/json\r\n\r\n{\"rrn\":\"900101-1234567\"}\r\n\
 --B\r\nContent-Type: application/octet-stream\r\n\r\n\x00\x01binary\r\n\
 --B\r\nContent-Type: message/rfc822\r\n\r\nSubject: inner\r\nContent-Type: text/html\r\n\r\n<p>x</p>\r\n\
---B\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data\r\nContent-Transfer-Encoding: base64\r\n\r\nMIAG\r\n--B--\r\n";
+--B\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data\r\nContent-Transfer-Encoding: base64\r\n\r\nMIAGCSqGSIb3DQEHA6CAMIA=\r\n--B--\r\n";
         let p = parse(raw).unwrap();
         assert!(p
             .text_parts
