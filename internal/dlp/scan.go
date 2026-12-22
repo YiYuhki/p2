@@ -761,7 +761,7 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 				if st.done() || !st.take(len(p.Raw), in.last && i == 0) {
 					break // the others cost as much (take marked the scan truncated)
 				}
-				ap, err := mimeproc.ParseEntity(h, p.Raw)
+				ap, err := p.Reparse(h)
 				if err != nil {
 					// Another client may read the part this way, but it
 					// cannot be parsed here: what it would show (e.g.
@@ -797,7 +797,8 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 		}
 		mt, params := p.MediaType()
 		name := p.Filename()
-		isBody := name == "" && p.Disposition() != "attachment" && (mt == "text/plain" || mt == "text/html")
+		isBody := name == "" && p.Disposition() != "attachment" && (mt == "text/plain" || mt == "text/html") &&
+			!mimeproc.IsUUTransferEncoding(p) // a uuencoded body is a file
 		switch {
 		case isBody:
 			body := p.DecodeBody()
@@ -807,21 +808,27 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 			notePGPBlocks(rep, prefix+"본문", []byte(text))
 			// uuencoded / yEnc files in the text, decoded as leniently as
 			// Thunderbird decodes them (clients show them as
-			// attachments): text (or a few bytes) is scanned as text,
-			// anything else as a file.
-			for _, f := range mimeproc.EncodedFiles(body) {
+			// attachments; also those in an untyped body as transmitted,
+			// whose transfer encoding Thunderbird ignores): text (or a
+			// few bytes) is scanned as text, anything else as a file.
+			for _, f := range bodyEncodedFiles(p, body) {
 				if f.Kind == mimeproc.EncodedBinHex {
 					continue
 				}
 				fname := mimeproc.SanitizeFilename(f.Name)
 				loc := prefix + "본문 내장 첨부 " + fname
-				if decodedIsText(f.Data) {
+				switch {
+				case decodedIsText(f.Data):
 					rep.Findings = append(rep.Findings, s.ScanText(loc, decodeText(f.Data))...)
-				} else if s.opts.ScanAttachments {
-					s.scanFile(rep, st, loc, fname, "", nil, f.Data)
+				case s.opts.ScanAttachments:
+					// A block that is not encoder output (prose after a
+					// line that looks like "begin") is inspected all the
+					// same (Thunderbird decodes it), but data of no known
+					// format in it is not reported as uninspectable.
+					s.scanFileAs(rep, st, loc, fname, "", nil, f.Data, f.WellFormed)
 				}
 			}
-			if s.opts.ScanAttachments && mimeproc.HasBinHex(body) {
+			if s.opts.ScanAttachments && (mimeproc.HasBinHex(body) || mimeproc.HasBinHex(p.Body)) {
 				// Shown as an attachment by Thunderbird, not decoded here.
 				rep.Uninspectable = append(rep.Uninspectable, prefix+"본문: BinHex로 인코딩된 파일이 포함되어 검사할 수 없음")
 			}
@@ -877,6 +884,12 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 // extracted and its text scanned within the message's limits. mt and
 // params are the declared Content-Type ("" and nil for none).
 func (s *Scanner) scanFile(rep *Report, st *scanState, loc, name, mt string, params map[string]string, data []byte) {
+	s.scanFileAs(rep, st, loc, name, mt, params, data, true)
+}
+
+// scanFileAs is scanFile; reportUnknown false leaves data of no known
+// format unreported (only problems found inside a known one are).
+func (s *Scanner) scanFileAs(rep *Report, st *scanState, loc, name, mt string, params map[string]string, data []byte, reportUnknown bool) {
 	// Encrypted content cannot be inspected: report it as encrypted
 	// (dlp.actions.encrypted) rather than scanning ciphertext or
 	// armor as if it were text.
@@ -918,7 +931,7 @@ func (s *Scanner) scanFile(rep *Report, st *scanState, loc, name, mt string, par
 	st.limited = st.limited || ((ex.Truncated || ex.OverBudget) && !st.done())
 	rep.Encrypted = append(rep.Encrypted, ex.Encrypted...)
 	st.images = append(st.images, ex.Images...)
-	if ex.Unknown && len(data) > 0 {
+	if ex.Unknown && len(data) > 0 && reportUnknown {
 		rep.Uninspectable = append(rep.Uninspectable, loc+": 검사할 수 없는 형식 ("+mt+")")
 	}
 }
@@ -1174,6 +1187,24 @@ func notePGPBlocks(rep *Report, loc string, body []byte) {
 // isMessageData reports whether a message/* body actually looks like a
 // message (header lines first). A part merely labelled message/* with other
 // content is treated as a file and classified by its bytes.
+// bodyEncodedFiles is the embedded files of a body part: those of its
+// decoded text and those of its text as transmitted (see
+// mimeproc.RawEncodedFiles) that are not the same file again.
+func bodyEncodedFiles(p *mimeproc.Part, body []byte) []mimeproc.EncodedFile {
+	fs := mimeproc.EncodedFiles(body)
+	n := len(fs)
+raw:
+	for _, r := range mimeproc.RawEncodedFiles(p) {
+		for _, f := range fs[:n] {
+			if f.Kind == r.Kind && f.Name == r.Name && bytes.Equal(f.Data, r.Data) {
+				continue raw
+			}
+		}
+		fs = append(fs, r)
+	}
+	return fs
+}
+
 func isMessageData(b []byte) bool {
 	head := b[:min(len(b), 1024)]
 	i := bytes.IndexByte(head, ':')

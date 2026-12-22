@@ -35,6 +35,38 @@ type EncodedFile struct {
 	// Data is the decoded file (uuencode, yEnc) or, for BinHex, which is
 	// not decoded here, the block's text from its marker line on.
 	Data []byte
+	// WellFormed reports a uuencode block that looks like the output of an
+	// encoder (see uuWellFormed), not prose that happens to follow a
+	// "begin" line; always true for yEnc and BinHex. Thunderbird decodes
+	// both alike: this only says whether data that is no known format is
+	// worth reporting.
+	WellFormed bool
+
+	uuLines, uuGood int  // uuencode data lines with a length, and those whose length fits
+	uuClosed        bool // closed by an "end" line or after a zero-length line
+	uuZero          bool // the last data line had length zero
+}
+
+// uuWellFormed reports a uuencode block that ends the way encoders end
+// one (a zero-length line or an "end" line) and whose data lines mostly
+// have the length their first character announces.
+func (f *EncodedFile) uuWellFormed() bool {
+	return (f.uuClosed || f.uuZero) && f.uuLines > 0 && f.uuGood*2 >= f.uuLines
+}
+
+// uuLineFits reports a uuencode data line whose length fits the byte count
+// its first character announces (give or take stripped trailing spaces or
+// one extra character), and whether that count is zero.
+func uuLineFits(line []byte) (fits, zero bool) {
+	if len(line) == 0 {
+		return false, true
+	}
+	n := int((line[0] - ' ') & 0x3f)
+	if n == 0 {
+		return true, true
+	}
+	want := 1 + (n+2)/3*4
+	return len(line) >= want-2 && len(line) <= want+1, false
 }
 
 // MaxEncodedFiles bounds the embedded files decoded per text (and, inbound,
@@ -50,11 +82,26 @@ const DefangPrefix = " "
 
 // isUUTransferEncoding reports a uuencode Content-Transfer-Encoding.
 func isUUTransferEncoding(p *Part) bool {
-	switch strings.ToLower(strings.TrimSpace(p.Header.Get("Content-Transfer-Encoding"))) {
+	switch transferEncoding(p) {
 	case "x-uuencode", "x-uue", "uuencode", "x-uu":
 		return true
 	}
 	return false
+}
+
+// IsUUTransferEncoding reports a leaf whose Content-Transfer-Encoding is
+// uuencode: its body is a file whatever its type says.
+func IsUUTransferEncoding(p *Part) bool { return isUUTransferEncoding(p) }
+
+// RawEncodedFiles returns the embedded files (see EncodedFiles) of a
+// text/plain leaf's body as transmitted when it differs from the decoded
+// body (base64, quoted-printable): Thunderbird ignores the transfer
+// encoding of an untyped body and opens the begin lines it finds there.
+func RawEncodedFiles(p *Part) []EncodedFile {
+	if mt, _ := p.MediaType(); mt != "text/plain" || !transferEncoded(p) {
+		return nil
+	}
+	return EncodedFiles(p.Body)
 }
 
 // uuTransferName is the "begin" line name of a part whose transfer
@@ -258,13 +305,19 @@ func yDecodeLine(dst, line []byte) []byte {
 	return dst
 }
 
+// maxEmptyBlocks bounds the empty files encodedBlocks returns, per file
+// allowed.
+const maxEmptyBlocks = 4
+
 // encodedBlocks decodes up to max embedded files in b, without any guess
 // about whether a block is real: a block opens at every line encodedBegin
 // recognises and runs to the line that closes it in Thunderbird (uuencode:
 // see uuEndLine; yEnc: "=yend"; BinHex: the second ':'), the next begin
 // line or the end of b. Lines are decoded leniently (see uuDecodeLine).
-// A file may be empty. more is the offset of the first begin line beyond
-// max, or -1. Linear in len(b).
+// A file may be empty; empty files do not count against max (and beyond
+// maxEmptyBlocks*max of them they are left out, as they carry nothing).
+// more is the offset of the first begin line beyond max non-empty files,
+// or -1. Linear in len(b).
 func encodedBlocks(b []byte, max int) (out []EncodedFile, more int) {
 	more = -1
 	if !mayHaveEncodedLine(b) {
@@ -272,16 +325,25 @@ func encodedBlocks(b []byte, max int) (out []EncodedFile, more int) {
 	}
 	var cur *EncodedFile
 	colon := false // BinHex: the opening ':' was seen
+	full := 0      // non-empty files in out
 	flush := func() {
-		if cur != nil {
-			out = append(out, *cur)
-			cur = nil
+		if cur == nil {
+			return
 		}
+		cur.WellFormed = cur.Kind != EncodedUU || cur.uuWellFormed()
+		switch {
+		case len(cur.Data) > 0:
+			full++
+			out = append(out, *cur)
+		case len(out) < maxEmptyBlocks*max:
+			out = append(out, *cur)
+		}
+		cur = nil
 	}
 	forEachLine(b, func(line []byte, start int) bool {
 		if k, name := encodedBegin(line); k != 0 {
 			flush()
-			if len(out) >= max {
+			if full >= max {
 				more = start
 				return false
 			}
@@ -297,12 +359,22 @@ func encodedBlocks(b []byte, max int) (out []EncodedFile, more int) {
 		switch cur.Kind {
 		case EncodedUU:
 			if uuEndLine(line) {
+				if _, zero := uuLineFits(line); zero || len(line) >= 3 && strings.EqualFold(string(line[:3]), "end") {
+					cur.uuClosed = true
+				}
 				if string(line) != "end" {
 					// Thunderbird hands the closing line to the decoder too.
 					cur.Data = uuDecodeLine(cur.Data, line)
 				}
 				flush()
 				return true
+			}
+			fits, zero := uuLineFits(line)
+			if cur.uuZero = zero; !zero {
+				cur.uuLines++
+				if fits {
+					cur.uuGood++
+				}
 			}
 			cur.Data = uuDecodeLine(cur.Data, line)
 		case EncodedYEnc:

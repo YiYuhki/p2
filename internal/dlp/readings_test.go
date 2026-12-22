@@ -325,3 +325,52 @@ func TestEncodedJunkNotUninspectable(t *testing.T) {
 		t.Errorf("binary block not reported: %+v", rep)
 	}
 }
+
+// An untyped body's begin lines are read as transmitted too (Thunderbird
+// ignores its transfer encoding), and a uuencode transfer encoding on a
+// text part is a file.
+func TestRawEncodedFilesScanned(t *testing.T) {
+	csv := []byte("name,rrn\r\nkim,900101-1234567\r\n")
+	for _, cte := range []string{"base64", "base64; x", "quoted-printable"} {
+		rep := scanMsg(t, "From: a@corp.example\r\nContent-Transfer-Encoding: "+cte+"\r\n\r\n"+uuencodeForTest("list.csv", csv))
+		if !hasRRNAt(rep, "본문 내장 첨부 list.csv") {
+			t.Errorf("%s: %+v", cte, rep.Findings)
+		}
+	}
+	z := zipOf(t, map[string]string{"list.csv": string(csv)})
+	for _, ct := range []string{"", "Content-Type: text/plain\r\n"} {
+		rep := scanMsg(t, "From: a@corp.example\r\n"+ct+"Content-Transfer-Encoding: x-uuencode\r\n\r\n"+uuencodeForTest("", z))
+		if !hasRRNAt(rep, "") {
+			t.Errorf("%q x-uuencode: %+v %v", ct, rep.Findings, rep.Uninspectable)
+		}
+	}
+}
+
+// A part of a multipart/digest without a Content-Type is an attached
+// message: its attachments are scanned.
+func TestDigestChildScannedAsMessage(t *testing.T) {
+	csv := base64.StdEncoding.EncodeToString([]byte("name,rrn\r\nkim,900101-1234567\r\n"))
+	raw := "From: a@corp.example\r\nContent-Type: multipart/digest; boundary=D\r\n\r\n--D\r\n\r\n" +
+		"From: x@corp.example\r\nSubject: inner\r\nContent-Type: multipart/mixed; boundary=I\r\n\r\n--I\r\n\r\nhello\r\n--I\r\n" +
+		"Content-Type: text/csv; name=list.csv\r\nContent-Disposition: attachment; filename=list.csv\r\nContent-Transfer-Encoding: base64\r\n\r\n" +
+		csv + "\r\n--I--\r\n\r\n--D--\r\n"
+	rep := scanMsg(t, raw)
+	found := false
+	for _, f := range rep.Findings {
+		if f.Detector == "kr_rrn" && strings.Contains(f.Location, "첨부된 메일 >") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("digest message attachment: %+v %v", rep.Findings, rep.Uninspectable)
+	}
+}
+
+// Prose after a line that looks like a begin line is not reported as an
+// uninspectable file: the block is not encoder output.
+func TestProseBeginNotUninspectable(t *testing.T) {
+	body := "Hi team, the workshop will\r\nbegin 1400 sharp in room 3.\r\nPlease bring your laptop and the quarterly report printouts with you.\r\nThanks, Kim\r\n"
+	if rep := scanMsg(t, "From: a@corp.example\r\nContent-Type: text/plain\r\n\r\n"+body); len(rep.Uninspectable) != 0 || rep.Escalated {
+		t.Errorf("prose: %v", rep.Uninspectable)
+	}
+}

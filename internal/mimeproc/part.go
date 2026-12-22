@@ -103,13 +103,21 @@ type Part struct {
 	// first when the body does not parse with the last (see parseEntity),
 	// so callers can tell which reading the tree is.
 	Boundary string
+	// defaultType is the type of the part when it has no Content-Type:
+	// message/rfc822 for a child of multipart/digest (RFC 2046 5.1.5),
+	// else "" (text/plain, RFC 2045).
+	defaultType string
 }
 
-// MediaType returns the lower-cased media type and params. Missing or broken
-// Content-Type defaults to text/plain as per RFC 2045.
+// MediaType returns the lower-cased media type and params. A missing
+// Content-Type defaults to text/plain as per RFC 2045, or to message/rfc822
+// in a multipart/digest (RFC 2046 5.1.5).
 func (p *Part) MediaType() (string, map[string]string) {
 	ct := p.Header.Get("Content-Type")
 	if ct == "" {
+		if p.defaultType != "" {
+			return p.defaultType, map[string]string{}
+		}
 		return "text/plain", map[string]string{}
 	}
 	mt, params, err := mime.ParseMediaType(ct)
@@ -142,7 +150,7 @@ func Parse(raw []byte) (*Part, error) {
 		return nil, fmt.Errorf("mimeproc: read header: %w", err)
 	}
 	count := 1 // the root entity itself
-	return ps.parseEntity(h, raw[n:], 0, &count)
+	return ps.parseEntity(h, raw[n:], 0, &count, "")
 }
 
 // ParseEntity parses one entity from an already separated header and body
@@ -150,7 +158,16 @@ func Parse(raw []byte) (*Part, error) {
 func ParseEntity(h textproto.Header, body []byte) (*Part, error) {
 	ps := &parser{}
 	count := 1
-	return ps.parseEntity(h, body, 0, &count)
+	return ps.parseEntity(h, body, 0, &count, "")
+}
+
+// Reparse parses p's entity body (Raw) again under header h, in p's
+// context: a part of a multipart/digest stays message/rfc822 without a
+// Content-Type.
+func (p *Part) Reparse(h textproto.Header) (*Part, error) {
+	ps := &parser{}
+	count := 1
+	return ps.parseEntity(h, p.Raw, 0, &count, p.defaultType)
 }
 
 // parser carries a reusable bufio.Reader for header parsing.
@@ -178,12 +195,18 @@ func (ps *parser) readHeader(b []byte) (textproto.Header, int, error) {
 	return h, len(b) - ps.rd.Len() - ps.br.Buffered(), nil
 }
 
-func (ps *parser) parseEntity(h textproto.Header, body []byte, depth int, count *int) (*Part, error) {
+// parseEntity parses one entity; defaultType is its type without a
+// Content-Type ("": text/plain).
+func (ps *parser) parseEntity(h textproto.Header, body []byte, depth int, count *int, defaultType string) (*Part, error) {
 	if depth > maxDepth {
 		return nil, ErrTooDeep
 	}
-	p := &Part{Header: h, Raw: body[:len(body):len(body)]}
+	p := &Part{Header: h, Raw: body[:len(body):len(body)], defaultType: defaultType}
 	mt, params := p.MediaType()
+	childType := ""
+	if mt == "multipart/digest" {
+		childType = "message/rfc822"
+	}
 	if !strings.HasPrefix(mt, "multipart/") {
 		p.Body = body[:len(body):len(body)]
 		return p, nil
@@ -202,7 +225,7 @@ func (ps *parser) parseEntity(h textproto.Header, body []byte, depth int, count 
 			if *count++; *count > maxParts {
 				return ErrTooManyParts
 			}
-			child, err := ps.parseEntity(ch, pb, depth+1, count)
+			child, err := ps.parseEntity(ch, pb, depth+1, count, childType)
 			if err != nil {
 				return err
 			}

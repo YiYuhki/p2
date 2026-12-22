@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"mime"
-	"mime/quotedprintable"
 	"net/url"
 	"path"
 	"strconv"
@@ -26,16 +25,11 @@ import (
 // Decoding is deliberately lenient (like most mail clients): a gateway that
 // is stricter than the client can be bypassed with malformed encodings.
 func (p *Part) DecodeBody() []byte {
-	cte := strings.ToLower(strings.TrimSpace(p.Header.Get("Content-Transfer-Encoding")))
-	switch cte {
+	switch transferEncoding(p) {
 	case "base64":
 		return decodeBase64Lenient(p.Body)
 	case "quoted-printable":
-		out, err := io.ReadAll(quotedprintable.NewReader(bytes.NewReader(p.Body)))
-		if err != nil && len(out) == 0 {
-			return p.Body
-		}
-		return out
+		return decodeQPLenient(p.Body)
 	case "x-uuencode", "x-uue", "uuencode", "x-uu":
 		// The first uuencoded file (its name is in Filename); a body with
 		// no "begin" line is left as it is.
@@ -46,6 +40,57 @@ func (p *Part) DecodeBody() []byte {
 	default:
 		return p.Body
 	}
+}
+
+// transferEncoding is the mechanism of p's Content-Transfer-Encoding as
+// clients read it: the first token, lower-cased, cut at ';', ',', '(' or
+// white space ("base64; x", "base64 (c)" and "base64," are base64).
+func transferEncoding(p *Part) string {
+	v := strings.TrimSpace(p.Header.Get("Content-Transfer-Encoding"))
+	if i := strings.IndexAny(v, ";,( \t\r\n"); i >= 0 {
+		v = v[:i]
+	}
+	return strings.ToLower(v)
+}
+
+// decodeQPLenient decodes quoted-printable as Thunderbird does, never
+// stopping at an error (mime/quotedprintable's Reader stops at the first
+// one, e.g. a raw form feed or ESC, which would cut the rest of the text
+// off): "=" and two hex digits (either case) is that byte, "=" followed by
+// optional spaces or tabs and a CRLF, an LF or the end of the body is a
+// soft line break, and every other byte, an invalid "=" sequence included
+// ("=" before a bare CR, say), is passed through as it is.
+func decodeQPLenient(in []byte) []byte {
+	out := make([]byte, 0, len(in))
+	for i := 0; i < len(in); i++ {
+		c := in[i]
+		if c != '=' {
+			out = append(out, c)
+			continue
+		}
+		if i+2 < len(in) && isHex(in[i+1]) && isHex(in[i+2]) {
+			out = append(out, unhex(in[i+1])<<4|unhex(in[i+2]))
+			i += 2
+			continue
+		}
+		j := i + 1
+		for j < len(in) && (in[j] == ' ' || in[j] == '\t') {
+			j++
+		}
+		switch {
+		case j == len(in): // a soft break at the end of the body
+			i = j
+			continue
+		case in[j] == '\n':
+			i = j
+			continue
+		case j+1 < len(in) && in[j] == '\r' && in[j+1] == '\n':
+			i = j + 1
+			continue
+		}
+		out = append(out, c) // invalid: literal "="
+	}
+	return out
 }
 
 func decodeBase64Lenient(in []byte) []byte {
