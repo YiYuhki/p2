@@ -616,7 +616,29 @@ func run(cfgPath, components string, log *slog.Logger) error {
 		fn(sctx)
 	}
 	wg.Wait()
+	drainNotices(log, drainTimeout, svc, outSvc, wh)
 	return err
+}
+
+// drainTimeout bounds how long shutdown waits for notices and webhook events
+// once nothing produces new ones.
+const drainTimeout = 5 * time.Second
+
+// drainNotices waits for the notices being sent (a held mail's review link
+// goes out in one) and the queued webhook events, at most d for all.
+func drainNotices(log *slog.Logger, d time.Duration, svc *service.Service, outSvc *outbound.Service, wh *webhook.Notifier) {
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel()
+	ok := svc.WaitNotices(ctx)
+	if outSvc != nil {
+		ok = outSvc.WaitNotices(ctx) && ok
+	}
+	if !ok {
+		log.Warn("shutdown: notices still being sent are given up", "waited", d)
+	}
+	if n := wh.Close(ctx); n > 0 {
+		log.Warn("shutdown: webhook events still being delivered are given up", "events", n)
+	}
 }
 
 func upstreamOpts(cfg config.Config) smtpclient.Options {

@@ -39,8 +39,9 @@ type columnScan struct {
 	headed, refs map[string]struct{}
 	// refMobiles are the mobileKeys of values of reference columns shaped
 	// like mobile numbers, colMobiles those of phone columns, and residents
-	// the 13-digit values (digits only) of resident number columns.
-	refMobiles, colMobiles, residents map[string]struct{}
+	// the 13-digit values (digits only) of resident number columns,
+	// refResidents those of reference columns.
+	refMobiles, colMobiles, residents, refResidents map[string]struct{}
 }
 
 func addTracked(m map[string]struct{}, v string) {
@@ -53,6 +54,7 @@ type tableHead struct {
 	active, rows bool
 	delim        byte // 0: a single column
 	cols         [colKinds]uint64
+	n            int // cells of the header
 }
 
 type colKind int
@@ -63,6 +65,7 @@ const (
 	colRef
 	colResident // a resident number or birth date
 	colAccount  // colNumber too: its values may lack hyphens
+	colBirth    // colResident too: names only a birth date
 	colKinds
 	colOther // a header that rules the others out
 	colNone
@@ -83,7 +86,8 @@ const (
 func newColumnScan(phone, account func(string)) *columnScan {
 	return &columnScan{phone: phone, account: account,
 		headed: map[string]struct{}{}, refs: map[string]struct{}{},
-		refMobiles: map[string]struct{}{}, colMobiles: map[string]struct{}{}, residents: map[string]struct{}{}}
+		refMobiles: map[string]struct{}{}, colMobiles: map[string]struct{}{}, residents: map[string]struct{}{},
+		refResidents: map[string]struct{}{}}
 }
 
 func (c *columnScan) feed(s string) {
@@ -153,10 +157,14 @@ func (c *columnScan) endLine() {
 	for i, r := range c.cells {
 		cell := line[r[0]:r[1]]
 		in := func(k colKind) bool { return inTable && c.head.cols[k]&(1<<i) != 0 }
+		joined := bytes.IndexByte(cell, cellJoin[0]) >= 0
+		if in(colRef) {
+			c.refNumbers(cell)
+		}
 		switch {
 		case in(colAccount) && isPlainAccount(cell):
 			c.account(string(cell))
-		case in(colResident) && digitCount(cell) == 13:
+		case digitCount(cell) == 13 && (in(colResident) && !joined || inTable && joined && c.joinedResident(i)):
 			addTracked(c.residents, digits(string(cell)))
 		case isBareMobile(cell):
 			switch {
@@ -206,6 +214,39 @@ func (c *columnScan) endLine() {
 	}
 }
 
+// joinedResident reports whether cell i, a number joined across two cells of
+// a PDF (cellJoin), is below a resident number header. The row lacks the cell
+// it was joined with, and those the PDF draws elsewhere, so the header may be
+// as many cells further on.
+func (c *columnScan) joinedResident(i int) bool {
+	cols := c.head.cols[colResident] &^ c.head.cols[colBirth]
+	for k := i; k <= i+max(0, c.head.n-len(c.cells)) && k < maxTableCols; k++ {
+		if cols&(1<<k) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// refNumbers records the 13-digit numbers of a reference cell ("2605123250001",
+// "260512 3250001", "2605123250001-01").
+func (c *columnScan) refNumbers(cell []byte) {
+	if digitCount(cell) == 13 {
+		addTracked(c.refResidents, digits(string(cell)))
+		return
+	}
+	for i := 0; i < len(cell); i++ {
+		j := i
+		for j < len(cell) && isDigitByte(cell[j]) {
+			j++
+		}
+		if j-i == 13 {
+			addTracked(c.refResidents, string(cell[i:j]))
+		}
+		i = max(i, j-1)
+	}
+}
+
 func (c *columnScan) mobile(v string) {
 	addTracked(c.colMobiles, mobileKey(v))
 	c.phone(v)
@@ -214,7 +255,7 @@ func (c *columnScan) mobile(v string) {
 // header records the columns a line without long numbers names.
 func (c *columnScan) header(line []byte, delim byte) {
 	c.label, c.labelDelim = append(c.label[:0], line...), delim
-	next := tableHead{active: true, delim: delim}
+	next := tableHead{active: true, delim: delim, n: len(c.cells)}
 	if c.head.active && c.head.rows && delim == c.head.delim {
 		next = c.head // a row without numbers, or a header further down
 	}
@@ -232,6 +273,9 @@ func (c *columnScan) header(line []byte, delim byte) {
 			named = true
 			if k == colNumber && namesAccounts(line[r[0]:r[1]], delim) {
 				next.cols[colAccount] |= 1 << i
+			}
+			if k == colResident && !namesResidents(line[r[0]:r[1]]) {
+				next.cols[colBirth] |= 1 << i
 			}
 		}
 	}
@@ -385,6 +429,13 @@ func namesAccounts(cell []byte, delim byte) bool {
 	label, numbered := splitLabel(s)
 	return has(accountHeaders) && !has(accountAmounts) && !has(accountProse) &&
 		!isRefLabel(label, numbered) && (delim != 0 || endsWithAny(label, accountHeaders))
+}
+
+// namesResidents reports a resident number header that names more than a
+// birth date.
+func namesResidents(cell []byte) bool {
+	s := strings.ReplaceAll(asciiLower(string(cell)), "생년월일", "")
+	return headerKind([]byte(s)) == colResident
 }
 
 // headerKind says what a header cell announces.

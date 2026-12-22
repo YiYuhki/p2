@@ -61,6 +61,7 @@ type Service struct {
 	blockedExt atomic.Pointer[map[string]bool] // hot-swappable
 	log        *slog.Logger
 	now        func() time.Time
+	notices    notify.Pending
 }
 
 func New(st store.Store, obj storage.Storage, q queue.Queue, opts Options, log *slog.Logger) *Service {
@@ -341,14 +342,27 @@ func (s *Service) afterVerdict(ctx context.Context, v model.Verdict) {
 	}
 	if notifyRcpt {
 		body := verdictBody(v.Status, filename, subject, v.ThreatName)
-		msg := notify.Build(s.opts.NotifyFrom, "보안 메일 게이트웨이", rcpt, verdictSubject(v.Status), body, s.now())
-		go func() {
-			if err := s.opts.Notifier.Send(context.WithoutCancel(ctx), s.opts.NotifyFrom, rcpt, msg); err != nil {
-				s.log.Warn("verdict notice send failed", "attachment", v.AttachmentID, "err", err)
+		s.notices.Go(func() {
+			// A message for each: the envelope also holds the Bcc
+			// recipients, whom the others must not learn of.
+			sent := map[string]bool{}
+			for _, r := range rcpt {
+				if sent[strings.ToLower(r)] {
+					continue
+				}
+				sent[strings.ToLower(r)] = true
+				to := []string{r}
+				msg := notify.Build(s.opts.NotifyFrom, "보안 메일 게이트웨이", to, verdictSubject(v.Status), body, s.now())
+				if err := s.opts.Notifier.Send(context.WithoutCancel(ctx), s.opts.NotifyFrom, to, msg); err != nil {
+					s.log.Warn("verdict notice send failed", "attachment", v.AttachmentID, "err", err)
+				}
 			}
-		}()
+		})
 	}
 }
+
+// WaitNotices waits for the notices being sent; false when ctx ends first.
+func (s *Service) WaitNotices(ctx context.Context) bool { return s.notices.Wait(ctx) }
 
 func verdictSubject(st model.Status) string {
 	if st == model.StatusMalicious {
@@ -458,11 +472,12 @@ func (s *Service) SweepOnce(ctx context.Context) {
 			// Marked distinctly (TimedOut): a verdict that still arrives from
 			// one of the queued jobs replaces this ERROR.
 			detail, _ := json.Marshal(map[string]any{"reason": store.TimeoutThreat, "attempts": a.Attempts})
-			err := s.store.MarkTimedOut(ctx, a.ID, detail, now)
-			if err != nil && !errors.Is(err, store.ErrConflict) {
-				s.log.Error("janitor: mark error", "attachment", a.ID, "err", err)
-			} else {
+			switch err := s.store.MarkTimedOut(ctx, a.ID, detail, now); {
+			case err == nil:
+				metrics.Verdicts.WithLabelValues("error").Inc()
 				s.log.Warn("janitor: analysis gave up", "attachment", a.ID, "attempts", a.Attempts)
+			case !errors.Is(err, store.ErrConflict): // conflict: a verdict arrived
+				s.log.Error("janitor: mark error", "attachment", a.ID, "err", err)
 			}
 			continue
 		}

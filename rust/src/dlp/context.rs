@@ -28,7 +28,10 @@ pub(super) fn mobile_spans(text: &str) -> Vec<(usize, usize)> {
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
-        if (c != b'0' && c != b'+') || (i > 0 && b[i - 1].is_ascii_digit()) {
+        if (c != b'0' && c != b'+')
+            || (i > 0 && b[i - 1].is_ascii_digit())
+            || is_decimal_mobile(b, i)
+        {
             i += 1;
             continue;
         }
@@ -54,6 +57,18 @@ pub(super) fn mobile_spans(text: &str) -> Vec<(usize, usize)> {
         }
     }
     out
+}
+
+/// The digits at `start` follow "digit.": they are read as the decimals of a
+/// number ("3258.0103155339807").
+pub(super) fn is_fraction(b: &[u8], start: usize) -> bool {
+    start >= 2 && b[start - 1] == b'.' && b[start - 2].is_ascii_digit()
+}
+
+/// Decimals that hold a whole mobile number: 10 digits or more without a
+/// separator. "1.010-1234-5678" is none.
+fn is_decimal_mobile(b: &[u8], start: usize) -> bool {
+    is_fraction(b, start) && skip(b, start, b"0123456789", 10) == start + 10
 }
 
 fn skip(b: &[u8], p: usize, set: &[u8], limit: usize) -> usize {

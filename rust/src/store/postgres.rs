@@ -101,18 +101,50 @@ const PING_IDLE: Duration = Duration::from_secs(1);
 /// ...and replaced when it does not answer in time.
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The `statement_timeout` set in a DSN's options.
+/// The `statement_timeout` set in a DSN's options; `None` also for one the
+/// server refuses.
 fn dsn_statement_timeout(options: &str) -> Option<Duration> {
-    let v = options.split_once("statement_timeout=")?.1;
-    let n = v.bytes().take_while(u8::is_ascii_digit).count();
-    let (num, unit) = v.split_at(n);
-    let ms = match unit {
-        u if u.starts_with("min") => 60_000,
-        u if u.starts_with("ms") => 1,
-        u if u.starts_with('s') => 1000,
-        _ => 1,
+    pg_duration(&pg_option_of(options, "statement_timeout")?)
+}
+
+/// The value `options` (as for psql: "-c name=value" or "--name=value", a
+/// backslash before a space inside a value) give a setting. The last counts.
+fn pg_option_of(options: &str, name: &str) -> Option<String> {
+    let mut args = vec![String::new()];
+    let mut chars = options.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => args.last_mut()?.extend(chars.next()),
+            c if c.is_whitespace() => args.push(String::new()),
+            c => args.last_mut()?.push(c),
+        }
+    }
+    args.iter().rev().find_map(|a| {
+        let a = a.strip_prefix("--").unwrap_or(a);
+        let (k, v) = a.strip_prefix("-c").unwrap_or(a).split_once('=')?;
+        (k.replace('-', "_") == name).then(|| v.to_string())
+    })
+}
+
+/// Reads a PostgreSQL time setting whose base unit is ms: a number, perhaps
+/// with a fraction, and a unit.
+fn pg_duration(v: &str) -> Option<Duration> {
+    let v = v.trim();
+    let n = v
+        .bytes()
+        .take_while(|c| c.is_ascii_digit() || *c == b'.')
+        .count();
+    let unit = match v[n..].trim_start() {
+        "us" => 0.001,
+        "" | "ms" => 1.0,
+        "s" => 1000.0,
+        "min" => 60_000.0,
+        "h" => 3_600_000.0,
+        "d" => 86_400_000.0,
+        _ => return None,
     };
-    Some(Duration::from_millis(num.parse::<u64>().ok()? * ms))
+    let ms = (v[..n].parse::<f64>().ok()? * unit).round_ties_even();
+    (ms <= f64::from(i32::MAX)).then(|| Duration::from_millis(ms as u64))
 }
 
 /// How often idle connections are checked against the lifetime and the
@@ -2101,6 +2133,21 @@ mod tests {
             ("-c statement_timeout=90s", Some(90_000)),
             ("-c statement_timeout=0", Some(0)),
             ("-c search_path=x", None),
+            ("-c statement_timeout=1h", Some(3_600_000)),
+            ("-c statement_timeout=1d", Some(86_400_000)),
+            ("-c statement_timeout=30000000us", Some(30_000)),
+            ("-c statement_timeout=1500ms", Some(1500)),
+            ("-c statement_timeout=1.5min -c x=1", Some(90_000)),
+            ("-c statement_timeout=100us", Some(0)),
+            ("-c statement_timeout=30\\ s", Some(30_000)),
+            ("--statement-timeout=1h", Some(3_600_000)),
+            (
+                "-c statement_timeout=1s -cstatement_timeout=2s",
+                Some(2_000),
+            ),
+            ("-c lock_timeout=1h -c my.statement_timeout=2h", None),
+            ("-c statement_timeout=1week", None),
+            ("-c statement_timeout=60000d", None),
         ] {
             let got = dsn_statement_timeout(o).map(|d| d.as_millis());
             assert_eq!(got, want, "{o}");

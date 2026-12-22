@@ -27,10 +27,11 @@ var (
 		Help: "Attachments quarantined, by initial status (pending/reused-clean/reused-malicious).",
 	}, []string{"status"})
 
-	// Verdicts counts analyzer verdicts applied.
+	// Verdicts counts analyzer verdicts applied, and as "error" the analyses
+	// the janitor gave up on (no verdict after every attempt).
 	Verdicts = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "secmail_verdicts_total",
-		Help: "Analyzer verdicts applied, by status.",
+		Help: "Analyzer verdicts applied, by status (error: also analyses given up on).",
 	}, []string{"status"})
 
 	// OutboundMessages counts outbound messages by DLP action.

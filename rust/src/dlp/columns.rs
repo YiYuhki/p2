@@ -64,6 +64,8 @@ pub(super) struct ColumnScan {
     pub ref_mobiles: HashSet<String>,
     /// 13-digit values (digits only) of resident number columns.
     pub residents: HashSet<String>,
+    /// 13-digit values (digits only) of reference columns.
+    pub ref_residents: HashSet<String>,
 
     line: Vec<u8>,
     /// The line is over [`MAX_LINE`]: not a table row.
@@ -167,6 +169,9 @@ impl ColumnScan {
         for (i, &(a, b)) in cells.iter().enumerate() {
             let cell = &line[a..b];
             let bit = 1u64 << i;
+            if head.refs & bit != 0 {
+                self.ref_numbers(cell);
+            }
             if head.account & bit != 0 && is_plain_account(cell) {
                 add(&mut self.accounts, text(cell));
             } else if head.resident & bit != 0 && digit_count(cell) == 13 {
@@ -212,6 +217,19 @@ impl ColumnScan {
         if self.run_n >= MIN_BARE_RUN {
             for v in std::mem::take(&mut self.run) {
                 self.phone(&v);
+            }
+        }
+    }
+
+    /// Records the 13-digit numbers of a reference cell ("2605123250001",
+    /// "260512 3250001", "2605123250001-01").
+    fn ref_numbers(&mut self, cell: &[u8]) {
+        if digit_count(cell) == 13 {
+            return add(&mut self.ref_residents, digits(&text(cell)));
+        }
+        for run in cell.split(|c| !c.is_ascii_digit()) {
+            if run.len() == 13 {
+                add(&mut self.ref_residents, text(run));
             }
         }
     }

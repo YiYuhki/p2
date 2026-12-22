@@ -47,12 +47,13 @@ impl Storage for Fs {
                 .map_err(|e| StorageError::Io(e.to_string()))?;
         }
         // Atomic, durable write: temp file, fsync, rename, fsync the
-        // directory — success is only reported once the object (and its
-        // directory entry) survive a crash.
+        // directories — success is only reported once the object (and the
+        // names that lead to it) survive a crash.
         let tmp = p.with_extension(format!("upload-{}", uuid::Uuid::new_v4()));
         // The buffer moves into the blocking task: no copy.
+        let root = self.dir.clone();
         tokio::task::spawn_blocking(move || {
-            let r = write_durable(&tmp, &p, &data, sync_dir);
+            let r = write_durable(&tmp, &p, &root, &data, sync_dir);
             if r.is_err() {
                 let _ = std::fs::remove_file(&tmp);
             }
@@ -136,7 +137,8 @@ fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// Writes `data` to `tmp`, fsyncs it, renames it over `dst` and fsyncs the
-/// parent directory (`sync_dir`) so the rename itself is durable.
+/// directories up to `root` (`sync_dir`) so the rename itself is durable, and
+/// the directories another write may just have created.
 ///
 /// A failed directory fsync after a successful rename is only logged: the
 /// object is already in place under its final name (readers see it), so
@@ -146,8 +148,9 @@ fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
 fn write_durable(
     tmp: &std::path::Path,
     dst: &std::path::Path,
+    root: &std::path::Path,
     data: &[u8],
-    sync_dir: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+    sync_dir: impl Fn(&std::path::Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     use std::io::Write;
     let mut f = std::fs::File::create(tmp)?;
@@ -155,13 +158,17 @@ fn write_durable(
     f.sync_all()?;
     drop(f);
     std::fs::rename(tmp, dst)?;
-    if let Some(dir) = dst.parent() {
+    for dir in dst.ancestors().skip(1) {
         if let Err(e) = sync_dir(dir) {
             eprintln!(
                 "storage fs: warning: fsync of directory {} after writing {} failed: {e}",
                 dir.display(),
                 dst.display()
             );
+            break;
+        }
+        if dir == root || !dir.starts_with(root) {
+            break;
         }
     }
     Ok(())
@@ -221,17 +228,38 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let dst = dir.join("obj");
         let tmp = dir.join("obj.upload-x");
-        let r = write_durable(&tmp, &dst, b"payload", |_| {
+        let r = write_durable(&tmp, &dst, &dir, b"payload", |_| {
             Err(std::io::Error::other("injected fsync failure"))
         });
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(std::fs::read(&dst).unwrap(), b"payload");
         assert!(!tmp.exists());
         // A failure before the rename is still an error.
-        let r = write_durable(&dir.join("missing/obj.tmp"), &dst, b"x", sync_dir);
+        let r = write_durable(&dir.join("missing/obj.tmp"), &dst, &dir, b"x", sync_dir);
         assert!(r.is_err());
         assert_eq!(std::fs::read(&dst).unwrap(), b"payload");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Every directory up to the root is synced, after the rename.
+    #[test]
+    fn directories_up_to_the_root_are_synced() {
+        let root = std::env::temp_dir().join(format!("secmail-fs-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("holds/2026");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dst = dir.join("a.eml");
+        let synced = std::sync::Mutex::new(Vec::new());
+        write_durable(&dir.join("a.upload-x"), &dst, &root, b"x", |d| {
+            assert!(dst.exists());
+            synced.lock().unwrap().push(d.to_path_buf());
+            sync_dir(d)
+        })
+        .unwrap();
+        assert_eq!(
+            synced.into_inner().unwrap(),
+            [dir.clone(), root.join("holds"), root.clone()]
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[tokio::test]

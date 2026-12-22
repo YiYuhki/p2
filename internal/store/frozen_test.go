@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,14 +18,30 @@ import (
 func TestOpTimeoutOf(t *testing.T) {
 	for v, want := range map[string]time.Duration{
 		"": 35 * time.Second, "0": 35 * time.Second, "45000": 50 * time.Second, "90s": 95 * time.Second, "2min": 125 * time.Second,
+		"1h": time.Hour + 5*time.Second, "1d": 24*time.Hour + 5*time.Second, "30000000us": 35 * time.Second, "1500ms": 6500 * time.Millisecond,
+		"1.5min": 95 * time.Second, "100us": 35 * time.Second, "1 week": 35 * time.Second, "60000d": 35 * time.Second,
 	} {
 		if got := opTimeoutOf(map[string]string{"statement_timeout": v}); got != want {
 			t.Errorf("%q: %v, want %v", v, got, want)
 		}
 		if v != "" {
-			if got := opTimeoutOf(map[string]string{"options": "-c statement_timeout=" + v + " -c x=1"}); got != want {
+			if got := opTimeoutOf(map[string]string{"options": "-c statement_timeout=" + v + " -c x=1"}); !strings.Contains(v, " ") && got != want {
 				t.Errorf("options %q: %v, want %v", v, got, want)
 			}
+		}
+	}
+}
+
+func TestPGOptionOf(t *testing.T) {
+	for o, want := range map[string]time.Duration{
+		`-c statement_timeout=30\ s`:                       35 * time.Second,
+		"--statement-timeout=1h":                           time.Hour + 5*time.Second,
+		"-c statement_timeout=1s -cstatement_timeout=2s":   7 * time.Second,
+		"-c lock_timeout=1h -c my.statement_timeout=2h":    35 * time.Second,
+		"-c search_path=x\t-c  statement_timeout=45000 -c": 50 * time.Second,
+	} {
+		if got := opTimeoutOf(map[string]string{"options": o}); got != want {
+			t.Errorf("%q: %v, want %v", o, got, want)
 		}
 	}
 }

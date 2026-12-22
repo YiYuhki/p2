@@ -10,7 +10,8 @@ use serde::Serialize;
 
 use super::columns::ColumnScan;
 use super::context::{
-    check_account, check_licence, direct_account, mobile_key, mobile_spans, number_shape, Verdict,
+    check_account, check_licence, direct_account, is_fraction, mobile_key, mobile_spans,
+    number_shape, Verdict,
 };
 use super::detectors::{
     builtin, is_barcode, mask_middle, Detector, Severity, CATEGORY_PII, CONTEXT_WINDOW,
@@ -279,6 +280,10 @@ struct DetAcc {
     /// Resident numbers that are barcodes unless their column says otherwise
     /// (key, masked).
     barcodes: HashMap<String, String>,
+    /// Resident numbers without a hyphen, which do not count in a reference
+    /// column (key, masked).
+    loose: Vec<(String, String)>,
+    loose_keys: HashSet<String>,
 }
 
 /// A streaming scan of one location's (normalized) text: text is pushed in
@@ -543,6 +548,8 @@ impl Scanner {
                 pending,
                 pending_keys,
                 barcodes,
+                loose,
+                loose_keys,
             } = a;
             for (si, (src, src_lower, windows)) in sources.into_iter().enumerate() {
                 for (ws, we) in windows {
@@ -574,6 +581,10 @@ impl Scanner {
                         };
                         if seen.contains(&key) {
                             continue;
+                        }
+                        let plain_rrn = d.id == "kr_rrn" && d.digits && !v.contains('-');
+                        if plain_rrn && is_fraction(src.as_bytes(), abs_start) {
+                            continue; // the decimals of a number
                         }
                         let needs_kw = strict
                             && !v.contains('-')
@@ -638,9 +649,7 @@ impl Scanner {
                         {
                             continue;
                         }
-                        if d.id == "kr_rrn"
-                            && d.digits
-                            && !v.contains('-')
+                        if plain_rrn
                             && is_barcode(&key)
                             && !has_context(src, src_lower, abs_start, abs_end, &BARCODE_CONTEXT)
                         {
@@ -653,6 +662,13 @@ impl Scanner {
                         if needs_kw && !kw {
                             if pending.len() < 10_000 && pending_keys.insert(key.clone()) {
                                 pending.push((key, (d.mask)(v)));
+                            }
+                            continue;
+                        }
+                        if plain_rrn {
+                            // Counts unless it stands in a reference column.
+                            if loose.len() < MAX_KEYS && loose_keys.insert(key.clone()) {
+                                loose.push((key, (d.mask)(v)));
                             }
                             continue;
                         }
@@ -718,6 +734,7 @@ impl Scanner {
                 mut samples,
                 pending,
                 barcodes,
+                loose,
                 ..
             } = a;
             let add = |seen: &mut HashSet<String>,
@@ -731,6 +748,15 @@ impl Scanner {
                     seen.insert(key);
                 }
             };
+            // Resident numbers without a hyphen: those of a reference column do
+            // not count, unless a resident number column has them too.
+            let reference =
+                |k: &String| cols.ref_residents.contains(k) && !cols.residents.contains(k);
+            for (k, masked) in loose {
+                if !reference(&k) {
+                    add(&mut seen, &mut samples, k, masked);
+                }
+            }
             if d.id == "kr_mobile" && d.digits {
                 // Numbers of reference columns are not phones; those of
                 // phone columns are, also without their leading 0.
@@ -775,7 +801,9 @@ impl Scanner {
                 // nearby keyword count once another match in the same text is
                 // confirmed (a table under one "주민등록번호" header).
                 for (k, masked) in pending {
-                    add(&mut seen, &mut samples, k, masked);
+                    if !(d.id == "kr_rrn" && reference(&k)) {
+                        add(&mut seen, &mut samples, k, masked);
+                    }
                 }
             }
             for (k, masked) in barcodes {
@@ -1937,7 +1965,10 @@ fn card_spans(s: &str) -> Vec<(usize, usize)> {
             (k..k + n).map(|g| &s[chain[g].0..chain[g].1]).collect()
         };
         let candidate = |k: usize| -> Option<usize> {
-            if (13..=19).contains(&len(k)) && valid_card(&s[chain[k].0..chain[k].1]) {
+            if (13..=19).contains(&len(k))
+                && !is_fraction(b, chain[k].0)
+                && valid_card(&s[chain[k].0..chain[k].1])
+            {
                 return Some(1);
             }
             // Every grouped layout starts with a 4-digit group.
@@ -2021,7 +2052,9 @@ const MAX_SEP: usize = 6;
 /// boundary is never bridged, so numbers from different table cells /
 /// columns are never joined. With `dash_only`, only
 /// a literal '-' becomes '-' ('.' and '/' become ' ', never dropped), so a
-/// dash in the view always stands for a dash in the text.
+/// dash in the view always stands for a dash in the text. A point before the
+/// decimals of a number stays: before 10 digits or more, and with
+/// `dash_only` before 6 (which may be the first half of a resident number).
 fn collapse_numbers(text: &str, drop_ws: bool, dash_only: bool) -> String {
     let b = text.as_bytes();
     let n = b.len();
@@ -2055,6 +2088,14 @@ fn collapse_numbers(text: &str, drop_ws: bool, dash_only: bool) -> String {
                     _ => break,
                 }
                 k += 1;
+            }
+            if k == ss + 1 && b[ss] == b'.' {
+                let run = b[k..].iter().take_while(|c| c.is_ascii_digit()).count();
+                if run >= 10 || (dash_only && run == 6) {
+                    out.push('.');
+                    j = k;
+                    continue;
+                }
             }
             if k > ss
                 && k - ss <= MAX_SEP

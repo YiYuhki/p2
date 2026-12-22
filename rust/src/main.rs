@@ -707,6 +707,24 @@ async fn run(cfg_path: &str) -> Result<(), String> {
     let _ = shutdown_tx.send(true);
     // Give the queue consumer a moment to finish an in-flight verdict.
     tokio::time::sleep(Duration::from_millis(200)).await;
+    // Notices being sent (a held mail's review link goes out in one) and
+    // queued webhook events, within one bound.
+    let t = std::time::Instant::now();
+    let max = secmail::shutdown::NOTICE_TIMEOUT;
+    verdicts.flush_notices();
+    let notices = secmail::shutdown::notices();
+    if !notices.wait_idle(max).await {
+        eprintln!(
+            "shutdown: {} notice(s) still being sent are given up",
+            notices.count()
+        );
+    }
+    if let Some(w) = &webhook {
+        let left = w.close(max.saturating_sub(t.elapsed())).await;
+        if left > 0 {
+            eprintln!("shutdown: {left} webhook event(s) still being delivered are given up");
+        }
+    }
     res
 }
 

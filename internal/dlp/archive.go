@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -375,7 +376,9 @@ func (at *ArchiveTools) list(ctx context.Context, path string) (archiveListing, 
 // and may contain newlines, so the structure is checked strictly and any
 // ambiguity is an error:
 //   - exactly one separator line;
-//   - every block (lines up to an empty line) starts with "Path = ";
+//   - every block (lines up to an empty line) starts with "Path = ", except
+//     the only one of an xz file, which stores no name (7-Zip 23 lists it
+//     without);
 //   - inside a block every line is "Key = value" and no key repeats;
 //   - "Folder" and "Attributes" must agree on whether an entry is a
 //     directory, and a size must be a non-negative integer (or empty).
@@ -399,6 +402,11 @@ func parseSevenZipListing(s string) (archiveListing, error) {
 			return archiveListing{encrypted: true}, nil
 		}
 		return archiveListing{}, errListingAmbiguous
+	}
+
+	stream := false
+	if i := slices.IndexFunc(lines[:sep], func(l string) bool { return strings.HasPrefix(l, "Type = ") }); i >= 0 {
+		stream = lines[i] == "Type = xz"
 	}
 
 	type block struct {
@@ -440,11 +448,13 @@ func parseSevenZipListing(s string) (archiveListing, error) {
 			if !ok {
 				continue // summary text after the last block
 			}
-			if k != "Path" {
+			cur = &block{seen: map[string]bool{"Path": true}}
+			if k == "Path" {
+				continue
+			}
+			if !stream || ls.entries > 0 {
 				return archiveListing{}, errListingAmbiguous
 			}
-			cur = &block{seen: map[string]bool{"Path": true}}
-			continue
 		}
 		if !ok || cur.seen[k] {
 			return archiveListing{}, errListingAmbiguous

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,13 +44,16 @@ func New(ctx context.Context, cfg config.StorageConfig) (Storage, error) {
 
 // ---- filesystem ----
 
-type FS struct{ dir string }
+type FS struct {
+	dir  string
+	sync func(*os.File) error // (*os.File).Sync, replaced in tests
+}
 
 func NewFS(dir string) (*FS, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	return &FS{dir: dir}, nil
+	return &FS{dir: filepath.Clean(dir), sync: (*os.File).Sync}, nil
 }
 
 func (f *FS) path(key string) (string, error) {
@@ -77,10 +81,40 @@ func (f *FS) Put(_ context.Context, key string, r io.Reader, _ int64) error {
 		tmp.Close()
 		return err
 	}
+	// The sender gets its 250 once this returns: the file, and the names
+	// that lead to it, must survive a crash.
+	if err := f.sync(tmp); err != nil {
+		tmp.Close()
+		return fmt.Errorf("storage: fsync %s: %w", tmp.Name(), err)
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), p)
+	if err := os.Rename(tmp.Name(), p); err != nil {
+		return err
+	}
+	// Every directory up to the root: another Put may just have created one.
+	for d := filepath.Dir(p); ; d = filepath.Dir(d) {
+		if err := f.syncDir(d); err != nil {
+			// The object is in place: to fail now would leave a copy the
+			// caller does not know of.
+			slog.Warn("storage: fsync of a directory failed", "dir", d, "key", key, "err", err)
+			break
+		}
+		if d == f.dir || len(d) <= len(f.dir) {
+			break
+		}
+	}
+	return nil
+}
+
+func (f *FS) syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return f.sync(d)
 }
 
 func (f *FS) Get(_ context.Context, key string) (io.ReadCloser, error) {

@@ -58,7 +58,7 @@ impl Metrics {
         .unwrap();
         let verdicts = register_int_counter_vec_with_registry!(
             "secmail_verdicts_total",
-            "Analyzer verdicts applied, by status.",
+            "Analyzer verdicts applied, by status (error: also analyses given up on).",
             &["status"],
             r
         )

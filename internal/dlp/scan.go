@@ -265,6 +265,8 @@ type detectorScan struct {
 	shapes      map[string]int
 	pending     []string
 	pendingSeen map[uint64]struct{}
+	// headed are the values that need their column's header (ctxHeaded).
+	headed map[string]struct{}
 }
 
 type sample struct {
@@ -363,17 +365,23 @@ func (ds *detectorScan) forget(h uint64, v string) bool {
 
 // settle applies what the table columns and the rest of the location say
 // about the values of detector di: a value from a reference column does not
-// count, and a pending one does when its column is an account or licence
+// count (a resident number only without a hyphen), and a pending one does when its column is an account or licence
 // column, or its shape is that of a confirmed value.
 func (ts *textScan) settle(di int) {
 	ds := &ts.dets[di]
 	if ts.s.detectors[di].ID == "kr_rrn" {
 		for _, v := range ds.pending {
+			_, ref := ts.cols.refResidents[v]
+			if _, ok := ts.cols.residents[v]; ok || !ref {
+				ts.count(di, v)
+			}
+		}
+		for v := range ds.headed {
 			if _, ok := ts.cols.residents[v]; ok {
 				ts.count(di, v)
 			}
 		}
-		ds.pending = nil
+		ds.pending, ds.headed = nil, nil
 		return
 	}
 	for v := range ts.cols.refs {
@@ -436,6 +444,12 @@ func (ts *textScan) feed(text string, lo, hi int) {
 			if d.Check != nil {
 				switch d.Check(d, text, lower, start, end) {
 				case ctxReject:
+					return
+				case ctxHeaded:
+					if ds.headed == nil {
+						ds.headed = map[string]struct{}{}
+					}
+					addTracked(ds.headed, key)
 					return
 				case ctxPending:
 					if _, dup := ds.pendingSeen[h]; !dup && len(ds.pending) < maxTrackedValues {
@@ -578,7 +592,7 @@ func hintWindows(text, lower string, hints, fold []string, back, ahead int) [][2
 }
 
 // numberTokens finds runs of digits joined by single '-', ' ' or '.'
-// separators (a '-' with up to two spaces on either side, too) that contain at least 10 digits, padded by one byte on each
+// separators (a '-' or cellJoin with up to two spaces on either side, too) that contain at least 10 digits, padded by one byte on each
 // side so the detectors' non-digit guards still see the neighbours.
 func numberTokens(text string) [][2]int {
 	var out [][2]int
@@ -604,7 +618,7 @@ func numberTokens(text string) [][2]int {
 			for k < n && k-j < 2 && text[k] == ' ' {
 				k++
 			}
-			if k < n && text[k] == '-' {
+			if k < n && (text[k] == '-' || text[k] == cellJoin[0]) {
 				k++
 				for m := k; k < n && k-m < 2 && text[k] == ' '; {
 					k++

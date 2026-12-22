@@ -50,18 +50,6 @@ impl SmtpMailer {
 
     /// Builds the RFC 5322 message (base64 UTF-8 body, RFC 2047 subject).
     pub fn build(&self, to: &[String], subject: &str, body: &str, now: DateTime<Utc>) -> Vec<u8> {
-        self.build_with_to(&to.join(", "), subject, body, now)
-    }
-
-    /// Like [`SmtpMailer::build`] with a literal `To:` header value (e.g.
-    /// "undisclosed-recipients:;" so recipients do not see each other).
-    pub fn build_with_to(
-        &self,
-        to_header: &str,
-        subject: &str,
-        body: &str,
-        now: DateTime<Utc>,
-    ) -> Vec<u8> {
         let b64 = base64::engine::general_purpose::STANDARD;
         let enc = |s: &str| format!("=?UTF-8?B?{}?=", b64.encode(s));
         let domain = self
@@ -82,7 +70,7 @@ impl SmtpMailer {
             .collect();
         format!(
             "From: {from}\r\nTo: {}\r\nSubject: {}\r\nDate: {}\r\nMessage-ID: <{}@{domain}>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\nAuto-Submitted: auto-generated\r\n\r\n{}\r\n",
-            to_header.replace(['\r', '\n'], " "),
+            to.join(", ").replace(['\r', '\n'], " "),
             enc(subject),
             now.format("%a, %d %b %Y %H:%M:%S +0000"),
             uuid::Uuid::new_v4(),
@@ -97,25 +85,6 @@ impl SmtpMailer {
         }
         let to = valid_recipients(to)?;
         let msg = self.build(&to, subject, body, Utc::now());
-        crate::smtpclient::send(&self.opts, &self.from, &to, &msg)
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    /// Sends one notice to `to` (envelope recipients) with an
-    /// "undisclosed-recipients" header, so recipients are not disclosed to
-    /// each other.
-    pub async fn send_undisclosed(
-        &self,
-        to: &[String],
-        subject: &str,
-        body: &str,
-    ) -> Result<(), String> {
-        if self.from.is_empty() {
-            return Err("mailer: no sender address configured".into());
-        }
-        let to = valid_recipients(to)?;
-        let msg = self.build_with_to("undisclosed-recipients:;", subject, body, Utc::now());
         crate::smtpclient::send(&self.opts, &self.from, &to, &msg)
             .await
             .map_err(|e| e.to_string())
@@ -144,9 +113,6 @@ impl crate::portal::Mailer for SmtpMailer {
         self.send_to(&[to.to_string()], subject, body).await
     }
 }
-
-/// Recipients per verdict notice (envelope); larger lists are split.
-pub const NOTICE_MAX_RECIPIENTS: usize = 100;
 
 /// Default time a message's verdict notice waits for the verdicts of its
 /// other attachments before it is sent with what has landed.
@@ -363,7 +329,7 @@ impl VerdictHandler {
             }
         };
         if let Some(batch) = ready {
-            tokio::spawn(send_notice(notifier, batch));
+            spawn_notice(notifier, batch);
         } else if start_timer {
             let (batches, id, window) = (self.batches.clone(), m.id, self.window);
             tokio::spawn(async move {
@@ -378,6 +344,24 @@ impl VerdictHandler {
             });
         }
     }
+
+    /// Sends the notices still waiting for other verdicts (shutdown).
+    pub fn flush_notices(&self) {
+        let Some(n) = &self.notifier else { return };
+        let batches = std::mem::take(&mut *self.batches.lock().unwrap_or_else(|e| e.into_inner()));
+        for b in batches.into_values() {
+            spawn_notice(n.clone(), b);
+        }
+    }
+}
+
+/// [`send_notice`] in the background, counted from now on.
+fn spawn_notice(n: Arc<SmtpMailer>, b: NoticeBatch) {
+    let inflight = crate::shutdown::notices().enter();
+    tokio::spawn(async move {
+        let _inflight = inflight;
+        send_notice(n, b).await;
+    });
 }
 
 /// Renders one message's verdict summary (subject, body).
@@ -427,15 +411,16 @@ fn render_notice(b: &NoticeBatch) -> (String, String) {
     (subj.to_string(), body)
 }
 
-/// Sends a batch's notice to its recipients, at most
-/// [`NOTICE_MAX_RECIPIENTS`] per message.
+/// Sends a batch's notice to its recipients, a message for each: the envelope
+/// also holds the Bcc recipients, whom the others must not learn of.
 async fn send_notice(n: Arc<SmtpMailer>, b: NoticeBatch) {
+    let _inflight = crate::shutdown::notices().enter();
     let (subj, body) = render_notice(&b);
     let mut rcpt = b.rcpt;
-    rcpt.sort();
-    rcpt.dedup();
-    for chunk in rcpt.chunks(NOTICE_MAX_RECIPIENTS) {
-        if let Err(e) = n.send_undisclosed(chunk, &subj, &body).await {
+    rcpt.sort_by_key(|r| r.to_ascii_lowercase());
+    rcpt.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    for r in &rcpt {
+        if let Err(e) = n.send_to(std::slice::from_ref(r), &subj, &body).await {
             eprintln!("verdict notice send failed: {e}");
         }
     }
@@ -462,8 +447,9 @@ pub struct Janitor {
     pub advertise_url: String,
     /// Tells the sender/admins when an undecided DLP hold expires.
     pub hold_notifier: Option<Arc<crate::notify::Notifier>>,
-    /// Counts failed re-queues (`secmail_analysis_enqueue_failures_total`)
-    /// and expired holds (`secmail_holds_total`).
+    /// Counts failed re-queues (`secmail_analysis_enqueue_failures_total`),
+    /// analyses given up on (`secmail_verdicts_total{status="error"}`) and
+    /// expired holds (`secmail_holds_total`).
     pub metrics: Option<Arc<Metrics>>,
 }
 
@@ -555,7 +541,13 @@ impl Janitor {
                     .set_verdict(&a.id, Status::Error, "", Some(detail), now)
                     .await
                 {
-                    Ok(()) | Err(StoreError::Conflict) => st.gave_up += 1,
+                    Ok(()) => {
+                        st.gave_up += 1;
+                        if let Some(m) = &self.metrics {
+                            m.verdicts.with_label_values(&["error"]).inc();
+                        }
+                    }
+                    Err(StoreError::Conflict) => {} // a verdict arrived
                     Err(e) => eprintln!("janitor: mark error {}: {e}", a.id),
                 }
                 continue;
@@ -1047,6 +1039,8 @@ mod tests {
         };
         let st = j.sweep_once(now).await;
         assert_eq!(st.gave_up, 1);
+        // What SecmailAnalysisErrors watches.
+        assert_eq!(m.verdicts.with_label_values(&["error"]).get(), 1);
         assert_eq!(
             store.get_attachment("a2").await.unwrap().status,
             Status::Error
@@ -1783,7 +1777,7 @@ mod tests {
             "noreply@corp.test",
             "x",
         );
-        m.send_undisclosed(
+        m.send_to(
             &["a%evil.org@corp.test".into(), "u@corp.test".into()],
             "s",
             "b",
@@ -1913,7 +1907,8 @@ mod tests {
             threat_name: "Eicar".into(),
             detail: None,
         };
-        // Message 1: two attachments, two recipients -> one notice listing both.
+        // Message 1: two attachments, two recipients -> a notice for each,
+        // which lists both attachments and names nobody else.
         let (a1, a2) = (id(), id());
         let mut m = msg();
         m.id = "n1".into();
@@ -1930,28 +1925,34 @@ mod tests {
             .unwrap();
         h.apply(&v(&a1, Status::Clean)).await.unwrap();
         h.apply(&v(&a2, Status::Malicious)).await.unwrap();
-        let (rcpts, data) = tokio::time::timeout(Duration::from_secs(60), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(rcpts, ["u1@corp.test", "u2@corp.test"]);
-        let p = mailparse::parse_mail(&data).unwrap();
-        use mailparse::MailHeaderMap;
-        assert_eq!(
-            p.headers.get_first_value("To").unwrap(),
-            "undisclosed-recipients:;"
-        );
-        let body = p.get_body().unwrap();
-        assert!(
-            body.contains("a.pdf: 검사 통과") && body.contains("b.exe: 차단됨 (위협: Eicar)"),
-            "{body}"
-        );
-        // Message 2: 150 recipients, only one of its two attachments gets a
-        // verdict -> sent after the window, split into chunks of 100.
+        for want in ["u1@corp.test", "u2@corp.test"] {
+            let (rcpts, data) = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(rcpts, [want]);
+            let p = mailparse::parse_mail(&data).unwrap();
+            use mailparse::MailHeaderMap;
+            assert_eq!(p.headers.get_first_value("To").unwrap(), want);
+            let body = p.get_body().unwrap();
+            assert!(
+                body.contains("a.pdf: 검사 통과") && body.contains("b.exe: 차단됨 (위협: Eicar)"),
+                "{body}"
+            );
+        }
+        // Message 2: only one of its two attachments gets a verdict -> sent
+        // after the window. A refused recipient does not stop the others.
         let (b1, b2) = (id(), id());
         let mut m = msg();
         m.id = "n2".into();
-        m.rcpt_to = (0..150).map(|i| format!("r{i}@corp.test")).collect();
+        m.rcpt_to = [
+            "bad@corp.test",
+            "r1@corp.test",
+            "R1@corp.test",
+            "r2@corp.test",
+        ]
+        .map(String::from)
+        .into();
         store
             .create_message(
                 &m,
@@ -1963,22 +1964,42 @@ mod tests {
             .await
             .unwrap();
         h.apply(&v(&b1, Status::Clean)).await.unwrap();
-        let mut sizes = Vec::new();
-        for _ in 0..2 {
-            // Generous: 150 RCPTs over loopback SMTP compete with the rest
-            // of the suite running in parallel.
+        for want in ["r1@corp.test", "r2@corp.test"] {
             let (r, d) = tokio::time::timeout(Duration::from_secs(60), rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
             assert!(String::from_utf8_lossy(&d).contains("Subject:"));
-            sizes.push(r.len());
+            assert_eq!(r, [want]);
         }
-        sizes.sort();
-        assert_eq!(sizes, [50, 100]);
-        // Nothing else was sent (no per-attachment / per-recipient notices).
+        // Nothing else was sent (no per-attachment notices).
         assert!(tokio::time::timeout(Duration::from_millis(500), rx.recv())
             .await
             .is_err());
+        // A batch still waiting for its other verdict is sent at shutdown.
+        let h = h.with_notice_window(Duration::from_secs(3600));
+        let (c1, c2) = (id(), id());
+        let mut m = msg();
+        m.id = "n3".into();
+        m.rcpt_to = vec!["u3@corp.test".into()];
+        store
+            .create_message(
+                &m,
+                &[
+                    notice_att(&c1, "n3", "e.pdf"),
+                    notice_att(&c2, "n3", "f.pdf"),
+                ],
+            )
+            .await
+            .unwrap();
+        h.apply(&v(&c1, Status::Clean)).await.unwrap();
+        h.flush_notices();
+        assert!(crate::shutdown::notices().count() > 0);
+        assert!(
+            crate::shutdown::notices()
+                .wait_idle(Duration::from_secs(60))
+                .await
+        );
+        assert_eq!(rx.try_recv().unwrap().0, ["u3@corp.test"]);
     }
 }
