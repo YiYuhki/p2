@@ -15,6 +15,10 @@ var (
 	// ErrConflict is returned when a verdict targets an attachment that is no
 	// longer PENDING (duplicate or late analyzer result).
 	ErrConflict = errors.New("store: state conflict")
+	// ErrUnknown is returned (wrapped) for a write whose connection failed or
+	// timed out before the answer came: it may have been applied, or be
+	// applied yet.
+	ErrUnknown = errors.New("store: outcome unknown")
 )
 
 // TimeoutThreat is the threat name of an attachment given up by the janitor.

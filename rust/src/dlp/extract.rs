@@ -504,9 +504,10 @@ impl Extractor<'_> {
                 break;
             }
         }
+        let deadline = self.deadline;
         let shared = match &table {
-            Some((_, Ok(b))) => shared_strings(b),
-            _ => Vec::new(),
+            Some((_, Ok(b))) => shared_strings(b, &|| deadline.expired()),
+            _ => StringTable::default(),
         };
         for i in 0..n.min(self.lim.max_entries) {
             let (raw_name, is_dir, encrypted) = match za.by_index_raw(i) {
@@ -555,14 +556,24 @@ impl Extractor<'_> {
                 }
             };
             if xml {
-                let mut t = String::new();
+                let mut expand = Expansion::of(b.len() as u64, self.budget);
+                let sink = &mut *self.sink;
+                let mut emit = |t: &str| {
+                    sink.text(&super::scan::normalize_cells(t));
+                    !deadline.expired()
+                };
+                let mut out = XmlOut::new(&mut emit);
                 if b.windows(9).any(|w| w == b"sheetData") {
-                    xml_text_shared(&mut t, &b, Some(&shared));
+                    xml_text_shared(&mut out, &b, Some(&shared), &mut expand);
                 } else {
-                    xml_text(&mut t, &b);
+                    xml_text_shared(&mut out, &b, None, &mut expand);
                 }
-                t.push('\n');
-                self.sink.text(&super::scan::normalize_cells(&t));
+                out.push_str("\n");
+                out.flush();
+                self.budget -= expand.used;
+                if let Some(why) = expand.hit {
+                    self.limit(loc, why);
+                }
             } else if is_media_folder(&name) && (is_image(&b) || is_media(&b)) {
                 // Pictures and audio/video in the package's own media
                 // folders (identified by magic bytes, not by name): no OCR /
@@ -581,6 +592,8 @@ impl Extractor<'_> {
 const DEPTH_MSG: &str = "압축 중첩 한도 초과 (나머지 미검사)";
 /// The message's inflate budget ran out.
 const BUDGET_MSG: &str = "메일 전체 압축 해제 한도 초과 (나머지 미검사)";
+/// A sheet's text grew too far past its XML (see [`Expansion`]).
+const EXPANSION_MSG: &str = "시트 문자열 확장 한도 초과 (나머지 미검사)";
 /// An archive inflated past its ratio cap.
 const BOMB_MSG: &str = "압축파일 전체 압축률 한도 초과 (zip bomb 의심, 나머지 미검사)";
 /// The scan deadline passed.
@@ -717,11 +730,104 @@ fn xml_break(local: &str) -> Option<&'static str> {
     }
 }
 
-/// Appends the character data of an XML document (entities decoded, CDATA
-/// kept, comments / processing instructions dropped), with line and cell
-/// breaks at paragraph/row/cell ends.
-pub fn xml_text(out: &mut String, b: &[u8]) {
-    xml_text_shared(out, b, None)
+/// Text extracted from an XML part is handed on in pieces of about this
+/// many bytes.
+const XML_CHUNK: usize = 1 << 20;
+
+/// Hands extracted text on in pieces, so the text of a part is never held
+/// whole.
+struct XmlOut<'a> {
+    buf: String,
+    /// Receives each piece; false stops the extraction.
+    emit: &'a mut dyn FnMut(&str) -> bool,
+    stopped: bool,
+    /// Drops what is written (see [`xml_text_shared`]).
+    mute: bool,
+}
+
+impl<'a> XmlOut<'a> {
+    fn new(emit: &'a mut dyn FnMut(&str) -> bool) -> Self {
+        XmlOut {
+            buf: String::new(),
+            emit,
+            stopped: false,
+            mute: false,
+        }
+    }
+
+    fn push_str(&mut self, t: &str) {
+        if self.mute || self.stopped {
+            return;
+        }
+        self.buf.push_str(t);
+        if self.buf.len() >= XML_CHUNK {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.buf.is_empty() && !self.stopped {
+            self.stopped = !(self.emit)(&self.buf);
+        }
+        self.buf.clear();
+    }
+}
+
+/// Bounds what a sheet's text may hold beyond its own XML: the shared
+/// strings put in place of their index and the empty cells of gaps. Ordinary
+/// sheets grow by less than their XML; what goes past that is charged to the
+/// message's inflate budget.
+struct Expansion {
+    /// Bytes that are not charged.
+    free: u64,
+    /// Bytes left to charge.
+    left: u64,
+    /// Bytes charged.
+    used: u64,
+    /// The limit that was hit, and what hitting it is reported as.
+    hit: Option<&'static str>,
+    why: &'static str,
+}
+
+impl Expansion {
+    /// Bytes per byte of XML. A cell that Excel or LibreOffice writes takes
+    /// 28 bytes or more and adds at most [`MAX_SHARED_CELL`].
+    const RATIO: u64 = 3;
+    /// Small sheets may always grow by this much.
+    const FLOOR: u64 = 1 << 20;
+
+    fn of(xml: u64, budget: u64) -> Self {
+        let free = xml.max(Self::FLOOR);
+        let cap = (xml * Self::RATIO).saturating_sub(free);
+        Expansion {
+            free,
+            left: cap.min(budget),
+            used: 0,
+            hit: None,
+            why: if cap <= budget {
+                EXPANSION_MSG
+            } else {
+                BUDGET_MSG
+            },
+        }
+    }
+
+    /// Whether `n` more bytes may be added.
+    fn take(&mut self, n: usize) -> bool {
+        if self.hit.is_some() {
+            return false;
+        }
+        let n = n as u64;
+        let paid = n - n.min(self.free);
+        if paid > self.left {
+            self.hit = Some(self.why);
+            return false;
+        }
+        self.free -= n - paid;
+        self.left -= paid;
+        self.used += paid;
+        true
+    }
 }
 
 /// The longest shared string (bytes) repeated in the cells that refer to it;
@@ -732,26 +838,61 @@ const MAX_SHARED_CELL: usize = 64;
 /// Bounds the empty cells added for one gap in a row.
 const MAX_PAD_CELLS: usize = 64;
 
-/// The string table of a workbook ("" for a string over
-/// [`MAX_SHARED_CELL`]). Line breaks in a cell do not end its row.
-fn shared_strings(b: &[u8]) -> Vec<String> {
-    let s = String::from_utf8_lossy(b);
-    let mut t = String::new();
+/// The string table of a workbook, in one buffer: a part of nothing but
+/// `<si/>` must not grow into millions of allocations.
+#[derive(Default)]
+struct StringTable {
+    data: String,
+    /// The end of each string in `data`.
+    ends: Vec<u32>,
+}
+
+impl StringTable {
+    fn get(&self, i: usize) -> Option<&str> {
+        let end = *self.ends.get(i)? as usize;
+        let start = i.checked_sub(1).map_or(0, |p| self.ends[p] as usize);
+        Some(&self.data[start..end])
+    }
+}
+
+/// Reads the string table of a workbook ("" for a string over
+/// [`MAX_SHARED_CELL`]) until `stop`. Line breaks in a cell do not end its
+/// row.
+fn shared_strings(b: &[u8], stop: &dyn Fn() -> bool) -> StringTable {
+    let mut table = StringTable::default();
+    let (mut cur, mut long, mut cell) = (String::new(), false, false);
     // Every string ends in "\u{1F}\n" (see xml_break), which no character
     // data holds.
-    xml_text(&mut t, s.as_bytes());
-    let mut out: Vec<String> = t
-        .split("\u{1F}\n")
-        .map(|v| {
-            if v.len() > MAX_SHARED_CELL {
-                String::new()
+    let mut emit = |t: &str| {
+        for line in t.split_inclusive('\n') {
+            let text = line.strip_suffix('\n').unwrap_or(line);
+            cell = text.ends_with('\u{1F}') || (text.is_empty() && cell);
+            if !long && cur.len() + line.len() <= MAX_SHARED_CELL + 2 {
+                cur.push_str(line);
             } else {
-                v.replace(['\n', '\r', '\t'], "\u{0B}")
+                long = true;
             }
-        })
-        .collect();
-    out.pop();
-    out
+            if !cell || text.len() == line.len() {
+                continue;
+            }
+            cell = false;
+            let v = cur.strip_suffix("\u{1F}\n").unwrap_or("");
+            if !long {
+                table.data.extend(v.chars().map(|c| match c {
+                    '\n' | '\r' | '\t' => '\u{0B}',
+                    c => c,
+                }));
+            }
+            table.ends.push(table.data.len() as u32);
+            cur.clear();
+            long = false;
+        }
+        !stop()
+    };
+    let mut out = XmlOut::new(&mut emit);
+    xml_text_shared(&mut out, b, None, &mut Expansion::of(0, 0));
+    out.flush();
+    table
 }
 
 /// The value of attribute `name` in the inside of a tag.
@@ -779,60 +920,115 @@ fn cell_column(r: &str) -> Option<usize> {
         .checked_sub(1)
 }
 
-/// [`xml_text`]; with a string table the XML is a worksheet, whose rows are
-/// written as they are displayed: one cell boundary after each cell, gaps
-/// included, shared strings in place of their index, and formulas after the
-/// sheet, apart from the values computed from them.
-fn xml_text_shared(out: &mut String, b: &[u8], shared: Option<&[String]>) {
-    let mut sheet = shared.map(|shared| Sheet {
+/// Writes the character data of an XML document (entities decoded, CDATA
+/// kept, comments / processing instructions dropped), with line and cell
+/// breaks at paragraph/row/cell ends. With a string table the XML is a
+/// worksheet, whose rows are written as they are displayed: one cell boundary
+/// after each cell, gaps included, shared strings in place of their index
+/// (within `expand`), and formulas after the sheet (read again for them),
+/// apart from the values computed from them.
+fn xml_text_shared(
+    out: &mut XmlOut<'_>,
+    b: &[u8],
+    shared: Option<&StringTable>,
+    expand: &mut Expansion,
+) {
+    let s = String::from_utf8_lossy(b);
+    let Some(shared) = shared else {
+        return xml_text_sheet(out, &s, &mut None);
+    };
+    let mut sheet = Some(Sheet {
         shared,
-        ..Default::default()
+        expand,
+        value: String::new(),
+        col: 0,
+        in_cell: false,
+        is_shared: false,
+        has_value: false,
+        in_value: false,
+        in_formula: false,
+        has_formulas: false,
+        formulas: false,
     });
-    xml_text_sheet(out, b, &mut sheet);
-    if let Some(s) = sheet {
+    xml_text_sheet(out, &s, &mut sheet);
+    let again = sheet.as_mut().is_some_and(|s| {
         if s.in_value {
             out.push_str(&s.value);
         }
-        out.push('\n');
-        out.push_str(&s.formulas);
+        (s.col, s.in_cell, s.in_value, s.in_formula) = (0, false, false, false);
+        s.formulas = true;
+        s.has_formulas
+    });
+    out.push_str("\n");
+    if again {
+        out.mute = true;
+        xml_text_sheet(out, &s, &mut sheet);
+        out.mute = false;
     }
 }
 
+/// The longest index of a shared string kept (as written).
+const MAX_INDEX: usize = 64;
+
 /// The state of a worksheet being read.
-#[derive(Default)]
 struct Sheet<'a> {
-    shared: &'a [String],
-    formulas: String,
+    shared: &'a StringTable,
+    expand: &'a mut Expansion,
     /// The index of a shared string.
     value: String,
     col: usize,
     in_cell: bool,
     is_shared: bool,
+    /// The cell has had its value (a cell has one; more are not indexes).
+    has_value: bool,
     in_value: bool,
     in_formula: bool,
+    has_formulas: bool,
+    /// The second reading: only the formulas are written.
+    formulas: bool,
 }
 
 impl Sheet<'_> {
     /// Handles a tag; true when it needs no more (no separator).
-    fn tag(&mut self, out: &mut String, local: &str, body: &str, start: bool, end: bool) -> bool {
+    fn tag(
+        &mut self,
+        out: &mut XmlOut<'_>,
+        local: &str,
+        body: &str,
+        start: bool,
+        end: bool,
+    ) -> bool {
         if start {
             match local {
                 "row" => self.col = 0,
                 "c" => {
                     self.in_cell = true;
+                    self.has_value = false;
                     self.is_shared = xml_attr(body, "t") == Some("s");
                     if let Some(at) = xml_attr(body, "r").and_then(cell_column) {
-                        if at > self.col && at - self.col <= MAX_PAD_CELLS {
+                        if at > self.col
+                            && at - self.col <= MAX_PAD_CELLS
+                            && !self.formulas
+                            && self.expand.take(at - self.col)
+                        {
                             out.push_str(&"\u{1F}".repeat(at - self.col));
                             self.col = at;
                         }
                     }
                 }
                 "v" if self.in_cell && self.is_shared => {
-                    self.in_value = true;
-                    self.value.clear();
+                    if self.has_value {
+                        out.push_str("\u{0B}"); // scanned as written
+                    } else {
+                        self.has_value = true;
+                        self.in_value = true;
+                        self.value.clear();
+                    }
                 }
-                "f" => self.in_formula = self.in_cell,
+                "f" => {
+                    self.in_formula = self.in_cell;
+                    self.has_formulas |= self.in_cell;
+                }
                 _ => {}
             }
         }
@@ -842,14 +1038,22 @@ impl Sheet<'_> {
         match local {
             "f" => {
                 self.in_formula = false;
-                self.formulas.push('\n');
+                if self.formulas {
+                    out.mute = false;
+                    out.push_str("\n");
+                    out.mute = true;
+                }
                 true
             }
             "v" => {
-                if std::mem::take(&mut self.in_value) {
+                if std::mem::take(&mut self.in_value) && !self.formulas {
                     let i = self.value.trim().parse::<usize>().ok();
-                    // Not an index: scanned as written.
-                    out.push_str(i.and_then(|i| self.shared.get(i)).unwrap_or(&self.value));
+                    match i.and_then(|i| self.shared.get(i)) {
+                        Some(v) if self.expand.take(v.len()) => out.push_str(v),
+                        Some(_) => {}
+                        // Not an index: scanned as written.
+                        None => out.push_str(&self.value),
+                    }
                 }
                 true // the end of the cell separates it
             }
@@ -861,26 +1065,84 @@ impl Sheet<'_> {
             _ => false,
         }
     }
+
+    /// Character data in a formula or a shared string's index; false for
+    /// other text.
+    fn text(&mut self, out: &mut XmlOut<'_>, t: &str) -> bool {
+        if self.in_formula {
+            if self.formulas {
+                out.mute = false;
+                out.push_str(t);
+                out.mute = true;
+            }
+            return true;
+        }
+        if self.in_value {
+            if self.value.len() + t.len() <= MAX_INDEX {
+                self.value.push_str(t);
+                return true;
+            }
+            // Longer than any index: not one.
+            self.in_value = false;
+            out.push_str(&self.value);
+        }
+        false
+    }
 }
 
-fn xml_text_sheet(out: &mut String, b: &[u8], sheet: &mut Option<Sheet<'_>>) {
-    let s = String::from_utf8_lossy(b);
-    let mut rest: &str = &s;
+/// How far back from the end of a piece [`xml_pieces`] looks for a character
+/// reference it would split.
+const MAX_REF: usize = 4096;
+
+/// `t` in pieces of at most [`XML_CHUNK`] bytes, not split inside a
+/// character reference.
+fn xml_pieces(mut t: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if t.is_empty() {
+            return None;
+        }
+        let mut n = t.len();
+        if n > XML_CHUNK {
+            n = XML_CHUNK;
+            let lo = n - MAX_REF;
+            if let Some(i) = t.as_bytes()[lo..n].iter().rposition(|&c| c == b'&') {
+                let refs = &t.as_bytes()[lo + i + 1..n];
+                if refs.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'#') {
+                    n = lo + i;
+                }
+            }
+            while !t.is_char_boundary(n) {
+                n -= 1;
+            }
+        }
+        let (a, b) = t.split_at(n);
+        t = b;
+        Some(a)
+    })
+}
+
+fn xml_text_sheet(out: &mut XmlOut<'_>, s: &str, sheet: &mut Option<Sheet<'_>>) {
+    let mut rest = s;
     // Character data never carries the cell marker itself.
-    let push = |out: &mut String, sheet: &mut Option<Sheet<'_>>, t: &str| {
-        let out = match sheet {
-            Some(s) if s.in_formula => &mut s.formulas,
-            Some(s) if s.in_value => &mut s.value,
-            _ => out,
-        };
-        if t.contains(super::scan::CELL) {
-            out.push_str(&t.replace(super::scan::CELL, " "));
-        } else {
-            out.push_str(t);
+    let push = |out: &mut XmlOut<'_>, sheet: &mut Option<Sheet<'_>>, t: &str, decode: bool| {
+        for t in xml_pieces(t) {
+            let mut t = std::borrow::Cow::Borrowed(t);
+            if decode && t.contains('&') {
+                t = decode_entities(&t).into();
+            }
+            if t.contains(super::scan::CELL) {
+                t = t.replace(super::scan::CELL, " ").into();
+            }
+            if !sheet.as_mut().is_some_and(|s| s.text(out, &t)) {
+                out.push_str(&t);
+            }
         }
     };
     while let Some(i) = rest.find('<') {
-        push(out, sheet, &decode_entities(&rest[..i]));
+        if out.stopped {
+            return;
+        }
+        push(out, sheet, &rest[..i], true);
         let tail = &rest[i..];
         if let Some(t) = tail.strip_prefix("<!--") {
             rest = t.find("-->").map(|k| &t[k + 3..]).unwrap_or("");
@@ -888,7 +1150,7 @@ fn xml_text_sheet(out: &mut String, b: &[u8], sheet: &mut Option<Sheet<'_>>) {
         }
         if let Some(t) = tail.strip_prefix("<![CDATA[") {
             let k = t.find("]]>").unwrap_or(t.len());
-            push(out, sheet, &t[..k]);
+            push(out, sheet, &t[..k], false);
             rest = t.get(k + 3..).unwrap_or("");
             continue;
         }
@@ -912,10 +1174,10 @@ fn xml_text_sheet(out: &mut String, b: &[u8], sheet: &mut Option<Sheet<'_>>) {
             .unwrap_or("");
         let local = name.rsplit(':').next().unwrap_or(name);
         if !end && (local == "br" || local == "tab" || name == "text:s") {
-            out.push(' ');
+            out.push_str(" ");
         }
         if !end && local == "noBreakHyphen" {
-            out.push('-');
+            out.push_str("-");
         }
         if let Some(s) = sheet {
             if s.tag(out, local, body, !end, end || self_closing) {
@@ -928,7 +1190,7 @@ fn xml_text_sheet(out: &mut String, b: &[u8], sheet: &mut Option<Sheet<'_>>) {
             }
         }
     }
-    push(out, sheet, &decode_entities(rest));
+    push(out, sheet, rest, true);
 }
 
 /// Office package parts that carry no user content (printer settings, font
@@ -960,6 +1222,28 @@ pub(crate) mod tests {
         w.finish().unwrap().into_inner()
     }
 
+    /// The text of an XML part, and what a sheet's expansion hit.
+    fn sheet_text(b: &[u8], shared: Option<&StringTable>) -> (String, Option<&'static str>) {
+        let mut s = String::new();
+        let mut emit = |t: &str| {
+            s.push_str(t);
+            true
+        };
+        let mut out = XmlOut::new(&mut emit);
+        let mut expand = Expansion::of(b.len() as u64, u64::MAX);
+        xml_text_shared(&mut out, b, shared, &mut expand);
+        out.flush();
+        (s, expand.hit)
+    }
+
+    fn xml_text(out: &mut String, b: &[u8]) {
+        out.push_str(&sheet_text(b, None).0);
+    }
+
+    fn strings(xml: &str) -> StringTable {
+        shared_strings(xml.as_bytes(), &|| false)
+    }
+
     #[test]
     fn xml_text_breaks_and_entities() {
         let mut s = String::new();
@@ -972,14 +1256,13 @@ pub(crate) mod tests {
 
     #[test]
     fn sheet_rows_are_read_as_displayed() {
-        let table = shared_strings(
-            "<sst><si><t>국민</t></si><si><r><t>a</t></r><r><t>b\nc</t></r></si><si/></sst>"
-                .as_bytes(),
-        );
-        assert_eq!(table, ["국민", "ab\u{0B}c", ""]);
-        let mut out = String::new();
-        xml_text_shared(
-            &mut out,
+        let long = "가".repeat(22);
+        let table = strings(&format!(
+            "<sst><si><t>국민</t></si><si><r><t>a</t></r><r><t>b\nc</t></r></si><si/><si><t>{long}</t></si><si><t>끝</t></si></sst>"
+        ));
+        let all: Vec<_> = (0..6).map_while(|i| table.get(i)).collect();
+        assert_eq!(all, ["국민", "ab\u{0B}c", "", "", "끝"]);
+        let (out, _) = sheet_text(
             br#"<sheetData><row r="1"><c r="B1" t="s"><v>0</v></c><c r="D1"><f>A1</f><v>7</v></c></row><row r="2"><c r="A2" t="s"><v>900101-1234567</v></c><c t="s"><v>1</v></c></row></sheetData>"#,
             Some(&table),
         );
@@ -987,6 +1270,76 @@ pub(crate) mod tests {
             out,
             "\u{1F}국민\u{1F}\u{1F}7\u{1F}\n900101-1234567\u{1F}ab\u{0B}c\u{1F}\n\nA1\n"
         );
+        // A cell has one value; more are read as written.
+        let (out, _) = sheet_text(
+            b"<sheetData><row><c t=\"s\"><v>0</v><v>0</v><v>1</v></c></row></sheetData>",
+            Some(&table),
+        );
+        assert_eq!(out, "국민\u{0B}0\u{0B}1\u{1F}\n\n");
+    }
+
+    #[test]
+    fn sheet_expansion_is_bounded() {
+        let table = strings(&format!("<sst><si><t>{}</t></si></sst>", "a".repeat(64)));
+        let sheet = |cell: &str, n: usize| {
+            format!("<sheetData><row>{}</row></sheetData>", cell.repeat(n)).into_bytes()
+        };
+        // Many shared strings in one cell.
+        let b = sheet("<v>0</v>", 100_000);
+        let b = String::from_utf8(b)
+            .unwrap()
+            .replace("<row>", "<row><c t=\"s\">");
+        let (out, hit) = sheet_text(b.as_bytes(), Some(&table));
+        assert!(out.len() < b.len(), "{} of {}", out.len(), b.len());
+        assert_eq!(hit, None);
+        // Cells as Excel writes them never reach the limit...
+        let b = sheet("<c r=\"A1\" t=\"s\"><v>0</v></c>", 50_000);
+        assert_eq!(sheet_text(&b, Some(&table)).1, None);
+        // ...malformed ones, and gaps in rows, do.
+        let gaps = "<row><c r=\"BM1\"/><c r=\"DY1\"/><c r=\"GK1\"/><c r=\"IW1\"/></row>";
+        for cell in ["<c t=\"s\"><v>0</v>", gaps] {
+            let b = sheet(cell, 70_000);
+            let (out, hit) = sheet_text(&b, Some(&table));
+            assert_eq!(hit, Some(EXPANSION_MSG), "{cell}");
+            assert!(out.len() <= 4 * b.len(), "{} of {}", out.len(), b.len());
+        }
+        // Past the message's budget it is that limit.
+        let b = sheet("<c t=\"s\"><v>0</v>", 70_000);
+        let mut e = Expansion::of(b.len() as u64, 1000);
+        let mut emit = |_: &str| true;
+        xml_text_shared(&mut XmlOut::new(&mut emit), &b, Some(&table), &mut e);
+        assert_eq!(e.hit, Some(BUDGET_MSG));
+        assert!(e.used <= 1000);
+
+        let book = build_zip(&[
+            ("[Content_Types].xml", CT),
+            (
+                "xl/sharedStrings.xml",
+                format!("<sst><si><t>{}</t></si></sst>", "a".repeat(64)).as_bytes(),
+            ),
+            ("xl/worksheets/sheet1.xml", &b),
+        ]);
+        let x = extract("a", &book, &Limits::default());
+        assert!(
+            x.incomplete.iter().any(|p| p.contains(EXPANSION_MSG)),
+            "{:?}",
+            x.incomplete
+        );
+    }
+
+    #[test]
+    fn long_xml_text_is_read_whole() {
+        // Character references across every piece boundary, and formulas.
+        for pad in [1, 4, 8] {
+            let t = format!("{}&#x41;나&amp;", "a".repeat(XML_CHUNK - pad));
+            let xml = format!("<sheetData><row><c><f>{t}</f><v>{t}{t}</v></c></row></sheetData>");
+            let want = format!("{}A나&", "a".repeat(XML_CHUNK - pad));
+            let (out, _) = sheet_text(xml.as_bytes(), Some(&StringTable::default()));
+            assert!(
+                out == format!("{want}{want}\u{1F}\n\n{want}\n"),
+                "pad {pad}"
+            );
+        }
     }
 
     #[test]

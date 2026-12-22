@@ -755,7 +755,7 @@ func (x *extractor) officeZip(loc string, zr *zip.Reader, depth int) {
 			break
 		}
 	}
-	shared := sharedStrings(table)
+	shared := sharedStrings(table, func() bool { return x.cancelled(loc) })
 	examined := 0
 	for _, f := range zr.File {
 		if x.cancelled(loc) {
@@ -785,14 +785,13 @@ func (x *extractor) officeZip(loc string, zr *zip.Reader, depth int) {
 			continue
 		}
 		if kind == officeXML {
-			var sb strings.Builder
+			out := x.xmlOut(loc, w, len(b))
 			if bytes.Contains(b, []byte("sheetData")) {
-				xmlTextShared(&sb, b, shared)
+				xmlTextShared(out, b, shared)
 			} else {
-				xmlText(&sb, b)
+				xmlText(out, b)
 			}
-			sb.WriteByte('\n')
-			w.write(sb.String())
+			w.write("\n")
 			continue
 		}
 		x.officeBinary(sub, f.Name, n, b, depth, kind == officeQuiet)
@@ -872,8 +871,57 @@ var xmlBreak = map[string]string{
 	"f": cellSep, // a formula, before the value computed from it
 }
 
-func xmlText(sb *strings.Builder, b []byte) {
-	xmlTextShared(sb, b, nil)
+// xmlOut receives the text of an XML part as it is read, so that the text of
+// a part is never held whole. write is false once the extraction must stop;
+// stop is asked every few tags; grow asks for n bytes that a sheet's text
+// holds beyond its XML.
+type xmlOut struct {
+	write func(string) bool
+	stop  func() bool
+	grow  func(n int) bool
+}
+
+// xmlOut writes to w within the budget. A sheet of n bytes of XML may grow by
+// its shared strings, put in place of their index, and the empty cells of
+// gaps. Ordinary sheets grow by less than their XML; what goes past that is
+// charged to the inflate budget.
+func (x *extractor) xmlOut(loc string, w *textWriter, n int) xmlOut {
+	free := max(n, sheetGrowthFloor)
+	left := max(0, sheetGrowthRatio*n-free)
+	hit := false
+	return xmlOut{write: w.write, stop: func() bool { return x.cancelled(loc) }, grow: func(n int) bool {
+		if hit {
+			return false
+		}
+		paid := n - min(n, free)
+		if paid > left {
+			hit = true
+			x.limit(loc, "시트 문자열 확장 한도 초과 (일부 미검사)")
+			return false
+		}
+		free -= n - paid
+		left -= paid
+		if paid > 0 && !x.charge(loc, int64(paid)) {
+			hit = true
+			return false
+		}
+		return true
+	}}
+}
+
+const (
+	// sheetGrowthRatio is the growth allowed per byte of XML. A cell that
+	// Excel or LibreOffice writes takes 28 bytes or more and adds at most
+	// maxSharedCell.
+	sheetGrowthRatio = 3
+	// sheetGrowthFloor is what small sheets may always grow by.
+	sheetGrowthFloor = 1 << 20
+	// xmlStopEvery is the tokens read between two checks of xmlOut.stop.
+	xmlStopEvery = 1 << 12
+)
+
+func xmlText(out xmlOut, b []byte) {
+	xmlTextShared(out, b, nil)
 }
 
 // maxSharedCell is the longest shared string (bytes) repeated in the cells
@@ -884,17 +932,39 @@ const maxSharedCell = 64
 // maxPadCells bounds the empty cells added for one gap in a row.
 const maxPadCells = 64
 
+// maxIndexLen is the longest index of a shared string kept (as written).
+const maxIndexLen = 64
+
+// stringTable is the string table of a workbook, in one buffer: a part of
+// nothing but <si/> must not grow into millions of allocations.
+type stringTable struct {
+	data []byte
+	ends []uint32 // the end of each string in data
+}
+
+func (t *stringTable) get(i int) (string, bool) {
+	if i < 0 || i >= len(t.ends) {
+		return "", false
+	}
+	start := uint32(0)
+	if i > 0 {
+		start = t.ends[i-1]
+	}
+	return string(t.data[start:t.ends[i]]), true
+}
+
 // sharedStrings reads the string table of a workbook ("" for a string
-// over maxSharedCell). Line breaks in a cell do not end its row.
-func sharedStrings(b []byte) []string {
-	out := []string{}
+// over maxSharedCell) until stop. Line breaks in a cell do not end its row.
+func sharedStrings(b []byte, stop func() bool) *stringTable {
+	out := &stringTable{}
+	inCell := strings.NewReplacer("\n", "\v", "\r", "\v", "\t", "\v", cellSep, "")
 	d := xml.NewDecoder(bytes.NewReader(b))
 	d.Strict = false
 	var cur strings.Builder
 	in := false
-	for {
-		tok, err := d.Token()
-		if err != nil {
+	for n := 1; ; n++ {
+		tok, err := d.RawToken()
+		if err != nil || n%xmlStopEvery == 0 && stop() {
 			return out
 		}
 		switch t := tok.(type) {
@@ -910,11 +980,10 @@ func sharedStrings(b []byte) []string {
 		case xml.EndElement:
 			if t.Name.Local == "si" {
 				in = false
-				v := ""
-				if cur.Len() <= maxSharedCell {
-					v = strings.NewReplacer("\n", "\v", "\r", "\v", "\t", "\v", cellSep, "").Replace(plainSeparators(cur.String()))
+				if cur.Len() > 0 && cur.Len() <= maxSharedCell {
+					out.data = append(out.data, inCell.Replace(plainSeparators(cur.String()))...)
 				}
-				out = append(out, v)
+				out.ends = append(out.ends, uint32(len(out.data)))
 			}
 		}
 	}
@@ -933,22 +1002,27 @@ func cellColumn(ref string) int {
 // worksheet, whose rows are written as they are displayed: one cellSep after
 // each cell, gaps included, shared strings in place of their index, and
 // formulas after the sheet, apart from the values computed from them.
-func xmlTextShared(sb *strings.Builder, b []byte, shared []string) {
+func xmlTextShared(out xmlOut, b []byte, shared *stringTable) {
 	var formulas, value strings.Builder
-	col, inCell, inValue, inFormula, isShared := 0, false, false, false, false
+	col, inCell, inValue, inFormula, isShared, hasValue := 0, false, false, false, false, false
 	if shared != nil {
 		defer func() {
 			if inValue {
-				sb.WriteString(value.String())
+				out.write(value.String())
 			}
-			sb.WriteString("\n" + formulas.String())
+			out.write("\n")
+			out.write(formulas.String())
 		}()
 	}
+	alive := true
+	write := func(s string) { alive = alive && out.write(s) }
 	d := xml.NewDecoder(bytes.NewReader(b))
 	d.Strict = false
-	for {
-		tok, err := d.Token()
-		if err != nil {
+	for n := 1; alive; n++ {
+		// Raw: no stack of open elements, which unclosed ones would grow, and
+		// a stray end tag does not stop the reading.
+		tok, err := d.RawToken()
+		if err != nil || n%xmlStopEvery == 0 && out.stop() {
 			return
 		}
 		switch t := tok.(type) {
@@ -957,10 +1031,14 @@ func xmlTextShared(sb *strings.Builder, b []byte, shared []string) {
 			switch {
 			case inFormula:
 				formulas.WriteString(text)
-			case inValue:
+			case inValue && value.Len()+len(text) <= maxIndexLen:
 				value.WriteString(text)
+			case inValue: // longer than any index: not one
+				inValue = false
+				write(value.String())
+				write(text)
 			default:
-				sb.WriteString(text)
+				write(text)
 			}
 		case xml.EndElement:
 			if inCell {
@@ -974,11 +1052,15 @@ func xmlTextShared(sb *strings.Builder, b []byte, shared []string) {
 						continue // the end of the cell separates it
 					}
 					inValue = false
-					i, err := strconv.Atoi(strings.TrimSpace(value.String()))
-					if err == nil && i >= 0 && i < len(shared) {
-						sb.WriteString(shared[i])
-					} else {
-						sb.WriteString(value.String()) // not an index: scanned as written
+					v, ok := "", false
+					if i, err := strconv.Atoi(strings.TrimSpace(value.String())); err == nil {
+						v, ok = shared.get(i)
+					}
+					switch {
+					case !ok:
+						write(value.String()) // not an index: scanned as written
+					case out.grow(len(v)):
+						write(v)
 					}
 					continue
 				case "c":
@@ -987,14 +1069,14 @@ func xmlTextShared(sb *strings.Builder, b []byte, shared []string) {
 				}
 			}
 			if s, ok := xmlBreak[t.Name.Local]; ok {
-				sb.WriteString(s)
+				write(s)
 			}
 		case xml.StartElement:
 			switch t.Name.Local {
 			case "br", "tab", "s": // <text:s/> is ODF's run of spaces
-				sb.WriteString(" ")
+				write(" ")
 			case "noBreakHyphen":
-				sb.WriteString("-")
+				write("-")
 			}
 			if shared == nil {
 				continue
@@ -1003,21 +1085,25 @@ func xmlTextShared(sb *strings.Builder, b []byte, shared []string) {
 			case "row":
 				col = 0
 			case "c":
-				inCell, isShared = true, false
+				inCell, isShared, hasValue = true, false, false
 				for _, a := range t.Attr {
 					switch a.Name.Local {
 					case "t":
 						isShared = a.Value == "s"
 					case "r":
-						if at := cellColumn(a.Value); at > col && at-col <= maxPadCells {
-							sb.WriteString(strings.Repeat(cellSep, at-col))
+						if at := cellColumn(a.Value); at > col && at-col <= maxPadCells && out.grow(at-col) {
+							write(strings.Repeat(cellSep, at-col))
 							col = at
 						}
 					}
 				}
 			case "v":
-				if inCell && isShared {
-					inValue = true
+				switch {
+				case !inCell || !isShared:
+				case hasValue: // a cell has one value; more are read as written
+					write("\v")
+				default:
+					inValue, hasValue = true, true
 					value.Reset()
 				}
 			case "f":

@@ -21,7 +21,7 @@ import (
 var migrations embed.FS
 
 type Postgres struct {
-	pool *pgxpool.Pool
+	pool *pgPool
 }
 
 // PGOptions configures the connection pool and startup behaviour. Zero values
@@ -59,7 +59,7 @@ func Open(ctx context.Context, opts PGOptions) (*Postgres, error) {
 		pool.Close()
 		return nil, err
 	}
-	p := &Postgres{pool: pool}
+	p := &Postgres{pool: &pgPool{pool, opTimeoutOf(cfg.ConnConfig.RuntimeParams)}}
 	if err := p.migrate(ctx); err != nil {
 		pool.Close()
 		return nil, err
@@ -88,6 +88,7 @@ func poolConfig(opts PGOptions) (*pgxpool.Config, error) {
 	if opts.HealthCheckPeriod > 0 {
 		cfg.HealthCheckPeriod = opts.HealthCheckPeriod
 	}
+	boundConnections(cfg)
 	return cfg, nil
 }
 
@@ -189,7 +190,11 @@ func (p *Postgres) Close() { p.pool.Close() }
 func (p *Postgres) Ping(ctx context.Context) error { return p.pool.Ping(ctx) }
 
 func (p *Postgres) CreateMessage(ctx context.Context, m *model.Message, atts []*model.Attachment) error {
-	return pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error {
+	return insertOnce(ctx, func() error { return p.createMessage(ctx, m, atts) })
+}
+
+func (p *Postgres) createMessage(ctx context.Context, m *model.Message, atts []*model.Attachment) error {
+	return p.pool.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `INSERT INTO mail_messages
 			(id, message_id, mail_from, rcpt_to, subject, remote_addr, received_at, attachment_count)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
@@ -268,15 +273,16 @@ func (p *Postgres) SetVerdict(ctx context.Context, id string, st model.Status, t
 	// PENDING -> any final status; ERROR(timeout) -> CLEAN/MALICIOUS so that a
 	// verdict arriving after the janitor gave up is not lost. CLEAN/MALICIOUS
 	// and analyzer-reported ERROR stay immutable.
-	tag, err := p.pool.Exec(ctx, `UPDATE attachments
+	n, err := p.pool.execOnce(ctx, `UPDATE attachments
 		SET status=$2, threat_name=$3, verdict_detail=$4, analyzed_at=$5, updated_at=$5, timed_out=false
 		WHERE id=$1 AND (status='PENDING'
 		     OR (status='ERROR' AND timed_out AND $2 IN ('CLEAN','MALICIOUS')))`,
-		id, string(st), pgText(threat), nullJSON(detail), at)
+		[]any{id, string(st), pgText(threat), nullJSON(detail), at},
+		`SELECT 1 FROM attachments WHERE id=$1 AND status=$2 AND analyzed_at=$3`, id, string(st), at)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	if n == 0 {
 		if _, err := p.GetAttachment(ctx, id); err != nil {
 			return err
 		}
@@ -294,13 +300,14 @@ func (p *Postgres) FindReusableVerdict(ctx context.Context, sha string, since ti
 }
 
 func (p *Postgres) MarkTimedOut(ctx context.Context, id string, detail json.RawMessage, at time.Time) error {
-	tag, err := p.pool.Exec(ctx, `UPDATE attachments
+	n, err := p.pool.execOnce(ctx, `UPDATE attachments
 		SET status='ERROR', threat_name=$2, verdict_detail=$3, analyzed_at=$4, updated_at=$4, timed_out=true
-		WHERE id=$1 AND status='PENDING'`, id, TimeoutThreat, nullJSON(detail), at)
+		WHERE id=$1 AND status='PENDING'`, []any{id, TimeoutThreat, nullJSON(detail), at},
+		`SELECT 1 FROM attachments WHERE id=$1 AND timed_out AND analyzed_at=$2`, id, at)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	if n == 0 {
 		if _, err := p.GetAttachment(ctx, id); err != nil {
 			return err
 		}
@@ -360,7 +367,7 @@ func (p *Postgres) MarkNotQueued(ctx context.Context, id string, queuedAt time.T
 }
 
 func (p *Postgres) RecordDownload(ctx context.Context, ev model.DownloadEvent) error {
-	return pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error {
+	return p.pool.inTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE attachments SET download_count=download_count+1, last_downloaded_at=$2
 			WHERE id=$1`, ev.AttachmentID, ev.At)
 		if err != nil {

@@ -26,6 +26,10 @@
 //! they never stall `enqueue` / dead-letter pushes on the shared command
 //! connection. A short BRPOP timeout lets the loops observe shutdown without
 //! cancelling an in-flight pop (which could lose an already-popped item).
+//! The client gives up on one a few seconds after the server should have
+//! answered (a connection can die without either side being told) and opens a
+//! new connection; a verdict the lost reply carried is on this consumer's
+//! processing list and is put back from there.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -42,6 +46,18 @@ use crate::queue::{deliver_with_retry, JobHandler, Priority, Queue, ResultHandle
 const DEFAULT_PREFIX: &str = "secmail";
 /// BRPOP timeout in seconds; bounds how long a loop takes to notice shutdown.
 const BRPOP_TIMEOUT_SECS: f64 = 1.0;
+/// How long the client waits for the reply to a blocking pop.
+const BLOCKING_RESPONSE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(1500)
+} else {
+    Duration::from_secs(4)
+};
+/// How long the client waits for the reply to any other command.
+const RESPONSE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(5)
+};
 /// Pause after a Redis error before retrying.
 const ERROR_BACKOFF: Duration = Duration::from_secs(2);
 /// Lifetime of a consumer's heartbeat key; a consumer silent for this long is
@@ -52,16 +68,23 @@ const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
 /// How often a running consumer looks for dead consumers' processing lists.
 const RECOVER_EVERY: Duration = Duration::from_secs(60);
 
-/// Redis-backed [`Queue`] plus the job / verdict consumers.
-/// Command-connection settings: a half-open socket must fail fast rather than
-/// hang callers (enqueue runs inside SMTP DATA processing). Blocking
-/// BLMOVE/BRPOP use their own connections without a response timeout.
-fn cmd_conn_config() -> redis::AsyncConnectionConfig {
+/// Connection settings: a half-open socket must fail fast rather than hang
+/// callers (enqueue runs inside SMTP DATA processing).
+fn conn_config(response: Duration) -> redis::AsyncConnectionConfig {
+    let probes = redis::io::tcp::socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5));
     redis::AsyncConnectionConfig::new()
         .set_connection_timeout(Duration::from_secs(5))
-        .set_response_timeout(Duration::from_secs(5))
+        .set_response_timeout(response)
+        .set_tcp_settings(redis::io::tcp::TcpSettings::default().set_keepalive(probes))
 }
 
+fn cmd_conn_config() -> redis::AsyncConnectionConfig {
+    conn_config(RESPONSE_TIMEOUT)
+}
+
+/// Redis-backed [`Queue`] plus the job / verdict consumers.
 pub struct RedisQueue {
     client: redis::Client,
     /// Shared connection for non-blocking commands (LPUSH etc.). Replaced
@@ -74,6 +97,9 @@ pub struct RedisQueue {
     /// is fresh, so a consumer that cannot prove it is alive never holds
     /// verdicts other replicas would recover and apply concurrently.
     last_beat: Mutex<Option<tokio::time::Instant>>,
+    /// Verdicts that were handled but are still on the processing list (the
+    /// ack failed): to be removed from it, not handled again.
+    unacked: Mutex<Vec<String>>,
 }
 
 /// `url` with any `user:password@` userinfo replaced by `***@`, for logs and
@@ -111,6 +137,7 @@ impl RedisQueue {
             prefix: prefix.to_string(),
             consumer_id: uuid::Uuid::new_v4().to_string(),
             last_beat: Mutex::new(None),
+            unacked: Mutex::new(Vec::new()),
         })
     }
 
@@ -292,8 +319,56 @@ impl RedisQueue {
             r = conn.lrem::<_, _, ()>(&key, 1, payload).await;
         }
         if let Err(e) = r {
-            eprintln!("redisq: results: ack failed (will be re-applied on restart): {e}");
+            eprintln!("redisq: results: ack failed (will be retried): {e}");
+            self.unacked.lock().unwrap().push(payload.to_string());
         }
+    }
+
+    /// Puts back the verdicts on our own processing list that this consumer
+    /// never received (the reply of the BLMOVE that took them was lost), and
+    /// removes those it handled but could not acknowledge. Only called
+    /// between verdicts, when nothing else can be on the list.
+    async fn reclaim_own(&self) -> redis::RedisResult<usize> {
+        let mut conn = self.cmd_conn();
+        let key = self.processing_key();
+        loop {
+            let Some(done) = self.unacked.lock().unwrap().last().cloned() else {
+                break;
+            };
+            conn.lrem::<_, _, ()>(&key, 1, &done).await?;
+            self.unacked.lock().unwrap().pop();
+        }
+        self.drain(&mut conn, &key).await
+    }
+
+    /// [`Self::reclaim_own`], on a new command connection if it fails.
+    async fn reclaim(&self) {
+        let mut r = self.reclaim_own().await;
+        if r.is_err() {
+            self.reconnect_cmd().await;
+            r = self.reclaim_own().await;
+        }
+        match r {
+            Ok(0) => {}
+            Ok(n) => eprintln!("redisq: results: put back {n} verdict(s) taken but not received"),
+            Err(e) => eprintln!("redisq: results: reclaim failed (will be retried): {e}"),
+        }
+    }
+
+    /// Opens a connection for blocking pops if there is none.
+    async fn blocking_conn<'c>(
+        &self,
+        conn: &'c mut Option<MultiplexedConnection>,
+    ) -> redis::RedisResult<&'c mut MultiplexedConnection> {
+        if conn.is_none() {
+            let cfg = conn_config(BLOCKING_RESPONSE_TIMEOUT);
+            *conn = Some(
+                self.client
+                    .get_multiplexed_async_connection_with_config(&cfg)
+                    .await?,
+            );
+        }
+        Ok(conn.as_mut().expect("blocking connection set"))
     }
 
     /// BLMOVE results -> processing on the dedicated blocking connection.
@@ -301,10 +376,7 @@ impl RedisQueue {
         &self,
         blocking: &mut Option<MultiplexedConnection>,
     ) -> redis::RedisResult<Option<String>> {
-        if blocking.is_none() {
-            *blocking = Some(self.client.get_multiplexed_async_connection().await?);
-        }
-        let conn = blocking.as_mut().expect("blocking connection set");
+        let conn = self.blocking_conn(blocking).await?;
         let res = conn
             .blmove(
                 self.results_key(),
@@ -365,10 +437,7 @@ impl RedisQueue {
         blocking: &mut Option<MultiplexedConnection>,
         keys: &[String],
     ) -> redis::RedisResult<Option<[String; 2]>> {
-        if blocking.is_none() {
-            *blocking = Some(self.client.get_multiplexed_async_connection().await?);
-        }
-        let conn = blocking.as_mut().expect("blocking connection set");
+        let conn = self.blocking_conn(blocking).await?;
         let res = conn.brpop(keys, BRPOP_TIMEOUT_SECS).await;
         if res.is_err() {
             *blocking = None;
@@ -398,6 +467,9 @@ impl RedisQueue {
             while !stopping(&shutdown) {
                 if last_recover.elapsed() >= RECOVER_EVERY {
                     last_recover = tokio::time::Instant::now();
+                    // Also here: a BLMOVE stuck in the network can still
+                    // reach the server after we gave up on it.
+                    self.reclaim().await;
                     match self.recover_dead().await {
                         Ok(0) => {}
                         Ok(n) => {
@@ -420,6 +492,7 @@ impl RedisQueue {
                     Ok(None) => continue,
                     Err(e) => {
                         eprintln!("redisq: results: blmove failed: {e}");
+                        self.reclaim().await;
                         backoff(&mut shutdown).await;
                         continue;
                     }
@@ -940,6 +1013,90 @@ mod tests {
         })
         .await
         .expect("loops stop on shutdown");
+        cleanup(&q).await;
+    }
+
+    /// A connection that dies silently right after a verdict was taken: the
+    /// verdict (its reply is lost) and a later one are applied once each,
+    /// and the job loop goes on too.
+    #[tokio::test]
+    async fn frozen_connections_are_replaced() {
+        let Some(q) = setup().await else { return };
+        let url = std::env::var("SECMAIL_TEST_REDIS").unwrap();
+        let addr = url.trim_start_matches("redis://").trim_end_matches('/');
+        let proxy = crate::testproxy::Proxy::start(addr).await;
+        let p = RedisQueue::connect(&format!("redis://{}/", proxy.addr), q.prefix())
+            .await
+            .unwrap();
+        let (tx, rx) = watch::channel(false);
+        let h = Results {
+            seen: Mutex::new(Vec::new()),
+            stop_after: usize::MAX,
+            tx: watch::channel(false).0,
+        };
+        let jobs = Jobs {
+            seen: Mutex::new(Vec::new()),
+            stop_after: usize::MAX,
+            tx: watch::channel(false).0,
+        };
+        let mut c = q.cmd_conn();
+        let send = |id: &str| serde_json::to_string(&verdict(id)).unwrap();
+        let drive = async {
+            let _: () = c.lpush(q.results_key(), send("a")).await.unwrap();
+            while h.seen.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Nothing comes back on the open connections any more; what was
+            // sent still arrives.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            proxy.freeze();
+            let _: () = c.lpush(q.results_key(), send("b")).await.unwrap();
+            let _: () = c.lpush(q.results_key(), send("c")).await.unwrap();
+            q.enqueue(job("j"), Priority::High).await.unwrap();
+            q.enqueue(job("k"), Priority::High).await.unwrap();
+            while h.seen.lock().unwrap().len() < 3 || jobs.seen.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Nothing is applied twice, also not after a while.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            tx.send(true).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                drive,
+                p.consume_results(&h, rx.clone()),
+                p.consume_jobs(&jobs, rx)
+            )
+        })
+        .await
+        .expect("the consumers go on after the connections died");
+        let mut ids: Vec<String> = h
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(i, _)| i.clone())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["a", "b", "c"]);
+        assert!(lrange(&q, &p.processing_key()).await.is_empty());
+        cleanup(&q).await;
+    }
+
+    /// A verdict that was handled but could not be acknowledged is removed
+    /// from the processing list, not applied again.
+    #[tokio::test]
+    async fn reclaim_does_not_requeue_handled_verdicts() {
+        let Some(q) = setup().await else { return };
+        let mut c = q.cmd_conn();
+        let key = q.processing_key();
+        let _: () = c.lpush(&key, "handled").await.unwrap();
+        let _: () = c.lpush(&key, "lost").await.unwrap();
+        q.unacked.lock().unwrap().push("handled".into());
+        assert_eq!(q.reclaim_own().await.unwrap(), 1);
+        assert_eq!(lrange(&q, &q.results_key()).await, ["lost"]);
+        assert!(lrange(&q, &key).await.is_empty());
+        assert!(q.unacked.lock().unwrap().is_empty());
         cleanup(&q).await;
     }
 

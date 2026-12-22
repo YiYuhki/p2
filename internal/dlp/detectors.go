@@ -148,6 +148,36 @@ func rrnChecksum(d string) bool {
 	return check == int(d[12]-'0')
 }
 
+// validEAN13 checks the check digit of an EAN-13 barcode.
+func validEAN13(d string) bool {
+	if len(d) != 13 {
+		return false
+	}
+	sum := 0
+	for i := range len(d) {
+		sum += int(d[i]-'0') * (1 + 2*(i%2))
+	}
+	return sum%10 == 0
+}
+
+// isBarcode reports 13 digits that are a product barcode of a country whose
+// prefix also reads as a birth year and month: Korea (880), Japan (45, 49)
+// or China (69). Many are resident numbers too, check digit included.
+func isBarcode(d string) bool {
+	return validEAN13(d) && (strings.HasPrefix(d, "880") || strings.HasPrefix(d, "45") ||
+		strings.HasPrefix(d, "49") || strings.HasPrefix(d, "69"))
+}
+
+// checkRRN accepts a resident number unless it is written like a barcode and
+// is one; then its label or its column's header must say otherwise.
+func checkRRN(d *Detector, text, lower string, start, end int) ctxVerdict {
+	v := text[start:end]
+	if !strings.Contains(v, "-") && isBarcode(digits(v)) && !hasContext(text, lower, start, end, d.Context) {
+		return ctxPending
+	}
+	return ctxConfirmed
+}
+
 func luhn(d string) bool {
 	sum, alt := 0, false
 	for i := len(d) - 1; i >= 0; i-- {
@@ -182,9 +212,9 @@ func validBizReg(v string) bool {
 }
 
 // phoneShapeRE matches a Korean phone number written as one (an area or
-// mobile code 0X(X)-XXX(X)-XXXX, 01X included), which the bank account
+// mobile code 0X(X)-XXX(X)-XXXX, 01X included, or a virtual 050X), which the bank account
 // pattern also matches.
-var phoneShapeRE = regexp.MustCompile(`^0\d{1,2}-\d{3,4}-\d{4}$`)
+var phoneShapeRE = regexp.MustCompile(`^0(?:\d{1,2}|50\d)-\d{3,4}-\d{4}$`)
 
 // bizRegShapeRE is the DDD-DD-DDDDD shape of a business registration number.
 var bizRegShapeRE = regexp.MustCompile(`^\d{3}-\d{2}-\d{5}$`)
@@ -256,26 +286,20 @@ func validCard(v string) bool {
 	p2, _ := strconv.Atoi(d[:2])
 	p3, _ := strconv.Atoi(d[:3])
 	p4, _ := strconv.Atoi(d[:4])
+	n, ok := len(d), false
 	switch {
-	case len(d) == 13:
-		// Only old Visa numbers have 13 digits (most 13-digit numbers are
-		// resident registration numbers).
-		if d[0] != '4' {
-			return false
-		}
-	case d[0] == '4':
-	case d[0] == '9' && len(d) == 16:
-	case p2 >= 51 && p2 <= 55, p4 >= 2221 && p4 <= 2720:
+	case d[0] == '4': // 13: old numbers
+		ok = n == 13 || n == 16 || n == 19
+	case d[0] == '9', p2 >= 51 && p2 <= 55, p4 >= 2221 && p4 <= 2720:
+		ok = n == 16
 	case p2 == 34 || p2 == 37:
-		if len(d) != 15 {
-			return false
-		}
+		ok = n == 15
 	case p2 == 36 || p2 == 38 || p2 == 30:
-		if len(d) < 14 {
-			return false
-		}
+		ok = n >= 14
 	case p2 == 35 || p2 == 62 || p2 == 65 || p4 == 6011 || (p3 >= 644 && p3 <= 649):
-	default:
+		ok = n >= 16
+	}
+	if !ok {
 		return false
 	}
 	// Reject trivially repetitive numbers (0000..., 4111 1111 ... is a
@@ -567,7 +591,9 @@ func Builtin() []*Detector {
 	return []*Detector{
 		// --- personal information ---
 		{ID: "kr_rrn", Name: "주민등록번호/외국인등록번호", Category: CategoryPII, Severity: SeverityHigh, Digits: true,
-			Re: regexp.MustCompile(nd + `(\d{6}(?: ?| {0,2}- {0,2})[1-8]\d{6})` + ndE), Validate: validRRN, Key: digits, Mask: maskRRN},
+			Re: regexp.MustCompile(nd + `(\d{6}(?: ?| {0,2}- {0,2})[1-8]\d{6})` + ndE), Validate: validRRN, Key: digits, Mask: maskRRN,
+			Context: []string{"주민", "외국인등록", "생년월일", "rrn", "jumin", "resident registration", "alien registration"},
+			Check:   checkRRN},
 		{ID: "credit_card", Name: "신용카드번호", Category: CategoryPII, Severity: SeverityHigh,
 			Context: []string{"카드", "card", "신용", "체크", "결제", "visa", "master", "amex", "비자", "마스터", "credit", "debit", "expir", "pan",
 				"diners", "jcb", "unionpay", "유효기간", "cvc", "cvv"},

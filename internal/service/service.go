@@ -199,7 +199,12 @@ func (s *Service) Quarantine(ctx context.Context, msg *model.Message, extracted 
 	}
 
 	if err := s.store.CreateMessage(ctx, msg, atts); err != nil {
-		cleanup()
+		if errors.Is(err, store.ErrUnknown) {
+			// The records may exist: they must not lose their files.
+			s.log.Error("message may not have been recorded; attachments kept", "message", msg.ID, "err", err)
+		} else {
+			cleanup()
+		}
 		return nil, fmt.Errorf("record message: %w", err)
 	}
 

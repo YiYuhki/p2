@@ -10,10 +10,11 @@ use serde::Serialize;
 
 use super::columns::ColumnScan;
 use super::context::{
-    check_account, check_licence, mobile_key, mobile_spans, number_shape, Verdict,
+    check_account, check_licence, direct_account, mobile_key, mobile_spans, number_shape, Verdict,
 };
 use super::detectors::{
-    builtin, mask_middle, Detector, Severity, CATEGORY_PII, CONTEXT_WINDOW, SEP_CONTEXT_CHARS,
+    builtin, is_barcode, mask_middle, Detector, Severity, CATEGORY_PII, CONTEXT_WINDOW,
+    SEP_CONTEXT_CHARS,
 };
 
 /// Words marking non-personal registration numbers with the RRN's 6-7 shape.
@@ -65,6 +66,21 @@ static RRN_POSITIVE: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new
     // Korean labels are often written as one word ("대표자주민번호"), so these
     // match anywhere (a stray hit only adds a finding: fails safe).
     ["주민", "외국인"].iter().map(|s| s.to_string()).collect()
+});
+/// Words that make a resident number of digits that also are a barcode.
+static BARCODE_CONTEXT: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+    [
+        "주민",
+        "외국인등록",
+        "생년월일",
+        "rrn",
+        "jumin",
+        "resident registration",
+        "alien registration",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
 });
 /// ASCII RRN keywords: must start a token ("President No." is not
 /// "resident no").
@@ -260,6 +276,9 @@ struct DetAcc {
     /// of an account's or a licence's shape (see [`Verdict::Pending`]).
     pending: Vec<(String, String)>,
     pending_keys: HashSet<String>,
+    /// Resident numbers that are barcodes unless their column says otherwise
+    /// (key, masked).
+    barcodes: HashMap<String, String>,
 }
 
 /// A streaming scan of one location's (normalized) text: text is pushed in
@@ -523,6 +542,7 @@ impl Scanner {
                 samples,
                 pending,
                 pending_keys,
+                barcodes,
             } = a;
             for (si, (src, src_lower, windows)) in sources.into_iter().enumerate() {
                 for (ws, we) in windows {
@@ -618,6 +638,18 @@ impl Scanner {
                         {
                             continue;
                         }
+                        if d.id == "kr_rrn"
+                            && d.digits
+                            && !v.contains('-')
+                            && is_barcode(&key)
+                            && !has_context(src, src_lower, abs_start, abs_end, &BARCODE_CONTEXT)
+                        {
+                            if barcodes.len() < MAX_KEYS {
+                                let masked = (d.mask)(v);
+                                barcodes.insert(key, masked);
+                            }
+                            continue;
+                        }
                         if needs_kw && !kw {
                             if pending.len() < 10_000 && pending_keys.insert(key.clone()) {
                                 pending.push((key, (d.mask)(v)));
@@ -658,6 +690,22 @@ impl Scanner {
                     }
                 }
             }
+            if d.id == "bank_account" && d.digits {
+                // Without hyphens only a label right before it counts.
+                for &(ws, we) in num_tokens.iter().flatten() {
+                    let start = ws + text[ws..we].find(|c: char| c.is_ascii_digit()).unwrap_or(0);
+                    let Some(end) = direct_account(text, lower, start) else {
+                        continue;
+                    };
+                    let v = &text[start..end];
+                    if seen.len() < MAX_KEYS && !seen.contains(v) {
+                        if samples.len() < 3 {
+                            samples.push((v.to_string(), (d.mask)(v)));
+                        }
+                        seen.insert(v.to_string());
+                    }
+                }
+            }
         }
     }
 
@@ -669,9 +717,13 @@ impl Scanner {
                 mut seen,
                 mut samples,
                 pending,
+                barcodes,
                 ..
             } = a;
-            let mut add = |seen: &mut HashSet<String>, key: String, masked: String| {
+            let add = |seen: &mut HashSet<String>,
+                       samples: &mut Vec<(String, String)>,
+                       key: String,
+                       masked: String| {
                 if seen.len() < MAX_KEYS && !seen.contains(&key) {
                     if samples.len() < 3 {
                         samples.push((key.clone(), masked));
@@ -680,11 +732,14 @@ impl Scanner {
                 }
             };
             if d.id == "kr_mobile" && d.digits {
-                // Numbers without their leading 0, found by their column.
+                // Numbers of reference columns are not phones; those of
+                // phone columns are, also without their leading 0.
+                seen.retain(|k| !cols.ref_mobiles.contains(k));
+                samples.retain(|(k, _)| seen.contains(k));
                 for v in &cols.phones {
                     let key = mobile_key(v);
                     let masked = (d.mask)(&key);
-                    add(&mut seen, key, masked);
+                    add(&mut seen, &mut samples, key, masked);
                 }
             }
             if is_checked(d) {
@@ -698,7 +753,7 @@ impl Scanner {
                         continue;
                     }
                     if cols.headed.contains(&k) {
-                        add(&mut seen, k, masked);
+                        add(&mut seen, &mut samples, k, masked);
                     } else {
                         left.push((k, masked));
                     }
@@ -706,16 +761,26 @@ impl Scanner {
                 let shapes: HashSet<String> = seen.iter().map(|k| number_shape(k)).collect();
                 for (k, masked) in left {
                     if shapes.contains(&number_shape(&k)) {
-                        add(&mut seen, k, masked);
+                        add(&mut seen, &mut samples, k, masked);
                     }
                 }
                 samples.retain(|(k, _)| seen.contains(k));
+                if d.id == "bank_account" {
+                    for v in &cols.accounts {
+                        add(&mut seen, &mut samples, v.clone(), (d.mask)(v));
+                    }
+                }
             } else if !seen.is_empty() {
                 // Strict detectors: checksum-valid matches that only lacked a
                 // nearby keyword count once another match in the same text is
                 // confirmed (a table under one "주민등록번호" header).
                 for (k, masked) in pending {
-                    add(&mut seen, k, masked);
+                    add(&mut seen, &mut samples, k, masked);
+                }
+            }
+            for (k, masked) in barcodes {
+                if cols.residents.contains(&k) {
+                    add(&mut seen, &mut samples, k, masked);
                 }
             }
             let n = seen.len();
@@ -1822,7 +1887,7 @@ fn is_separator_tolerant(id: &str) -> bool {
 pub const CELL: char = '\u{1F}';
 
 /// Card digit-group layouts: printed 4-4-4-4 (+3 for 19-digit numbers),
-/// Amex 4-6-5 (34/37), Diners 4-6-4 (300-305/36/38/39).
+/// Amex 4-6-5 (34/37), Diners 4-6-4 (30/36/38).
 const CARD_LAYOUTS: &[&[usize]] = &[&[4, 4, 4, 4, 3], &[4, 4, 4, 4], &[4, 6, 5], &[4, 6, 4]];
 
 /// Byte spans of card-number candidates in `s`: 13-19 contiguous digits, or
@@ -1893,10 +1958,7 @@ fn card_spans(s: &str) -> Vec<(usize, usize)> {
                 let prefix_ok = match l[..] {
                     [4, 6, 5] => d.starts_with("34") || d.starts_with("37"),
                     [4, 6, 4] => {
-                        matches!(&d[..2], "36" | "38" | "39")
-                            || d[..3]
-                                .parse::<u32>()
-                                .is_ok_and(|p| (300..=305).contains(&p))
+                        matches!(&d[..2], "30" | "36" | "38")
                     }
                     _ => true,
                 };

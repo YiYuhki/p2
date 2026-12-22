@@ -409,7 +409,12 @@ func (s *Service) createHold(ctx context.Context, env gateway.Envelope, subject 
 		return nil, "", err
 	}
 	if err := s.store.CreateHold(ctx, h); err != nil {
-		s.storage.Delete(context.WithoutCancel(ctx), h.StorageKey)
+		if errors.Is(err, store.ErrUnknown) {
+			// The hold may be in the database: it must not lose its message.
+			s.log.Error("hold may not have been recorded; stored copy kept", "hold", h.ID, "err", err)
+		} else {
+			s.storage.Delete(context.WithoutCancel(ctx), h.StorageKey)
+		}
 		return nil, "", err
 	}
 	metrics.Holds.WithLabelValues("created").Inc()

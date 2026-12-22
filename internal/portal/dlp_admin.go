@@ -1,6 +1,7 @@
 package portal
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/csv"
@@ -242,8 +243,9 @@ func csvSafe(v string) string {
 	return v
 }
 
-// adminExport streams a CSV of holds or the audit log (?kind=holds|events),
-// paging through the store up to a safety cap.
+// adminExport sends a CSV of holds or the audit log (?kind=holds|events). It
+// is collected whole before anything is sent: an export cut short by a store
+// error must not look like a complete file, to the client or in the audit log.
 func (s *Server) adminExport(w http.ResponseWriter, r *http.Request) {
 	if s.adminAuthDisabled() {
 		http.NotFound(w, r)
@@ -263,11 +265,27 @@ func (s *Server) adminExport(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "export rate limit exceeded, retry later"})
 		return
 	}
+	body, err := s.exportCSV(r, kind)
+	if err != nil {
+		s.log.Error("portal: admin export", "kind", kind, "err", err)
+		s.recordAdmin(context.WithoutCancel(r.Context()), user, "export", kind, kind, "error")
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "export failed"})
+		return
+	}
 	s.recordAdmin(r.Context(), user, "export", kind, kind, "ok")
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="dlp-`+kind+`.csv"`)
-	cw := csv.NewWriter(w)
-	defer cw.Flush()
+	w.Write(body)
+}
+
+// exportCSV pages through the store up to a safety cap.
+func (s *Server) exportCSV(r *http.Request, kind string) ([]byte, error) {
+	var buf bytes.Buffer
+	cw := csv.NewWriter(&buf)
+	done := func() ([]byte, error) {
+		cw.Flush()
+		return buf.Bytes(), cw.Error()
+	}
 	const cap = 50000
 	page := store.Page{}
 	n := 0
@@ -279,8 +297,8 @@ func (s *Server) adminExport(w http.ResponseWriter, r *http.Request) {
 		}
 		for n < cap {
 			hs, err := s.store.ListHolds(r.Context(), st, 500, page)
-			if err != nil || len(hs) == 0 {
-				return
+			if err != nil {
+				return nil, err
 			}
 			for _, h := range hs {
 				cw.Write([]string{h.ID, h.CreatedAt.Format(time.RFC3339), h.ExpiresAt.Format(time.RFC3339),
@@ -288,12 +306,12 @@ func (s *Server) adminExport(w http.ResponseWriter, r *http.Request) {
 				n++
 			}
 			if len(hs) < 500 {
-				return
+				return done()
 			}
 			last := hs[len(hs)-1]
 			page = store.Page{Before: last.CreatedAt, BeforeID: last.ID}
 		}
-		return
+		return done()
 	}
 	cw.Write([]string{"id", "at", "action", "severity", "mail_from", "rcpt_to", "subject", "hold_id"})
 	filter := store.EventFilter{
@@ -302,8 +320,8 @@ func (s *Server) adminExport(w http.ResponseWriter, r *http.Request) {
 	}
 	for n < cap {
 		evs, err := s.store.ListDLPEvents(r.Context(), filter, 500, page)
-		if err != nil || len(evs) == 0 {
-			return
+		if err != nil {
+			return nil, err
 		}
 		for _, e := range evs {
 			cw.Write([]string{e.ID, e.At.Format(time.RFC3339), csvSafe(e.Action), csvSafe(e.Severity), csvSafe(e.MailFrom),
@@ -311,11 +329,12 @@ func (s *Server) adminExport(w http.ResponseWriter, r *http.Request) {
 			n++
 		}
 		if len(evs) < 500 {
-			return
+			return done()
 		}
 		last := evs[len(evs)-1]
 		page = store.Page{Before: last.At, BeforeID: last.ID}
 	}
+	return done()
 }
 
 // adminDecide releases or rejects a hold by id (admin dashboard action).

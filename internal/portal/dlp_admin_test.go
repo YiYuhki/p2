@@ -3,11 +3,14 @@ package portal
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -256,6 +259,76 @@ func TestAdminEventsAndExport(t *testing.T) {
 	fetch(t, c, "GET", base+"/dlp/admin/export?kind=events", nil)
 	if resp, _ := fetch(t, c, "GET", base+"/dlp/admin/export?kind=events", nil); resp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("export over the burst should 429, got %d", resp.StatusCode)
+	}
+}
+
+// failingLists fails listing calls once after of them succeeded.
+type failingLists struct {
+	*store.Memory
+	after int
+}
+
+func (f *failingLists) fail() error {
+	if f.after--; f.after < 0 {
+		return errors.New("db down")
+	}
+	return nil
+}
+
+func (f *failingLists) ListHolds(ctx context.Context, st model.HoldStatus, limit int, page store.Page) ([]*model.Hold, error) {
+	if err := f.fail(); err != nil {
+		return nil, err
+	}
+	return f.Memory.ListHolds(ctx, st, limit, page)
+}
+
+func (f *failingLists) ListDLPEvents(ctx context.Context, ev store.EventFilter, limit int, page store.Page) ([]*model.DLPEvent, error) {
+	if err := f.fail(); err != nil {
+		return nil, err
+	}
+	return f.Memory.ListDLPEvents(ctx, ev, limit, page)
+}
+
+// A store error in the middle of an export is not a complete file.
+func TestAdminExportReportsStoreError(t *testing.T) {
+	ctx := context.Background()
+	st := &failingLists{Memory: store.NewMemory()}
+	for i := range 501 {
+		st.RecordDLPEvent(ctx, &model.DLPEvent{ID: fmt.Sprintf("ev-%04d", i), MailFrom: "kim@example.com",
+			RcptTo: []string{"p@ext.org"}, Subject: "s", Action: "block", Severity: "high", At: time.Now()})
+	}
+	m := &fakeMailer{codes: map[string]string{}}
+	p := New(st, nil, NewMemoryTickets(), Options{RateLimitRPS: 1000, RateLimitBurst: 1000, Codes: NewMemoryCodes(),
+		Mailer: m, Holds: &fakeReviewer{st: st.Memory}, DLPAdmins: []string{"sec@example.com"},
+		Auth: AuthOptions{Mode: "otp", SessionSecret: []byte("0123456789abcdef0123456789abcdef"),
+			SessionTTL: time.Hour, OTPTTL: time.Minute, OTPMaxAttempts: 3, OTPResendAfter: time.Minute}},
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	srv := httptest.NewServer(p.Handler())
+	defer srv.Close()
+	c := browser(t)
+	adminLogin(t, c, srv.URL, "sec@example.com", m)
+	for _, tc := range []struct {
+		kind       string
+		after      int
+		code, rows int
+	}{{"events", 1, 500, 0}, {"holds", 0, 500, 0}, {"events", 10, 200, 502}} {
+		st.after = tc.after
+		resp, body := fetch(t, c, "GET", srv.URL+"/dlp/admin/export?kind="+tc.kind, nil)
+		if resp.StatusCode != tc.code || strings.Contains(body, "mail_from") != (tc.code == 200) ||
+			tc.rows > 0 && strings.Count(body, "\n") != tc.rows {
+			t.Errorf("%s after %d: %d, %d lines", tc.kind, tc.after, resp.StatusCode, strings.Count(body, "\n"))
+		}
+	}
+	acts, _ := st.ListAdminActions(ctx, 10, store.Page{})
+	var got []string
+	for _, a := range acts {
+		if a.Action == "export" {
+			got = append(got, a.Target+" "+a.Result)
+		}
+	}
+	slices.Sort(got)
+	if want := []string{"events error", "events ok", "holds error"}; !slices.Equal(got, want) {
+		t.Errorf("audit log %q, want %q", got, want)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // validCorpRegNumber is a 법인등록번호 (DDDDDD-DDDDDDD) whose check digit passes.
@@ -169,16 +170,94 @@ func TestChartCacheValuesSeparated(t *testing.T) {
 // A worksheet is read as displayed: shared strings in their cells, gaps
 // kept, formulas apart from values, and a string index that is none as it is.
 func TestSheetRowsReadAsDisplayed(t *testing.T) {
-	table := sharedStrings([]byte("<sst><si><t>국민</t></si><si><r><t>a</t></r><r><t>b\nc</t></r></si><si/></sst>"))
-	if want := []string{"국민", "ab\vc", ""}; !slices.Equal(table, want) {
-		t.Fatalf("shared strings %q, want %q", table, want)
+	table := stringsOf("<sst><si><t>국민</t></si><si><r><t>a</t></r><r><t>b\nc</t></r></si><si/><si><t>" +
+		strings.Repeat("가", 22) + "</t></si><si><t>끝</t></si></sst>")
+	var all []string
+	for i := range len(table.ends) {
+		v, _ := table.get(i)
+		all = append(all, v)
 	}
+	if want := []string{"국민", "ab\vc", "", "", "끝"}; !slices.Equal(all, want) {
+		t.Fatalf("shared strings %q, want %q", all, want)
+	}
+	for in, want := range map[string]string{
+		`<sheetData><row r="1"><c r="B1" t="s"><v>0</v></c><c r="D1"><f>A1</f><v>7</v></c></row>` +
+			`<row r="2"><c r="A2" t="s"><v>900101-1234567</v></c><c t="s"><v>1</v></c></row></sheetData>`: "\x1f국민\x1f\x1f7\x1f\n900101-1234567\x1fab\vc\x1f\n\nA1\n",
+		// A cell has one value; more are read as written.
+		`<sheetData><row><c t="s"><v>0</v><v>0</v><v>1</v></c></row></sheetData>`: "국민\v0\v1\x1f\n\n",
+	} {
+		if got, _ := sheetText(t, in, table, 1<<40); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+}
+
+func stringsOf(sst string) *stringTable {
+	return sharedStrings([]byte(sst), func() bool { return false })
+}
+
+// sheetText reads a worksheet with budget left; it returns its text and what
+// was reported.
+func sheetText(t *testing.T, sheet string, table *stringTable, budget int64) (string, []string) {
+	t.Helper()
+	x := &extractor{ctx: context.Background(), lim: DefaultLimits(), overlap: minChunkOverlap, budget: budget, start: budget, size: 1 << 30}
 	var sb strings.Builder
-	xmlTextShared(&sb, []byte(`<sheetData><row r="1"><c r="B1" t="s"><v>0</v></c><c r="D1"><f>A1</f><v>7</v></c></row>`+
-		`<row r="2"><c r="A2" t="s"><v>900101-1234567</v></c><c t="s"><v>1</v></c></row></sheetData>`), table)
-	want := "\x1f국민\x1f\x1f7\x1f\n900101-1234567\x1fab\vc\x1f\n\nA1\n"
-	if sb.String() != want {
-		t.Fatalf("got %q, want %q", sb.String(), want)
+	out := x.xmlOut("a", nil, len(sheet))
+	out.write = func(s string) bool { sb.WriteString(s); return true }
+	xmlTextShared(out, []byte(sheet), table)
+	return sb.String(), x.problems
+}
+
+// A few MB of sheet that repeat one shared string must not grow without
+// bound: in one cell, in cells that never end, or in the gaps of rows.
+func TestSheetExpansionBounded(t *testing.T) {
+	sst := "<sst><si><t>" + strings.Repeat("a", 64) + "</t></si></sst>"
+	table := stringsOf(sst)
+	sheet := func(cell string, n int) string {
+		return "<sheetData><row>" + strings.Repeat(cell, n) + "</row></sheetData>"
+	}
+	one := strings.Replace(sheet("<v>0</v>", 400_000), "<row>", `<row><c t="s">`, 1)
+	if got, problems := sheetText(t, one, table, 1<<40); len(got) >= len(one) || problems != nil {
+		t.Errorf("one cell: %d bytes of %d, %v", len(got), len(one), problems)
+	}
+	// Cells as Excel writes them never reach the limit; malformed ones and
+	// gaps do.
+	if _, problems := sheetText(t, sheet(`<c r="A1" t="s"><v>0</v></c>`, 100_000), table, 1<<40); problems != nil {
+		t.Errorf("ordinary cells: %v", problems)
+	}
+	open := sheet(`<c t="s"><v>0</v>`, 300_000)
+	for _, in := range []string{open, sheet(`<row><c r="BM1"/><c r="DY1"/><c r="GK1"/><c r="IW1"/></row>`, 100_000)} {
+		got, problems := sheetText(t, in, table, 1<<40)
+		if len(got) > 4*len(in) || len(problems) != 1 || !strings.Contains(problems[0], "시트 문자열 확장") {
+			t.Errorf("%.40s: %d bytes of %d, %v", in[16:], len(got), len(in), problems)
+		}
+	}
+	// The growth is charged to the inflate budget.
+	if _, problems := sheetText(t, open, table, 1000); len(problems) != 1 || !strings.Contains(problems[0], "압축 해제 한도") {
+		t.Errorf("budget: %v", problems)
+	}
+	ex := Extract("a", "a.xlsx", zipOf(t, map[string]string{"[Content_Types].xml": "<Types/>",
+		"xl/sharedStrings.xml": sst, "xl/worksheets/sheet1.xml": open}), DefaultLimits())
+	if !ex.Truncated {
+		t.Errorf("not escalated: %v", ex.Problems)
+	}
+}
+
+// The scan deadline ends the reading of a string table and of a sheet.
+func TestSheetReadingStopsWithContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	x := &extractor{ctx: ctx, lim: DefaultLimits(), overlap: minChunkOverlap, budget: 1 << 30, start: 1 << 30, size: 1}
+	table := sharedStrings([]byte(strings.Repeat("<si/>", 100_000)), func() bool { return x.cancelled("a") })
+	if len(table.ends) > xmlStopEvery {
+		t.Errorf("read %d strings", len(table.ends))
+	}
+	n := 0
+	out := x.xmlOut("a", nil, 1)
+	out.write = func(string) bool { n++; return true }
+	xmlText(out, []byte(strings.Repeat("<p>x</p>", 100_000)))
+	if n > 2*xmlStopEvery || !x.truncated {
+		t.Errorf("%d writes, truncated %v", n, x.truncated)
 	}
 }
 
@@ -203,5 +282,27 @@ func TestPreambleEpilogueScanned(t *testing.T) {
 		if strings.Contains(f.Location, "프리앰블") || strings.Contains(f.Location, "에필로그") {
 			t.Fatalf("whitespace frame reported: %+v", f)
 		}
+	}
+}
+
+// The quotes of a CSV line are read in one pass: lines of spaces and then
+// quotes take no longer than others.
+func TestQuotedCellsLinear(t *testing.T) {
+	c := newColumnScan(func(string) {}, func(string) {})
+	for line, want := range map[string]int{`"a,b",c`: 2, `  "a,b",c`: 2, `a"b,c"`: 2, `"a""b,c",d`: 3, `"a" "b,c"`: 2, `,"`: 2} {
+		if c.split([]byte(line), ','); len(c.cells) != want {
+			t.Errorf("%s: %d cells, want %d", line, len(c.cells), want)
+		}
+	}
+	scan := func(line string) time.Duration {
+		start := time.Now()
+		for range 1000 {
+			c.split([]byte(line), ',')
+		}
+		return time.Since(start)
+	}
+	plain := scan(strings.Repeat("a", 4000))
+	if d := scan(strings.Repeat(" ", 2000) + strings.Repeat(`"`, 2000)); d > 20*plain+20*time.Millisecond {
+		t.Errorf("quotes after spaces took %v, plain text %v", d, plain)
 	}
 }

@@ -514,6 +514,12 @@ async fn create_hold(
             );
             Ok(None)
         }
+        Err(crate::store::StoreError::Unknown(e)) => {
+            // The hold may be in the database (and the retry of this
+            // delivery find it): it must not lose its message.
+            eprintln!("dlp: hold {}: {e}; stored copy kept", hold.id);
+            Err(ProcessError::TempFail)
+        }
         Err(_) => {
             let _ = storage.delete(&hold.storage_key).await;
             Err(ProcessError::TempFail)
@@ -680,7 +686,7 @@ mod tests {
     use super::*;
     use crate::dlp::Options as DlpOptions;
     use crate::storage::Fs;
-    use crate::store::{Memory, Page};
+    use crate::store::{Memory, Page, StoreError};
 
     fn policy(high: &str) -> Policy {
         Policy {
@@ -726,6 +732,36 @@ mod tests {
 
     const RRN_MSG: &[u8] =
         b"Subject: x\r\nContent-Type: text/plain\r\n\r\n\xEC\xA3\xBC\xEB\xAF\xBC 900101-1234567\r\n";
+
+    /// A hold that may be in the database keeps its message.
+    #[tokio::test]
+    async fn hold_of_unknown_outcome_keeps_its_message() {
+        let (svc, store) = service(ACTION_HOLD).await;
+        for (e, kept) in [
+            (StoreError::Unknown("timeout".into()), true),
+            (StoreError::Other("refused".into()), false),
+        ] {
+            *store.lost_hold.lock().unwrap() = Some(e);
+            let key = uuid::Uuid::new_v4().to_string();
+            let r = create_hold(
+                store.clone(),
+                svc.storage.clone(),
+                chrono::Duration::hours(1),
+                env(),
+                "s".into(),
+                None,
+                Bytes::from_static(b"raw"),
+                key.clone(),
+            )
+            .await;
+            assert!(matches!(r, Err(ProcessError::TempFail)));
+            let h = store
+                .find_hold_by_idempotency_key(&key, Utc::now())
+                .await
+                .unwrap();
+            assert_eq!(svc.storage.get(&h.storage_key).await.is_ok(), kept);
+        }
+    }
 
     #[tokio::test]
     async fn scan_past_its_deadline_is_held_as_incomplete() {

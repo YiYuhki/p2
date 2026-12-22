@@ -35,5 +35,7 @@ pub mod smtpclient;
 pub mod spf;
 pub mod storage;
 pub mod store;
+#[cfg(test)]
+mod testproxy;
 pub mod tls;
 pub mod webhook;

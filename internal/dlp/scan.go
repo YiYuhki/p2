@@ -299,15 +299,22 @@ func spanKey(v string) uint64 {
 
 func (s *Scanner) newTextScan(loc string) *textScan {
 	ts := &textScan{s: s, loc: loc, seed: maphash.MakeSeed(), dets: make([]detectorScan, len(s.detectors))}
-	mobile := -1
+	mobile, account := -1, -1
 	for i, d := range s.detectors {
-		if d.ID == "kr_mobile" && d.Find != nil {
+		switch {
+		case d.ID == "kr_mobile" && d.Find != nil:
 			mobile = i
+		case d.ID == "bank_account" && d.Check != nil:
+			account = i
 		}
 	}
 	ts.cols = newColumnScan(func(v string) {
 		if mobile >= 0 {
 			ts.count(mobile, mobileKey(v))
+		}
+	}, func(v string) {
+		if account >= 0 {
+			ts.count(account, v)
 		}
 	})
 	return ts
@@ -342,22 +349,37 @@ func (ts *textScan) count(di int, key string) {
 	}
 }
 
+// forget takes back a counted value.
+func (ds *detectorScan) forget(h uint64, v string) bool {
+	if _, ok := ds.seen[h]; !ok {
+		return false
+	}
+	delete(ds.seen, h)
+	ds.samples = slices.DeleteFunc(ds.samples, func(s sample) bool { return s.key == h })
+	k := spanKey(v)
+	ds.spans = slices.DeleteFunc(ds.spans, func(s uint64) bool { return s == k })
+	return true
+}
+
 // settle applies what the table columns and the rest of the location say
 // about the values of detector di: a value from a reference column does not
 // count, and a pending one does when its column is an account or licence
 // column, or its shape is that of a confirmed value.
 func (ts *textScan) settle(di int) {
 	ds := &ts.dets[di]
-	for v := range ts.cols.refs {
-		h := maphash.String(ts.seed, v)
-		if _, ok := ds.seen[h]; !ok {
-			continue
+	if ts.s.detectors[di].ID == "kr_rrn" {
+		for _, v := range ds.pending {
+			if _, ok := ts.cols.residents[v]; ok {
+				ts.count(di, v)
+			}
 		}
-		delete(ds.seen, h)
-		ds.shapes[numberShape(v)]--
-		ds.samples = slices.DeleteFunc(ds.samples, func(s sample) bool { return s.key == h })
-		k := spanKey(v)
-		ds.spans = slices.DeleteFunc(ds.spans, func(s uint64) bool { return s == k })
+		ds.pending = nil
+		return
+	}
+	for v := range ts.cols.refs {
+		if ds.forget(maphash.String(ts.seed, v), v) {
+			ds.shapes[numberShape(v)]--
+		}
 	}
 	for _, headed := range []bool{true, false} {
 		for _, v := range ds.pending {
@@ -434,6 +456,21 @@ func (ts *textScan) feed(text string, lo, hi int) {
 			d.Find(text, consider)
 			continue
 		}
+		if d.ID == "bank_account" && d.Check != nil {
+			// Without hyphens only a label right before it counts.
+			for _, w := range windows {
+				start := w[0]
+				for !isDigitByte(text[start]) {
+					start++
+				}
+				if start < lo || start >= hi {
+					continue
+				}
+				if end := directAccount(text, lower, start); end > 0 {
+					ts.count(di, text[start:end])
+				}
+			}
+		}
 		for _, w := range windows {
 			// A cell boundary is a hard boundary: patterns are matched
 			// within the text between two of them only.
@@ -466,6 +503,13 @@ func (ts *textScan) findings() []Finding {
 		ds := &ts.dets[di]
 		if d.Check != nil {
 			ts.settle(di)
+		}
+		if d.ID == "kr_mobile" && d.Find != nil {
+			for v := range ts.cols.refMobiles {
+				if _, phone := ts.cols.colMobiles[v]; !phone {
+					ds.forget(maphash.String(ts.seed, v), v)
+				}
+			}
 		}
 		n := len(ds.seen) + ds.extra
 		if n > 0 && n >= max(d.MinCount, 1) {

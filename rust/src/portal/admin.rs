@@ -318,8 +318,34 @@ pub(crate) async fn export(State(st): State<Portal>, req: Request) -> Response {
     if kind != "holds" && kind != "events" {
         return json_error(StatusCode::BAD_REQUEST, "kind must be holds or events");
     }
+    // Collected whole before anything is sent: an export cut short by a store
+    // error must not look like a complete file, to the client or in the audit
+    // log.
+    let out = match export_csv(&st, &r, kind).await {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("portal: admin export {kind}: {e}");
+            record_admin(&st, &user, "export", kind, kind, "error").await;
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "export failed");
+        }
+    };
     record_admin(&st, &user, "export", kind, kind, "ok").await;
 
+    let mut resp = Response::new(Body::from(out));
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    h.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"dlp-{kind}.csv\"")).expect("ascii"),
+    );
+    resp
+}
+
+/// The CSV of an export, up to [`EXPORT_CAP`] rows.
+async fn export_csv(st: &Portal, r: &Req, kind: &str) -> Result<String, StoreError> {
     let mut out = String::new();
     let mut page = Page::default();
     let mut n = 0usize;
@@ -340,10 +366,7 @@ pub(crate) async fn export(State(st): State<Portal>, req: Request) -> Response {
         );
         let status = status_filter(r.query_value("status"), false).unwrap_or(None);
         while n < EXPORT_CAP {
-            let hs = match st.store.list_holds(status, EXPORT_BATCH, page).await {
-                Ok(v) if !v.is_empty() => v,
-                _ => break,
-            };
+            let hs = st.store.list_holds(status, EXPORT_BATCH, page).await?;
             for h in &hs {
                 csv_row(
                     &mut out,
@@ -384,16 +407,12 @@ pub(crate) async fn export(State(st): State<Portal>, req: Request) -> Response {
                 "hold_id",
             ],
         );
-        let filter = event_filter(&r);
+        let filter = event_filter(r);
         while n < EXPORT_CAP {
-            let evs = match st
+            let evs = st
                 .store
                 .list_dlp_events(filter.clone(), EXPORT_BATCH, page)
-                .await
-            {
-                Ok(v) if !v.is_empty() => v,
-                _ => break,
-            };
+                .await?;
             for e in &evs {
                 csv_row(
                     &mut out,
@@ -421,17 +440,7 @@ pub(crate) async fn export(State(st): State<Portal>, req: Request) -> Response {
         }
     }
 
-    let mut resp = Response::new(Body::from(out));
-    let h = resp.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/csv; charset=utf-8"),
-    );
-    h.insert(
-        header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&format!("attachment; filename=\"dlp-{kind}.csv\"")).expect("ascii"),
-    );
-    resp
+    Ok(out)
 }
 
 async fn decide(st: Portal, id: String, req: Request, release: bool) -> Response {

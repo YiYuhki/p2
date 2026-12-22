@@ -1072,5 +1072,702 @@
   "counts": {
    "kr_mobile": 100
   }
+ },
+ {
+  "name": "payroll, accounts without hyphens",
+  "kind": "xlsx",
+  "head": "성명\t은행\t계좌번호\t실지급액\n",
+  "row": "직원{1+i}\t국민은행\t{110234567890+i}\t{3000000+1000i}\n",
+  "n": 40,
+  "action": "hold",
+  "counts": {
+   "bank_account": 40
+  }
+ },
+ {
+  "name": "payroll, accounts without hyphens",
+  "kind": "csv",
+  "head": "성명\t은행\t계좌번호\t실지급액\n",
+  "row": "직원{1+i}\t국민은행\t{110234567890+i}\t{3000000+1000i}\n",
+  "n": 40,
+  "action": "hold",
+  "counts": {
+   "bank_account": 40
+  }
+ },
+ {
+  "name": "payroll, accounts without hyphens",
+  "kind": "tsv",
+  "head": "성명\t은행\t계좌번호\t실지급액\n",
+  "row": "직원{1+i}\t국민은행\t{110234567890+i}\t{3000000+1000i}\n",
+  "n": 40,
+  "action": "hold",
+  "counts": {
+   "bank_account": 40
+  }
+ },
+ {
+  "name": "payroll, accounts without hyphens",
+  "kind": "html",
+  "head": "성명\t은행\t계좌번호\t실지급액\n",
+  "row": "직원{1+i}\t국민은행\t{110234567890+i}\t{3000000+1000i}\n",
+  "n": 40,
+  "action": "hold",
+  "counts": {
+   "bank_account": 40
+  }
+ },
+ {
+  "name": "payroll, accounts without hyphens",
+  "kind": "docx",
+  "head": "성명\t은행\t계좌번호\t실지급액\n",
+  "row": "직원{1+i}\t국민은행\t{110234567890+i}\t{3000000+1000i}\n",
+  "n": 40,
+  "action": "hold",
+  "counts": {
+   "bank_account": 40
+  }
+ },
+ {
+  "name": "payroll, accounts without hyphens",
+  "kind": "body",
+  "head": "성명\t은행\t계좌번호\t실지급액\n",
+  "row": "직원{1+i}\t국민은행\t{110234567890+i}\t{3000000+1000i}\n",
+  "n": 40,
+  "action": "hold",
+  "counts": {
+   "bank_account": 40
+  }
+ },
+ {
+  "name": "bulk transfer, accounts without hyphens",
+  "kind": "csv",
+  "head": "은행,계좌번호,금액,예금주\n",
+  "row": "신한은행,{110234567890+7i},{100000+i},고객{1+i}\n",
+  "n": 40,
+  "action": "hold",
+  "counts": {
+   "bank_account": 40
+  }
+ },
+ {
+  "name": "accounts without hyphens, 통장",
+  "kind": "xlsx",
+  "head": "이름\t급여통장\n",
+  "row": "직원{1+i}\t{35212345678901+i}\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "bank_account": 30
+  }
+ },
+ {
+  "name": "accounts without hyphens, Bank Account No.",
+  "kind": "csv",
+  "head": "Name,Bank Account No.\n",
+  "row": "Staff{1+i},{1002345678+i}\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "bank_account": 30
+  },
+  "none": [
+   "kr_mobile"
+  ]
+ },
+ {
+  "name": "accounts in groups of digits",
+  "kind": "xlsx",
+  "head": "성명\t계좌번호\n",
+  "row": "직원{1+i}\t{123456+i} 01 {234567+i}\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "bank_account": 30
+  }
+ },
+ {
+  "name": "accounts without hyphens, one column",
+  "kind": "csv",
+  "head": "계좌번호\n",
+  "row": "{110234567890+i}\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "bank_account": 30
+  }
+ },
+ {
+  "name": "customer accounts are not bank accounts",
+  "kind": "csv",
+  "head": "Name,Account No,Acct\n",
+  "row": "Customer{1+i},{110234567890+i},{210234567890+i}\n",
+  "n": 30,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "amounts of an account",
+  "kind": "xlsx",
+  "head": "부서\t통장 잔액\t계좌이체 금액\n",
+  "row": "부서{1+i}\t{1100000000+1000i}\t{2100000000+1000i}\n",
+  "n": 30,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "amounts of an account",
+  "kind": "csv",
+  "head": "부서\t통장 잔액\t계좌이체 금액\n",
+  "row": "부서{1+i}\t{1100000000+1000i}\t{2100000000+1000i}\n",
+  "n": 30,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "amounts of an account",
+  "kind": "tsv",
+  "head": "부서\t통장 잔액\t계좌이체 금액\n",
+  "row": "부서{1+i}\t{1100000000+1000i}\t{2100000000+1000i}\n",
+  "n": 30,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "amounts of an account",
+  "kind": "html",
+  "head": "부서\t통장 잔액\t계좌이체 금액\n",
+  "row": "부서{1+i}\t{1100000000+1000i}\t{2100000000+1000i}\n",
+  "n": 30,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "amounts of an account",
+  "kind": "docx",
+  "head": "부서\t통장 잔액\t계좌이체 금액\n",
+  "row": "부서{1+i}\t{1100000000+1000i}\t{2100000000+1000i}\n",
+  "n": 30,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "transfer references",
+  "kind": "xlsx",
+  "head": "은행\t계좌이체 승인번호\t거래번호\n",
+  "row": "국민은행\t{110234567890+i}\t{210234567890+i}\n",
+  "n": 30,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "account in a sentence above a number",
+  "kind": "body",
+  "head": "입금 계좌를 확인해 주세요.\n주문 접수 완료\n",
+  "row": "{110234567890+i}\n",
+  "n": 5,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "numbers below a sentence with a comma",
+  "kind": "body",
+  "head": "입금 계좌로 보내 주세요, 감사합니다\n",
+  "row": "{110234567890+i}, 접수\n",
+  "n": 5,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "accounts without hyphens in text",
+  "kind": "body",
+  "row": "입금계좌: 국민은행 12345678901234\n국민은행 123456 01 234567\n계좌번호 110234567890\n계좌번호(신한): 110234567891 홍길동\n카카오뱅크 3333012345678 예금주 홍길동\n농협 3021234567891\n하나 12391012345607\n",
+  "n": 1,
+  "action": "notify",
+  "counts": {
+   "bank_account": 7
+  }
+ },
+ {
+  "name": "account without hyphens beside an amount",
+  "kind": "body",
+  "row": "국민은행 123456 01 234567 500000 입금\n신한은행 110234567890 3,000,000원\n",
+  "n": 1,
+  "action": "notify",
+  "counts": {
+   "bank_account": 2
+  }
+ },
+ {
+  "name": "account without hyphens in a form",
+  "kind": "xlsx",
+  "head": "항목\t내용\n",
+  "row": "계좌번호\t110234567890\n",
+  "n": 1,
+  "action": "notify",
+  "counts": {
+   "bank_account": 1
+  }
+ },
+ {
+  "name": "account without hyphens in a form",
+  "kind": "html",
+  "head": "항목\t내용\n",
+  "row": "계좌번호\t110234567890\n",
+  "n": 1,
+  "action": "notify",
+  "counts": {
+   "bank_account": 1
+  }
+ },
+ {
+  "name": "numbers near a bank name",
+  "kind": "body",
+  "row": "국민은행 담당자 {110234567890+i}\n계좌 확인 요청 {210234567890+i}\n입금 {310234567890+i} 처리\n",
+  "n": 10,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "phones, dates, amounts and parcels after a bank name",
+  "kind": "body",
+  "row": "신한은행 0212345678\n국민은행 02 1234 5678\n우리은행 05021234{5678+i}\n농협 {202612010001+i}\n기업은행 10000000000원\n우체국 {6012345678901+i}\n국민은행 거래번호 {110234567890+i}\n농협 8801111220620\n우리 1234567890 건\n",
+  "n": 6,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "securities numbers",
+  "kind": "xlsx",
+  "head": "은행\t증권번호\t종목\n",
+  "row": "신한은행\t{3345+i}-1101-100000\t보험\n",
+  "n": 25,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "securities numbers",
+  "kind": "csv",
+  "head": "은행\t증권번호\t종목\n",
+  "row": "신한은행\t{3345+i}-1101-100000\t보험\n",
+  "n": 25,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "securities number label",
+  "kind": "body",
+  "row": "신한은행 증권번호 {3345+i}-1101-100000\n",
+  "n": 25,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "securities accounts",
+  "kind": "xlsx",
+  "head": "성명\t증권계좌\n",
+  "row": "고객{1+i}\t{110+i}-{100+i}-{400000+7i}\n",
+  "n": 25,
+  "action": "hold",
+  "counts": {
+   "bank_account": 25
+  }
+ },
+ {
+  "name": "parcel numbers",
+  "kind": "body",
+  "row": "우체국 등기 {11223+i}-1234-5600 발송\n",
+  "n": 25,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "ISBNs near a bank",
+  "kind": "body",
+  "row": "도서 대출 은행 978-89-{1234+i}-567-8\n",
+  "n": 25,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "ISBNs, four groups",
+  "kind": "body",
+  "row": "대출 978-89-9361234-9\n은행 979-11-6303123-9\n",
+  "n": 1,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "account that starts with 978",
+  "kind": "body",
+  "row": "국민은행 978-12-345678\n",
+  "n": 1,
+  "action": "notify",
+  "counts": {
+   "bank_account": 1
+  }
+ },
+ {
+  "name": "virtual numbers of a delivery list",
+  "kind": "xlsx",
+  "head": "받는분\t연락처\t배송\n",
+  "row": "고객{1+i}\t0502-{1234+i}-5678\t우체국택배 입금완료\n",
+  "n": 25,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "virtual numbers of a delivery list",
+  "kind": "csv",
+  "head": "받는분\t연락처\t배송\n",
+  "row": "고객{1+i}\t0502-{1234+i}-5678\t우체국택배 입금완료\n",
+  "n": 25,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "virtual numbers of a delivery list",
+  "kind": "body",
+  "head": "받는분\t연락처\t배송\n",
+  "row": "고객{1+i}\t0502-{1234+i}-5678\t우체국택배 입금완료\n",
+  "n": 25,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "account of the shape 05XX",
+  "kind": "body",
+  "row": "입금계좌 농협 0512-1234-5678\n",
+  "n": 1,
+  "action": "notify",
+  "counts": {
+   "bank_account": 1
+  }
+ },
+ {
+  "name": "10-digit ids under Material",
+  "kind": "csv",
+  "head": "Material\t비고\n",
+  "row": "{1020003000+7i}\t자료{1+i}\n",
+  "n": 20,
+  "action": "allow",
+  "none": [
+   "kr_mobile"
+  ]
+ },
+ {
+  "name": "10-digit ids under Customer",
+  "kind": "csv",
+  "head": "Customer\t비고\n",
+  "row": "{1020003000+7i}\t자료{1+i}\n",
+  "n": 20,
+  "action": "allow",
+  "none": [
+   "kr_mobile"
+  ]
+ },
+ {
+  "name": "10-digit ids under Part No",
+  "kind": "csv",
+  "head": "Part No\t비고\n",
+  "row": "{1020003000+7i}\t자료{1+i}\n",
+  "n": 20,
+  "action": "allow",
+  "none": [
+   "kr_mobile"
+  ]
+ },
+ {
+  "name": "10-digit ids under 자산번호",
+  "kind": "xlsx",
+  "head": "자산번호\t비고\n",
+  "row": "{1020003000+7i}\t자료{1+i}\n",
+  "n": 20,
+  "action": "allow",
+  "none": [
+   "kr_mobile"
+  ]
+ },
+ {
+  "name": "10-digit ids under 증번",
+  "kind": "xlsx",
+  "head": "증번\t비고\n",
+  "row": "{1020003000+7i}\t자료{1+i}\n",
+  "n": 20,
+  "action": "allow",
+  "none": [
+   "kr_mobile"
+  ]
+ },
+ {
+  "name": "10-digit ids under 예산",
+  "kind": "xlsx",
+  "head": "예산\t비고\n",
+  "row": "{1020003000+7i}\t자료{1+i}\n",
+  "n": 20,
+  "action": "allow",
+  "none": [
+   "kr_mobile"
+  ]
+ },
+ {
+  "name": "10-digit ids under 실적",
+  "kind": "xlsx",
+  "head": "실적\t비고\n",
+  "row": "{1020003000+7i}\t자료{1+i}\n",
+  "n": 20,
+  "action": "allow",
+  "none": [
+   "kr_mobile"
+  ]
+ },
+ {
+  "name": "phones under Customer Phone",
+  "kind": "csv",
+  "head": "Customer Phone\t비고\n",
+  "row": "{1020003000+7i}\t자료{1+i}\n",
+  "n": 20,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 20
+  }
+ },
+ {
+  "name": "phones under 고객 자산 담당 연락처",
+  "kind": "csv",
+  "head": "고객 자산 담당 연락처\t비고\n",
+  "row": "{1020003000+7i}\t자료{1+i}\n",
+  "n": 20,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 20
+  }
+ },
+ {
+  "name": "010 and 7 digits",
+  "kind": "body",
+  "row": "{0101234567+i}\n010-{234+i}-5678\n",
+  "n": 10,
+  "action": "allow",
+  "none": [
+   "kr_mobile"
+  ]
+ },
+ {
+  "name": "old mobile codes and 7 digits",
+  "kind": "body",
+  "row": "고객{1+i} 011-{234+i}-5678\n",
+  "n": 10,
+  "action": "notify",
+  "counts": {
+   "kr_mobile": 10
+  }
+ },
+ {
+  "name": "order numbers that start with 0",
+  "kind": "xlsx",
+  "head": "주문번호\t상품명\n",
+  "row": "{01020003000+7i}\t상품{1+i}\n",
+  "n": 30,
+  "action": "allow",
+  "none": [
+   "kr_mobile"
+  ]
+ },
+ {
+  "name": "order numbers that start with 0",
+  "kind": "csv",
+  "head": "주문번호\t상품명\n",
+  "row": "{01020003000+7i}\t상품{1+i}\n",
+  "n": 30,
+  "action": "allow",
+  "none": [
+   "kr_mobile"
+  ]
+ },
+ {
+  "name": "mobiles beside order numbers that start with 0",
+  "kind": "csv",
+  "head": "주문번호\t휴대폰\n",
+  "row": "{01020003000+7i}\t{01050003000+7i}\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 30
+  }
+ },
+ {
+  "name": "price list with barcodes",
+  "kind": "xlsx",
+  "head": "상품코드\t단가\n",
+  "row": "{8801062000012|8801062000081|8801062000166|8801062000241|8801062000395|8801062000418|8801062000647|8801062000722|8801062000791|8801062000876|8801045210148|8801045210223|8801045210377|8801045210452|8801045210629|8801111220149|8801111220224|8801111220378|8801111220453|8801111220620}\t{1000+10i}\n",
+  "n": 20,
+  "action": "allow",
+  "none": [
+   "kr_rrn"
+  ]
+ },
+ {
+  "name": "price list with barcodes",
+  "kind": "csv",
+  "head": "상품코드\t단가\n",
+  "row": "{8801062000012|8801062000081|8801062000166|8801062000241|8801062000395|8801062000418|8801062000647|8801062000722|8801062000791|8801062000876|8801045210148|8801045210223|8801045210377|8801045210452|8801045210629|8801111220149|8801111220224|8801111220378|8801111220453|8801111220620}\t{1000+10i}\n",
+  "n": 20,
+  "action": "allow",
+  "none": [
+   "kr_rrn"
+  ]
+ },
+ {
+  "name": "price list with barcodes",
+  "kind": "body",
+  "head": "상품코드\t단가\n",
+  "row": "{8801062000012|8801062000081|8801062000166|8801062000241|8801062000395|8801062000418|8801062000647|8801062000722|8801062000791|8801062000876|8801045210148|8801045210223|8801045210377|8801045210452|8801045210629|8801111220149|8801111220224|8801111220378|8801111220453|8801111220620}\t{1000+10i}\n",
+  "n": 20,
+  "action": "allow",
+  "none": [
+   "kr_rrn"
+  ]
+ },
+ {
+  "name": "barcode in text",
+  "kind": "body",
+  "row": "상품코드 8801062000012 단가 1,000\n",
+  "n": 1,
+  "action": "allow",
+  "none": [
+   "kr_rrn"
+  ]
+ },
+ {
+  "name": "barcodes of other countries",
+  "kind": "body",
+  "row": "{4501201000012|4501201000081|4501201000166|4901201000027|4901201000102|4901201000171|6901201000018|6901201000247|6901201000322}\n",
+  "n": 9,
+  "action": "allow",
+  "none": [
+   "kr_rrn"
+  ]
+ },
+ {
+  "name": "resident numbers that are barcodes, labelled",
+  "kind": "body",
+  "row": "주민등록번호 8801062000012\n",
+  "n": 1,
+  "action": "hold",
+  "counts": {
+   "kr_rrn": 1
+  }
+ },
+ {
+  "name": "resident numbers that are barcodes, by column",
+  "kind": "xlsx",
+  "head": "성명\t소속 회사와 부서 이름\t근무지 주소(도로명 주소 기준)\t주민등록번호\n",
+  "row": "직원{1+i}\t주식회사 한빛소프트 경영지원본부\t서울특별시 강남구 테헤란로 {100+i}\t{8801062000012|8801062000081|8801062000166|8801062000241|8801062000395|8801062000418|8801062000647|8801062000722|8801062000791|8801062000876|8801045210148|8801045210223|8801045210377|8801045210452|8801045210629|8801111220149|8801111220224|8801111220378|8801111220453|8801111220620}\n",
+  "n": 20,
+  "action": "hold",
+  "counts": {
+   "kr_rrn": 20
+  }
+ },
+ {
+  "name": "resident numbers without a hyphen",
+  "kind": "body",
+  "row": "번호 {9001011234568|9001011234573|9001011234589}\n",
+  "n": 3,
+  "action": "hold",
+  "counts": {
+   "kr_rrn": 3
+  }
+ },
+ {
+  "name": "IMEIs near 유심카드",
+  "kind": "body",
+  "row": "유심카드 체크 IMEI: {350000010000012|350000010000087|350000010000152|350000010000228|350000010000293|350000010000368|350000010000434|350000010000509|350000010000574|350000010000640}\n",
+  "n": 10,
+  "action": "allow",
+  "none": [
+   "credit_card"
+  ]
+ },
+ {
+  "name": "ad campaign ids near 카드뉴스",
+  "kind": "body",
+  "row": "카드뉴스 캠페인 {23850000010000019|23850000010000084|23850000010000159|23850000010000225|23850000010000290|23850000010000365|23850000010000431|23850000010000506|23850000010000571|23850000010000647}\n",
+  "n": 10,
+  "action": "allow",
+  "none": [
+   "credit_card"
+  ]
+ },
+ {
+  "name": "14-digit order numbers near 결제",
+  "kind": "body",
+  "row": "결제 주문 {40000010000018|40000010000083|40000010000158|40000010000224|40000010000299|40000010000364|40000010000430|40000010000505|40000010000570|40000010000646}\n",
+  "n": 10,
+  "action": "allow",
+  "none": [
+   "credit_card"
+  ]
+ },
+ {
+  "name": "one card of each brand",
+  "kind": "body",
+  "row": "카드번호 {4111111111111111|4000010000012|4000000000010000012|5555555555554444|2221000010000015|3530111333300000|6011111111111117|6450000010000018|6200000000000005|30569309025904|378282246310005|9000000010000017}\n",
+  "n": 12,
+  "action": "hold",
+  "counts": {
+   "credit_card": 12
+  }
+ },
+ {
+  "name": "card prefixes of a wrong length",
+  "kind": "body",
+  "row": "카드번호 {550000010000010|55000000010000010|400000010000012|40000000010000012|400000000010000018|35000010000015|620000010000016|60110010000010|3700000010000013}\n",
+  "n": 9,
+  "action": "allow",
+  "none": [
+   "credit_card"
+  ]
  }
 ]

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http/httptest"
@@ -733,6 +734,44 @@ func TestBlockedExtensionEncodedWordBOM(t *testing.T) {
 			if links[0].Status != model.StatusMalicious {
 				t.Errorf("%s %s: %q %q status %v, want MALICIOUS", cs, bom, res.Attachments[0].Filename, res.Attachments[0].Names, links[0].Status)
 			}
+		}
+	}
+}
+
+// lostAnswer records messages but reports err, as when the connection to the
+// database breaks before its answer comes.
+type lostAnswer struct {
+	*store.Memory
+	err error
+	ids []string
+}
+
+func (l *lostAnswer) CreateMessage(ctx context.Context, m *model.Message, atts []*model.Attachment) error {
+	for _, a := range atts {
+		l.ids = append(l.ids, a.StorageKey)
+	}
+	return l.err
+}
+
+// Attachments whose records may exist keep their files.
+func TestQuarantineOfUnknownOutcomeKeepsFiles(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		kept bool
+	}{{fmt.Errorf("%w: timeout", store.ErrUnknown), true}, {errors.New("refused"), false}} {
+		s, st, _, obj, _ := newSvc(t)
+		l := &lostAnswer{Memory: st, err: tc.err}
+		s.store = l
+		_, err := s.Quarantine(context.Background(), &model.Message{}, []*mimeproc.Extracted{{Filename: "a.bin", Data: []byte("x")}})
+		if !errors.Is(err, tc.err) || len(l.ids) != 1 {
+			t.Fatalf("%v, %v", err, l.ids)
+		}
+		r, err := obj.Get(context.Background(), l.ids[0])
+		if (err == nil) != tc.kept {
+			t.Errorf("%v: file kept %v, want %v", tc.err, err == nil, tc.kept)
+		}
+		if err == nil {
+			r.Close()
 		}
 	}
 }

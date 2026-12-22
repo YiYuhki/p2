@@ -2,7 +2,7 @@
 //! or a reference. The Go `internal/dlp/context.go` holds the same rules;
 //! both are tested with `internal/dlp/testdata/detection/cases.json`.
 
-use super::detectors::digits;
+use super::detectors::{digits, is_barcode, valid_biz_reg, valid_card, valid_ean13};
 use super::scan::{has_context, CELL};
 
 /// What a detector's surroundings say about one candidate value.
@@ -70,15 +70,17 @@ fn mobile_end(b: &[u8], p: usize) -> Option<usize> {
     if b.get(p) != Some(&b'1') || !b"016789".contains(b.get(p + 1)?) {
         return None;
     }
+    let new = b[p + 1] == b'0';
     let run = |p: usize| skip(b, p, b"0123456789", 9);
     let a = skip_group_sep(b, p + 2);
     let e = run(a);
     match e - a {
-        7 | 8 => Some(e),
-        3 | 4 => {
+        // 010 is followed by 8 digits, the old codes by 7 or 8.
+        n @ (7 | 8) => (n == 8 || !new).then_some(e),
+        n @ (3 | 4) => {
             let c = skip_group_sep(b, e);
             let d = run(c);
-            (c > e && d - c == 4).then_some(d)
+            (c > e && d - c == 4 && (n == 4 || !new)).then_some(d)
         }
         _ => None,
     }
@@ -122,7 +124,7 @@ pub(super) fn check_account(
     kws: &[String],
 ) -> Verdict {
     let (label, numbered) = label_before(lower, start);
-    if after_country_code(text, start) || is_ref_label(label, numbered) {
+    if after_country_code(text, start) || is_ref_label(label, numbered) || is_isbn(text, start) {
         return Verdict::Reject;
     }
     let bank = beside_short_bank_name(text, start, end);
@@ -133,6 +135,125 @@ pub(super) fn check_account(
         return Verdict::Confirmed;
     }
     Verdict::Pending
+}
+
+/// A hyphenated ISBN: 978 or 979 and 13 digits in all, in its 5 groups or
+/// with a valid check digit.
+fn is_isbn(text: &str, start: usize) -> bool {
+    let b = &text.as_bytes()[start..];
+    if !b.starts_with(b"978-") && !b.starts_with(b"979-") {
+        return false;
+    }
+    let v = text[start..start + skip(b, 0, b"0123456789-", 20)].trim_end_matches('-');
+    let d = digits(v);
+    d.len() == 13 && (v.split('-').count() >= 5 || valid_ean13(&d))
+}
+
+/// Characters that may stand between a label and an account without hyphens
+/// ("계좌번호(국민은행): 123...").
+const DIRECT_SEPS: &[char] = &[
+    ' ', '\t', CELL, ':', '#', '.', '(', '[', '=', '"', '\'', '-', '/', '_', ')', ']', '：',
+];
+
+/// The end of the account written without hyphens at `start`: 10-16 digits,
+/// contiguous or in space-separated groups ("123456 01 234567"), directly
+/// after 계좌, 계좌번호 or a bank name. Only 계좌 may be in the cell before it.
+pub(super) fn direct_account(text: &str, lower: &str, start: usize) -> Option<usize> {
+    let mut lo = start.saturating_sub(LABEL_WINDOW);
+    while !lower.is_char_boundary(lo) {
+        lo += 1;
+    }
+    let before = lower[lo..start].trim_end_matches(DIRECT_SEPS);
+    let gap = &lower[lo + before.len()..start];
+    if gap.is_empty() || gap.len() > MAX_BANK_GAP {
+        return None;
+    }
+    let end = plain_account_end(text, start)?;
+    let (label, numbered) = split_label(before);
+    if label.ends_with("계좌") || label.ends_with("계좌는") {
+        return Some(end);
+    }
+    if numbered || gap.contains(['\t', CELL]) {
+        return None;
+    }
+    let d = digits(&text[start..end]);
+    let named = ends_with_any(label, BANK_NAMES)
+        || label
+            .strip_suffix("은행")
+            .is_some_and(|r| r.chars().next_back().is_some_and(char::is_alphabetic))
+        // A 13-digit number there is a parcel's.
+        || (label.ends_with("우체국") && d.len() != 13)
+        || (d.len() > 10 && short_bank_name(label));
+    (named && !not_an_account(&d)).then_some(end)
+}
+
+const BANK_NAMES: &[&str] = &[
+    "뱅크",
+    "농협",
+    "신한",
+    "수협",
+    "신협",
+    "새마을",
+    "새마을금고",
+    "토스",
+    "kb",
+    "ibk",
+];
+
+/// Digits after a bank name that are a phone number, a date and serial, a
+/// barcode, a business registration or a card number.
+fn not_an_account(d: &str) -> bool {
+    let phone = match d.as_bytes() {
+        [b'0', b'5', b'0', ..] => d.len() <= 12,
+        [b'0', b'2'..=b'6', ..] | [b'0', b'1' | b'7' | b'8', b'0', ..] => d.len() <= 11,
+        [b'0', b'1', b'1' | b'6'..=b'9', ..] => d.len() <= 11,
+        _ => false,
+    };
+    let date = ("1990"..="2049").contains(&&d[..4])
+        && ("01"..="12").contains(&&d[4..6])
+        && ("01"..="31").contains(&&d[6..8]);
+    phone || date || is_barcode(d) || (d.len() == 10 && valid_biz_reg(d)) || valid_card(d)
+}
+
+fn plain_account_end(text: &str, start: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    // A number that goes on, a unit or an amount is something else.
+    let ends = |p: usize| {
+        let more = |q: usize| b.get(q).is_some_and(u8::is_ascii_digit);
+        match b.get(p) {
+            None => true,
+            Some(b'-' | b'.' | b',' | b'/') => !more(p + 1),
+            Some(c) => {
+                !c.is_ascii_alphanumeric()
+                    && *c != b'_'
+                    && !text[p..].trim_start_matches(' ').starts_with('원')
+            }
+        }
+    };
+    let run = |p: usize| skip(b, p, b"0123456789", 17);
+    let e = run(start);
+    if e - start >= 10 {
+        return (e - start <= 16 && ends(e)).then_some(e);
+    }
+    let (mut p, mut n, mut found) = (start, 0, None);
+    for (i, (min, max)) in [(2, 6), (2, 6), (2, 7), (1, 7)].into_iter().enumerate() {
+        if i > 0 {
+            if b.get(p) != Some(&b' ') {
+                break;
+            }
+            p += 1;
+        }
+        let e = run(p);
+        n += e - p;
+        if !(min..=max).contains(&(e - p)) || n > 16 {
+            break;
+        }
+        p = e;
+        if i >= 2 && n >= 10 && ends(p) {
+            found = Some(p);
+        }
+    }
+    found
 }
 
 /// The same for driver licence numbers, whose shape document numbers share.
@@ -265,7 +386,7 @@ fn ends_with_word(s: &str, w: &str) -> bool {
         .is_some_and(|r| !w.is_ascii() || !r.as_bytes().last().is_some_and(u8::is_ascii_alphabetic))
 }
 
-fn ends_with_any(s: &str, words: &[&str]) -> bool {
+pub(super) fn ends_with_any(s: &str, words: &[&str]) -> bool {
     words.iter().any(|w| ends_with_word(s, w))
 }
 
@@ -274,6 +395,7 @@ const REF_WORDS: &[&str] = &[
     "전표",
     "송장",
     "운송장",
+    "등기",
     "인보이스",
     "청구서",
     "견적서",
@@ -306,14 +428,15 @@ const REF_WORDS: &[&str] = &[
     "doc",
     "po",
     "serial",
+    "isbn",
 ];
 
 /// Words that do only together with a word for "number" ("거래번호" names a
 /// reference, "거래" does not).
 const REF_NUMBER_WORDS: &[&str] = &[
     "거래", "주문", "접수", "문서", "관리", "승인", "예약", "계약", "견적", "발주", "청구", "품의",
-    "배송", "등기", "고객", "회원", "신청", "요청", "처리", "일련", "제품", "상품", "결제", "이체",
-    "사건",
+    "배송", "고객", "회원", "신청", "요청", "처리", "일련", "제품", "상품", "결제", "이체", "사건",
+    "증권",
 ];
 
 const ACCOUNT_LABELS: &[&str] = &[
@@ -347,6 +470,19 @@ const SHORT_BANK_NAMES: &[&str] = &["국민", "우리", "하나", "기업"];
 /// Bounds the separators between a bank name and its account.
 const MAX_BANK_GAP: usize = 24;
 
+/// `s` ends with a short bank name that is a word of its own.
+fn short_bank_name(s: &str) -> bool {
+    SHORT_BANK_NAMES
+        .iter()
+        .find_map(|w| s.strip_suffix(w))
+        // "한빛기업" and "(주)하나" are company names.
+        .is_some_and(|r| {
+            !r.chars()
+                .next_back()
+                .is_some_and(|c| c == ')' || c == '㈜' || c.is_alphabetic() || c.is_numeric())
+        })
+}
+
 fn beside_short_bank_name(text: &str, start: usize, end: usize) -> bool {
     let b = text.as_bytes();
     let gap = b[..start]
@@ -357,12 +493,8 @@ fn beside_short_bank_name(text: &str, start: usize, end: usize) -> bool {
         .count();
     if gap > 0 {
         let head = &text[..start - gap];
-        if let Some(r) = SHORT_BANK_NAMES.iter().find_map(|w| head.strip_suffix(w)) {
-            // "한빛기업" and "(주)하나" are company names.
-            return !r
-                .chars()
-                .next_back()
-                .is_some_and(|c| c == ')' || c == '㈜' || c.is_alphabetic() || c.is_numeric());
+        if SHORT_BANK_NAMES.iter().any(|w| head.ends_with(w)) {
+            return short_bank_name(head);
         }
     }
     // After the value the name must fill its cell: "... 하나 더" does not.

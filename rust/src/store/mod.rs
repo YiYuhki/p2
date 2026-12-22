@@ -19,6 +19,9 @@ pub use memory::Memory;
 pub enum StoreError {
     NotFound,
     Conflict,
+    /// A write whose outcome is unknown: the connection failed or timed out
+    /// before the answer came. It may have been applied, or be applied yet.
+    Unknown(String),
     Other(String),
 }
 
@@ -27,6 +30,7 @@ impl std::fmt::Display for StoreError {
         match self {
             StoreError::NotFound => write!(f, "store: not found"),
             StoreError::Conflict => write!(f, "store: state conflict"),
+            StoreError::Unknown(e) => write!(f, "store: outcome unknown: {e}"),
             StoreError::Other(e) => write!(f, "store: {e}"),
         }
     }

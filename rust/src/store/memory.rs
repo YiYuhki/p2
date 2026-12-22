@@ -29,11 +29,35 @@ struct Inner {
 #[derive(Default)]
 pub struct Memory {
     inner: Mutex<Inner>,
+    /// Hold and event listings that still succeed (None: all).
+    #[cfg(test)]
+    lists_left: Mutex<Option<usize>>,
+    /// What creating a hold reports, though it is recorded.
+    #[cfg(test)]
+    pub lost_hold: Mutex<Option<StoreError>>,
 }
 
 impl Memory {
     pub fn new() -> Self {
         Memory::default()
+    }
+
+    /// Makes hold and event listings fail after `n` more (tests).
+    #[cfg(test)]
+    pub fn fail_lists_after(&self, n: usize) {
+        *self.lists_left.lock().unwrap() = Some(n);
+    }
+
+    #[cfg(test)]
+    fn count_list(&self) -> Result<()> {
+        match self.lists_left.lock().unwrap().as_mut() {
+            Some(0) => Err(StoreError::Other("db down".into())),
+            Some(n) => {
+                *n -= 1;
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 
     /// Moves an attachment's analysis time (tests).
@@ -260,6 +284,10 @@ impl Store for Memory {
         // Ids of holds that can no longer match are dropped as we go.
         ids.retain(|id| holds.get(id).is_some_and(|x| x.expires_at > h.created_at));
         ids.push(h.id.clone());
+        #[cfg(test)]
+        if let Some(e) = self.lost_hold.lock().unwrap().take() {
+            return Err(e);
+        }
         Ok(None)
     }
 
@@ -288,6 +316,8 @@ impl Store for Memory {
         limit: usize,
         page: Page,
     ) -> Result<Vec<Hold>> {
+        #[cfg(test)]
+        self.count_list()?;
         let g = self.inner.lock().unwrap();
         Ok(hold_list(&g, limit, |h| {
             status.map(|s| h.status == s).unwrap_or(true)
@@ -363,6 +393,8 @@ impl Store for Memory {
         limit: usize,
         page: Page,
     ) -> Result<Vec<DlpEvent>> {
+        #[cfg(test)]
+        self.count_list()?;
         let g = self.inner.lock().unwrap();
         let mut all: Vec<DlpEvent> = g
             .dlp_events
