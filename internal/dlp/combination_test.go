@@ -3,6 +3,7 @@ package dlp
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -162,6 +163,22 @@ func TestChartCacheValuesSeparated(t *testing.T) {
 	texts, _ := ExtractText("첨부 d.xlsx", "d.xlsx", zipOf(t, map[string]string{"[Content_Types].xml": "<Types/>", "xl/charts/chart1.xml": one}), DefaultLimits())
 	if _, ok := ids(s.ScanText(texts[0].Location, texts[0].Content))["credit_card"]; !ok {
 		t.Errorf("card in one value not found: %q", texts[0].Content)
+	}
+}
+
+// A worksheet is read as displayed: shared strings in their cells, gaps
+// kept, formulas apart from values, and a string index that is none as it is.
+func TestSheetRowsReadAsDisplayed(t *testing.T) {
+	table := sharedStrings([]byte("<sst><si><t>국민</t></si><si><r><t>a</t></r><r><t>b\nc</t></r></si><si/></sst>"))
+	if want := []string{"국민", "ab\vc", ""}; !slices.Equal(table, want) {
+		t.Fatalf("shared strings %q, want %q", table, want)
+	}
+	var sb strings.Builder
+	xmlTextShared(&sb, []byte(`<sheetData><row r="1"><c r="B1" t="s"><v>0</v></c><c r="D1"><f>A1</f><v>7</v></c></row>`+
+		`<row r="2"><c r="A2" t="s"><v>900101-1234567</v></c><c t="s"><v>1</v></c></row></sheetData>`), table)
+	want := "\x1f국민\x1f\x1f7\x1f\n900101-1234567\x1fab\vc\x1f\n\nA1\n"
+	if sb.String() != want {
+		t.Fatalf("got %q, want %q", sb.String(), want)
 	}
 }
 

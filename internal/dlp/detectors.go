@@ -73,6 +73,11 @@ type Detector struct {
 	// candidate value in text and whether Context is mandatory for it.
 	// It must treat cellSep as a hard boundary.
 	Find func(text string, emit func(start, end int, needContext bool))
+	// Key, if set, normalizes a value: distinct keys are counted.
+	Key func(string) string
+	// Check, if set, replaces the Context rule: it decides from the text
+	// around lower[start:end] (Context holds its keywords).
+	Check func(d *Detector, text, lower string, start, end int) ctxVerdict
 
 	// Pre-filters so that regexes only run near plausible matches:
 	//   Digits    - run on number-like tokens (>= 10 digits) only
@@ -562,7 +567,7 @@ func Builtin() []*Detector {
 	return []*Detector{
 		// --- personal information ---
 		{ID: "kr_rrn", Name: "주민등록번호/외국인등록번호", Category: CategoryPII, Severity: SeverityHigh, Digits: true,
-			Re: regexp.MustCompile(nd + `(\d{6}[- ]?[1-8]\d{6})` + ndE), Validate: validRRN, Mask: maskRRN},
+			Re: regexp.MustCompile(nd + `(\d{6}(?: ?| {0,2}- {0,2})[1-8]\d{6})` + ndE), Validate: validRRN, Key: digits, Mask: maskRRN},
 		{ID: "credit_card", Name: "신용카드번호", Category: CategoryPII, Severity: SeverityHigh,
 			Context: []string{"카드", "card", "신용", "체크", "결제", "visa", "master", "amex", "비자", "마스터", "credit", "debit", "expir", "pan",
 				"diners", "jcb", "unionpay", "유효기간", "cvc", "cvv"},
@@ -572,7 +577,9 @@ func Builtin() []*Detector {
 			Re:      regexp.MustCompile(na + `([MSRGDmsrgd]\d{8}|[MSRGD]\d{3}[A-Z]\d{4})` + naE),
 			Context: []string{"여권", "passport"}, Mask: maskMiddle(2, 2)},
 		{ID: "kr_driver_license", Name: "운전면허번호", Category: CategoryPII, Severity: SeverityMedium, Digits: true,
-			Re:   regexp.MustCompile(nd + `((?:1[1-9]|2[0-8])-\d{2}-\d{6}-\d{2})` + ndE),
+			Re: regexp.MustCompile(nd + `((?:1[1-9]|2[0-8])-\d{2}-\d{6}-\d{2})` + ndE),
+			// Document numbers have the same shape.
+			Context: []string{"면허", "licence", "license"}, Check: checkLicence,
 			Mask: maskMiddle(5, 2)},
 		{ID: "kr_biz_reg", Name: "사업자등록번호", Category: CategoryPII, Severity: SeverityMedium, Digits: true,
 			Re:       regexp.MustCompile(nd + `(\d{3}-\d{2}-\d{5})` + ndE),
@@ -583,21 +590,23 @@ func Builtin() []*Detector {
 		{ID: "bank_account", Name: "계좌번호", Category: CategoryPII, Severity: SeverityMedium, Digits: true,
 			Re: regexp.MustCompile(nd + `(\d{2,6}-\d{2,6}-\d{2,7}(?:-\d{1,7})?)` + ndE),
 			// Bank names that are also ordinary words (우리 "we", 하나 "one",
-			// 기업 "company", 국민, "account manager") only in compound forms.
+			// 기업 "company", 국민, "account manager") only in compound forms,
+			// or directly beside the number (see besideShortBankName).
 			Context: []string{"계좌", "예금주", "입금", "송금", "은행", "bank", "농협", "신한", "우리은행", "하나은행",
 				"기업은행", "ibk", "국민은행", "kb", "카카오뱅크", "토스", "새마을", "우체국", "수협", "대출",
 				"account no", "account number", "bank account"},
 			Validate: validBankAccount,
+			Check:    checkAccount,
 			Mask:     maskMiddle(3, 3)},
 		{ID: "iban", Name: "IBAN(해외계좌)", Category: CategoryPII, Severity: SeverityMedium,
 			Re:       regexp.MustCompile(na + `([A-Z]{2}\d{2}[A-Z0-9]{11,30})` + naE),
 			Validate: validIBAN, Mask: maskMiddle(4, 2)},
-		{ID: "kr_mobile", Name: "휴대전화번호(대량)", Category: CategoryPII, Severity: SeverityMedium, MinCount: 5, Digits: true,
-			Re:   regexp.MustCompile(nd + `(01[016789][- .]?\d{3,4}[- .]?\d{4})` + ndE),
-			Mask: maskPhone},
+		{ID: "kr_mobile", Name: "휴대전화번호(대량)", Category: CategoryPII, Severity: SeverityMedium, MinCount: 5,
+			Find: findMobiles, Key: mobileKey, Mask: maskPhone},
 		{ID: "email_address", Name: "이메일 주소(대량)", Category: CategoryPII, Severity: SeverityLow, MinCount: 20,
 			Hints: []string{"@"}, Back: 64, Ahead: 256,
 			Re:   regexp.MustCompile(`[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`),
+			Key:  asciiLower,
 			Mask: maskEmail},
 
 		// --- credentials / secrets ---

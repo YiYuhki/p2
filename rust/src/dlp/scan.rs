@@ -8,6 +8,10 @@ use std::collections::{HashMap, HashSet};
 use regex::Regex;
 use serde::Serialize;
 
+use super::columns::ColumnScan;
+use super::context::{
+    check_account, check_licence, mobile_key, mobile_spans, number_shape, Verdict,
+};
 use super::detectors::{
     builtin, mask_middle, Detector, Severity, CATEGORY_PII, CONTEXT_WINDOW, SEP_CONTEXT_CHARS,
 };
@@ -142,7 +146,7 @@ pub struct Scanner {
 }
 
 /// One detector's aggregated matches in one location.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Finding {
     pub detector: String,
     pub name: String,
@@ -159,6 +163,22 @@ pub struct Finding {
     /// once.
     #[serde(skip)]
     values: Vec<String>,
+}
+
+/// Without the values: they are not masked, and reports are logged.
+impl std::fmt::Debug for Finding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Finding")
+            .field("detector", &self.detector)
+            .field("name", &self.name)
+            .field("category", &self.category)
+            .field("severity", &self.severity)
+            .field("location", &self.location)
+            .field("count", &self.count)
+            .field("samples", &self.samples)
+            .field("values", &format_args!("<{} masked>", self.values.len()))
+            .finish()
+    }
 }
 
 impl Finding {
@@ -235,8 +255,9 @@ const MAX_KEYS: usize = 100_000;
 struct DetAcc {
     /// Distinct matches (by key) counted.
     seen: HashSet<String>,
-    samples: Vec<String>,
-    /// Checksum-valid matches that only lacked a nearby keyword.
+    samples: Vec<(String, String)>,
+    /// Matches that only lacked a nearby keyword: checksum-valid (RRN), or
+    /// of an account's or a licence's shape (see [`Verdict::Pending`]).
     pending: Vec<(String, String)>,
     pending_keys: HashSet<String>,
 }
@@ -249,6 +270,8 @@ pub struct TextScan<'a> {
     /// Windows are only matched while this has not passed.
     deadline: Option<&'a super::extract::Deadline>,
     acc: Vec<DetAcc>,
+    /// The same text read as tables.
+    cols: ColumnScan,
     /// Text not yet matched (after a flush: the overlap, already matched).
     buf: String,
     /// `buf` holds text not matched yet.
@@ -262,6 +285,7 @@ impl TextScan<'_> {
         while !text.is_empty() {
             let take = snap_down(text, text.len().min(FULL - self.buf.len()));
             self.buf.push_str(&text[..take]);
+            self.cols.feed(&text[..take]);
             text = &text[take..];
             self.fresh |= take > 0;
             if self.buf.len() + 4 > FULL {
@@ -290,7 +314,8 @@ impl TextScan<'_> {
         if self.fresh && !self.expired() {
             self.s.scan_window(&self.buf, &mut self.acc);
         }
-        self.s.findings(loc, self.acc)
+        self.cols.finish();
+        self.s.findings(loc, self.acc, &self.cols)
     }
 }
 
@@ -412,6 +437,7 @@ impl Scanner {
             s: self,
             deadline,
             acc: self.detectors.iter().map(|_| DetAcc::default()).collect(),
+            cols: ColumnScan::default(),
             buf: String::new(),
             fresh: false,
         }
@@ -440,11 +466,12 @@ impl Scanner {
             }
             let tolerant = d.digits && is_separator_tolerant(&d.id);
             let card = d.id == "credit_card" && d.validate.is_some();
+            let mobile = d.id == "kr_mobile" && d.digits;
             let (text, lower): (&str, &str) = match &tabbed {
                 Some((t, l)) if !d.digits => (t, l),
                 _ => (text, &lower),
             };
-            let windows: Vec<(usize, usize)> = if card {
+            let windows: Vec<(usize, usize)> = if card || mobile {
                 vec![(0, text.len())]
             } else if d.digits {
                 num_tokens
@@ -483,7 +510,12 @@ impl Scanner {
                         .collect()
                 });
                 for (v, l, t) in vs.iter() {
-                    sources.push((v, l, t.clone()));
+                    let t = if mobile {
+                        vec![(0, v.len())]
+                    } else {
+                        t.clone()
+                    };
+                    sources.push((v, l, t));
                 }
             }
             let DetAcc {
@@ -497,6 +529,8 @@ impl Scanner {
                     let seg = &src[ws..we];
                     let spans: Vec<(usize, usize)> = if card {
                         card_spans(seg)
+                    } else if mobile {
+                        mobile_spans(seg)
                     } else {
                         d.re.captures_iter(seg)
                             .map(|caps| {
@@ -509,7 +543,11 @@ impl Scanner {
                         let v = &seg[ms..me];
                         let abs_start = ms + ws;
                         let abs_end = me + ws;
-                        let key = if tolerant || card {
+                        let key = if mobile {
+                            mobile_key(v)
+                        } else if d.id == "email_address" && !d.hints.is_empty() {
+                            ascii_lower(v)
+                        } else if (tolerant && !is_checked(d)) || card {
                             super::detectors::digits(v)
                         } else {
                             v.to_string()
@@ -586,7 +624,24 @@ impl Scanner {
                             }
                             continue;
                         }
-                        if !d.context.is_empty()
+                        if is_checked(d) {
+                            let check = if d.id == "bank_account" {
+                                check_account
+                            } else {
+                                check_licence
+                            };
+                            match check(src, src_lower, abs_start, abs_end, &d.context) {
+                                Verdict::Reject => continue,
+                                Verdict::Pending => {
+                                    if pending.len() < MAX_KEYS && pending_keys.insert(key.clone())
+                                    {
+                                        pending.push((key, (d.mask)(v)));
+                                    }
+                                    continue;
+                                }
+                                Verdict::Confirmed => {}
+                            }
+                        } else if !d.context.is_empty()
                             && d.needs_context.map(|f| f(v)).unwrap_or(true)
                             && !has_context(src, src_lower, abs_start, abs_end, &d.context)
                         {
@@ -595,10 +650,11 @@ impl Scanner {
                         if seen.len() >= MAX_KEYS {
                             continue;
                         }
-                        seen.insert(key);
                         if samples.len() < 3 {
-                            samples.push((d.mask)(v));
+                            let masked = if mobile { (d.mask)(&key) } else { (d.mask)(v) };
+                            samples.push((key.clone(), masked));
                         }
+                        seen.insert(key);
                     }
                 }
             }
@@ -606,7 +662,7 @@ impl Scanner {
     }
 
     /// The findings of a finished streaming scan at `loc`.
-    fn findings(&self, loc: &str, acc: Vec<DetAcc>) -> Vec<Finding> {
+    fn findings(&self, loc: &str, acc: Vec<DetAcc>, cols: &ColumnScan) -> Vec<Finding> {
         let mut out = Vec::new();
         for (d, a) in self.detectors.iter().zip(acc) {
             let DetAcc {
@@ -615,17 +671,51 @@ impl Scanner {
                 pending,
                 ..
             } = a;
-            // Strict detectors: checksum-valid matches that only lacked a
-            // nearby keyword count once another match in the same text is
-            // confirmed (a table under one "주민등록번호" header).
-            if !seen.is_empty() {
+            let mut add = |seen: &mut HashSet<String>, key: String, masked: String| {
+                if seen.len() < MAX_KEYS && !seen.contains(&key) {
+                    if samples.len() < 3 {
+                        samples.push((key.clone(), masked));
+                    }
+                    seen.insert(key);
+                }
+            };
+            if d.id == "kr_mobile" && d.digits {
+                // Numbers without their leading 0, found by their column.
+                for v in &cols.phones {
+                    let key = mobile_key(v);
+                    let masked = (d.mask)(&key);
+                    add(&mut seen, key, masked);
+                }
+            }
+            if is_checked(d) {
+                // A value from a reference column does not count. A pending
+                // one does when its column is an account or licence column,
+                // or its shape is that of a confirmed value.
+                seen.retain(|k| !cols.refs.contains(k));
+                let mut left = Vec::new();
                 for (k, masked) in pending {
-                    if seen.len() >= MAX_KEYS {
-                        break;
+                    if cols.refs.contains(&k) {
+                        continue;
                     }
-                    if seen.insert(k) && samples.len() < 3 {
-                        samples.push(masked);
+                    if cols.headed.contains(&k) {
+                        add(&mut seen, k, masked);
+                    } else {
+                        left.push((k, masked));
                     }
+                }
+                let shapes: HashSet<String> = seen.iter().map(|k| number_shape(k)).collect();
+                for (k, masked) in left {
+                    if shapes.contains(&number_shape(&k)) {
+                        add(&mut seen, k, masked);
+                    }
+                }
+                samples.retain(|(k, _)| seen.contains(k));
+            } else if !seen.is_empty() {
+                // Strict detectors: checksum-valid matches that only lacked a
+                // nearby keyword count once another match in the same text is
+                // confirmed (a table under one "주민등록번호" header).
+                for (k, masked) in pending {
+                    add(&mut seen, k, masked);
                 }
             }
             let n = seen.len();
@@ -645,7 +735,7 @@ impl Scanner {
                     severity: d.severity.as_str().to_string(),
                     location: loc.to_string(),
                     count: n,
-                    samples,
+                    samples: samples.into_iter().map(|(_, m)| m).collect(),
                     sev: d.severity,
                     values,
                 });
@@ -657,13 +747,13 @@ impl Scanner {
     /// that holds several distinct personal-data types, or a bulk list of one.
     ///
     /// A combination needs at least one personal identifier (RRN/foreigner
-    /// number, passport, driver licence, card, bulk mobile numbers): business
-    /// and corporate registration numbers name companies, not people, and
-    /// never count toward one. Kinds are counted by distinct value: a value
+    /// number, passport, driver licence, card, [`MIN_COMBINE_MOBILES`] mobile
+    /// numbers): business and corporate registration numbers name companies,
+    /// not people, and never count toward one, nor toward bulk. Kinds are counted by distinct value: a value
     /// matched by several detectors (a business number also shaped like an
     /// account number) counts once, as its strongest kind. Email addresses
-    /// count toward a combination but never toward bulk (a quoted thread
-    /// easily lists 20 addresses).
+    /// count toward a combination, and as bulk from [`EMAIL_BULK`] (a quoted
+    /// thread easily lists 20 addresses).
     pub fn escalate(&self, rep: &mut Report) {
         if !self.opts.combine_pii {
             return;
@@ -685,7 +775,9 @@ impl Scanner {
             values: HashMap<String, usize>,
             /// Detectors found here with no recorded values.
             bare: HashSet<usize>,
+            /// The largest bulk list.
             max: usize,
+            mobiles: usize,
         }
         let mut by_loc: HashMap<String, Agg> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
@@ -704,8 +796,16 @@ impl Scanner {
                 let r = a.values.entry(v.clone()).or_insert(rank);
                 *r = (*r).min(rank);
             }
-            if f.detector != "email_address" && f.count > a.max {
-                a.max = f.count;
+            if f.detector == "kr_mobile" {
+                a.mobiles = a.mobiles.max(f.count);
+            }
+            let from = if f.detector == "email_address" {
+                bulk.max(EMAIL_BULK)
+            } else {
+                bulk
+            };
+            if IDENTITY_KINDS[rank].1 != Kind::Company && f.count >= from {
+                a.max = a.max.max(f.count);
             }
         }
         for loc in order {
@@ -717,10 +817,13 @@ impl Scanner {
                 .chain(a.bare.iter().copied())
                 .filter(|&r| IDENTITY_KINDS[r].1 != Kind::Company)
                 .collect();
-            let personal = kinds.iter().any(|&r| IDENTITY_KINDS[r].1 == Kind::Personal);
+            let personal = kinds.iter().any(|&r| {
+                IDENTITY_KINDS[r].1 == Kind::Personal
+                    && (IDENTITY_KINDS[r].0 != "kr_mobile" || a.mobiles >= MIN_COMBINE_MOBILES)
+            });
             let reason = if personal && kinds.len() >= min_pii {
                 format!("서로 다른 개인정보 {}종이 함께 있음", kinds.len())
-            } else if a.max >= bulk {
+            } else if a.max > 0 {
                 format!("동일 개인정보 {}건 이상 대량", a.max)
             } else {
                 continue;
@@ -1010,12 +1113,10 @@ fn rtf_unescape(d: &[u8]) -> Vec<u8> {
 /// that split a number invisibly are removed, full-width forms become ASCII,
 /// dash variants become '-' and Unicode spaces (NBSP, ...) become ' '.
 pub fn normalize_text(text: &str, html: bool) -> String {
-    let s = if html {
-        html_to_text(text)
-    } else {
-        text.to_string()
-    };
-    s.chars().filter_map(normalize_char).collect()
+    if html {
+        return normalize_cells(&html_to_text(text));
+    }
+    text.chars().filter_map(normalize_char).collect()
 }
 
 /// [`normalize_text`] for extracted document text, keeping its [`CELL`]
@@ -1098,8 +1199,16 @@ fn is_block_tag(name: &str) -> bool {
 /// (so a hidden digit cannot break a number, yet hidden data is still
 /// scanned); attribute values (quoted or not) and comment contents (an HTML
 /// file opened as source shows them) follow, each on its own lines.
-/// Character references are decoded in all of it. Linear.
+/// Character references are decoded in all of it. Table cells end in
+/// [`CELL`] (one that came with the input is a space). Linear.
 fn html_to_text(html: &str) -> String {
+    let clean;
+    let html = if html.contains(CELL) {
+        clean = html.replace(CELL, " ");
+        &clean
+    } else {
+        html
+    };
     let b = html.as_bytes();
     let mut text = String::with_capacity(html.len());
     let mut hidden_text = String::new();
@@ -1118,6 +1227,11 @@ fn html_to_text(html: &str) -> String {
             text
         }
     }
+    // At the start of a table row or cell, or after a cell: white space there
+    // is not displayed, and a line break would split the row.
+    let mut edge = false;
+    // Where the open table cell's text starts in `text`.
+    let mut cell_at = 0;
     let mut i = 0;
     let mut lit = 0; // start of the pending literal run
     while i < b.len() {
@@ -1173,7 +1287,12 @@ fn html_to_text(html: &str) -> String {
         let Some(tag) = parse_tag(html, i) else {
             break; // unterminated tag: keep the rest as literal text
         };
-        dst(&hidden, &mut text, &mut hidden_text).push_str(&html[lit..i]);
+        let mut run = &html[lit..i];
+        if edge && hidden.is_none() {
+            run = run.trim_start_matches([' ', '\t', '\r', '\n']);
+            edge = run.is_empty();
+        }
+        dst(&hidden, &mut text, &mut hidden_text).push_str(run);
         match hidden.as_mut() {
             Some((hn, depth)) => {
                 if *hn == tag.name {
@@ -1194,7 +1313,23 @@ fn html_to_text(html: &str) -> String {
                 }
             }
         }
-        if is_block_tag(&tag.name) {
+        if hidden.is_none() && matches!(tag.name.as_str(), "td" | "th") {
+            // The end tag is optional: "<td>a<td>b" are two cells.
+            if tag.closing {
+                let kept = text[cell_at..]
+                    .trim_end_matches([' ', '\t', '\r', '\n'])
+                    .len();
+                text.truncate(cell_at + kept);
+                text.push(CELL);
+            } else if !(text.is_empty() || text.ends_with(['\n', CELL])) {
+                text.push(CELL);
+            }
+            cell_at = text.len();
+            edge = true;
+        } else if hidden.is_none() && matches!(tag.name.as_str(), "tr" | "table") {
+            text.push('\n');
+            edge = true;
+        } else if is_block_tag(&tag.name) && !(edge && hidden.is_none()) {
             dst(&hidden, &mut text, &mut hidden_text).push('\n');
         }
         for (s, e) in tag.values {
@@ -1211,7 +1346,15 @@ fn html_to_text(html: &str) -> String {
             text.push_str(&extra);
         }
     }
-    decode_entities(&text)
+    // Decoded cell by cell: "&#31;" is not a cell boundary.
+    let mut out = String::with_capacity(text.len());
+    for (k, cell) in text.split(CELL).enumerate() {
+        if k > 0 {
+            out.push(CELL);
+        }
+        out.push_str(&decode_entities(cell).replace(CELL, " "));
+    }
+    out
 }
 
 /// An HTML5 comment whose content starts at `s` (just after `<!--`): the
@@ -1515,6 +1658,20 @@ const IDENTITY_KINDS: [(&str, Kind); 10] = [
     ("bank_account", Kind::Supporting),
     ("email_address", Kind::Supporting),
 ];
+
+/// Distinct email addresses that count as bulk (or `combine_bulk`, if that is
+/// higher): a quoted thread or a Cc list easily holds 20, a customer list
+/// hundreds.
+const EMAIL_BULK: usize = 200;
+
+/// Distinct mobile numbers from which they make a combination without another
+/// personal identifier: a few are the signatures of a quoted thread.
+const MIN_COMBINE_MOBILES: usize = 10;
+
+/// Built-in detectors whose surroundings decide (see [`Verdict`]).
+fn is_checked(d: &Detector) -> bool {
+    d.digits && matches!(d.id.as_str(), "bank_account" | "kr_driver_license")
+}
 
 /// Values per finding kept for combination counting.
 const MAX_COMBINE_VALUES: usize = 4096;
@@ -1861,7 +2018,13 @@ fn collapse_numbers(text: &str, drop_ws: bool, dash_only: bool) -> String {
     out
 }
 /// `raw` is the text `lower` was ASCII-lowercased from (same byte offsets).
-fn has_context(raw: &str, lower: &str, start: usize, end: usize, kws: &[String]) -> bool {
+pub(super) fn has_context(
+    raw: &str,
+    lower: &str,
+    start: usize,
+    end: usize,
+    kws: &[String],
+) -> bool {
     let lo = snap_down(lower, start.saturating_sub(CONTEXT_WINDOW));
     let hi = snap_up(lower, (end + CONTEXT_WINDOW).min(lower.len()));
     kws.iter()
@@ -2255,6 +2418,14 @@ mod tests {
             .scan_text("x", &many)
             .iter()
             .any(|x| x.detector == "kr_mobile"));
+    }
+
+    #[test]
+    fn debug_output_has_no_raw_values() {
+        let rep = scanner().scan_text_report("x", "주민등록번호 900101-1234567");
+        let out = format!("{rep:?}");
+        assert!(out.contains("kr_rrn") && out.contains("900101-1******"));
+        assert!(!out.contains("1234567"), "{out}");
     }
 
     #[test]

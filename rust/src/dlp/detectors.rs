@@ -679,7 +679,8 @@ pub fn builtin() -> Vec<Detector> {
             )),
             mask: mask_middle(5, 2),
             validate: None,
-            context: vec![],
+            // Document numbers have the same shape (see `context`).
+            context: sv(&["면허", "licence", "license"]),
             needs_context: None,
             min_count: 0,
             hints: vec![],
@@ -735,6 +736,8 @@ pub fn builtin() -> Vec<Detector> {
             )),
             // Bank names only in their compound forms: "우리 회사",
             // "하나 더", "한빛기업", "account manager" are ordinary words.
+            // Directly beside the number the short forms count too (see
+            // `context::check_account`).
             context: sv(&[
                 "계좌",
                 "예금주",
@@ -800,6 +803,8 @@ pub fn builtin() -> Vec<Detector> {
             severity: Severity::Medium,
             min_count: 5,
             digits: true,
+            // Not used for matching: see `context::mobile_spans`, which
+            // also finds the +82 forms.
             re: re(&format!(
                 r"{ND}(01[016789][- .]?\d{{3,4}}[- .]?\d{{4}}){NDE}"
             )),

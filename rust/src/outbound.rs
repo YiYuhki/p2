@@ -1623,4 +1623,223 @@ mod tests {
             assert!(has(&rep, "bank_account"), "{body}: {:?}", rep.findings);
         }
     }
+
+    /// One row of internal/dlp/testdata/detection/cases.json, the table the
+    /// Go and Rust scanners are both tested with (see the README there).
+    #[derive(serde::Deserialize)]
+    struct DetectionCase {
+        name: String,
+        kind: String,
+        #[serde(default)]
+        head: String,
+        #[serde(default)]
+        row: String,
+        #[serde(default)]
+        n: usize,
+        #[serde(default)]
+        tail: String,
+        action: String,
+        #[serde(default)]
+        counts: std::collections::BTreeMap<String, usize>,
+        #[serde(default)]
+        none: Vec<String>,
+    }
+
+    const DETECTION_DIR: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../internal/dlp/testdata/detection/"
+    );
+
+    fn esc(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    }
+
+    fn case_cells(line: &str) -> Vec<&str> {
+        line.split(if line.contains('\t') { '\t' } else { ',' })
+            .collect()
+    }
+
+    const CASE_TYPES: &str =
+        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#;
+
+    impl DetectionCase {
+        fn text(&self) -> String {
+            let token = regex::Regex::new(r"\{([^{}]*)\}").unwrap();
+            let count = regex::Regex::new(r"^(\d+)\+(\d*)i$").unwrap();
+            let mut out = self.head.clone();
+            for i in 0..self.n {
+                out += &token.replace_all(&self.row, |c: &regex::Captures| {
+                    if let Some(m) = count.captures(&c[1]) {
+                        let base: usize = m[1].parse().unwrap();
+                        let step: usize = m[2].parse().unwrap_or(1);
+                        return format!("{:0w$}", base + step * i, w = m[1].len());
+                    }
+                    let alts: Vec<&str> = c[1].split('|').collect();
+                    alts[i % alts.len()].to_string()
+                });
+            }
+            out + &self.tail
+        }
+
+        /// The lines as Excel writes them: strings stored once in
+        /// sharedStrings.xml (after the sheet), numbers in place, no cell
+        /// elements for empty cells; "=F=>V" is formula F with value V.
+        fn xlsx(lines: &[&str]) -> Vec<u8> {
+            let (mut sheet, mut sst) = (String::new(), String::new());
+            let mut index = std::collections::HashMap::new();
+            for (r, line) in lines.iter().enumerate() {
+                sheet += &format!("<row r=\"{}\">", r + 1);
+                for (i, v) in case_cells(line).into_iter().enumerate() {
+                    let at = format!("{}{}", (b'A' + i as u8) as char, r + 1);
+                    if v.is_empty() {
+                    } else if let Some((f, val)) = v.split_once("=>") {
+                        sheet += &format!(
+                            "<c r=\"{at}\" t=\"str\"><f>{}</f><v>{}</v></c>",
+                            esc(&f[1..]),
+                            esc(val)
+                        );
+                    } else if !v.starts_with('0') && v.bytes().all(|c| c.is_ascii_digit()) {
+                        sheet += &format!("<c r=\"{at}\"><v>{v}</v></c>");
+                    } else {
+                        let next = index.len();
+                        let k = *index.entry(v).or_insert(next);
+                        if k == next {
+                            sst += &format!("<si><t>{}</t></si>", esc(v));
+                        }
+                        sheet += &format!("<c r=\"{at}\" t=\"s\"><v>{k}</v></c>");
+                    }
+                }
+                sheet += "</row>";
+            }
+            let sheet = format!("<worksheet><sheetData>{sheet}</sheetData></worksheet>");
+            let sst = format!("<sst>{sst}</sst>");
+            crate::dlp::extract::tests::build_zip(&[
+                ("[Content_Types].xml", CASE_TYPES.as_bytes()),
+                ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+                ("xl/sharedStrings.xml", sst.as_bytes()),
+            ])
+        }
+
+        fn docx(lines: &[&str]) -> Vec<u8> {
+            let para = |s: &str| {
+                let s = esc(s).replace('\u{2011}', "</w:t><w:noBreakHyphen/><w:t>");
+                format!("<w:p><w:r><w:t>{s}</w:t></w:r></w:p>")
+            };
+            let mut b = String::new();
+            let mut table = false;
+            for line in lines {
+                let row = line.contains('\t');
+                if row != table {
+                    b += if row { "<w:tbl>" } else { "</w:tbl>" };
+                    table = row;
+                }
+                if !row {
+                    b += &para(line);
+                    continue;
+                }
+                b += "<w:tr>";
+                for v in line.split('\t') {
+                    b += &format!("<w:tc>{}</w:tc>", para(v));
+                }
+                b += "</w:tr>";
+            }
+            if table {
+                b += "</w:tbl>";
+            }
+            let doc = format!("<w:document><w:body>{b}</w:body></w:document>");
+            crate::dlp::extract::tests::build_zip(&[
+                ("[Content_Types].xml", CASE_TYPES.as_bytes()),
+                ("word/document.xml", doc.as_bytes()),
+            ])
+        }
+
+        fn message(&self) -> String {
+            let text = self.text();
+            let lines: Vec<&str> = text
+                .strip_suffix('\n')
+                .unwrap_or(&text)
+                .split('\n')
+                .collect();
+            let mail = |ct: &str, body: &str| {
+                format!(
+                    "From: kim@example.com\nTo: partner@ext.org\nSubject: t\nMIME-Version: 1.0\n\
+                     Content-Type: {ct}; charset=utf-8\n\n{body}\n"
+                )
+            };
+            let attach = |name: &str, data: &[u8]| {
+                use base64::Engine;
+                format!(
+                    "From: kim@example.com\nTo: partner@ext.org\nSubject: files\nMIME-Version: 1.0\n\
+                     Content-Type: multipart/mixed; boundary=X\n\n--X\nContent-Type: text/plain\n\n\
+                     see attached\n--X\nContent-Type: application/octet-stream; name={name}\n\
+                     Content-Disposition: attachment; filename={name}\n\
+                     Content-Transfer-Encoding: base64\n\n{}\n--X--\n",
+                    base64::engine::general_purpose::STANDARD.encode(data)
+                )
+            };
+            let msg = match self.kind.as_str() {
+                "body" => mail("text/plain", &text),
+                "html" => {
+                    let mut b = String::from("<html><body>\n<table>\n");
+                    for line in &lines {
+                        b += " <tr>\n";
+                        for v in line.split('\t') {
+                            b += &format!("  <td width=\"64\">\n   <p>{}</p>\n  </td>\n", esc(v));
+                        }
+                        b += " </tr>\n";
+                    }
+                    mail("text/html", &(b + "</table></body></html>"))
+                }
+                "csv" => attach("t.csv", text.replace('\t', ",").as_bytes()),
+                "tsv" => attach("t.tsv", text.as_bytes()),
+                "xlsx" => attach("t.xlsx", &Self::xlsx(&lines)),
+                "docx" => attach("t.docx", &Self::docx(&lines)),
+                "file" => attach(
+                    &self.name,
+                    &std::fs::read(format!("{DETECTION_DIR}{}", self.name)).unwrap(),
+                ),
+                k => panic!("unknown kind {k}"),
+            };
+            msg.replace('\n', "\r\n")
+        }
+    }
+
+    /// The shared table with the default thresholds and actions.
+    #[test]
+    fn detection_table() {
+        let raw = std::fs::read(format!("{DETECTION_DIR}cases.json")).unwrap();
+        let cases: Vec<DetectionCase> = serde_json::from_slice(&raw).unwrap();
+        let cfg = crate::config::Dlp::default();
+        let s = Scanner::new(cfg.scanner_options()).unwrap();
+        let p = policy(ACTION_HOLD);
+        let mut failed = Vec::new();
+        for c in &cases {
+            let rep = s.scan_message(c.message().as_bytes());
+            let mut got = std::collections::BTreeMap::new();
+            for f in &rep.findings {
+                let n = got.entry(f.detector.as_str()).or_insert(0);
+                *n = if f.detector == "pii_combination" {
+                    1
+                } else {
+                    f.count.max(*n)
+                };
+            }
+            let act = decide(&rep, &p);
+            let count = |id: &String| got.get(id.as_str()).copied().unwrap_or(0);
+            let ok = act == c.action
+                && rep.uninspectable.is_empty()
+                && c.counts.iter().all(|(id, n)| count(id) == *n)
+                && c.none.iter().all(|id| count(id) == 0);
+            if !ok {
+                failed.push(format!(
+                    "{}/{}: {act}, want {} {:?}, none of {:?}; got {got:?} {:?}",
+                    c.kind, c.name, c.action, c.counts, c.none, rep.uninspectable
+                ));
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
 }

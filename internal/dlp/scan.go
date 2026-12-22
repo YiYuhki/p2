@@ -8,6 +8,7 @@ import (
 	"hash/maphash"
 	"mime"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -251,13 +252,24 @@ type textScan struct {
 	loc  string
 	seed maphash.Seed
 	dets []detectorScan // parallel to s.detectors
+	cols *columnScan    // the same text read as tables
 }
 
 type detectorScan struct {
 	seen    map[uint64]struct{}
 	extra   int
-	samples []string
+	samples []sample
 	spans   []uint64 // identity detectors: spanKey of each distinct value
+	// Detectors with a Check: how many confirmed values have a shape, and the
+	// values nothing around them confirmed (see ctxPending).
+	shapes      map[string]int
+	pending     []string
+	pendingSeen map[uint64]struct{}
+}
+
+type sample struct {
+	key    uint64
+	masked string
 }
 
 // maxSpanKeys bounds the values remembered per identity detector and
@@ -286,12 +298,88 @@ func spanKey(v string) uint64 {
 }
 
 func (s *Scanner) newTextScan(loc string) *textScan {
-	return &textScan{s: s, loc: loc, seed: maphash.MakeSeed(), dets: make([]detectorScan, len(s.detectors))}
+	ts := &textScan{s: s, loc: loc, seed: maphash.MakeSeed(), dets: make([]detectorScan, len(s.detectors))}
+	mobile := -1
+	for i, d := range s.detectors {
+		if d.ID == "kr_mobile" && d.Find != nil {
+			mobile = i
+		}
+	}
+	ts.cols = newColumnScan(func(v string) {
+		if mobile >= 0 {
+			ts.count(mobile, mobileKey(v))
+		}
+	})
+	return ts
+}
+
+// count adds one value (its key) to the findings of detector di.
+func (ts *textScan) count(di int, key string) {
+	d, ds := ts.s.detectors[di], &ts.dets[di]
+	h := maphash.String(ts.seed, key)
+	if _, dup := ds.seen[h]; dup {
+		return
+	}
+	if ds.seen == nil {
+		ds.seen = map[uint64]struct{}{}
+	}
+	if len(ds.seen) < maxTrackedValues {
+		ds.seen[h] = struct{}{}
+	} else {
+		ds.extra++
+	}
+	if len(ds.samples) < 3 {
+		ds.samples = append(ds.samples, sample{h, d.Mask(key)})
+	}
+	if identityDetectors[d.ID] && len(ds.spans) < maxSpanKeys {
+		ds.spans = append(ds.spans, spanKey(key))
+	}
+	if d.Check != nil {
+		if ds.shapes == nil {
+			ds.shapes = map[string]int{}
+		}
+		ds.shapes[numberShape(key)]++
+	}
+}
+
+// settle applies what the table columns and the rest of the location say
+// about the values of detector di: a value from a reference column does not
+// count, and a pending one does when its column is an account or licence
+// column, or its shape is that of a confirmed value.
+func (ts *textScan) settle(di int) {
+	ds := &ts.dets[di]
+	for v := range ts.cols.refs {
+		h := maphash.String(ts.seed, v)
+		if _, ok := ds.seen[h]; !ok {
+			continue
+		}
+		delete(ds.seen, h)
+		ds.shapes[numberShape(v)]--
+		ds.samples = slices.DeleteFunc(ds.samples, func(s sample) bool { return s.key == h })
+		k := spanKey(v)
+		ds.spans = slices.DeleteFunc(ds.spans, func(s uint64) bool { return s == k })
+	}
+	for _, headed := range []bool{true, false} {
+		for _, v := range ds.pending {
+			if _, ref := ts.cols.refs[v]; ref {
+				continue
+			}
+			_, ok := ts.cols.headed[v]
+			if !headed {
+				ok = ds.shapes[numberShape(v)] > 0
+			}
+			if ok {
+				ts.count(di, v)
+			}
+		}
+	}
+	ds.pending = nil
 }
 
 // feed scans one chunk; only matches whose value starts in text[lo:hi]
 // are counted.
 func (ts *textScan) feed(text string, lo, hi int) {
+	ts.cols.feed(text[lo:hi])
 	lower := asciiLower(text) // same byte offsets as text
 	var numTokens [][2]int
 	numDone := false
@@ -315,27 +403,32 @@ func (ts *textScan) feed(text string, lo, hi int) {
 				return // owned by the neighbouring chunk
 			}
 			v := text[start:end]
-			h := maphash.String(ts.seed, v)
+			key := v
+			if d.Key != nil {
+				key = d.Key(v)
+			}
+			h := maphash.String(ts.seed, key)
 			if _, dup := ds.seen[h]; dup || (d.Validate != nil && !d.Validate(v)) {
 				return
 			}
-			if needCtx && len(d.Context) > 0 && !hasContext(text, lower, start, end, d.Context) {
+			if d.Check != nil {
+				switch d.Check(d, text, lower, start, end) {
+				case ctxReject:
+					return
+				case ctxPending:
+					if _, dup := ds.pendingSeen[h]; !dup && len(ds.pending) < maxTrackedValues {
+						if ds.pendingSeen == nil {
+							ds.pendingSeen = map[uint64]struct{}{}
+						}
+						ds.pendingSeen[h] = struct{}{}
+						ds.pending = append(ds.pending, key)
+					}
+					return
+				}
+			} else if needCtx && len(d.Context) > 0 && !hasContext(text, lower, start, end, d.Context) {
 				return
 			}
-			if ds.seen == nil {
-				ds.seen = map[uint64]struct{}{}
-			}
-			if len(ds.seen) < maxTrackedValues {
-				ds.seen[h] = struct{}{}
-			} else {
-				ds.extra++
-			}
-			if len(ds.samples) < 3 {
-				ds.samples = append(ds.samples, d.Mask(v))
-			}
-			if identityDetectors[d.ID] && len(ds.spans) < maxSpanKeys {
-				ds.spans = append(ds.spans, spanKey(v))
-			}
+			ts.count(di, key)
 		}
 		if d.Find != nil {
 			d.Find(text, consider)
@@ -368,12 +461,20 @@ func (ts *textScan) feed(text string, lo, hi int) {
 // threshold over everything fed.
 func (ts *textScan) findings() []Finding {
 	var out []Finding
+	ts.cols.finish()
 	for di, d := range ts.s.detectors {
 		ds := &ts.dets[di]
+		if d.Check != nil {
+			ts.settle(di)
+		}
 		n := len(ds.seen) + ds.extra
 		if n > 0 && n >= max(d.MinCount, 1) {
+			samples := make([]string, 0, len(ds.samples))
+			for _, s := range ds.samples {
+				samples = append(samples, s.masked)
+			}
 			out = append(out, Finding{Detector: d.ID, Name: d.Name, Category: d.Category,
-				Severity: d.Severity.String(), sev: d.Severity, Location: ts.loc, Count: n, Samples: ds.samples, spans: ds.spans})
+				Severity: d.Severity.String(), sev: d.Severity, Location: ts.loc, Count: n, Samples: samples, spans: ds.spans})
 		}
 	}
 	return out
@@ -433,7 +534,7 @@ func hintWindows(text, lower string, hints, fold []string, back, ahead int) [][2
 }
 
 // numberTokens finds runs of digits joined by single '-', ' ' or '.'
-// separators that contain at least 10 digits, padded by one byte on each
+// separators (a '-' with up to two spaces on either side, too) that contain at least 10 digits, padded by one byte on each
 // side so the detectors' non-digit guards still see the neighbours.
 func numberTokens(text string) [][2]int {
 	var out [][2]int
@@ -454,6 +555,20 @@ func numberTokens(text string) [][2]int {
 			if (c == '-' || c == ' ' || c == '.') && j+1 < n && text[j+1] >= '0' && text[j+1] <= '9' {
 				j++
 				continue
+			}
+			k := j
+			for k < n && k-j < 2 && text[k] == ' ' {
+				k++
+			}
+			if k < n && text[k] == '-' {
+				k++
+				for m := k; k < n && k-m < 2 && text[k] == ' '; {
+					k++
+				}
+				if k < n && isDigitByte(text[k]) {
+					j = k
+					continue
+				}
 			}
 			break
 		}
@@ -484,6 +599,12 @@ func numberTokens(text string) [][2]int {
 // particles to words.
 func hasContext(text, lower string, start, end int, kws []string) bool {
 	lo, hi := max(0, start-contextWindow), min(len(lower), end+contextWindow)
+	for lo > 0 && !utf8.RuneStart(lower[lo]) {
+		lo--
+	}
+	for hi < len(lower) && !utf8.RuneStart(lower[hi]) {
+		hi++
+	}
 	for _, k := range kws {
 		if containsKeyword(text, lower, lo, hi, k) {
 			return true
@@ -631,13 +752,19 @@ var personalIdentifiers = map[string]bool{
 }
 
 // businessIdentifiers identify a company (they are in every B2B
-// signature): they do not count toward a combination.
+// signature, and lists of them are ordinary accounting mail): they count
+// toward neither a combination nor bulk.
 var businessIdentifiers = map[string]bool{"kr_biz_reg": true, "kr_corp_reg": true}
 
-// noBulk lists the identity detectors a bulk list of which is not
-// escalated on its own: the addresses of a quoted thread or a To/Cc list
-// are not a dataset (email_address still counts in a combination).
-var noBulk = map[string]bool{"email_address": true}
+// emailBulk is the number of distinct addresses that counts as bulk (or
+// CombineBulk, if that is higher): a quoted thread or a Cc list easily holds
+// 20, a customer list hundreds.
+const emailBulk = 200
+
+// minCombineMobiles is the number of distinct mobile numbers from which
+// they make a combination without another personal identifier: a few are
+// the signatures of a quoted thread.
+const minCombineMobiles = 10
 
 // escalate adds a synthetic high-severity "pii_combination" finding for each
 // location that holds several distinct personal-data types, at least one
@@ -645,8 +772,9 @@ var noBulk = map[string]bool{"email_address": true}
 // names+resident numbers+phones is far riskier than an isolated match, so
 // it should trigger the high-severity action. Each distinct value counts
 // once, as the strongest kind matching it (see spanKey); business
-// registration numbers do not count toward a combination, and email
-// addresses are never promoted as bulk.
+// registration numbers count toward neither a combination nor bulk, email
+// addresses are bulk from emailBulk, and mobile numbers are the personal
+// identifier of a combination from minCombineMobiles.
 func (s *Scanner) escalate(rep *Report) {
 	if !s.opts.CombinePII {
 		return
@@ -661,7 +789,7 @@ func (s *Scanner) escalate(rep *Report) {
 	}
 	type agg struct {
 		findings []*Finding
-		max      int
+		max      int // the largest bulk list
 	}
 	byLoc := map[string]*agg{}
 	var order []string
@@ -677,8 +805,12 @@ func (s *Scanner) escalate(rep *Report) {
 			order = append(order, f.Location)
 		}
 		a.findings = append(a.findings, f)
-		if !noBulk[f.Detector] && f.Count > a.max {
-			a.max = f.Count
+		from := bulk
+		if f.Detector == "email_address" {
+			from = max(bulk, emailBulk)
+		}
+		if !businessIdentifiers[f.Detector] && f.Count >= from {
+			a.max = max(a.max, f.Count)
 		}
 	}
 	var out []Finding
@@ -705,14 +837,15 @@ func (s *Scanner) escalate(rep *Report) {
 			}
 			if own {
 				kinds[f.Detector] = true
-				personal = personal || personalIdentifiers[f.Detector]
+				personal = personal || personalIdentifiers[f.Detector] &&
+					(f.Detector != "kr_mobile" || f.Count >= minCombineMobiles)
 			}
 		}
 		var reason string
 		switch {
 		case len(kinds) >= minPII && personal:
 			reason = fmt.Sprintf("서로 다른 개인정보 %d종이 함께 있음", len(kinds))
-		case a.max >= bulk:
+		case a.max > 0:
 			reason = fmt.Sprintf("동일 개인정보 %d건 이상 대량", a.max)
 		default:
 			continue
