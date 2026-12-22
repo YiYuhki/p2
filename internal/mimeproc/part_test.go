@@ -45,10 +45,9 @@ func refEntity(h textproto.Header, body []byte, depth int, count *int) (*Part, e
 		return nil, fmt.Errorf("no boundary")
 	}
 	split := func(boundary string) error {
-		p.Children, p.Preamble = nil, nil
-		if i := bytes.Index(body, []byte("--"+boundary)); i > 0 {
-			p.Preamble = bytes.TrimRight(body[:i], "\r\n")
-		}
+		// (The preamble is not compared: MultipartReader does not expose
+		// it. See TestRoundTripCorpus for the preamble kept exactly.)
+		p.Children = nil
 		mr := textproto.NewMultipartReader(bytes.NewReader(body), boundary)
 		for {
 			part, err := mr.NextPart()
@@ -94,7 +93,7 @@ func dumpTree(p *Part, b *strings.Builder, depth int) {
 	for f.Next() {
 		fmt.Fprintf(b, "%q:%q;", f.Key(), f.Value())
 	}
-	fmt.Fprintf(b, " body=%q pre=%q n=%d\n", p.Body, p.Preamble, len(p.Children))
+	fmt.Fprintf(b, " body=%q n=%d\n", p.Body, len(p.Children))
 	for _, c := range p.Children {
 		dumpTree(c, b, depth+1)
 	}
@@ -211,7 +210,7 @@ func TestBoundaryCollisionRegenerated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root.Children[0].Body = []byte("contains --x inside\r\n")
+	root.Children[0].Body = []byte("contains\r\n--x inside\r\n")
 	out, err := root.Bytes()
 	if err != nil {
 		t.Fatal(err)
@@ -223,7 +222,7 @@ func TestBoundaryCollisionRegenerated(t *testing.T) {
 	if _, p := re.MediaType(); p["boundary"] == "x" {
 		t.Fatal("colliding boundary kept")
 	}
-	if string(re.Children[0].Body) != "contains --x inside\r\n" {
+	if string(re.Children[0].Body) != "contains\r\n--x inside\r\n" {
 		t.Fatalf("body = %q", re.Children[0].Body)
 	}
 }
@@ -403,7 +402,14 @@ func TestEpilogueKept(t *testing.T) {
 		}
 	}
 
-	p = mustParse(t, []byte("From: a@b.c\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n--M\r\n\r\nx\r\n--M--\r\n--M\r\n"))
+	// Unmodified, the message is written as it is; modified, the
+	// delimiter-like line in its epilogue makes the boundary change.
+	in := "From: a@b.c\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n--M\r\n\r\nx\r\n--M--\r\n--M\r\n"
+	p = mustParse(t, []byte(in))
+	if out, err = p.Bytes(); err != nil || string(out) != in {
+		t.Fatalf("unmodified message changed (%v):\n%s", err, out)
+	}
+	p.Children[0].Body = []byte("y")
 	out, err = p.Bytes()
 	if err != nil {
 		t.Fatal(err)

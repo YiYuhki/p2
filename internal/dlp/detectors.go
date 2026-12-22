@@ -176,6 +176,24 @@ func validBizReg(v string) bool {
 	return check == int(d[9]-'0')
 }
 
+// phoneShapeRE matches a Korean phone number written as one (an area or
+// mobile code 0X(X)-XXX(X)-XXXX, 01X included), which the bank account
+// pattern also matches.
+var phoneShapeRE = regexp.MustCompile(`^0\d{1,2}-\d{3,4}-\d{4}$`)
+
+// bizRegShapeRE is the DDD-DD-DDDDD shape of a business registration number.
+var bizRegShapeRE = regexp.MustCompile(`^\d{3}-\d{2}-\d{5}$`)
+
+// validBankAccount: 10 to 16 digits, not a phone number and not a
+// business registration number (its shape and check digit): those are
+// reported, and counted, as what they are. A 10-digit value written
+// otherwise is not excluded (about one in ten passes the check digit).
+func validBankAccount(v string) bool {
+	d := digits(v)
+	return len(d) >= 10 && len(d) <= 16 && !phoneShapeRE.MatchString(v) &&
+		!(bizRegShapeRE.MatchString(v) && validBizReg(v))
+}
+
 // validCorpReg checks a Korean corporate registration number (법인등록번호,
 // 13 digits, DDDDDD-DDDDDDD) via its check digit.
 func validCorpReg(v string) bool {
@@ -564,9 +582,12 @@ func Builtin() []*Detector {
 			Validate: validCorpReg, Mask: maskMiddle(6, 2)},
 		{ID: "bank_account", Name: "계좌번호", Category: CategoryPII, Severity: SeverityMedium, Digits: true,
 			Re: regexp.MustCompile(nd + `(\d{2,6}-\d{2,6}-\d{2,7}(?:-\d{1,7})?)` + ndE),
-			Context: []string{"계좌", "예금주", "입금", "송금", "account", "은행", "bank", "농협", "국민",
-				"신한", "우리", "하나", "기업", "카카오뱅크", "토스", "새마을", "우체국", "수협", "대출"},
-			Validate: func(v string) bool { d := digits(v); return len(d) >= 10 && len(d) <= 16 },
+			// Bank names that are also ordinary words (우리 "we", 하나 "one",
+			// 기업 "company", 국민, "account manager") only in compound forms.
+			Context: []string{"계좌", "예금주", "입금", "송금", "은행", "bank", "농협", "신한", "우리은행", "하나은행",
+				"기업은행", "ibk", "국민은행", "kb", "카카오뱅크", "토스", "새마을", "우체국", "수협", "대출",
+				"account no", "account number", "bank account"},
+			Validate: validBankAccount,
 			Mask:     maskMiddle(3, 3)},
 		{ID: "iban", Name: "IBAN(해외계좌)", Category: CategoryPII, Severity: SeverityMedium,
 			Re:       regexp.MustCompile(na + `([A-Z]{2}\d{2}[A-Z0-9]{11,30})` + naE),

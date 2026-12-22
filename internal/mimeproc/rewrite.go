@@ -162,10 +162,14 @@ func Extract(root *Part, opts Options) (*Result, error) {
 // without a Content-Type; attachments included) with a line at which
 // Thunderbird would open a uuencode, yEnc or BinHex attachment in one of
 // its readings (see textHasEncodedReading), or with a uuencode transfer
-// encoding. Attached messages are attachments themselves and not
+// encoding, or a multipart preamble or epilogue with such a line (see
+// defangFrames). Attached messages are attachments themselves and not
 // descended.
 func hasEncodedText(p *Part) bool {
 	if p.IsMultipart() {
+		if HasEncodedLine(p.Preamble) || HasEncodedLine(p.Epilogue) {
+			return true // see defangFrames
+		}
 		for _, c := range p.Children {
 			if hasEncodedText(c) {
 				return true
@@ -555,6 +559,45 @@ func validEncrypted(p *Part) bool {
 // walk processes a multipart node and returns true if anything was removed
 // in its subtree.
 func walk(p *Part, opts Options, res *Result) bool {
+	framed := defangFrames(p, opts, res)
+	changed := walkFrom(p, opts, res)
+	return changed || framed
+}
+
+// defangFrames treats the preamble and epilogue of multipart p (relayed
+// as they are) like the text of a kept text/plain body (see defangText):
+// every line Thunderbird would open a uuencode, yEnc or BinHex
+// attachment at gets DefangPrefix in front of it and a decoded copy of
+// each block is quarantined; when the text as defanged would still have
+// such a line, it is quarantined whole (as "preamble.txt" /
+// "epilogue.txt") and removed. It reports whether it changed p.
+func defangFrames(p *Part, opts Options, res *Result) bool {
+	changed := false
+	for _, fr := range []struct {
+		b    *[]byte
+		name string
+	}{{&p.Preamble, "preamble.txt"}, {&p.Epilogue, "epilogue.txt"}} {
+		b := *fr.b
+		if !HasEncodedLine(b) {
+			continue
+		}
+		changed = true
+		quarantineEncoded(b, opts, res, nil, false)
+		out, n := DefangEncodedLines(b, DefangPrefix)
+		if HasEncodedLine(out) {
+			res.Attachments = append(res.Attachments, &Extracted{Filename: fr.name, Names: []string{fr.name},
+				ContentType: "text/plain", Data: append([]byte(nil), b...)})
+			*fr.b = nil
+			continue
+		}
+		*fr.b = out
+		res.Defanged += n
+	}
+	return changed
+}
+
+// walkFrom is walk after the preamble and epilogue.
+func walkFrom(p *Part, opts Options, res *Result) bool {
 	mt, params := p.MediaType()
 
 	if mt == "multipart/signed" {
@@ -682,6 +725,8 @@ func replaceContent(dst, src *Part) {
 	dst.Children = src.Children
 	dst.Preamble = src.Preamble
 	dst.Epilogue = src.Epilogue
+	// src's body as parsed goes with it: unmodified, it is written as it was.
+	dst.Raw, dst.Boundary, dst.closeTail, dst.nl, dst.orig = src.Raw, src.Boundary, src.closeTail, src.nl, src.orig
 }
 
 func isContentHeader(k string) bool {
@@ -1155,31 +1200,49 @@ type Banner struct {
 }
 
 // InsertBanner appends the banner to the text/plain and text/html bodies a
-// client displays (see findBodies). A body it cannot be appended to
+// client displays (see findBody). A body it cannot be appended to
 // without changing its text (see bannerText), or that is signed content,
 // while the other one takes it is wrapped in place (wrapWithBanner, see
-// bannerWrapTarget), so every view shows the banner. If no displayed body
-// is found, or none can be modified, a new banner part is added: a text
-// part no view displays (an inline text/plain beside the body, say) never
-// gets the banner, which would show it a second time.
+// bannerWrapTarget), so every view shows the banner; so is the
+// alternative a view displays that has no body of its type (an HTML client
+// shows alternative[text/plain, multipart/mixed[text/calendar,
+// text/html]]'s mixed), unless the other view's banner is inside it. If no
+// displayed body is found, or none can be modified, a new banner part is
+// added: a text part no view displays (an inline text/plain beside the
+// body, say) never gets the banner, which would show it a second time.
 func InsertBanner(root *Part, b Banner) {
-	var plain, html []int
-	findBodies(root, nil, &plain, &html)
+	plain, plainBody := findBody(root, nil, "text/plain")
+	html, htmlBody := findBody(root, nil, "text/html")
 
-	okPlain := plain != nil && signedAncestor(root, plain) == nil && appendToText(nodeAt(root, plain), b.Text, false)
-	okHTML := html != nil && signedAncestor(root, html) == nil && appendToText(nodeAt(root, html), b.HTML, true)
+	okPlain := plainBody && signedAncestor(root, plain) == nil && appendToText(nodeAt(root, plain), b.Text, false)
+	okHTML := htmlBody && signedAncestor(root, html) == nil && appendToText(nodeAt(root, html), b.HTML, true)
 	if !okPlain && !okHTML {
 		addBannerPart(root, b)
 		return
 	}
-	// At most one of the two is refused here, and its wrap target holds
-	// no other body, so the paths stay valid.
-	if plain != nil && !okPlain {
+	// At most one of the two is refused (or has no body) here, and its
+	// wrap target holds no other body, so the paths stay valid. An
+	// alternative without a body of the view's type that holds the other
+	// view's (bannered) body already shows the banner.
+	if plain != nil && !okPlain && (plainBody || !hasPathPrefix(html, plain)) {
 		wrapWithBanner(nodeAt(root, bannerWrapTarget(root, plain)), bannerLeaf(b, false))
 	}
-	if html != nil && !okHTML {
+	if html != nil && !okHTML && (htmlBody || !hasPathPrefix(plain, html)) {
 		wrapWithBanner(nodeAt(root, bannerWrapTarget(root, html)), bannerLeaf(b, true))
 	}
+}
+
+// hasPathPrefix reports whether path is prefix itself or a path inside it.
+func hasPathPrefix(path, prefix []int) bool {
+	if path == nil || len(path) < len(prefix) {
+		return false
+	}
+	for i, v := range prefix {
+		if path[i] != v {
+			return false
+		}
+	}
+	return true
 }
 
 func nodeAt(root *Part, path []int) *Part {
@@ -1239,7 +1302,7 @@ func signedAncestor(root *Part, path []int) []int {
 }
 
 // bannerWrapTarget is the node to wrap with a banner of its own for the
-// refused displayed body at path body (see findBodies): the body, or the
+// refused displayed body at path body (see findBody): the body, or the
 // outermost multipart/signed it is the content of (which stays intact),
 // lifted through the multipart/related it is the root of (so the related
 // keeps its root, start and type). The parent displays that node, so it
@@ -1271,7 +1334,8 @@ func bannerLeaf(b Banner, isHTML bool) *Part {
 // content headers, body or children byte-identical) and banner; p keeps
 // its non-content headers (p may be the message root).
 func wrapWithBanner(p *Part, banner *Part) {
-	inner := &Part{Body: p.Body, Children: p.Children, Preamble: p.Preamble, Epilogue: p.Epilogue, Raw: p.Raw, Boundary: p.Boundary}
+	inner := &Part{Body: p.Body, Children: p.Children, Preamble: p.Preamble, Epilogue: p.Epilogue, Raw: p.Raw, Boundary: p.Boundary,
+		closeTail: p.closeTail, nl: p.nl, orig: p.orig, defaultType: p.defaultType}
 	fields := p.Header.Fields()
 	for fields.Next() {
 		if isContentHeader(fields.Key()) {
@@ -1280,53 +1344,88 @@ func wrapWithBanner(p *Part, banner *Part) {
 	}
 	clearContentHeaders(p)
 	p.Header.Set("Content-Type", mime.FormatMediaType("multipart/mixed", map[string]string{"boundary": NewBoundary()}))
-	p.Body, p.Preamble, p.Epilogue, p.Raw, p.Boundary = nil, nil, nil, nil, ""
+	p.Body, p.Preamble, p.Epilogue, p.Raw, p.Boundary, p.closeTail, p.nl, p.orig = nil, nil, nil, nil, "", nil, "", nil
 	p.Children = []*Part{inner, banner}
 }
 
-// findBodies sets the paths of the text/plain and text/html leaves a
-// client displays that are not attachments. A leaf is displayed when every
-// step from the root to it is one a client shows: the first child of a
+// findBody returns the path of the leaf of type want (text/plain or
+// text/html) a client preferring that type displays and that is not an
+// attachment, with isBody true. A leaf is displayed when every step from
+// the root to it is one a client shows: the first child of a
 // multipart/mixed (or of any other multipart, multipart/signed included),
-// the root of a multipart/related (relatedRootIndex) or any child of a
-// multipart/alternative. Of the alternatives, the last one holding a body
-// of the type is taken, as clients prefer the last alternative they can
-// show. Encrypted content is not looked into.
-func findBodies(p *Part, path []int, plain, html *[]int) {
+// the root of a multipart/related (relatedRootIndex) or the alternative of
+// a multipart/alternative the client picks: an HTML-preferring client
+// displays the last displayable alternative (see displayableAlternative),
+// a plain-preferring one the last that has a text/plain body (see
+// hasTextBody). When the alternative picked has no displayed leaf of the
+// type, its path is returned with isBody false: the view shows that
+// alternative, so a banner goes beside it. Encrypted content is not looked
+// into.
+func findBody(p *Part, path []int, want string) (found []int, isBody bool) {
 	if p.IsMultipart() {
 		mt, params := p.MediaType()
 		if isEncrypted(mt, params) || len(p.Children) == 0 {
-			return
+			return nil, false
 		}
-		next := func(i int) {
-			findBodies(p.Children[i], append(path[:len(path):len(path)], i), plain, html)
+		next := func(i int) ([]int, bool) {
+			return findBody(p.Children[i], append(path[:len(path):len(path)], i), want)
 		}
 		switch mt {
 		case "multipart/alternative":
 			for i := len(p.Children) - 1; i >= 0; i-- {
-				next(i)
+				c := p.Children[i]
+				if want == "text/html" && !displayableAlternative(c) || want != "text/html" && !hasTextBody(c, want) {
+					continue
+				}
+				if got, ok := next(i); got != nil {
+					return got, ok
+				}
+				return append(path[:len(path):len(path)], i), false
 			}
+			return nil, false
 		case "multipart/related":
-			next(relatedRootIndex(p))
+			return next(relatedRootIndex(p))
 		default:
-			next(0)
+			return next(0)
 		}
-		return
 	}
 	if p.Disposition() == "attachment" {
-		return
+		return nil, false
 	}
-	cp := append([]int{}, path...)
-	switch mt, _ := p.MediaType(); mt {
-	case "text/plain":
-		if *plain == nil {
-			*plain = cp
-		}
-	case "text/html":
-		if *html == nil {
-			*html = cp
-		}
+	if mt, _ := p.MediaType(); mt == want {
+		return append([]int{}, path...), true
 	}
+	return nil, false
+}
+
+// displayableAlternative reports an alternative an HTML-preferring client
+// can display: a text/plain or text/html leaf that is not an attachment,
+// or any multipart that is not encrypted (text/calendar, say, is shown as
+// an invitation beside the body, not instead of it).
+func displayableAlternative(p *Part) bool {
+	mt, params := p.MediaType()
+	if strings.HasPrefix(mt, "multipart/") {
+		return !isEncrypted(mt, params) && len(p.Children) > 0
+	}
+	return (mt == "text/plain" || mt == "text/html") && p.Disposition() != "attachment"
+}
+
+// hasTextBody reports a leaf of type want that is not an attachment anywhere
+// in p (encrypted content not looked into).
+func hasTextBody(p *Part, want string) bool {
+	mt, params := p.MediaType()
+	if strings.HasPrefix(mt, "multipart/") {
+		if isEncrypted(mt, params) {
+			return false
+		}
+		for _, c := range p.Children {
+			if hasTextBody(c, want) {
+				return true
+			}
+		}
+		return false
+	}
+	return mt == want && p.Disposition() != "attachment"
 }
 
 func appendToText(p *Part, banner string, isHTML bool) bool {
@@ -1508,7 +1607,8 @@ func addBannerPart(root *Part, b Banner) {
 		return
 	}
 	// Wrap the existing content into a new multipart/mixed root.
-	inner := &Part{Body: root.Body, Children: root.Children, Preamble: root.Preamble, Epilogue: root.Epilogue}
+	inner := &Part{Body: root.Body, Children: root.Children, Preamble: root.Preamble, Epilogue: root.Epilogue,
+		Raw: root.Raw, Boundary: root.Boundary, closeTail: root.closeTail, nl: root.nl, orig: root.orig, defaultType: root.defaultType}
 	fields := root.Header.Fields()
 	for fields.Next() {
 		if isContentHeader(fields.Key()) {
@@ -1517,6 +1617,6 @@ func addBannerPart(root *Part, b Banner) {
 	}
 	clearContentHeaders(root)
 	root.Header.Set("Content-Type", mime.FormatMediaType("multipart/mixed", map[string]string{"boundary": NewBoundary()}))
-	root.Body, root.Preamble, root.Epilogue = nil, nil, nil
+	root.Body, root.Preamble, root.Epilogue, root.Raw, root.Boundary, root.closeTail, root.nl, root.orig = nil, nil, nil, nil, "", nil, "", nil
 	root.Children = []*Part{alt, inner}
 }

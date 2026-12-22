@@ -220,7 +220,7 @@ func (p *Processor) finish(ctx context.Context, log *slog.Logger, env Envelope, 
 	}
 	root.Header.Add("Received", p.received(env, queueID))
 
-	out, err := root.Bytes()
+	out, err := relayBytes(log, root, modified)
 	if err != nil {
 		log.Error("serialise failed", "err", err)
 		return nil, errTempFail
@@ -250,6 +250,27 @@ func (p *Processor) finish(ctx context.Context, log *slog.Logger, env Envelope, 
 		out = signed
 	}
 	return out, nil
+}
+
+// relayBytes serialises the message to relay. Mail the gateway did not
+// modify (nothing extracted, defanged or bannered; only the header edits
+// above) carries its original body bytes exactly, so DKIM body hashes and
+// S/MIME / PGP signatures over the content still verify: the header is
+// written (unchanged fields as received) and the body is root.Raw. A tree
+// that reports a change in its body anyway is serialised as it is
+// (Part.Bytes keeps every unmodified subtree byte-identical too).
+func relayBytes(log *slog.Logger, root *mimeproc.Part, modified bool) ([]byte, error) {
+	if !modified {
+		if root.BodyUnmodified() {
+			h, err := root.HeaderBytes()
+			if err != nil {
+				return nil, err
+			}
+			return append(h, root.Raw...), nil
+		}
+		log.Warn("unmodified message has a changed MIME tree; relaying the tree as serialised")
+	}
+	return root.Bytes()
 }
 
 // authenticate runs the enabled inbound checks (SPF, DKIM, then DMARC) against

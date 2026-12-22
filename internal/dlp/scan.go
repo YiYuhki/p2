@@ -159,6 +159,10 @@ type Finding struct {
 	Count    int      `json:"count"`   // distinct values
 	Samples  []string `json:"samples"` // masked, at most 3
 	sev      Severity
+	// spans identifies the distinct values found by an identity detector
+	// (see spanKey; at most maxSpanKeys), so pii_combination counts a
+	// value several detectors match once.
+	spans []uint64
 }
 
 func (f Finding) Sev() Severity {
@@ -253,6 +257,32 @@ type detectorScan struct {
 	seen    map[uint64]struct{}
 	extra   int
 	samples []string
+	spans   []uint64 // identity detectors: spanKey of each distinct value
+}
+
+// maxSpanKeys bounds the values remembered per identity detector and
+// location for pii_combination; a detector with more values counts as a
+// kind of its own.
+const maxSpanKeys = 1024
+
+// spanSeed is shared by every scan, so span keys compare across locations
+// scanned separately.
+var spanSeed = maphash.MakeSeed()
+
+// spanKey identifies a matched value across detectors: the digits of a
+// number written with separators (so "214-86-18758" matched as a business
+// registration number and as an account number is one value), else the
+// value itself.
+func spanKey(v string) uint64 {
+	numeric := true
+	for i := 0; i < len(v) && numeric; i++ {
+		c := v[i]
+		numeric = c >= '0' && c <= '9' || c == '-' || c == ' ' || c == '.'
+	}
+	if numeric {
+		return maphash.String(spanSeed, "#"+digits(v))
+	}
+	return maphash.String(spanSeed, v)
 }
 
 func (s *Scanner) newTextScan(loc string) *textScan {
@@ -303,6 +333,9 @@ func (ts *textScan) feed(text string, lo, hi int) {
 			if len(ds.samples) < 3 {
 				ds.samples = append(ds.samples, d.Mask(v))
 			}
+			if identityDetectors[d.ID] && len(ds.spans) < maxSpanKeys {
+				ds.spans = append(ds.spans, spanKey(v))
+			}
 		}
 		if d.Find != nil {
 			d.Find(text, consider)
@@ -340,7 +373,7 @@ func (ts *textScan) findings() []Finding {
 		n := len(ds.seen) + ds.extra
 		if n > 0 && n >= max(d.MinCount, 1) {
 			out = append(out, Finding{Detector: d.ID, Name: d.Name, Category: d.Category,
-				Severity: d.Severity.String(), sev: d.Severity, Location: ts.loc, Count: n, Samples: ds.samples})
+				Severity: d.Severity.String(), sev: d.Severity, Location: ts.loc, Count: n, Samples: ds.samples, spans: ds.spans})
 		}
 	}
 	return out
@@ -572,19 +605,48 @@ func TestRule(pattern, text string, max int) ([]string, error) {
 	return out, nil
 }
 
-// identityDetectors are PII types that on their own identify a person; a
-// location combining several of these (or a bulk list of one) is an
-// identity-revealing dataset and is escalated to high severity.
+// identityDetectors are PII types that identify a person or an
+// organisation; a location combining several of these (or a bulk list of
+// one) can be an identity-revealing dataset and is escalated to high
+// severity (see escalate). identityStrength orders them: a value several
+// of them match counts as the strongest.
 var identityDetectors = map[string]bool{
 	"kr_rrn": true, "kr_passport": true, "kr_driver_license": true, "credit_card": true,
 	"kr_biz_reg": true, "kr_corp_reg": true, "bank_account": true, "iban": true,
 	"kr_mobile": true, "email_address": true,
 }
 
+// identityStrength ranks identityDetectors (lower is stronger).
+var identityStrength = map[string]int{
+	"kr_rrn": 0, "kr_passport": 1, "kr_driver_license": 2, "credit_card": 3, "kr_corp_reg": 4,
+	"kr_biz_reg": 5, "iban": 6, "kr_mobile": 7, "bank_account": 8, "email_address": 9,
+}
+
+// personalIdentifiers identify a natural person by themselves (a mobile
+// number once it is a bulk finding, see its MinCount): a combination
+// needs at least one of them; bank accounts, IBANs and email addresses
+// only count beside one.
+var personalIdentifiers = map[string]bool{
+	"kr_rrn": true, "kr_passport": true, "kr_driver_license": true, "credit_card": true, "kr_mobile": true,
+}
+
+// businessIdentifiers identify a company (they are in every B2B
+// signature): they do not count toward a combination.
+var businessIdentifiers = map[string]bool{"kr_biz_reg": true, "kr_corp_reg": true}
+
+// noBulk lists the identity detectors a bulk list of which is not
+// escalated on its own: the addresses of a quoted thread or a To/Cc list
+// are not a dataset (email_address still counts in a combination).
+var noBulk = map[string]bool{"email_address": true}
+
 // escalate adds a synthetic high-severity "pii_combination" finding for each
-// location that holds several distinct personal-data types, or a bulk list of
-// one. A spreadsheet of names+resident numbers+phones is far riskier than an
-// isolated match, so it should trigger the high-severity action.
+// location that holds several distinct personal-data types, at least one
+// of them a personal identifier, or a bulk list of one. A spreadsheet of
+// names+resident numbers+phones is far riskier than an isolated match, so
+// it should trigger the high-severity action. Each distinct value counts
+// once, as the strongest kind matching it (see spanKey); business
+// registration numbers do not count toward a combination, and email
+// addresses are never promoted as bulk.
 func (s *Scanner) escalate(rep *Report) {
 	if !s.opts.CombinePII {
 		return
@@ -598,43 +660,70 @@ func (s *Scanner) escalate(rep *Report) {
 		bulk = 20
 	}
 	type agg struct {
-		types map[string]bool
-		max   int
+		findings []*Finding
+		max      int
 	}
 	byLoc := map[string]*agg{}
 	var order []string
-	for _, f := range rep.Findings {
+	for i := range rep.Findings {
+		f := &rep.Findings[i]
 		if !identityDetectors[f.Detector] {
 			continue
 		}
 		a := byLoc[f.Location]
 		if a == nil {
-			a = &agg{types: map[string]bool{}}
+			a = &agg{}
 			byLoc[f.Location] = a
 			order = append(order, f.Location)
 		}
-		a.types[f.Detector] = true
-		if f.Count > a.max {
+		a.findings = append(a.findings, f)
+		if !noBulk[f.Detector] && f.Count > a.max {
 			a.max = f.Count
 		}
 	}
+	var out []Finding
 	for _, loc := range order {
 		a := byLoc[loc]
+		// The strongest kind of every value.
+		best := map[uint64]string{}
+		for _, f := range a.findings {
+			for _, k := range f.spans {
+				if b, ok := best[k]; !ok || identityStrength[f.Detector] < identityStrength[b] {
+					best[k] = f.Detector
+				}
+			}
+		}
+		kinds := map[string]bool{}
+		personal := false
+		for _, f := range a.findings {
+			if businessIdentifiers[f.Detector] {
+				continue
+			}
+			own := f.Count > len(f.spans) // values beyond those remembered
+			for _, k := range f.spans {
+				own = own || best[k] == f.Detector
+			}
+			if own {
+				kinds[f.Detector] = true
+				personal = personal || personalIdentifiers[f.Detector]
+			}
+		}
 		var reason string
 		switch {
-		case len(a.types) >= minPII:
-			reason = fmt.Sprintf("서로 다른 개인정보 %d종이 함께 있음", len(a.types))
+		case len(kinds) >= minPII && personal:
+			reason = fmt.Sprintf("서로 다른 개인정보 %d종이 함께 있음", len(kinds))
 		case a.max >= bulk:
 			reason = fmt.Sprintf("동일 개인정보 %d건 이상 대량", a.max)
 		default:
 			continue
 		}
-		rep.Findings = append(rep.Findings, Finding{
+		out = append(out, Finding{
 			Detector: "pii_combination", Name: "개인정보 결합·대량(신원 식별 가능)",
 			Category: CategoryPII, Severity: SeverityHigh.String(), sev: SeverityHigh,
-			Location: loc, Count: len(a.types), Samples: []string{reason},
+			Location: loc, Count: len(kinds), Samples: []string{reason},
 		})
 	}
+	rep.Findings = append(rep.Findings, out...)
 }
 
 // scanState is shared by every entity of one ScanMessage call, nested
@@ -774,6 +863,7 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 			}
 		}
 		if p.IsMultipart() {
+			s.scanFrame(rep, st, prefix, p)
 			mt, _ := p.MediaType()
 			if mt == "multipart/signed" && len(p.Children) == 2 && mimeproc.IsDetachedSignature(p.Children[1]) {
 				// A genuine detached signature is not reported as
@@ -811,23 +901,7 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 			// attachments; also those in an untyped body as transmitted,
 			// whose transfer encoding Thunderbird ignores): text (or a
 			// few bytes) is scanned as text, anything else as a file.
-			for _, f := range bodyEncodedFiles(p, body) {
-				if f.Kind == mimeproc.EncodedBinHex {
-					continue
-				}
-				fname := mimeproc.SanitizeFilename(f.Name)
-				loc := prefix + "본문 내장 첨부 " + fname
-				switch {
-				case decodedIsText(f.Data):
-					rep.Findings = append(rep.Findings, s.ScanText(loc, decodeText(f.Data))...)
-				case s.opts.ScanAttachments:
-					// A block that is not encoder output (prose after a
-					// line that looks like "begin") is inspected all the
-					// same (Thunderbird decodes it), but data of no known
-					// format in it is not reported as uninspectable.
-					s.scanFileAs(rep, st, loc, fname, "", nil, f.Data, f.WellFormed)
-				}
-			}
+			s.scanEncodedFiles(rep, st, prefix+"본문 내장 첨부 ", bodyEncodedFiles(p, body))
 			if s.opts.ScanAttachments && (mimeproc.HasBinHex(body) || mimeproc.HasBinHex(p.Body)) {
 				// Shown as an attachment by Thunderbird, not decoded here.
 				rep.Uninspectable = append(rep.Uninspectable, prefix+"본문: BinHex로 인코딩된 파일이 포함되어 검사할 수 없음")
@@ -1219,6 +1293,51 @@ func bodyEncodedFiles(p *mimeproc.Part, body []byte) []mimeproc.EncodedFile {
 	}
 	add(mimeproc.RawEncodedFiles(p))
 	return fs
+}
+
+// scanEncodedFiles scans the uuencoded / yEnc files found in a text
+// (BinHex is not decoded): text (or a few bytes) as text, anything else
+// as a file, at locPrefix + the file name.
+func (s *Scanner) scanEncodedFiles(rep *Report, st *scanState, locPrefix string, files []mimeproc.EncodedFile) {
+	for _, f := range files {
+		if f.Kind == mimeproc.EncodedBinHex {
+			continue
+		}
+		fname := mimeproc.SanitizeFilename(f.Name)
+		loc := locPrefix + fname
+		switch {
+		case decodedIsText(f.Data):
+			rep.Findings = append(rep.Findings, s.ScanText(loc, decodeText(f.Data))...)
+		case s.opts.ScanAttachments:
+			// A block that is not encoder output (prose after a
+			// line that looks like "begin") is inspected all the
+			// same (Thunderbird decodes it), but data of no known
+			// format in it is not reported as uninspectable.
+			s.scanFileAs(rep, st, loc, fname, "", nil, f.Data, f.WellFormed)
+		}
+	}
+}
+
+// scanFrame scans the preamble and epilogue of multipart p, which are
+// relayed as they are (and which some clients show), when they hold more
+// than white space: as body text, with the files encoded in them.
+func (s *Scanner) scanFrame(rep *Report, st *scanState, prefix string, p *mimeproc.Part) {
+	for _, fr := range []struct {
+		label string
+		b     []byte
+	}{{"프리앰블", p.Preamble}, {"에필로그", p.Epilogue}} {
+		if len(bytes.TrimSpace(fr.b)) == 0 {
+			continue
+		}
+		loc := prefix + "본문 (" + fr.label + ")"
+		text := decodeText(fr.b)
+		rep.Findings = append(rep.Findings, s.ScanText(loc, text)...)
+		notePGPBlocks(rep, loc, []byte(text))
+		s.scanEncodedFiles(rep, st, loc+" 내장 첨부 ", mimeproc.EncodedFiles(fr.b))
+		if s.opts.ScanAttachments && mimeproc.HasBinHex(fr.b) {
+			rep.Uninspectable = append(rep.Uninspectable, loc+": BinHex로 인코딩된 파일이 포함되어 검사할 수 없음")
+		}
+	}
 }
 
 // isMessageData reports whether a message/* body actually looks like a

@@ -557,25 +557,26 @@ func TestBannerWrapsOnlyDisplayedBodies(t *testing.T) {
 }
 
 // clientShows reports whether a client preferring HTML (or plain text)
-// can show p as an alternative: a text leaf it reads, the first child of
-// a multipart/mixed (or other multipart), the root of a related or any
-// alternative.
+// picks p as an alternative: an HTML client takes the last alternative it
+// can display (a text/plain or text/html leaf, or any multipart), a
+// plain-text one the last that holds a text/plain body.
 func clientShows(p *Part, html bool) bool {
 	mt, _ := p.MediaType()
-	switch {
-	case !p.IsMultipart():
-		return mt == "text/plain" || (html && mt == "text/html")
-	case mt == "multipart/alternative":
-		for _, c := range p.Children {
-			if clientShows(c, html) {
-				return true
-			}
+	if !p.IsMultipart() {
+		if p.Disposition() == "attachment" {
+			return false
 		}
-		return false
-	case mt == "multipart/related":
-		return clientShows(p.Children[relatedRootIndex(p)], html)
+		return mt == "text/plain" || (html && mt == "text/html")
 	}
-	return clientShows(p.Children[0], html)
+	if html {
+		return len(p.Children) > 0
+	}
+	for _, c := range p.Children {
+		if clientShows(c, false) {
+			return true
+		}
+	}
+	return false
 }
 
 // clientView is the text a client preferring HTML (or plain text) shows
@@ -618,6 +619,7 @@ func TestBannerInEveryDisplayedView(t *testing.T) {
 	const okHTML = "Content-Type: text/html; charset=us-ascii\r\n\r\n<html><body><p>html body</p></body></html>\r\n"
 	const badPlain = "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\ncaf\xff au lait\r\n"
 	const badHTML = "Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n<html><body><p>caf\xff</p></body></html>\r\n"
+	const calendar = "Content-Type: text/calendar; method=REQUEST; charset=utf-8\r\n\r\nBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"
 	const inlinePlain = "Content-Type: text/plain; charset=us-ascii\r\nContent-Disposition: inline\r\n\r\nnote\r\n"
 	const pdfInline = "Content-Type: application/pdf; name=i.pdf\r\nContent-Disposition: inline; filename=i.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n" + pdfB64 + "\r\n"
 	const pdfAttach = "Content-Type: application/pdf; name=a.pdf\r\nContent-Disposition: attachment; filename=a.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n" + pdfB64 + "\r\n"
@@ -648,6 +650,13 @@ func TestBannerInEveryDisplayedView(t *testing.T) {
 		{"plain refused, html in a nested mixed", multi("mixed", multi("alternative", badPlain, multi("mixed", okHTML, pdfInline)), pdfAttach)},
 		{"apple mail inline layout", multi("alternative", okPlain, multi("mixed", badHTML, pdfInline, okHTML))},
 		{"nested alternative of one html", multi("mixed", multi("alternative", okPlain, multi("alternative", badHTML)), pdfAttach)},
+		// LOW regression: the HTML view (the mixed, the last displayable
+		// alternative) got no banner, findBodies took the html in the
+		// mixed for not displayed and the plain alternative for the body.
+		{"html after a calendar in the last alternative", multi("mixed", multi("alternative", okPlain, multi("mixed", calendar, okHTML)), pdfAttach)},
+		{"alternative ends in a calendar", multi("mixed", multi("alternative", okPlain, okHTML, calendar), pdfAttach)},
+		{"plain only in the first alternative", multi("mixed", multi("alternative", okPlain, multi("mixed", okHTML, calendar)), pdfAttach)},
+		{"html-first alternative order", multi("mixed", multi("alternative", okHTML, okPlain), pdfAttach)},
 	}
 	for _, c := range cases {
 		raw := "From: a@b.c\r\nMIME-Version: 1.0\r\n" + c.body
