@@ -67,6 +67,9 @@ pub trait Store: Send + Sync {
     async fn get_message(&self, id: &str) -> Result<Message>;
     async fn get_attachment(&self, id: &str) -> Result<Attachment>;
     async fn get_attachment_by_token_hash(&self, h: &str) -> Result<Attachment>;
+    /// Records a verdict for a PENDING attachment; a CLEAN/MALICIOUS verdict
+    /// also replaces a timeout ERROR ([`is_timeout_error`]): a late result
+    /// of a backlogged analysis still counts. `Conflict` otherwise.
     async fn set_verdict(
         &self,
         id: &str,
@@ -82,8 +85,12 @@ pub trait Store: Send + Sync {
     /// Bumps attempts/queued_at of a still-PENDING attachment. `Conflict` when
     /// a verdict landed meanwhile (the caller must not enqueue it again).
     async fn mark_requeued(&self, id: &str, at: DateTime<Utc>) -> Result<()>;
+    /// Records that the analyzer fetched a PENDING attachment's content
+    /// (no-op otherwise). `NotFound` for an unknown id.
+    async fn mark_picked(&self, id: &str, at: DateTime<Utc>) -> Result<()>;
     async fn record_download(&self, ev: DownloadEvent) -> Result<()>;
-    /// PENDING attachments queued before `older_than`, oldest `queued_at` first.
+    /// PENDING attachments whose last activity, the later of `queued_at` and
+    /// `picked_at`, is before `older_than`; oldest `queued_at` first.
     async fn list_stale_pending(
         &self,
         older_than: DateTime<Utc>,
@@ -136,6 +143,26 @@ pub trait Store: Send + Sync {
 
     async fn record_admin_action(&self, a: AdminAction) -> Result<()>;
     async fn list_admin_actions(&self, limit: usize, page: Page) -> Result<Vec<AdminAction>>;
+}
+
+/// Key of the janitor's give-up detail marking an ERROR as a timeout (no
+/// analyzer result), which a late CLEAN/MALICIOUS verdict may replace.
+pub const TIMED_OUT: &str = "timed_out";
+
+/// The ERROR verdict was the janitor giving up on a stalled analysis.
+pub fn is_timeout_error(a: &Attachment) -> bool {
+    a.status == Status::Error
+        && a.verdict_detail
+            .as_ref()
+            .and_then(|d| d.get(TIMED_OUT))
+            .and_then(|v| v.as_bool())
+            == Some(true)
+}
+
+/// Whether a verdict with `status` may still be recorded for `a`.
+pub fn accepts_verdict(a: &Attachment, status: Status) -> bool {
+    a.status == Status::Pending
+        || (matches!(status, Status::Clean | Status::Malicious) && is_timeout_error(a))
 }
 
 /// Key of a reused verdict's detail naming the original analysis row.
@@ -203,6 +230,96 @@ pub(crate) mod conformance {
 
     fn id() -> String {
         uuid::Uuid::new_v4().to_string()
+    }
+
+    /// Picks delay staleness; a timeout ERROR yields to a late CLEAN /
+    /// MALICIOUS verdict, nothing else does.
+    pub(crate) async fn picks_and_timeouts(s: std::sync::Arc<dyn Store>) {
+        let now = Utc::now();
+        let queued = now - Duration::hours(1);
+        let m = Message {
+            id: id(),
+            message_id: "<m@x>".into(),
+            mail_from: "a@x".into(),
+            rcpt_to: vec!["b@y".into()],
+            subject: "s".into(),
+            remote_addr: "192.0.2.1".into(),
+            received_at: Some(queued),
+            attachment_count: 3,
+        };
+        let att = |aid: &str| Attachment {
+            id: aid.into(),
+            message_id: m.id.clone(),
+            filename: "a.pdf".into(),
+            content_type: "application/pdf".into(),
+            size: 1,
+            sha256: format!("sha-{aid}"),
+            storage_key: format!("k/{aid}"),
+            token_hash: format!("th-{aid}"),
+            status: Status::Pending,
+            threat_name: String::new(),
+            verdict_detail: None,
+            attempts: 1,
+            created_at: queued,
+            updated_at: queued,
+            queued_at: queued,
+            picked_at: None,
+            analyzed_at: None,
+            expires_at: now + Duration::days(1),
+            download_count: 0,
+            last_downloaded_at: None,
+        };
+        let (p, t, e) = (id(), id(), id());
+        s.create_message(&m, &[att(&p), att(&t), att(&e)])
+            .await
+            .unwrap();
+        let cutoff = now - Duration::minutes(10);
+        let stale = |v: Vec<Attachment>| -> Vec<String> { v.into_iter().map(|a| a.id).collect() };
+        assert!(stale(s.list_stale_pending(cutoff, 10).await.unwrap()).contains(&p));
+        // Picked a minute ago: queued long ago, but not stale.
+        s.mark_picked(&p, now - Duration::minutes(1)).await.unwrap();
+        let a = s.get_attachment(&p).await.unwrap();
+        assert!(a.picked_at.is_some());
+        let listed = stale(s.list_stale_pending(cutoff, 10).await.unwrap());
+        assert!(!listed.contains(&p) && listed.contains(&t));
+        assert!(stale(s.list_stale_pending(now, 10).await.unwrap()).contains(&p));
+        assert_eq!(s.mark_picked(&id(), now).await, Err(StoreError::NotFound));
+
+        // Timeout ERROR (janitor give-up) vs analyzer ERROR.
+        let timeout = serde_json::json!({"reason": "analysis timeout", TIMED_OUT: true});
+        s.set_verdict(&t, Status::Error, "", Some(timeout), now)
+            .await
+            .unwrap();
+        s.set_verdict(
+            &e,
+            Status::Error,
+            "",
+            Some(serde_json::json!({"x": 1})),
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(is_timeout_error(&s.get_attachment(&t).await.unwrap()));
+        assert!(!is_timeout_error(&s.get_attachment(&e).await.unwrap()));
+        // Picks of a final attachment are ignored.
+        s.mark_picked(&t, now).await.unwrap();
+        assert!(s.get_attachment(&t).await.unwrap().picked_at.is_none());
+        assert_eq!(
+            s.set_verdict(&t, Status::Error, "", None, now).await,
+            Err(StoreError::Conflict)
+        );
+        s.set_verdict(&t, Status::Clean, "", None, now)
+            .await
+            .unwrap();
+        assert_eq!(s.get_attachment(&t).await.unwrap().status, Status::Clean);
+        assert_eq!(
+            s.set_verdict(&t, Status::Malicious, "x", None, now).await,
+            Err(StoreError::Conflict)
+        );
+        assert_eq!(
+            s.set_verdict(&e, Status::Clean, "", None, now).await,
+            Err(StoreError::Conflict)
+        );
     }
 
     pub(crate) async fn hold_idempotency(s: std::sync::Arc<dyn Store>) {

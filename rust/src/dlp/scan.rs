@@ -516,6 +516,7 @@ impl Scanner {
                             && (si > 0 || v.bytes().any(|c| !c.is_ascii_digit()));
                         let kw = needs_kw
                             && has_context_chars(
+                                src,
                                 src_lower,
                                 abs_start,
                                 abs_end,
@@ -581,7 +582,7 @@ impl Scanner {
                         }
                         if !d.context.is_empty()
                             && d.needs_context.map(|f| f(v)).unwrap_or(true)
-                            && !has_context(src_lower, abs_start, abs_end, &d.context)
+                            && !has_context(src, src_lower, abs_start, abs_end, &d.context)
                         {
                             continue;
                         }
@@ -1499,9 +1500,16 @@ fn card_spans(s: &str) -> Vec<(usize, usize)> {
                     |g: usize, sep: CardSep, min: usize| len(g) >= min && styles.contains(&sep);
                 // A printed IBAN ("DE87 2253 1911 2628 7215 50"): the group
                 // before is the 2-digit check after a country code.
+                // Exempt only when the whole printed run from the country code
+                // is a valid IBAN (registry length, mod-97) covering this
+                // span: "Card XX12 4532 0151 1283 0366" is still a card.
                 let iban = k > 0 && len(k - 1) == 2 && {
                     let st = chain[k - 1].0;
-                    st >= 2 && b[st - 2].is_ascii_uppercase() && b[st - 1].is_ascii_uppercase()
+                    st >= 2
+                        && b[st - 2].is_ascii_uppercase()
+                        && b[st - 1].is_ascii_uppercase()
+                        && super::detectors::printed_iban_end(&s[st - 2..])
+                            .is_some_and(|e| st - 2 + e >= chain[k + n - 1].1)
                 };
                 if iban {
                     continue;
@@ -1599,37 +1607,38 @@ fn collapse_numbers(text: &str, drop_ws: bool, dash_only: bool) -> String {
     out.push_str(&text[lit..]);
     out
 }
-fn has_context(lower: &str, start: usize, end: usize, kws: &[String]) -> bool {
+/// `raw` is the text `lower` was ASCII-lowercased from (same byte offsets).
+fn has_context(raw: &str, lower: &str, start: usize, end: usize, kws: &[String]) -> bool {
     let lo = snap_down(lower, start.saturating_sub(CONTEXT_WINDOW));
     let hi = snap_up(lower, (end + CONTEXT_WINDOW).min(lower.len()));
-    let win = &lower[lo..hi];
-    kws.iter().any(|k| contains_keyword(win, k))
+    kws.iter()
+        .any(|k| contains_keyword(&raw[lo..hi], &lower[lo..hi], k))
 }
 
-/// Keyword match in a context window. An ASCII keyword must start a word
-/// ("pan" not in "company"/"japan"); a short one (pan, exp, cvv: up to 3
-/// bytes) must also end it ("panel"), a longer one may be a prefix ("cards",
-/// "mastercard"). Non-ASCII (Hangul) keywords match as substrings, since
-/// particles attach to them.
-fn contains_keyword(win: &str, k: &str) -> bool {
-    if k.is_empty() || !k.is_ascii() {
-        return win.contains(k);
+/// Keyword match in a context window (`lower` is `raw` ASCII-lowercased,
+/// same offsets). Keywords longer than 3 bytes match as case-insensitive
+/// substrings ("DebitCard", "giftCardNo", "mastercard"). A short ASCII one
+/// (pan, exp, cvv, cvc, jcb) must be a whole word, where a lowercase→
+/// uppercase transition in the raw text also separates words: "cardPan",
+/// "PAN:" match, "company", "japan", "panel", "PANEL" do not. Non-ASCII
+/// (Hangul) keywords match as substrings, since particles attach to them.
+fn contains_keyword(raw: &str, lower: &str, k: &str) -> bool {
+    if k.len() > 3 || !k.is_ascii() {
+        return lower.contains(k);
     }
-    let b = win.as_bytes();
-    let mut from = 0;
-    while let Some(j) = win[from..].find(k) {
-        let (a, e) = (from + j, from + j + k.len());
-        let starts = a == 0 || !b[a - 1].is_ascii_alphabetic();
-        let ends = k.len() > 3 || e == b.len() || !b[e].is_ascii_alphabetic();
-        if starts && ends {
-            return true;
-        }
-        from = a + 1;
-        while !win.is_char_boundary(from) {
-            from += 1;
-        }
-    }
-    false
+    let r = raw.as_bytes();
+    let alpha = |i: usize| r[i].is_ascii_alphabetic();
+    // A word boundary between bytes i-1 and i.
+    let boundary = |i: usize| {
+        i == 0
+            || i == r.len()
+            || !alpha(i - 1)
+            || !alpha(i)
+            || (r[i - 1].is_ascii_lowercase() && r[i].is_ascii_uppercase())
+    };
+    lower
+        .match_indices(k)
+        .any(|(a, _)| boundary(a) && boundary(a + k.len()))
 }
 
 /// Whether one of `kws` occurs within `chars` characters of [start,end).
@@ -1700,7 +1709,14 @@ fn has_compact_context(
     })
 }
 
-fn has_context_chars(lower: &str, start: usize, end: usize, kws: &[String], chars: usize) -> bool {
+fn has_context_chars(
+    raw: &str,
+    lower: &str,
+    start: usize,
+    end: usize,
+    kws: &[String],
+    chars: usize,
+) -> bool {
     let lo = lower[..start]
         .char_indices()
         .rev()
@@ -1713,8 +1729,8 @@ fn has_context_chars(lower: &str, start: usize, end: usize, kws: &[String], char
         .nth(chars)
         .map(|(i, _)| end + i)
         .unwrap_or(lower.len());
-    let win = &lower[lo..hi];
-    kws.iter().any(|k| contains_keyword(win, k))
+    kws.iter()
+        .any(|k| contains_keyword(&raw[lo..hi], &lower[lo..hi], k))
 }
 
 /// Compiles a candidate rule pattern and returns up to `max` masked matches.
@@ -1773,6 +1789,36 @@ mod tests {
     }
 
     #[test]
+    fn printed_ibans_are_ibans_not_cards() {
+        let s = scanner();
+        let ids = |t: &str| -> Vec<String> {
+            s.scan_text("본문", &normalize_text(t, false))
+                .into_iter()
+                .map(|x| x.detector)
+                .collect()
+        };
+        for t in [
+            "IBAN: DE87 2253 1911 2628 7215 50",
+            "Card IBAN AT23 3427 3174 8622 9229",
+            "Card IBAN AT23 3427 3174 8622 9229 EUR",
+            "IBAN DE89370400440532013000",
+        ] {
+            let got = ids(t);
+            assert!(got.iter().any(|d| d == "iban"), "{t:?}: {got:?}");
+            assert!(!got.iter().any(|d| d == "credit_card"), "{t:?}: {got:?}");
+        }
+        // A fake country code or a bad checksum is no exemption.
+        for t in [
+            "Card XX12 4532 0151 1283 0366",
+            "Card DE12 4532 0151 1283 0366",
+        ] {
+            let got = ids(t);
+            assert!(got.iter().any(|d| d == "credit_card"), "{t:?}: {got:?}");
+            assert!(!got.iter().any(|d| d == "iban"), "{t:?}: {got:?}");
+        }
+    }
+
+    #[test]
     fn card_keywords_match_on_word_starts() {
         let s = scanner();
         let card = |t: &str| {
@@ -1790,6 +1836,19 @@ mod tests {
             ("Expiry 12/27 4532015112830366", true),
             ("credit 4532015112830366", true),
             ("카드번호4532015112830366", true),
+            // camelCase / concatenated keywords (substring for > 3 bytes,
+            // a lowercase→uppercase transition is a word boundary).
+            ("DebitCard: 4532015112830366", true),
+            ("GiftCard 4532015112830366", true),
+            (r#"{"debitCardNumber":"4532015112830366"}"#, true),
+            (r#"{"giftCardNo":"4532015112830366"}"#, true),
+            (r#"{"cardPan":"4532015112830366"}"#, true),
+            (r#"{"userPanValue":"4532015112830366"}"#, true),
+            (r#"{"CVV":"123","n":"4532015112830366"}"#, true),
+            ("ACME COMPANY 4532015112830366", false),
+            ("JAPAN 4532015112830366", false),
+            ("PANEL 4532015112830366", false),
+            ("Japanese company panel 4532015112830366", false),
         ] {
             assert_eq!(card(t), want, "{t:?}");
         }
@@ -1836,6 +1895,8 @@ mod tests {
             // Printed IBANs (country code + check digits before the groups).
             "IBAN: DE87 2253 1911 2628 7215 50",
             "IBAN AT23 3427 3174 8622 9229",
+            "IBAN AT23 3427 3174 8622 9229 EUR",
+            "카드 결제 계좌 IBAN: DE87 2253 1911 2628 7215 50",
             // Part of a longer run of groups: a number table / serial.
             "4111 1111 1111 1111 1234 5678",
             "카드 0000 4111 1111 1111 1111",

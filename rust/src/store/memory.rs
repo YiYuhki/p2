@@ -111,7 +111,7 @@ impl Store for Memory {
     ) -> Result<()> {
         let mut g = self.inner.lock().unwrap();
         let a = g.atts.get_mut(id).ok_or(StoreError::NotFound)?;
-        if a.status != Status::Pending {
+        if !super::accepts_verdict(a, status) {
             return Err(StoreError::Conflict);
         }
         a.status = status;
@@ -167,6 +167,15 @@ impl Store for Memory {
         Ok(())
     }
 
+    async fn mark_picked(&self, id: &str, at: DateTime<Utc>) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        let a = g.atts.get_mut(id).ok_or(StoreError::NotFound)?;
+        if a.status == Status::Pending {
+            a.picked_at = Some(at);
+        }
+        Ok(())
+    }
+
     async fn record_download(&self, ev: DownloadEvent) -> Result<()> {
         let mut g = self.inner.lock().unwrap();
         let a = g
@@ -188,7 +197,11 @@ impl Store for Memory {
         Ok(att_list(
             &g,
             limit,
-            |a| a.status == Status::Pending && a.queued_at < older_than,
+            |a| {
+                a.status == Status::Pending
+                    && a.queued_at < older_than
+                    && a.picked_at.map_or(true, |p| p < older_than)
+            },
             |a| a.queued_at,
         ))
     }
@@ -444,6 +457,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             queued_at: now,
+            picked_at: None,
             analyzed_at: None,
             expires_at: now + Duration::hours(1),
             download_count: 0,
@@ -552,6 +566,11 @@ mod tests {
             exp.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
             ["x", "y"]
         );
+    }
+
+    #[tokio::test]
+    async fn picks_and_timeouts_conformance() {
+        crate::store::conformance::picks_and_timeouts(std::sync::Arc::new(Memory::new())).await;
     }
 
     #[tokio::test]

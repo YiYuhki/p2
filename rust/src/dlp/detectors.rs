@@ -181,9 +181,110 @@ pub fn valid_corp_reg(v: &str) -> bool {
     check == d_at(&d, 12)
 }
 
+/// Total IBAN length for a country code (ISO 13616 registry).
+pub fn iban_length(cc: &str) -> Option<usize> {
+    const REG: &[(&str, usize)] = &[
+        ("AD", 24),
+        ("AE", 23),
+        ("AL", 28),
+        ("AT", 20),
+        ("AZ", 28),
+        ("BA", 20),
+        ("BE", 16),
+        ("BG", 22),
+        ("BH", 22),
+        ("BI", 27),
+        ("BR", 29),
+        ("BY", 28),
+        ("CH", 21),
+        ("CR", 22),
+        ("CY", 28),
+        ("CZ", 24),
+        ("DE", 22),
+        ("DJ", 27),
+        ("DK", 18),
+        ("DO", 28),
+        ("EE", 20),
+        ("EG", 29),
+        ("ES", 24),
+        ("FI", 18),
+        ("FK", 18),
+        ("FO", 18),
+        ("FR", 27),
+        ("GB", 22),
+        ("GE", 22),
+        ("GI", 23),
+        ("GL", 18),
+        ("GR", 27),
+        ("GT", 28),
+        ("HN", 28),
+        ("HR", 21),
+        ("HU", 28),
+        ("IE", 22),
+        ("IL", 23),
+        ("IQ", 23),
+        ("IS", 26),
+        ("IT", 27),
+        ("JO", 30),
+        ("KW", 30),
+        ("KZ", 20),
+        ("LB", 28),
+        ("LC", 32),
+        ("LI", 21),
+        ("LT", 20),
+        ("LU", 20),
+        ("LV", 21),
+        ("LY", 25),
+        ("MC", 27),
+        ("MD", 24),
+        ("ME", 22),
+        ("MK", 19),
+        ("MN", 20),
+        ("MR", 27),
+        ("MT", 31),
+        ("MU", 30),
+        ("NI", 28),
+        ("NL", 18),
+        ("NO", 15),
+        ("OM", 23),
+        ("PK", 24),
+        ("PL", 28),
+        ("PS", 29),
+        ("PT", 25),
+        ("QA", 29),
+        ("RO", 24),
+        ("RS", 22),
+        ("RU", 33),
+        ("SA", 24),
+        ("SC", 31),
+        ("SD", 18),
+        ("SE", 24),
+        ("SI", 19),
+        ("SK", 24),
+        ("SM", 27),
+        ("SO", 23),
+        ("ST", 25),
+        ("SV", 28),
+        ("TL", 23),
+        ("TN", 24),
+        ("TR", 26),
+        ("UA", 29),
+        ("VA", 22),
+        ("VG", 24),
+        ("XK", 20),
+        ("YE", 30),
+    ];
+    REG.iter().find(|(c, _)| *c == cc).map(|&(_, n)| n)
+}
+
+/// A complete IBAN (spaces ignored): known country code, the registry
+/// length for it, alphanumeric, ISO 7064 mod-97 == 1.
 pub fn valid_iban(v: &str) -> bool {
-    let s: String = v.replace(' ', "").to_uppercase();
-    if s.len() < 15 || s.len() > 34 {
+    let s: String = v.replace(' ', "").to_ascii_uppercase();
+    if s.len() < 4 || !s.is_ascii() || iban_length(&s[..2]) != Some(s.len()) {
+        return false;
+    }
+    if !s[2..4].bytes().all(|c| c.is_ascii_digit()) {
         return false;
     }
     let rearranged = format!("{}{}", &s[4..], &s[..4]);
@@ -203,6 +304,38 @@ pub fn valid_iban(v: &str) -> bool {
         }
     }
     rem == 1
+}
+
+/// Byte length of the IBAN at the start of `s` (compact, or printed in
+/// groups of up to 4 alphanumerics separated by single spaces), when its
+/// groups add up exactly to the country's registry length and it passes
+/// [`valid_iban`]. Text after it (a currency, another word) is ignored.
+pub fn printed_iban_end(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.len() < 4 || !b[..2].iter().all(u8::is_ascii_uppercase) {
+        return None;
+    }
+    let want = iban_length(&s[..2])?;
+    let (mut i, mut n) = (0, 0);
+    loop {
+        let st = i;
+        while i < b.len() && (b[i].is_ascii_uppercase() || b[i].is_ascii_digit()) {
+            i += 1;
+        }
+        let g = i - st;
+        // Printed groups are at most 4 long; a compact IBAN is one group.
+        if g == 0 || (g > 4 && !(st == 0 && g == want)) {
+            return None;
+        }
+        n += g;
+        if n == want {
+            return valid_iban(&s[..i]).then_some(i);
+        }
+        if n > want || i + 1 >= b.len() || b[i] != b' ' {
+            return None;
+        }
+        i += 1;
+    }
 }
 
 pub fn valid_card(v: &str) -> bool {
@@ -619,8 +752,13 @@ pub fn builtin() -> Vec<Detector> {
             name: "IBAN(해외계좌)".into(),
             category: CATEGORY_PII.into(),
             severity: Severity::Medium,
-            re: re(&format!(r"{NA}([A-Z]{{2}}\d{{2}}[A-Z0-9]{{11,30}}){NAE}")),
-            validate: Some(valid_iban),
+            // Compact, or printed in single-space separated groups
+            // ("DE87 2253 1911 2628 7215 50"); trailing groups past the
+            // registry length (a currency code) are ignored by the check.
+            re: re(&format!(
+                r"{NA}([A-Z]{{2}}\d{{2}}(?:[A-Z0-9]{{11,30}}|(?: [A-Z0-9]{{1,4}}){{3,8}})){NAE}"
+            )),
+            validate: Some(|v| printed_iban_end(v).is_some()),
             mask: mask_middle(4, 2),
             context: vec![],
             needs_context: None,
@@ -1012,6 +1150,17 @@ mod tests {
     fn iban_mod97() {
         assert!(valid_iban("GB82 WEST 1234 5698 7654 32"));
         assert!(!valid_iban("GB00 WEST 1234 5698 7654 32"));
+        // Registry length and country code are enforced.
+        assert!(valid_iban("DE89370400440532013000"));
+        assert!(!valid_iban("DE8937040044053201300"));
+        assert!(!valid_iban("XX89370400440532013000"));
+        assert_eq!(
+            printed_iban_end("DE87 2253 1911 2628 7215 50 EUR"),
+            Some(27)
+        );
+        assert_eq!(printed_iban_end("AT23 3427 3174 8622 9229"), Some(24));
+        assert_eq!(printed_iban_end("DE12 4532 0151 1283 0366"), None);
+        assert_eq!(printed_iban_end("XX12 4532 0151 1283 0366"), None);
     }
 
     #[test]

@@ -183,6 +183,13 @@ pub struct Rewrite {
 pub struct Dkim {
     pub verify_inbound: bool,
     pub strip_original: bool,
+    /// dkim.sign: re-sign only rewritten mail whose original DMARC passed.
+    /// Inbound mail is DKIM-signed with this domain key only when the
+    /// gateway changed it (attachments quarantined or forged headers
+    /// stripped, which can break the original signature) *and* our own
+    /// DMARC evaluation passed for every header From domain. Unmodified
+    /// mail and mail failing DMARC (e.g. a spoofed own-domain From) are
+    /// never signed; requires dmarc.verify_inbound.
     pub sign: bool,
     pub domain: String,
     pub selector: String,

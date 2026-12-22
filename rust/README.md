@@ -9,7 +9,8 @@ A ground-up Rust reimplementation of the Go `secmail` secure mail gateway
 - **Inbound SMTP proxy** (STARTTLS, DNSBL, greylisting, per-IP rate limit):
   SPF/DKIM/DMARC verification, optional DMARC enforcement, attachment
   quarantine with a structural MIME rewrite and download banner,
-  `Authentication-Results` + `Received`, ARC sealing and gateway DKIM signing.
+  `Authentication-Results` + `Received`, ARC sealing and gateway DKIM signing
+  (`dkim.sign`: re-sign only rewritten mail whose original DMARC passed).
 - **Outbound DLP proxy**: scan, then relay, hold for review, or block.
 - **Recipient portal** (HTTP or HTTPS): token-gated downloads, OTP/header
   authentication, DLP review pages and the admin dashboard. Releasing a held

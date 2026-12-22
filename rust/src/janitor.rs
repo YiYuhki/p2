@@ -482,6 +482,10 @@ pub fn job_for(a: &Attachment, storage: &dyn Storage, advertise_url: &str) -> Jo
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SweepStats {
     pub requeued: usize,
+    /// Stalled analyses whose job was never picked up since it was queued
+    /// (still waiting in a backlog): the attempt is counted, no duplicate
+    /// job is enqueued.
+    pub waiting: usize,
     pub gave_up: usize,
     pub expired: usize,
     pub holds_expired: usize,
@@ -506,8 +510,13 @@ impl Janitor {
             });
         for mut a in stale {
             if a.attempts >= self.max_attempts {
-                let detail =
-                    serde_json::json!({"reason": "analysis timeout", "attempts": a.attempts});
+                // Marked as a timeout: a late CLEAN/MALICIOUS verdict from
+                // a backlogged analyzer still replaces it.
+                let detail = serde_json::json!({
+                    "reason": "analysis timeout",
+                    (crate::store::TIMED_OUT): true,
+                    "attempts": a.attempts,
+                });
                 match self
                     .store
                     .set_verdict(&a.id, Status::Error, "", Some(detail), now)
@@ -527,7 +536,18 @@ impl Janitor {
                     continue;
                 }
             }
+            // Only enqueue another job when the last one was demonstrably
+            // taken (content fetched since it was queued: the analysis
+            // stalled or crashed), or once for the original job in case it
+            // was lost. A job never picked up is still in the backlog;
+            // more copies would only pile up behind it.
+            let picked = a.picked_at.is_some_and(|p| p >= a.queued_at);
+            let first = a.attempts <= 1;
             a.attempts += 1;
+            if !picked && !first {
+                st.waiting += 1;
+                continue;
+            }
             match self
                 .queue
                 .enqueue(
@@ -774,6 +794,7 @@ mod tests {
             created_at: created,
             updated_at: created,
             queued_at: created,
+            picked_at: None,
             analyzed_at: None,
             expires_at: expires,
             download_count: 0,
@@ -1102,6 +1123,72 @@ mod tests {
         assert_eq!(h.status, HoldStatus::Released);
         assert_eq!(h.reason, RELAY_UNKNOWN);
         assert!(storage.get("holds/q3").await.is_ok(), "copy kept");
+    }
+
+    /// A backlogged analyzer: staleness runs from the last pick, a job never
+    /// picked up is not duplicated, and a result arriving after the janitor
+    /// gave up still replaces the timeout ERROR.
+    #[tokio::test]
+    async fn backlog_does_not_pile_jobs_and_late_verdicts_apply() {
+        let (store, storage, queue) = deps().await;
+        let now = Utc::now();
+        let old = now - chrono::Duration::hours(1);
+        let far = now + chrono::Duration::days(1);
+        let picked = |id: &str, at: DateTime<Utc>| Attachment {
+            picked_at: Some(at),
+            ..att(id, old, 2, far)
+        };
+        let gave_up = uuid::Uuid::new_v4().to_string();
+        store
+            .create_message(
+                &msg(),
+                &[
+                    att("waiting", old, 2, far),
+                    picked("stalled", now - chrono::Duration::minutes(30)),
+                    picked("working", now - chrono::Duration::minutes(1)),
+                    att(&gave_up, old, 3, far),
+                ],
+            )
+            .await
+            .unwrap();
+        let j = Janitor {
+            store: store.clone(),
+            storage,
+            queue: queue.clone(),
+            analysis_timeout: Duration::from_secs(600),
+            max_attempts: 3,
+            audit_retention: None,
+            advertise_url: String::new(),
+            hold_notifier: None,
+        };
+        let st = j.sweep_once(now).await;
+        assert_eq!((st.requeued, st.waiting, st.gave_up), (1, 1, 1), "{st:?}");
+        let jobs: Vec<String> = queue
+            .snapshot()
+            .into_iter()
+            .map(|j| j.attachment_id)
+            .collect();
+        assert_eq!(jobs, ["stalled"]);
+        // Never picked: the attempt counts, its queued job is not copied.
+        assert_eq!(store.get_attachment("waiting").await.unwrap().attempts, 3);
+        // Picked a minute ago: still being analyzed, untouched.
+        assert_eq!(store.get_attachment("working").await.unwrap().attempts, 2);
+        // Given up as a timeout; the backlogged analyzer's CLEAN still lands.
+        let a = store.get_attachment(&gave_up).await.unwrap();
+        assert!(crate::store::is_timeout_error(&a), "{a:?}");
+        let h = VerdictHandler::new(store.clone(), Arc::new(Metrics::new()));
+        h.apply(&Verdict {
+            attachment_id: gave_up.clone(),
+            status: Status::Clean,
+            threat_name: String::new(),
+            detail: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            store.get_attachment(&gave_up).await.unwrap().status,
+            Status::Clean
+        );
     }
 
     #[tokio::test]

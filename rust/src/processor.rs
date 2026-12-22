@@ -8,7 +8,9 @@
 //! 3. Attachments are quarantined and replaced by download links.
 //! 4. Authentication-Results and Received are added, the message is ARC-sealed
 //!    with the real results (set i=n+1, asserting the validated chain status
-//!    of any existing ARC sets), then optionally DKIM-signed by the gateway.
+//!    of any existing ARC sets). With `dkim.sign` the gateway re-signs only
+//!    rewritten mail whose original DMARC passed (never unmodified mail, and
+//!    never mail failing DMARC, such as a spoofed own-domain From).
 //!
 //! Everything proportional to the message size (hashing, MIME parsing,
 //! extraction, banner insertion) runs on the blocking pool.
@@ -61,6 +63,9 @@ pub struct InboundProcessor {
 struct AuthOutcome {
     results: String,
     dmarc_rejects: bool,
+    /// Our own DMARC evaluation passed for every header From domain (and
+    /// there was at least one). Gates inbound DKIM re-signing.
+    dmarc_pass: bool,
     /// Status of the message's existing ARC chain (when sealing).
     arc: ChainStatus,
 }
@@ -128,6 +133,7 @@ impl InboundProcessor {
             }
         }
         let mut rejects = false;
+        let mut dmarc_pass = false;
         if let Some(ev) = &a.dmarc {
             if spf.is_some() || a.dkim.is_some() {
                 let sigs: Vec<crate::dmarc::Signature> = dkim
@@ -149,6 +155,7 @@ impl InboundProcessor {
                     methods.push("dmarc=permerror (too many From domains)".into());
                     rejects = a.enforce_dmarc;
                 } else {
+                    dmarc_pass = !domains.is_empty();
                     let targets = if domains.is_empty() {
                         vec![String::new()]
                     } else {
@@ -162,6 +169,7 @@ impl InboundProcessor {
                         // legitimate mail.
                         rejects |=
                             a.enforce_dmarc && res.verdict == "fail" && res.policy == "reject";
+                        dmarc_pass &= res.verdict == "pass";
                     }
                 }
             }
@@ -173,6 +181,7 @@ impl InboundProcessor {
         AuthOutcome {
             results,
             dmarc_rejects: rejects,
+            dmarc_pass,
             arc,
         }
     }
@@ -231,6 +240,9 @@ impl MessageProcessor for InboundProcessor {
         })
         .await
         .map_err(|_| ProcessError::TempFail)?;
+        // Whether we changed the message (forged headers stripped or
+        // attachments quarantined), i.e. may have broken its original DKIM.
+        let mut modified = stripped.is_some();
         let cleaned = match stripped {
             Some(v) => Bytes::from(v),
             None => raw,
@@ -245,6 +257,7 @@ impl MessageProcessor for InboundProcessor {
                 match s.quarantine_shared(env, cleaned.clone(), rename).await? {
                     Some(q) => {
                         drop(cleaned);
+                        modified = true;
                         Bytes::from(q)
                     }
                     None => cleaned,
@@ -285,7 +298,14 @@ impl MessageProcessor for InboundProcessor {
             .await
             .map_err(|_| ProcessError::TempFail)?;
         }
-        if let Some(signer) = &self.opts.signer {
+        // Inbound mail is internet mail: our domain key must never vouch for
+        // it on its own. Re-sign only a message we rewrote (its original
+        // signature may no longer verify) whose original authentication was
+        // trustworthy, i.e. our DMARC evaluation passed for every From
+        // domain. Unmodified mail keeps its own signatures (ARC carries our
+        // results); a spoofed From is never signed.
+        let resign = modified && auth.dmarc_pass;
+        if let (Some(signer), true) = (&self.opts.signer, resign) {
             let signer = signer.clone();
             out = tokio::task::spawn_blocking(move || signer.sign(&out))
                 .await
@@ -634,16 +654,164 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn gateway_dkim_signature_verifies_downstream() {
-        let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 1024).unwrap();
+    /// A gateway signing key and its published DKIM TXT record.
+    fn gw_key() -> (rsa::PrivateKey, String) {
         use base64::Engine;
         use rsa::pkcs8::EncodePublicKey;
+        let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 1024).unwrap();
         let txt = format!(
             "v=DKIM1; k=rsa; p={}",
             base64::engine::general_purpose::STANDARD
                 .encode(key.to_public_key().to_public_key_der().unwrap().as_bytes())
         );
+        (key, txt)
+    }
+
+    /// Internet view: example.com authenticates via SPF, corp.test (our
+    /// domain) publishes -all and p=reject, plus the gateway key.
+    fn signing_world(txt: &str) -> Static {
+        Static::default()
+            .with_txt("example.com", &["v=spf1 ip4:192.0.2.0/24 -all"])
+            .with_txt("_dmarc.example.com", &["v=DMARC1; p=reject"])
+            .with_txt("corp.test", &["v=spf1 ip4:198.51.100.0/24 -all"])
+            .with_txt("_dmarc.corp.test", &["v=DMARC1; p=reject"])
+            .with_txt("gw._domainkey.corp.test", &[txt])
+    }
+
+    fn signing_processor(
+        r: Static,
+        key: rsa::PrivateKey,
+        arc: Option<Arc<Sealer>>,
+    ) -> InboundProcessor {
+        InboundProcessor::with_options(
+            None,
+            arc,
+            Options {
+                hostname: "gw.corp.test".into(),
+                auth: auth(r, false),
+                signer: Some(Arc::new(crate::dkim::Signer::new("corp.test", "gw", key))),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn has_dkim_signature(out: &[u8]) -> bool {
+        let s = String::from_utf8_lossy(out);
+        let head = &s[..s.find("\r\n\r\n").unwrap_or(s.len())];
+        head.to_ascii_lowercase().contains("\ndkim-signature:")
+            || head.to_ascii_lowercase().starts_with("dkim-signature:")
+    }
+
+    /// Rewritten (forged gateway headers stripped) and DMARC-authenticated:
+    /// re-signed, and the signature verifies downstream.
+    #[tokio::test]
+    async fn gateway_dkim_signature_verifies_downstream() {
+        let (key, txt) = gw_key();
+        let r = signing_world(&txt);
+        let p = signing_processor(r.clone(), key, None);
+        let out = p.process(&env(), MSG).await.unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("dmarc=pass header.from=example.com"));
+        assert!(has_dkim_signature(&out));
+        let v = crate::dkim::verify(&out, &r).await;
+        assert_eq!(v[0].value, "pass");
+        assert_eq!(v[0].domain, "corp.test");
+    }
+
+    /// Rewritten by attachment quarantine and DMARC-authenticated: signed
+    /// and verifies; the same sender without an attachment is not signed.
+    #[tokio::test]
+    async fn quarantined_authenticated_message_is_signed() {
+        let dir = std::env::temp_dir().join(format!("secmail-proc-{}", uuid::Uuid::new_v4()));
+        let svc = Arc::new(Service::new(
+            Arc::new(crate::store::Memory::new()),
+            Arc::new(
+                crate::storage::Fs::new(dir.to_str().unwrap())
+                    .await
+                    .unwrap(),
+            ),
+            Arc::new(crate::queue::Memory::new()),
+            Arc::new(Metrics::new()),
+            "https://sec.test".into(),
+            std::time::Duration::from_secs(3600),
+            "gw".into(),
+            &[],
+        ));
+        let (key, txt) = gw_key();
+        let r = signing_world(&txt);
+        let p = InboundProcessor::with_options(
+            Some(svc),
+            None,
+            Options {
+                hostname: "gw.corp.test".into(),
+                auth: auth(r.clone(), false),
+                strip_original_dkim: true,
+                signer: Some(Arc::new(crate::dkim::Signer::new("corp.test", "gw", key))),
+                ..Default::default()
+            },
+        );
+        let with_att = "From: Alice <alice@example.com>\r\nSubject: s\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"B\"\r\n\r\n\
+             --B\r\nContent-Type: text/plain\r\n\r\nsee file\r\n\
+             --B\r\nContent-Type: application/pdf; name=\"a.pdf\"\r\n\
+             Content-Disposition: attachment; filename=\"a.pdf\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--B--\r\n";
+        let out = p.process(&env(), with_att.as_bytes()).await.unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("attachments=1"));
+        assert!(has_dkim_signature(&out));
+        let v = crate::dkim::verify(&out, &r).await;
+        assert!(v
+            .iter()
+            .any(|x| x.value == "pass" && x.domain == "corp.test"));
+        let plain = b"From: Alice <alice@example.com>\r\nSubject: s\r\n\r\nhello\r\n";
+        assert!(!has_dkim_signature(
+            &p.process(&env(), plain).await.unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unmodified_authenticated_message_is_not_signed() {
+        let (key, txt) = gw_key();
+        let p = signing_processor(signing_world(&txt), key, None);
+        let msg =
+            b"From: Alice <alice@example.com>\r\nTo: bob@corp.test\r\nSubject: hi\r\n\r\nhello\r\n";
+        let out = p.process(&env(), msg).await.unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("dmarc=pass header.from=example.com"));
+        assert!(!has_dkim_signature(&out));
+    }
+
+    /// Spoofed own-domain From from an internet host (SPF fail, no DKIM,
+    /// DMARC fail, not enforced): never signed, rewritten or not, so a
+    /// downstream DMARC check cannot pass on our signature.
+    #[tokio::test]
+    async fn spoofed_own_domain_from_is_not_signed() {
+        let (key, txt) = gw_key();
+        let r = signing_world(&txt);
+        let p = signing_processor(r.clone(), key, None);
+        let e = Envelope {
+            mail_from: "ceo@corp.test".into(),
+            rcpt_to: vec!["cfo@corp.test".into()],
+            remote_addr: "203.0.113.66:40000".into(),
+            helo: "attacker.example".into(),
+            tls: false,
+        };
+        for msg in [
+            &b"From: CEO <ceo@corp.test>\r\nTo: cfo@corp.test\r\nSubject: urgent wire\r\n\r\nPlease wire 50k today.\r\n"[..],
+            // Rewritten too (forged marker stripped): still not signed.
+            b"From: CEO <ceo@corp.test>\r\nX-SecMail-Processed: x\r\nSubject: urgent\r\n\r\nwire\r\n",
+            // An unrelated From that fails DMARC is not vouched for either.
+            b"From: a@example.com\r\nX-SecMail-Processed: x\r\n\r\nhi\r\n",
+        ] {
+            let out = p.process(&e, msg).await.unwrap();
+            assert!(String::from_utf8_lossy(&out).contains("dmarc=fail"));
+            assert!(!has_dkim_signature(&out), "{}", String::from_utf8_lossy(msg));
+            assert!(crate::dkim::verify(&out, &r)
+                .await
+                .iter()
+                .all(|v| v.value != "pass"));
+        }
+        // Without a DMARC evaluation nothing is trustworthy: not signed.
+        let (key, _) = gw_key();
         let p = InboundProcessor::with_options(
             None,
             None,
@@ -653,11 +821,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let out = p.process(&env(), MSG).await.unwrap();
-        let r = Static::default().with_txt("gw._domainkey.corp.test", &[&txt]);
-        let v = crate::dkim::verify(&out, &r).await;
-        assert_eq!(v[0].value, "pass");
-        assert_eq!(v[0].domain, "corp.test");
+        assert!(!has_dkim_signature(&p.process(&env(), MSG).await.unwrap()));
     }
 
     #[test]
@@ -714,28 +878,13 @@ mod tests {
 
     #[tokio::test]
     async fn arc_sealed_and_signed_output_verifies() {
-        use base64::Engine;
-        use rsa::pkcs8::EncodePublicKey;
-        let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 1024).unwrap();
-        let txt = format!(
-            "v=DKIM1; k=rsa; p={}",
-            base64::engine::general_purpose::STANDARD
-                .encode(key.to_public_key().to_public_key_der().unwrap().as_bytes())
-        );
+        let (key, txt) = gw_key();
         let arc_key = rsa::PrivateKey::new(&mut getrandom::SysRng, 1024).unwrap();
         let sealer = Sealer::new("corp.test", "arc", "gw.corp.test", arc_key).unwrap();
-        let p = InboundProcessor::with_options(
-            None,
-            Some(Arc::new(sealer)),
-            Options {
-                hostname: "gw.corp.test".into(),
-                signer: Some(Arc::new(crate::dkim::Signer::new("corp.test", "gw", key))),
-                ..Default::default()
-            },
-        );
+        let r = signing_world(&txt);
+        let p = signing_processor(r.clone(), key, Some(Arc::new(sealer)));
         let out = p.process(&env(), MSG).await.unwrap();
         assert!(String::from_utf8_lossy(&out).contains("ARC-Seal: i=1;"));
-        let r = Static::default().with_txt("gw._domainkey.corp.test", &[&txt]);
         assert_eq!(crate::dkim::verify(&out, &r).await[0].value, "pass");
     }
 }

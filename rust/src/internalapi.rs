@@ -239,8 +239,12 @@ async fn attachment_verdict(
         Err(r) => return r,
     };
     // Duplicate result for a finalized attachment: 409 (the analyzer treats
-    // it as success). The store transition is the real guard against races.
-    if att.status != Status::Pending {
+    // it as success). A CLEAN/MALICIOUS result for an attachment the janitor
+    // gave up on (timeout ERROR) is still applied. The store transition is
+    // the real guard against races.
+    let late_ok = matches!(body.status.as_str(), "CLEAN" | "MALICIOUS")
+        && crate::store::is_timeout_error(&att);
+    if att.status != Status::Pending && !late_ok {
         return err(
             StatusCode::CONFLICT,
             "attachment already has a final status",
@@ -350,6 +354,13 @@ async fn attachment_content(
     };
     if a.status == Status::Expired {
         return err(StatusCode::GONE, "expired").into_response();
+    }
+    // The analyzer is working on it now: stale-analysis detection runs
+    // from here, not from when the job was queued (best effort).
+    if a.status == Status::Pending {
+        if let Err(e) = st.store.mark_picked(&a.id, chrono::Utc::now()).await {
+            eprintln!("internalapi: mark picked {}: {e}", a.id);
+        }
     }
     let stream = match storage.get_stream(&a.storage_key).await {
         Ok(s) => s,
@@ -741,6 +752,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             queued_at: Utc::now(),
+            picked_at: None,
             analyzed_at: None,
             expires_at: Utc::now() + chrono::Duration::hours(1),
             download_count: 0,
@@ -862,6 +874,59 @@ mod tests {
         assert_eq!(
             store.get_attachment(&a).await.unwrap().status,
             Status::Malicious
+        );
+    }
+
+    /// A result arriving after the janitor gave up (timeout ERROR) is
+    /// applied; any other final status still answers 409.
+    #[tokio::test]
+    async fn late_verdict_replaces_timeout_error() {
+        let (addr, store) = serve().await;
+        let (t, e) = (
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+        );
+        seed_pending(&store, &[&t, &e]).await;
+        let timeout = json!({"reason": "analysis timeout", "timed_out": true, "attempts": 3});
+        store
+            .set_verdict(&t, Status::Error, "", Some(timeout), Utc::now())
+            .await
+            .unwrap();
+        store
+            .set_verdict(
+                &e,
+                Status::Error,
+                "",
+                Some(json!({"engine": "x"})),
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let post = |id: &str, status: &str| {
+            let (addr, path) = (
+                addr.clone(),
+                format!("/internal/v1/attachments/{id}/verdict"),
+            );
+            let body = format!(r#"{{"status":"{status}"}}"#);
+            async move { request(&addr, "POST", &path, Some(ANALYZER), &body).await.0 }
+        };
+        // A late ERROR does not replace the timeout marker.
+        assert_eq!(post(&t, "ERROR").await, 409);
+        assert_eq!(post(&t, "CLEAN").await, 200);
+        let a = store.get_attachment(&t).await.unwrap();
+        assert_eq!(a.status, Status::Clean);
+        assert!(!crate::store::is_timeout_error(&a));
+        // Now final: a further result conflicts and changes nothing.
+        assert_eq!(post(&t, "MALICIOUS").await, 409);
+        assert_eq!(
+            store.get_attachment(&t).await.unwrap().status,
+            Status::Clean
+        );
+        // An analyzer ERROR is final.
+        assert_eq!(post(&e, "CLEAN").await, 409);
+        assert_eq!(
+            store.get_attachment(&e).await.unwrap().status,
+            Status::Error
         );
     }
 
@@ -1095,9 +1160,12 @@ Content-Transfer-Encoding: base64\r\n\r\n{b64}\r\n--B--\r\n"
         // Admin token is not the analyzer token.
         let (code, _, _) = raw_req(&addr, &content_path, ADMIN).await;
         assert_eq!(code, 401);
+        assert!(store.get_attachment(id).await.unwrap().picked_at.is_none());
         let (code, head, body) = raw_req(&addr, &content_path, ANALYZER).await;
         assert_eq!(code, 200);
         assert_eq!(body, payload, "decrypted plaintext served");
+        // The fetch records the pick (stale detection runs from it).
+        assert!(store.get_attachment(id).await.unwrap().picked_at.is_some());
         let sum: String = sha2::Sha256::digest(&body)
             .iter()
             .map(|b| format!("{b:02x}"))

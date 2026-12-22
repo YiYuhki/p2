@@ -49,6 +49,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "migrations/006_hold_idempotency.sql",
         include_str!("../../migrations/006_hold_idempotency.sql"),
     ),
+    (
+        "migrations/007_analysis_pick.sql",
+        include_str!("../../migrations/007_analysis_pick.sql"),
+    ),
 ];
 
 /// Advisory lock id serialising migrations (matches the Go service).
@@ -56,7 +60,8 @@ const MIGRATION_LOCK_ID: i64 = 0x5ec3a11;
 
 const ATTACHMENT_COLS: &str = "id::text, message_id::text, filename, content_type, size, \
      sha256::text, storage_key, token_hash::text, status, threat_name, verdict_detail, attempts, \
-     created_at, updated_at, queued_at, analyzed_at, expires_at, download_count, last_downloaded_at";
+     created_at, updated_at, queued_at, analyzed_at, expires_at, download_count, last_downloaded_at, \
+     picked_at";
 
 const HOLD_COLS: &str = "id::text, token_hash::text, mail_from, rcpt_to, subject, storage_key, \
      size, NULLIF(findings, 'null'::jsonb), status, created_at, expires_at, decided_at, \
@@ -398,6 +403,7 @@ fn scan_attachment(r: &Row) -> Result<Attachment> {
         created_at: r.try_get(12).map_err(other)?,
         updated_at: r.try_get(13).map_err(other)?,
         queued_at: r.try_get(14).map_err(other)?,
+        picked_at: r.try_get(19).map_err(other)?,
         analyzed_at: r.try_get(15).map_err(other)?,
         expires_at: r.try_get(16).map_err(other)?,
         download_count: r.try_get(17).map_err(other)?,
@@ -424,6 +430,7 @@ fn expiry_stub(id: String, storage_key: String, now: DateTime<Utc>) -> Attachmen
         created_at: now,
         updated_at: now,
         queued_at: now,
+        picked_at: None,
         analyzed_at: None,
         expires_at: now,
         download_count: 0,
@@ -650,10 +657,16 @@ impl Store for Postgres {
         }
         let n = self
             .execute(
+                // PENDING, or a CLEAN/MALICIOUS verdict arriving late for an
+                // attachment the janitor gave up on (timeout ERROR).
                 "UPDATE attachments
                  SET status = $2, threat_name = $3, verdict_detail = $4,
                      analyzed_at = $5, updated_at = $5
-                 WHERE id = $1::text::uuid AND status = 'PENDING'",
+                 WHERE id = $1::text::uuid
+                   AND (status = 'PENDING'
+                        OR ($2 IN ('CLEAN', 'MALICIOUS') AND status = 'ERROR'
+                            AND COALESCE(jsonb_typeof(verdict_detail) = 'object'
+                                         AND verdict_detail->>'timed_out' = 'true', false)))",
                 &[&id, &status.as_str(), &threat, &detail, &at],
             )
             .await?;
@@ -703,6 +716,23 @@ impl Store for Postgres {
         Ok(())
     }
 
+    async fn mark_picked(&self, id: &str, at: DateTime<Utc>) -> Result<()> {
+        if !valid_uuid(id) {
+            return Err(StoreError::NotFound);
+        }
+        let n = self
+            .execute(
+                "UPDATE attachments SET picked_at = $2
+                 WHERE id = $1::text::uuid AND status = 'PENDING'",
+                &[&id, &at],
+            )
+            .await?;
+        if n == 0 && !self.exists("attachments", id).await? {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
     async fn record_download(&self, ev: DownloadEvent) -> Result<()> {
         if !valid_uuid(&ev.attachment_id) {
             return Err(StoreError::NotFound);
@@ -743,7 +773,9 @@ impl Store for Postgres {
     ) -> Result<Vec<Attachment>> {
         let sql = format!(
             "SELECT {ATTACHMENT_COLS} FROM attachments
-             WHERE status = 'PENDING' AND queued_at < $1 ORDER BY queued_at LIMIT $2"
+             WHERE status = 'PENDING' AND queued_at < $1
+               AND (picked_at IS NULL OR picked_at < $1)
+             ORDER BY queued_at LIMIT $2"
         );
         self.attachments(&sql, &[&older_than, &limit_param(limit)])
             .await
@@ -1184,6 +1216,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             queued_at: now,
+            picked_at: None,
             analyzed_at: None,
             expires_at: now + Duration::hours(1),
             download_count: 0,
@@ -1624,6 +1657,19 @@ mod tests {
             .unwrap();
         assert_eq!(n, 2);
         db.drop().await;
+    }
+
+    #[tokio::test]
+    async fn picks_and_timeouts_conformance() {
+        let Some(db) = TestDb::new().await else {
+            return;
+        };
+        let TestDb { store, dsn, schema } = db;
+        let shared: std::sync::Arc<dyn Store> = std::sync::Arc::new(Postgres {
+            pool: store.pool.clone(),
+        });
+        crate::store::conformance::picks_and_timeouts(shared).await;
+        TestDb { store, dsn, schema }.drop().await;
     }
 
     #[tokio::test]

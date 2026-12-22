@@ -69,6 +69,8 @@ pub struct Attachment {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub queued_at: DateTime<Utc>,
+    /// When the analyzer last fetched the content (None: not since stored).
+    pub picked_at: Option<DateTime<Utc>>,
     pub analyzed_at: Option<DateTime<Utc>>,
     pub expires_at: DateTime<Utc>,
     pub download_count: i32,
