@@ -635,8 +635,27 @@ fn encoded_in_text(
     let hasher = std::collections::hash_map::RandomState::new();
     let mut seen = std::collections::HashSet::new();
     for body in views {
-        let (blocks, more) = mimetree::encoded_blocks(body, b.uu);
+        // Blocks already found in an earlier reading come again here and do
+        // not count against the budget: the bound covers them, and a new
+        // block beyond the budget is an overflow too.
+        let (all, more) = mimetree::encoded_blocks(body, b.uu.saturating_add(seen.len()));
         let mut found = Vec::new();
+        let mut blocks = Vec::new();
+        let mut more = more;
+        for blk in all {
+            let h = hasher.hash_one((blk.kind as u8, &blk.name, &blk.data));
+            if seen.contains(&h) {
+                // Already found in an earlier reading.
+                continue;
+            }
+            if blocks.len() >= b.uu {
+                // Where it starts is not known: the whole reading goes.
+                more = Some(0);
+                break;
+            }
+            found.push(h);
+            blocks.push(blk);
+        }
         if let Some(off) = more {
             out.uninspectable.push(format!(
                 "{prefix}uuencode 파일이 {}개를 초과하여 나머지를 검사할 수 없음",
@@ -652,12 +671,6 @@ fn encoded_in_text(
             });
         }
         for blk in blocks {
-            let h = hasher.hash_one((blk.kind as u8, &blk.name, &blk.data));
-            if seen.contains(&h) {
-                // Already found in an earlier reading.
-                continue;
-            }
-            found.push(h);
             b.uu = b.uu.saturating_sub(1);
             if blk.kind == mimetree::EncodedKind::BinHex {
                 if blk.well_formed {
@@ -1531,6 +1544,34 @@ JVBERi0xLjQK\r\n--B--\r\n";
         assert_eq!(p.attachments.len(), 1);
         assert_eq!(p.attachments[0].content_type, "application/octet-stream");
         assert_eq!(p.encrypted.len(), 1);
+    }
+
+    /// Blocks seen again in a later reading of the body (here the charset
+    /// reading, which differs by one byte) do not count against the limit.
+    #[test]
+    fn repeated_uu_blocks_do_not_exhaust_the_budget() {
+        let msg = |n: usize| {
+            let mut raw =
+                b"From: a@x\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\ncaf\xE9\r\n"
+                    .to_vec();
+            for i in 0..n {
+                raw.extend_from_slice(
+                    format!("begin 644 f{i}.txt\r\n#86)C\r\n`\r\nend\r\n").as_bytes(),
+                );
+            }
+            raw
+        };
+        let over = |p: &Parsed| p.uninspectable.iter().any(|u| u.contains("초과"));
+        let p = parse(&msg(300)).unwrap();
+        assert!(!over(&p), "{:?}", p.uninspectable);
+        let copies = p
+            .text_parts
+            .iter()
+            .filter(|t| t.location.contains(".txt"))
+            .count();
+        assert_eq!(copies, 300);
+        let p = parse(&msg(mimetree::MAX_ATTACHMENTS + 1)).unwrap();
+        assert!(over(&p), "{:?}", p.uninspectable);
     }
 
     #[test]

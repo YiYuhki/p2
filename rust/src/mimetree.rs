@@ -1317,12 +1317,43 @@ fn valid_media_type(mt: &str) -> bool {
 
 /// The mechanism of a Content-Transfer-Encoding value: its first token,
 /// lowercased, cut at `;`, `,`, whitespace or `(` (clients read
-/// "base64; x", "base64 (c)" and "base64," as base64).
+/// "base64; x", "base64 (c)" and "base64," as base64). Leading RFC 822
+/// comments are skipped ("(c) base64" is base64). A value with no token
+/// (";", "(c)", an unclosed comment) comes back as itself, lowercased: an
+/// unknown encoding, which fails closed.
 pub(crate) fn cte_token(v: &str) -> String {
-    let v = v.trim_start();
+    let raw = v.trim();
+    let mut v = raw;
+    while v.starts_with('(') {
+        // A comment: nested parentheses, '\' quotes the next character.
+        let (mut depth, mut esc, mut end) = (0usize, false, None);
+        for (i, c) in v.char_indices() {
+            match c {
+                _ if esc => esc = false,
+                '\\' => esc = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            v = "";
+            break;
+        };
+        v = v[end..].trim_start();
+    }
     let end = v
         .find(|c: char| c == ';' || c == ',' || c == '(' || c.is_whitespace())
         .unwrap_or(v.len());
+    if end == 0 && !raw.is_empty() {
+        return raw.to_ascii_lowercase();
+    }
     v[..end].to_ascii_lowercase()
 }
 
@@ -2513,10 +2544,10 @@ pub fn extract_with(
     if root.is_multipart() && root.children.is_empty() {
         root.make_multipart_mixed();
     }
-    let res = ctx.finish();
+    let mut res = ctx.finish();
     if res.defanged > 0 || res.signature_removed || !res.attachments.is_empty() {
         // Rewritten: no kept line may pass for a delimiter.
-        fix_boundary_collisions(root);
+        res.signature_removed |= fix_boundary_collisions(root);
     }
     Ok(res)
 }
@@ -2783,9 +2814,11 @@ fn encode_base64_lines(b: &[u8]) -> Vec<u8> {
     out
 }
 
-/// [`encode_qp`], with a '-' at the start of any encoded line (after a
-/// hard or a soft line break) written "=2D", so no line of the body can be
-/// taken for a multipart boundary. Lines stay within 76 characters.
+/// [`encode_qp`], with a '-', 'b' or '(' at the start of any encoded line
+/// (after a hard or a soft line break) hex-encoded ("=2D", "=62", "=28";
+/// '=' is always "=3D"), so no raw line of the body can be taken for a
+/// multipart boundary or open an embedded file (uuencode "begin", yEnc
+/// "=ybegin", the BinHex marker). Lines stay within 76 characters.
 fn encode_qp_safe(b: &[u8]) -> Vec<u8> {
     encode_qp_with(b, true)
 }
@@ -3161,19 +3194,56 @@ pub fn insert_banner(root: &mut Part, b: &Banner) {
     if !(ok_plain || ok_html) {
         add_banner_part(root, b);
     }
+    // The banner changes no part inside a multipart/signed (find_bodies
+    // skips them) and extract already fixed the collisions its rewrite made,
+    // so no signature is removed here in practice (the notice is already in
+    // the banner).
     fix_boundary_collisions(root);
 }
 
 /// Invariant of a rewritten tree: no leaf body line starts with
 /// "--" + the boundary of a multipart it is in (a client could take it for
 /// a delimiter and see a part the gateway never inspected). A multipart
-/// whose boundary collides gets a fresh one.
-pub(crate) fn fix_boundary_collisions(root: &mut Part) {
-    for _ in 0..4 {
+/// whose boundary collides gets a fresh one. A new boundary inside the
+/// signed content of a multipart/signed breaks its signature: that wrapper
+/// (and every multipart/signed around it) is first replaced by its content,
+/// as [`walk`] does when content changes. Returns whether a signature was
+/// removed so.
+pub(crate) fn fix_boundary_collisions(root: &mut Part) -> bool {
+    let mut removed = false;
+    for _ in 0..8 {
         let mut hits: Vec<Vec<usize>> = Vec::new();
         find_collisions(root, &mut Vec::new(), &mut Vec::new(), &mut hits);
         if hits.is_empty() {
-            return;
+            return removed;
+        }
+        // multipart/signed proper ancestors of the multiparts to change.
+        let mut signed: Vec<Vec<usize>> = Vec::new();
+        for path in &hits {
+            for k in 0..path.len() {
+                let anc = &path[..k];
+                if node_mut(root, anc).media_type().0 == "multipart/signed"
+                    && !signed.iter().any(|s| s == anc)
+                {
+                    signed.push(anc.to_vec());
+                }
+            }
+        }
+        if !signed.is_empty() {
+            // Deepest first: unwrapping one leaves the paths of its
+            // ancestors as they are.
+            signed.sort_by_key(|s| std::cmp::Reverse(s.len()));
+            for s in signed {
+                let n = node_mut(root, &s);
+                if n.children.is_empty() {
+                    continue;
+                }
+                let c = n.children.remove(0);
+                n.replace_content(c);
+                n.open_ended = false;
+            }
+            removed = true;
+            continue; // the paths changed: look again
         }
         for path in hits {
             let n = node_mut(root, &path);
@@ -3185,6 +3255,7 @@ pub(crate) fn fix_boundary_collisions(root: &mut Part) {
             n.boundary = Some(b);
         }
     }
+    removed
 }
 
 /// Paths of the multiparts in `p`'s subtree (with `bounds`: the boundaries
@@ -3258,9 +3329,117 @@ fn find_bodies(
     }
 }
 
+/// Labels of US-ASCII (encoding_rs reads them as windows-1252).
+const ASCII_LABELS: [&str; 11] = [
+    "us-ascii",
+    "ascii",
+    "us",
+    "ansi_x3.4-1968",
+    "ansi_x3.4-1986",
+    "iso646-us",
+    "iso_646.irv:1991",
+    "iso-ir-6",
+    "cp367",
+    "ibm367",
+    "csascii",
+];
+
+/// `data` decoded exactly in the charset `label` names: None for a label
+/// encoding_rs does not know, a replacement encoding (ISO-2022-KR,
+/// HZ-GB-2312, ...: the whole text would be one U+FFFD), any malformed
+/// sequence, or non-ASCII bytes under a US-ASCII label.
+fn decode_exact(label: &str, data: &[u8]) -> Option<String> {
+    let label = label.trim().trim_matches(['"', '\'']).trim();
+    if ASCII_LABELS.iter().any(|l| label.eq_ignore_ascii_case(l)) {
+        return data
+            .is_ascii()
+            .then(|| String::from_utf8_lossy(data).into_owned());
+    }
+    let enc = encoding_rs::Encoding::for_label(label.as_bytes())?;
+    if enc == encoding_rs::REPLACEMENT {
+        return None;
+    }
+    enc.decode_without_bom_handling_and_without_replacement(data)
+        .map(|t| t.into_owned())
+}
+
+/// The charset an HTML document declares in a `<meta charset=...>` or
+/// `<meta http-equiv="Content-Type" content="...; charset=...">` tag within
+/// its first 1024 bytes.
+fn html_meta_charset(data: &[u8]) -> Option<String> {
+    let head = data[..data.len().min(1024)].to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(i) = head[from..].windows(5).position(|w| w == b"<meta") {
+        let start = from + i + 5;
+        let end = head[start..]
+            .iter()
+            .position(|&c| c == b'>')
+            .map_or(head.len(), |e| start + e);
+        let tag = &head[start..end];
+        let mut at = 0;
+        while let Some(k) = tag[at..].windows(7).position(|w| w == b"charset") {
+            let mut j = at + k + 7;
+            at = j;
+            while tag.get(j).is_some_and(u8::is_ascii_whitespace) {
+                j += 1;
+            }
+            if tag.get(j) != Some(&b'=') {
+                continue;
+            }
+            j += 1;
+            while tag
+                .get(j)
+                .is_some_and(|c| c.is_ascii_whitespace() || matches!(c, b'"' | b'\''))
+            {
+                j += 1;
+            }
+            let n = tag[j..]
+                .iter()
+                .take_while(|c| !c.is_ascii_whitespace() && !b"\"';>/".contains(c))
+                .count();
+            if n > 0 {
+                return Some(String::from_utf8_lossy(&tag[j..j + n]).into_owned());
+            }
+        }
+        from = end;
+    }
+    None
+}
+
+/// The text of a body part the banner may be appended to, decoded exactly
+/// (see [`decode_exact`]) in its declared charset; without one, as UTF-8
+/// (pure ASCII included) or, for HTML, a UTF-8 `<meta>` declaration. None
+/// when the text cannot be read without loss: the part is then left
+/// byte-identical and the banner goes into a part of its own.
+fn banner_target_text(p: &Part, is_html: bool) -> Option<String> {
+    if p.opaque.is_some() || p.is_multipart() || !p.is_decodable_cte() || p.is_uuencoded_cte() {
+        return None;
+    }
+    let data = p.decode_body();
+    // The declared charset ([`Part::media_type`] defaults it to US-ASCII).
+    let declared = parse_params(&p.header("content-type").unwrap_or_default())
+        .1
+        .remove("charset")
+        .filter(|c| !c.trim().is_empty());
+    if let Some(cs) = declared {
+        return decode_exact(&cs, &data);
+    }
+    if is_html {
+        if let Some(cs) = html_meta_charset(&data) {
+            // The rewritten part is labelled UTF-8 while the tag stays:
+            // only a UTF-8 declaration agrees with that.
+            let enc = encoding_rs::Encoding::for_label(cs.as_bytes())?;
+            if enc != encoding_rs::UTF_8 {
+                return None;
+            }
+        }
+    }
+    String::from_utf8(data).ok()
+}
+
 fn append_to_text(p: &mut Part, banner: &str, is_html: bool) -> bool {
     let (mt, mut params) = p.media_type();
-    let Some(text) = p.text() else {
+    let Some(text) = banner_target_text(p, is_html) else {
         return false;
     };
     let text = if is_html {
@@ -3273,9 +3452,10 @@ fn append_to_text(p: &mut Part, banner: &str, is_html: bool) -> bool {
         )
     };
     // The text is rewritten after its charset conversion: a line that
-    // opens an embedded file only there (UTF-7 "+AGI-egin") is defanged
-    // here too (its copy was extracted from the same reading, see
-    // defang_text).
+    // opens an embedded file only there (e.g. a UTF-16 "begin" line) is
+    // defanged here too (defang_text searched the charset reading for the
+    // copies). A part left as it is (None above) was defanged in place by
+    // defang_text already.
     let mut text = text.into_bytes();
     if !is_html {
         if let Some((t, _)) = defang_encoded_lines(&text, DEFANG_PREFIX) {
@@ -3288,8 +3468,8 @@ fn append_to_text(p: &mut Part, banner: &str, is_html: bool) -> bool {
     params.remove("delsp");
     p.set_header("Content-Type", &format_media_type(&mt, &params));
     p.set_header("Content-Transfer-Encoding", "quoted-printable");
-    // No line may start with '-' (a decoded "--boundary" line, e.g. from
-    // UTF-7 "+AC0ALQ-", would end the part).
+    // No raw line may start with '-' (a decoded "--boundary" line, e.g.
+    // from UTF-16, would end the part) or open an embedded file.
     p.body = encode_qp_safe(&text);
     p.has_sep = true;
     true
@@ -3322,8 +3502,11 @@ pub fn encode_qp(b: &[u8]) -> Vec<u8> {
     encode_qp_with(b, false)
 }
 
-/// [`encode_qp`]; with `dash`, a '-' starting an encoded line is encoded.
-fn encode_qp_with(b: &[u8], dash: bool) -> Vec<u8> {
+/// [`encode_qp`]; with `safe`, a '-', 'b' or '(' starting an encoded line
+/// (after a hard or a soft break) is hex-encoded ('=' always is), so no raw
+/// line can start a multipart delimiter, a uuencode / yEnc begin line or
+/// the BinHex marker.
+fn encode_qp_with(b: &[u8], safe: bool) -> Vec<u8> {
     let text = crlf(b);
     let mut out = Vec::with_capacity(text.len() * 11 / 10);
     let lines: Vec<&[u8]> = text.split(|&c| c == b'\n').collect();
@@ -3335,7 +3518,7 @@ fn encode_qp_with(b: &[u8], dash: bool) -> Vec<u8> {
             let plain = (c == b' ' || c == b'\t' || (33..=126).contains(&c) && c != b'=')
                 && !((c == b' ' || c == b'\t') && last);
             let width = |col: usize| {
-                if plain && !(dash && c == b'-' && col == 0) {
+                if plain && !(safe && col == 0 && matches!(c, b'-' | b'b' | b'(')) {
                     1
                 } else {
                     3
@@ -5361,6 +5544,21 @@ mod defang_tests {
         assert_eq!(cte_token("base64 (c)"), "base64");
         assert_eq!(cte_token("base64,"), "base64");
         assert_eq!(cte_token("quoted-printable(x)"), "quoted-printable");
+        assert_eq!(cte_token(" (c) Base64"), "base64");
+        assert_eq!(cte_token("(a (b) \\) c)(d)base64; x"), "base64");
+        assert_eq!(cte_token(""), "");
+        assert_eq!(cte_token("  "), "");
+        // No token: unknown (fails closed), never the identity encoding.
+        for v in ["(c)", "(unclosed base64", ";base64", ", 7bit", "(c) ;"] {
+            let t = cte_token(v);
+            assert!(!t.is_empty(), "{v:?}");
+            assert!(!matches!(t.as_str(), "7bit" | "8bit" | "binary" | "base64"));
+        }
+        let mut p =
+            parse(b"Content-Type: text/plain\r\nContent-Transfer-Encoding: (c)\r\n\r\nx\r\n");
+        assert!(!p.is_decodable_cte());
+        p.set_header("Content-Transfer-Encoding", "(c) base64");
+        assert!(p.is_decodable_cte());
     }
 
     /// Strict decoding (mailparse) gave up on these and the begin line was
@@ -5463,17 +5661,19 @@ Content-Type: application/octet-stream; name=x.exe\r\n\r\nMZ+AAA-\r\n+AC0ALQ-B+A
                 .any(|t| t.contains("\r\n--B\r\nContent-Type: application/octet-stream")),
             "{out}"
         );
-        assert_eq!(ls.len(), 1, "{out}");
-        // Quoted-printable that never starts a line with '-' (the boundary
-        // is not even regenerated).
+        // UTF-7 is not rewritten (the banner has a part of its own): the
+        // raw lines are the original ones, none starting with '-' (the
+        // boundary is not even regenerated).
+        assert_eq!(ls.len(), 3, "{out}");
         assert_eq!(p.boundary.as_deref(), Some("B"), "{out}");
-        assert!(
-            ls[0]
-                .raw_body()
-                .split(|&c| c == b'\n')
-                .all(|l| !l.starts_with(b"-")),
-            "{out}"
-        );
+        for l in &ls {
+            assert!(
+                l.raw_body()
+                    .split(|&c| c == b'\n')
+                    .all(|l| !l.starts_with(b"-")),
+                "{out}"
+            );
+        }
     }
 
     /// A kept leaf line that starts with an ancestor's delimiter gets the
@@ -5514,14 +5714,36 @@ Content-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: text/calendar\r\n\r\n
             }
         }
         assert_ne!(run(&signed(&part), &sp()).0.skipped, "signed");
-        // The banner rewrite defangs on its own too.
+        // UTF-7 is no charset the banner rewrite reads: the part stays as
+        // it is (defanged by extract) and the banner goes into its own part.
         let mut p = parse(raw.as_bytes());
         insert_banner(&mut p, &banner_for_test());
         let mut ls = Vec::new();
         leaves(&parse(&p.to_bytes()), &mut ls);
+        assert!(ls.iter().any(|l| l.raw_body() == body.as_bytes()));
+        // The banner rewrite defangs on its own too (UTF-16: "begin" only
+        // in the charset reading).
+        let utf16: Vec<u8> = body
+            .replace("+AGI-", "b")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let raw = format!(
+            "From: a@x\r\nContent-Type: text/plain; charset=utf-16le\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+            b64(&utf16)
+        );
+        let mut p = parse(raw.as_bytes());
+        insert_banner(&mut p, &banner_for_test());
+        let mut ls = Vec::new();
+        leaves(&parse(&p.to_bytes()), &mut ls);
+        assert_eq!(ls.len(), 1);
+        let t = ls[0].text().unwrap();
+        assert!(t.contains("\r\n begin 644 evil.exe\r\n"), "{t:?}");
+        assert!(t.contains("download"), "{t:?}");
         for l in &ls {
-            let t = l.text().unwrap();
-            assert!(!has_encoded_line(t.as_bytes()), "{t:?}");
+            for v in text_views(l) {
+                assert!(!has_encoded_line(&v), "{v:?}");
+            }
         }
     }
 
@@ -5627,5 +5849,301 @@ Content-Type: text/plain\r\n\r\nhi\r\n--I\r\nContent-Type: application/octet-str
         assert!(b[0].well_formed);
         let (b, _) = encoded_blocks(b"(This file must be converted with BinHex, said Bob)\n", 10);
         assert!(!b[0].well_formed);
+    }
+}
+
+#[cfg(test)]
+mod banner_charset_tests {
+    use super::*;
+
+    const KO: &str = "안녕하세요";
+    const DL: &str = "download: https://x/dl/1";
+
+    fn ban() -> Banner {
+        Banner {
+            text: DL.into(),
+            html: "<p>download</p>".into(),
+        }
+    }
+
+    /// multipart/mixed with the text part `headers` + `body` and an a.exe
+    /// attachment, through extract and insert_banner.
+    fn run(headers: &str, body: &[u8]) -> (ExtractResult, Part) {
+        let mut raw = format!(
+            "From: a@x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n{headers}\r\n\r\n"
+        )
+        .into_bytes();
+        raw.extend_from_slice(body);
+        raw.extend_from_slice(b"\r\n--B\r\nContent-Type: application/octet-stream; name=a.exe\r\nContent-Disposition: attachment; filename=a.exe\r\nContent-Transfer-Encoding: base64\r\n\r\nTVqQAA==\r\n--B--\r\n");
+        let mut p = parse(&raw);
+        let r = extract(&mut p, &Options::default()).unwrap();
+        assert!(r.attachments.iter().any(|a| a.filename == "a.exe"));
+        insert_banner(&mut p, &ban());
+        (r, parse(&p.to_bytes()))
+    }
+
+    fn leaves(p: &Part, out: &mut Vec<Part>) {
+        if p.is_multipart() {
+            p.children.iter().for_each(|c| leaves(c, out));
+        } else {
+            out.push(p.clone());
+        }
+    }
+
+    fn all_leaves(p: &Part) -> Vec<Part> {
+        let mut ls = Vec::new();
+        leaves(p, &mut ls);
+        ls
+    }
+
+    /// The text part is left byte-identical (headers too) and the banner
+    /// comes in a part of its own.
+    fn assert_untouched(headers: &str, body: &[u8]) -> Part {
+        let (_, out) = run(headers, body);
+        let ls = all_leaves(&out);
+        let orig: Vec<&Part> = ls.iter().filter(|l| l.raw_body() == body).collect();
+        assert_eq!(
+            orig.len(),
+            1,
+            "{}",
+            String::from_utf8_lossy(&out.to_bytes())
+        );
+        let ct = headers
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Type: "))
+            .unwrap();
+        assert_eq!(orig[0].header("content-type").as_deref(), Some(ct));
+        assert!(
+            ls.iter().any(|l| l.text().is_some_and(|t| t.contains(DL))),
+            "banner missing"
+        );
+        assert!(
+            ls.iter()
+                .any(|l| l.text().is_some_and(|t| t.contains("<p>download</p>"))),
+            "html banner missing"
+        );
+        out
+    }
+
+    /// The text part was rewritten in UTF-8, its text intact, with the
+    /// banner appended.
+    fn assert_rewritten(headers: &str, body: &[u8], mt: &str, want: &str) {
+        let (_, out) = run(headers, body);
+        let ls = all_leaves(&out);
+        let l = ls
+            .iter()
+            .find(|l| l.media_type().0 == mt)
+            .expect("text part");
+        assert_eq!(
+            l.media_type().1.get("charset").map(String::as_str),
+            Some("utf-8")
+        );
+        let t = String::from_utf8(l.decode_body()).unwrap();
+        assert!(t.contains(want), "{t:?}");
+        assert!(
+            t.contains(if mt == "text/html" {
+                "<p>download</p>"
+            } else {
+                DL
+            }),
+            "{t:?}"
+        );
+        assert!(!t.contains('\u{FFFD}'), "{t:?}");
+    }
+
+    /// (a) An unknown charset label: mailparse read every non-ASCII byte
+    /// as U+FFFD, and the text was relabelled UTF-8.
+    #[test]
+    fn unknown_charset_is_not_rewritten() {
+        let h = "Content-Type: text/plain; charset=unknown-8bit\r\nContent-Transfer-Encoding: 8bit";
+        assert_untouched(h, KO.as_bytes());
+        let h = "Content-Type: text/plain; charset=x-unheard-of";
+        let (euc, _, _) = encoding_rs::EUC_KR.encode(KO);
+        assert_untouched(h, &euc);
+        // utf-7 is not an encoding_rs charset either.
+        assert_untouched("Content-Type: text/plain; charset=utf-7", b"+1VjVWA-");
+    }
+
+    /// (b) A replacement encoding: the whole text was one U+FFFD.
+    #[test]
+    fn replacement_charsets_are_not_rewritten() {
+        for cs in ["iso-2022-kr", "hz-gb-2312", "csiso2022kr", "iso-2022-cn"] {
+            let h = format!("Content-Type: text/plain; charset={cs}");
+            assert_untouched(&h, b"\x1b$)C\x0e:H3gGO<<?d\x0f");
+        }
+    }
+
+    /// (c) No charset: UTF-8 text stays UTF-8 (8bit or base64), anything
+    /// else that is not ASCII is left as it is.
+    #[test]
+    fn missing_charset_is_read_as_utf8_only() {
+        let body = format!("{KO}\r\n");
+        assert_rewritten(
+            "Content-Type: text/plain\r\nContent-Transfer-Encoding: 8bit",
+            body.as_bytes(),
+            "text/plain",
+            KO,
+        );
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(body.as_bytes());
+        assert_rewritten(
+            "Content-Type: text/plain\r\nContent-Transfer-Encoding: base64",
+            b64.as_bytes(),
+            "text/plain",
+            KO,
+        );
+        assert_rewritten(
+            "Content-Type: text/plain",
+            b"plain ascii",
+            "text/plain",
+            "plain ascii",
+        );
+        let (euc, _, _) = encoding_rs::EUC_KR.encode(KO);
+        assert_untouched(
+            "Content-Type: text/plain\r\nContent-Transfer-Encoding: 8bit",
+            &euc,
+        );
+        // A US-ASCII label over 8-bit text says nothing either.
+        assert_untouched(
+            "Content-Type: text/plain; charset=us-ascii\r\nContent-Transfer-Encoding: 8bit",
+            KO.as_bytes(),
+        );
+        // Malformed text in a known charset.
+        assert_untouched(
+            "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit",
+            b"\xEC\x95 broken",
+        );
+        // A known charset is still converted.
+        assert_rewritten(
+            "Content-Type: text/plain; charset=euc-kr\r\nContent-Transfer-Encoding: 8bit",
+            &euc,
+            "text/plain",
+            KO,
+        );
+    }
+
+    /// (d) HTML without a MIME charset honours a UTF-8 <meta> declaration;
+    /// another declaration (which would contradict the new UTF-8 label)
+    /// leaves the part as it is.
+    #[test]
+    fn html_without_mime_charset() {
+        for meta in [
+            "<meta charset=\"utf-8\">",
+            "<META CHARSET=UTF-8 />",
+            "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\">",
+        ] {
+            let body = format!("<html><head>{meta}</head><body><p>{KO}</p></body></html>");
+            assert_rewritten(
+                "Content-Type: text/html\r\nContent-Transfer-Encoding: 8bit",
+                body.as_bytes(),
+                "text/html",
+                &format!("<p>{KO}</p><p>download</p></body>"),
+            );
+        }
+        let (euc, _, _) = encoding_rs::EUC_KR.encode(KO);
+        let mut body = b"<html><head><meta charset=\"euc-kr\"></head><body>".to_vec();
+        body.extend_from_slice(&euc);
+        body.extend_from_slice(b"</body></html>");
+        assert_untouched(
+            "Content-Type: text/html\r\nContent-Transfer-Encoding: 8bit",
+            &body,
+        );
+        assert_eq!(
+            super::html_meta_charset(b"<meta name=x><meta content='text/html; charset = koi8-r'>"),
+            Some("koi8-r".into())
+        );
+        let mut late = vec![b' '; 1024];
+        late.extend_from_slice(b"<meta charset=utf-8>");
+        assert_eq!(super::html_meta_charset(&late), None);
+    }
+
+    /// A part left as it is was defanged in place by extract: no reading
+    /// of any leaf opens an embedded file.
+    #[test]
+    fn untouched_part_stays_defanged() {
+        let body = format!("{KO}\r\nbegin 644 evil.exe\r\n#35H*\r\n`\r\nend\r\n");
+        let h = "Content-Type: text/plain; charset=unknown-8bit\r\nContent-Transfer-Encoding: 8bit";
+        let (r, out) = run(h, body.as_bytes());
+        assert!(r.defanged >= 1);
+        let ls = all_leaves(&out);
+        for l in &ls {
+            for v in text_views(l) {
+                assert!(!has_encoded_line(&v), "{}", String::from_utf8_lossy(&v));
+            }
+        }
+        let orig = ls
+            .iter()
+            .find(|l| {
+                l.header("content-type")
+                    .is_some_and(|c| c.contains("unknown-8bit"))
+            })
+            .unwrap();
+        assert!(orig.raw_body().starts_with(KO.as_bytes()));
+        assert!(ls.iter().any(|l| l.text().is_some_and(|t| t.contains(DL))));
+    }
+
+    /// No raw line of safe quoted-printable starts a delimiter or opens an
+    /// embedded file, after a hard or a soft break.
+    #[test]
+    fn safe_qp_raw_lines_open_nothing() {
+        let mut text = String::new();
+        for l in [
+            "begin 644 a.exe",
+            "=ybegin line=128 size=2 name=a",
+            "(This file must be converted with BinHex 4.0)",
+            "--B",
+        ] {
+            text.push_str(l);
+            text.push_str("\r\n");
+            for pad in 70..80 {
+                // A soft break right before the begin line.
+                text.push_str(&"x".repeat(pad));
+                text.push_str(l);
+                text.push_str("\r\n");
+            }
+        }
+        let q = encode_qp_safe(text.as_bytes());
+        for l in q.split(|&c| c == b'\n') {
+            let l = l.strip_suffix(b"\r").unwrap_or(l);
+            assert!(l.len() <= 76, "{}", String::from_utf8_lossy(l));
+            assert!(!l.starts_with(b"-"), "{}", String::from_utf8_lossy(l));
+        }
+        assert!(!has_encoded_line(&q), "{}", String::from_utf8_lossy(&q));
+        assert_eq!(decode_qp_lenient(&q), text.as_bytes());
+    }
+
+    /// A boundary regenerated inside signed content removes the signature
+    /// (wrapper and signature part), and says so.
+    #[test]
+    fn boundary_fix_inside_signed_removes_the_signature() {
+        let raw = "From: a@x\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\
+Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=S\r\n\r\n--S\r\n\
+Content-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\nContent-Type: text/plain\r\n\r\nhi\r\n--Ax\r\n--A--\r\n\
+--S\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\niQEz\r\n-----END PGP SIGNATURE-----\r\n--S--\r\n\
+--B\r\nContent-Type: application/octet-stream; name=a.exe\r\nContent-Disposition: attachment; filename=a.exe\r\n\r\nMZ\r\n--B--\r\n";
+        let mut p = parse(raw.as_bytes());
+        let r = extract(&mut p, &Options::default()).unwrap();
+        assert_eq!(r.attachments.len(), 1);
+        assert!(r.signature_removed);
+        let out = String::from_utf8_lossy(&p.to_bytes()).into_owned();
+        assert!(!out.contains("multipart/signed"), "{out}");
+        assert!(!out.contains("PGP SIGNATURE"), "{out}");
+        let p = parse(out.as_bytes());
+        let ls = all_leaves(&p);
+        assert_eq!(ls.len(), 1, "{out}");
+        assert!(ls[0].text().unwrap().contains("\r\n--Ax"), "{out}");
+        // A collision outside the signed content leaves the signature.
+        let raw = "From: a@x\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\
+Content-Type: text/plain\r\n\r\nhi\r\n--Bx\r\n--B\r\n\
+Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=S\r\n\r\n--S\r\n\
+Content-Type: text/plain\r\n\r\nsigned\r\n\
+--S\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\niQEz\r\n-----END PGP SIGNATURE-----\r\n--S--\r\n\
+--B\r\nContent-Type: application/octet-stream; name=a.exe\r\nContent-Disposition: attachment; filename=a.exe\r\n\r\nMZ\r\n--B--\r\n";
+        let mut p = parse(raw.as_bytes());
+        let r = extract(&mut p, &Options::default()).unwrap();
+        assert!(!r.signature_removed);
+        let out = String::from_utf8_lossy(&p.to_bytes()).into_owned();
+        assert!(out.contains("multipart/signed"), "{out}");
+        assert!(!out.contains("boundary=B\r\n"), "{out}");
     }
 }
