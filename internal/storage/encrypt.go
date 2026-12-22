@@ -15,13 +15,20 @@ import (
 // AES-256-GCM. The ciphertext is a stream of authenticated frames, so arbitrary
 // sizes stream without buffering the whole object:
 //
+//	magic[8]                          "SMENC\x00\x00\x02" (format v2)
 //	prefix[8]                         random per-object nonce prefix
 //	then repeated frames:
 //	  final[1] ctlen[4 BE] ciphertext  nonce = prefix || uint32(counter)
 //
 // The last frame has final=1 (and may be empty); a stream that ends without one
-// is rejected as truncated. The AAD is the final byte, so a dropped or
-// reordered final frame fails authentication.
+// is rejected as truncated. The AAD is the final byte followed by the object
+// key, so a dropped or reordered final frame fails authentication, and so does
+// an object copied or swapped to another key (e.g. a clean attachment's body
+// put under a different attachment's key).
+//
+// Objects written before v2 have no magic (they start directly with the
+// prefix) and an AAD of the final byte only; they are still readable. A v1
+// prefix equal to the 8-byte magic has probability 2^-64.
 //
 // Note: objects are only readable through this wrapper. An analyzer that reads
 // the object store directly (via the job's storage pointer) would see
@@ -32,6 +39,9 @@ type Encrypted struct {
 }
 
 const encChunk = 64 * 1024
+
+// encMagic starts every v2 object (key-bound AAD).
+var encMagic = [8]byte{'S', 'M', 'E', 'N', 'C', 0, 0, 2}
 
 // NewEncrypted wraps inner with AES-256-GCM. key must be exactly 32 bytes.
 func NewEncrypted(inner Storage, key []byte) (*Encrypted, error) {
@@ -50,7 +60,7 @@ func NewEncrypted(inner Storage, key []byte) (*Encrypted, error) {
 }
 
 func (e *Encrypted) Put(ctx context.Context, key string, r io.Reader, size int64) error {
-	er, err := newEncReader(e.aead, r)
+	er, err := newEncReader(e.aead, r, key)
 	if err != nil {
 		return err
 	}
@@ -61,7 +71,7 @@ func (e *Encrypted) Put(ctx context.Context, key string, r io.Reader, size int64
 }
 
 // ciphertextLen returns the exact encrypted length of a size-byte plaintext:
-// the nonce prefix, one full frame per complete encChunk and one final frame
+// the magic, the nonce prefix, one full frame per complete encChunk and one final frame
 // holding the remainder (possibly empty). It returns -1 for an unknown size.
 func ciphertextLen(size int64, overhead int) int64 {
 	if size < 0 {
@@ -70,7 +80,7 @@ func ciphertextLen(size int64, overhead int) int64 {
 	const hdr = 5
 	full := size / encChunk
 	rest := size % encChunk
-	return 8 + full*(hdr+encChunk+int64(overhead)) + hdr + rest + int64(overhead)
+	return int64(len(encMagic)) + 8 + full*(hdr+encChunk+int64(overhead)) + hdr + rest + int64(overhead)
 }
 
 func (e *Encrypted) Get(ctx context.Context, key string) (io.ReadCloser, error) {
@@ -78,13 +88,20 @@ func (e *Encrypted) Get(ctx context.Context, key string) (io.ReadCloser, error) 
 	if err != nil {
 		return nil, err
 	}
-	return &decReadCloser{src: rc, dec: newDecReader(e.aead, rc)}, nil
+	return &decReadCloser{src: rc, dec: newDecReader(e.aead, rc, key)}, nil
 }
 
 // ---- encrypting reader ----
 
+// frameAAD is the additional data of one frame: the final flag, then (v2)
+// the object key.
+func frameAAD(final byte, key []byte) []byte {
+	return append([]byte{final}, key...)
+}
+
 type encReader struct {
 	aead    cipher.AEAD
+	key     []byte // object key, bound into every frame's AAD
 	src     io.Reader
 	prefix  [8]byte
 	counter uint32
@@ -94,12 +111,13 @@ type encReader struct {
 	started bool
 }
 
-func newEncReader(aead cipher.AEAD, src io.Reader) (*encReader, error) {
-	e := &encReader{aead: aead, src: src, plain: make([]byte, encChunk)}
+func newEncReader(aead cipher.AEAD, src io.Reader, key string) (*encReader, error) {
+	e := &encReader{aead: aead, key: []byte(key), src: src, plain: make([]byte, encChunk)}
 	if _, err := rand.Read(e.prefix[:]); err != nil {
 		return nil, err
 	}
-	e.out = append(e.out, e.prefix[:]...) // stream starts with the nonce prefix
+	e.out = append(e.out, encMagic[:]...)
+	e.out = append(e.out, e.prefix[:]...) // then the nonce prefix
 	e.started = true
 	return e, nil
 }
@@ -138,7 +156,7 @@ func (e *encReader) frame(plain []byte, final bool) {
 	if final {
 		fb = 1
 	}
-	ct := e.aead.Seal(nil, e.nonce(), plain, []byte{fb})
+	ct := e.aead.Seal(nil, e.nonce(), plain, frameAAD(fb, e.key))
 	var hdr [5]byte
 	hdr[0] = fb
 	binary.BigEndian.PutUint32(hdr[1:], uint32(len(ct)))
@@ -150,6 +168,7 @@ func (e *encReader) frame(plain []byte, final bool) {
 
 type decReader struct {
 	aead    cipher.AEAD
+	key     []byte // object key; nil for a v1 object (AAD = final byte)
 	src     io.Reader
 	prefix  [8]byte
 	counter uint32
@@ -158,8 +177,8 @@ type decReader struct {
 	done    bool
 }
 
-func newDecReader(aead cipher.AEAD, src io.Reader) *decReader {
-	return &decReader{aead: aead, src: src}
+func newDecReader(aead cipher.AEAD, src io.Reader, key string) *decReader {
+	return &decReader{aead: aead, src: src, key: []byte(key)}
 }
 
 func (d *decReader) nonce() []byte {
@@ -176,6 +195,14 @@ func (d *decReader) Read(p []byte) (int, error) {
 	if !d.havePfx {
 		if _, err := io.ReadFull(d.src, d.prefix[:]); err != nil {
 			return 0, err
+		}
+		if d.prefix == encMagic {
+			// v2: the real prefix follows; the AAD binds the object key.
+			if _, err := io.ReadFull(d.src, d.prefix[:]); err != nil {
+				return 0, errTruncated
+			}
+		} else {
+			d.key = nil // v1 object: AAD is the final byte only
 		}
 		d.havePfx = true
 	}
@@ -196,7 +223,7 @@ func (d *decReader) Read(p []byte) (int, error) {
 		if _, err := io.ReadFull(d.src, ct); err != nil {
 			return 0, errTruncated
 		}
-		pt, err := d.aead.Open(nil, d.nonce(), ct, []byte{hdr[0]})
+		pt, err := d.aead.Open(nil, d.nonce(), ct, frameAAD(hdr[0], d.key))
 		if err != nil {
 			return 0, err
 		}

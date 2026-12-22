@@ -127,7 +127,7 @@ func TestCiphertextLenMatchesStream(t *testing.T) {
 	e := encStore(t)
 	for _, n := range []int{0, 1, 100, encChunk - 1, encChunk, encChunk + 1, 2 * encChunk, 3*encChunk + 7} {
 		data := make([]byte, n)
-		er, err := newEncReader(e.aead, bytes.NewReader(data))
+		er, err := newEncReader(e.aead, bytes.NewReader(data), "obj")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -165,4 +165,69 @@ func TestEncryptedPutPassesExactSize(t *testing.T) {
 	if rec.size < 0 || rec.size != ciphertextLen(70000, e.aead.Overhead()) {
 		t.Fatalf("backend got size %d", rec.size)
 	}
+}
+
+// The object key is bound into the AEAD: an encrypted body copied or swapped
+// under another key (a clean attachment's body served for another id) fails.
+func TestEncryptedKeySwapDetected(t *testing.T) {
+	fs, _ := NewFS(t.TempDir())
+	key := make([]byte, 32)
+	rand.Read(key)
+	e, _ := NewEncrypted(fs, key)
+	ctx := context.Background()
+	e.Put(ctx, "attachments/a", bytes.NewReader([]byte("body A")), 6)
+	e.Put(ctx, "attachments/b", bytes.NewReader([]byte("body B")), 6)
+	raw, _ := fs.Get(ctx, "attachments/a")
+	b, _ := io.ReadAll(raw)
+	raw.Close()
+	if !bytes.HasPrefix(b, encMagic[:]) {
+		t.Fatal("new objects must carry the v2 header")
+	}
+	fs.Put(ctx, "attachments/b", bytes.NewReader(b), int64(len(b))) // swap A's body into B
+	rc, _ := e.Get(ctx, "attachments/b")
+	if got, err := io.ReadAll(rc); err == nil {
+		t.Fatalf("swapped object decrypted under another key: %q", got)
+	}
+	rc.Close()
+	rc, _ = e.Get(ctx, "attachments/a")
+	if got, err := io.ReadAll(rc); err != nil || string(got) != "body A" {
+		t.Fatalf("original: %q %v", got, err)
+	}
+	rc.Close()
+}
+
+// Objects written before the v2 header (no magic, AAD = final byte only)
+// remain readable.
+func TestEncryptedReadsLegacyV1(t *testing.T) {
+	fs, _ := NewFS(t.TempDir())
+	key := make([]byte, 32)
+	rand.Read(key)
+	e, _ := NewEncrypted(fs, key)
+	ctx := context.Background()
+	data := make([]byte, 3*encChunk+11)
+	rand.Read(data)
+	// A v1 stream is the v2 stream of an empty key without the magic.
+	er, err := newEncReader(e.aead, bytes.NewReader(data), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2, _ := io.ReadAll(er)
+	v1 := v2[len(encMagic):]
+	fs.Put(ctx, "legacy", bytes.NewReader(v1), int64(len(v1)))
+	rc, err := e.Get(ctx, "legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("legacy object: %d bytes, %v", len(got), err)
+	}
+	// Truncated v1 object is still rejected.
+	fs.Put(ctx, "legacy", bytes.NewReader(v1[:len(v1)-30]), int64(len(v1)-30))
+	rc, _ = e.Get(ctx, "legacy")
+	if _, err := io.ReadAll(rc); err == nil {
+		t.Fatal("truncated legacy object accepted")
+	}
+	rc.Close()
 }
