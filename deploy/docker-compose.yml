@@ -26,6 +26,8 @@ networks:
 services:
   secmail:
     build: ..
+    # Longer than the gateway's 30 s drain of in-flight mail on SIGTERM.
+    stop_grace_period: 40s
     environment: *env
     volumes:
       - ./config.docker.yaml:/etc/secmail/config.yaml:ro
