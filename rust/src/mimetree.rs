@@ -1432,14 +1432,26 @@ fn uu_prose_line(t: &[u8]) -> bool {
 /// whose part after the last dot is 1 to 10 letters or digits, trailing
 /// dots ignored (Windows drops them: "invoice.exe." is invoice.exe).
 fn uu_has_extension(name: &str) -> bool {
+    let name = name.trim_end_matches('.');
+    let Some((_, e)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if !(1..=10).contains(&e.len()) || !e.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    // A single-token name with any extension, or a name with spaces
+    // ("my invoice.exe") whose extension is a risky/document type; prose
+    // like "with e.g." or "see v1.2" stays text.
     !name.bytes().any(|b| b.is_ascii_whitespace())
-        && name
-            .trim_end_matches('.')
-            .rsplit_once('.')
-            .is_some_and(|(_, e)| {
-                (1..=10).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric())
-            })
+        || UU_RISKY_EXTS.contains(&e.to_ascii_lowercase().as_str())
 }
+
+const UU_RISKY_EXTS: &[&str] = &[
+    "exe", "scr", "com", "pif", "bat", "cmd", "js", "jse", "vbs", "vbe", "wsf", "wsh", "hta",
+    "lnk", "msi", "msp", "jar", "ps1", "psm1", "reg", "cpl", "dll", "html", "htm", "xhtml", "svg",
+    "pdf", "doc", "docx", "docm", "xls", "xlsx", "xlsm", "ppt", "pptx", "pptm", "rtf", "zip",
+    "rar", "7z", "gz", "tar", "iso", "img", "vhd", "one", "chm", "apk", "dmg", "app", "sh",
+];
 
 /// A line that closes a uuencoded attachment in Thunderbird
 /// (MimeUntypedText_uu_end_line_p): one starting with a space, a tab or
@@ -4692,7 +4704,9 @@ mod uu_prose_tests {
             ("strong.", false),
             ("Monday.", false),
             ("Q1.</span></p>", false),
-            ("my invoice.exe", false),
+            ("my invoice.exe", true),
+            ("see v1.2", false),
+            ("with e.g.", false),
             ("a.toolongextension", false),
             ("sharp", false),
             ("", false),

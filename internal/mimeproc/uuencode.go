@@ -79,20 +79,29 @@ func uuBegin(line []byte) (name string, ext, ok bool) {
 // digits, trailing dots ignored (Windows drops them: "invoice.exe." is
 // invoice.exe). Prose such as "strong." or "with e.g. new hires" has none.
 func uuHasExtension(name string) bool {
-	if strings.ContainsAny(name, " \t\r\n\v\f") {
-		return false
-	}
 	name = strings.TrimRight(name, ".")
 	i := strings.LastIndexByte(name, '.')
 	if i < 0 || len(name)-i-1 < 1 || len(name)-i-1 > 10 {
 		return false
 	}
-	for _, c := range []byte(name[i+1:]) {
+	ext := name[i+1:]
+	for _, c := range []byte(ext) {
 		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
 			return false
 		}
 	}
-	return true
+	// A single-token name with any extension, or a name with spaces
+	// ("my invoice.exe") whose extension is a risky/document type; prose
+	// like "with e.g." or "see v1.2" stays text.
+	return !strings.ContainsAny(name, " \t\r\n\v\f") || uuRiskyExts[strings.ToLower(ext)]
+}
+
+var uuRiskyExts = map[string]bool{}
+
+func init() {
+	for _, e := range []string{"exe","scr","com","pif","bat","cmd","js","jse","vbs","vbe","wsf","wsh","hta","lnk","msi","msp","jar","ps1","psm1","reg","cpl","dll","html","htm","xhtml","svg","pdf","doc","docx","docm","xls","xlsx","xlsm","ppt","pptx","pptm","rtf","zip","rar","7z","gz","tar","iso","img","vhd","one","chm","apk","dmg","app","sh"} {
+		uuRiskyExts[e] = true
+	}
 }
 
 // uuDataLine reports a line that looks like uuencoded data: a length

@@ -243,10 +243,11 @@ func TestUUEncodeThunderbirdLeniency(t *testing.T) {
 		"begin 644 invoice.exe\n",
 		"begin 644 invoice.exe\nhello there\n",
 		"begin 0755 invoice.exe\r\n\r\n",
-		"begin 644 invoice.exe.\n",          // a trailing dot Windows drops
-		"begin 644 \n#35H*\n",               // empty name, data follows
-		"begin 644 my invoice.exe\n#35H*\n", // a name with spaces needs data
-		"begin 644 my invoice\n#35H*\n",     // prose-like name, but data follows
+		"begin 644 invoice.exe.\n",                      // a trailing dot Windows drops
+		"begin 644 \n#35H*\n",                           // empty name, data follows
+		"begin 644 my invoice.exe\n#35H*\n",             // a name with spaces and data
+		"begin 644 my invoice.exe\nx\ny\nz\nw\n#35H*\n", // risky extension: begin line alone
+		"begin 644 my invoice\n#35H*\n",                 // prose-like name, but data follows
 	} {
 		if !HasEncodedFile([]byte(s)) {
 			t.Errorf("begin line not detected: %q", s)
@@ -429,7 +430,7 @@ func TestUUDataLineAndExtension(t *testing.T) {
 	}
 	for name, want := range map[string]bool{
 		"invoice.exe": true, "invoice.exe.": true, "v1.2": true, "strong.": false, "Monday.": false,
-		"Q1.</span></p>": false, "my invoice.exe": false, "a.toolongextension": false, "sharp": false, "": false,
+		"Q1.</span></p>": false, "my invoice.exe": true, "see v1.2": false, "with e.g.": false, "a.toolongextension": false, "sharp": false, "": false,
 	} {
 		if uuHasExtension(name) != want {
 			t.Errorf("uuHasExtension(%q) != %v", name, want)
