@@ -21,7 +21,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 
-use crate::arc::{ChainStatus, Cv, Sealer};
+use crate::arc::{ChainStatus, Sealer};
 use crate::dns::Resolver;
 use crate::gateway::{Envelope, MessageProcessor, ProcessError, SmtpError};
 use crate::metrics::Metrics;
@@ -129,9 +129,6 @@ impl InboundProcessor {
                 Some(res) => crate::arc::validate::verify(&prepared, res.as_ref()).await,
                 None => prepared.unverified(),
             };
-            if arc.cv != Cv::None {
-                methods.push(format!("arc={}", arc.cv.as_str()));
-            }
         }
         let mut rejects = false;
         let mut dmarc_pass = false;
@@ -189,6 +186,9 @@ impl InboundProcessor {
                     }
                 }
             }
+        }
+        if self.arc.is_some() {
+            methods.push(format!("arc={}", arc.cv.as_str()));
         }
         let results = methods.join("; ");
         if let Some(m) = &self.opts.metrics {

@@ -130,6 +130,8 @@ impl Client {
             .await
             .map_err(|_| Error::Transport("connect timed out".into()))?
             .map_err(|e| Error::Transport(e.to_string()))?;
+        // (Every command would wait for a delayed ACK otherwise.)
+        let _ = stream.set_nodelay(true);
         let mut c = Client {
             conn: BufReader::new(Box::new(stream) as BoxIo),
             timeout: to,
@@ -323,8 +325,7 @@ impl Client {
     }
 
     async fn write_line(&mut self, line: &str) -> Result<()> {
-        self.write_all(line.as_bytes()).await?;
-        self.write_all(b"\r\n").await
+        self.write_all(format!("{line}\r\n").as_bytes()).await
     }
 
     async fn write_all(&mut self, data: &[u8]) -> Result<()> {
