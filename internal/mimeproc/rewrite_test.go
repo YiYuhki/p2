@@ -253,7 +253,7 @@ func TestEncryptedPolicy(t *testing.T) {
 	raw := crlf(`Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name=smime.p7m
 Content-Transfer-Encoding: base64
 
-MIAGCSqGSIb3DQEHA6CAMIACAQAx
+` + envelopedB64(t) + `
 `)
 	root := mustParse(t, raw)
 	res, err := Extract(root, Options{})

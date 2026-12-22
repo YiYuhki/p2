@@ -10,11 +10,10 @@ import (
 // message used to reach the recipient with the dangerous part still inline.
 
 const (
-	exeB64     = "TVqQAAMAAAAEAAAA" // "MZ\x90\x00..." PE header
-	pngB64     = "iVBORw0KGgo="     // PNG signature
-	smimeSig   = "MIAGCSqGSIb3DQEHAqCAMIACAQEx"
-	envelopedB = "MIAGCSqGSIb3DQEHA6CAMIACAQAx"
-	pgpSig     = "-----BEGIN PGP SIGNATURE-----\n\niQEzBAEBCAAdFiEE\n-----END PGP SIGNATURE-----"
+	exeB64   = "TVqQAAMAAAAEAAAA" // "MZ\x90\x00..." PE header
+	pngB64   = "iVBORw0KGgo="     // PNG signature
+	smimeSig = "MIAGCSqGSIb3DQEHAqCAMIACAQEx"
+	pgpSig   = "-----BEGIN PGP SIGNATURE-----\n\niQEzBAEBCAAdFiEE\n-----END PGP SIGNATURE-----"
 )
 
 func names(res *Result) []string {
@@ -189,10 +188,7 @@ Version: 1
 --E
 Content-Type: application/octet-stream; name="encrypted.asc"
 
------BEGIN PGP MESSAGE-----
-
-hQEMA1234
------END PGP MESSAGE-----
+` + armor(pgpEncryptedBinary()) + `
 --E--
 `)
 	if res, _ := rewrite(t, pgp, Options{}); res.Skipped != "encrypted" {
@@ -214,7 +210,7 @@ hQEMA1234
 	if res, _ := rewrite(t, fake, Options{}); res.Skipped != "" {
 		t.Fatalf("non-CMS body must not pass as encrypted: %+v", res)
 	}
-	env := crlf("Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name=smime.p7m\nContent-Transfer-Encoding: base64\n\n" + envelopedB + "\n")
+	env := crlf("Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name=smime.p7m\nContent-Transfer-Encoding: base64\n\n" + envelopedB64(t) + "\n")
 	if res, _ := rewrite(t, env, Options{}); res.Skipped != "encrypted" {
 		t.Fatalf("enveloped-data should pass: %+v", res)
 	}

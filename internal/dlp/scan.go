@@ -12,6 +12,8 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/emersion/go-message/textproto"
+
 	"github.com/yiyuhki/p2/internal/mimeproc"
 )
 
@@ -456,13 +458,44 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 		rep.Findings = append(rep.Findings, s.ScanText(prefix+"제목", mimeproc.DecodeHeader(subj))...)
 	}
 	bodyN := 0
+	altBudget := maxAmbiguousInterpretations
 	var walk func(p *mimeproc.Part)
 	walk = func(p *mimeproc.Part) {
+		if mimeproc.ConflictingContentHeaders(p) {
+			// Duplicate Content-Type / -Transfer-Encoding / -Disposition
+			// fields with different values: the recipient's client may pick
+			// any of them. Scan every interpretation, and report the part as
+			// ambiguous so the uninspectable policy applies as well.
+			rep.Uninspectable = append(rep.Uninspectable, prefix+"모호한 MIME 헤더 (Content-* 중복 값 불일치): 모든 해석으로 검사")
+			for _, h := range contentInterpretations(p) {
+				if altBudget <= 0 {
+					rep.Uninspectable = append(rep.Uninspectable, prefix+"모호한 MIME 헤더 해석 한도 초과")
+					break
+				}
+				altBudget--
+				ap, err := mimeproc.ParseEntity(h, p.Raw)
+				if err != nil {
+					rep.Findings = append(rep.Findings, s.ScanText(prefix+"모호한 파트", decodeText(p.Raw))...)
+					continue
+				}
+				walk(ap)
+			}
+		}
 		if p.IsMultipart() {
+			mt, _ := p.MediaType()
+			if mt == "multipart/signed" && len(p.Children) == 2 && mimeproc.IsDetachedSignature(p.Children[1]) {
+				// A genuine detached signature carries no content of its
+				// own: only the signed content is scanned.
+				walk(p.Children[0])
+				return
+			}
 			for _, c := range p.Children {
 				walk(c)
 			}
 			return
+		}
+		if mimeproc.IsPGPControlPart(p) {
+			return // PGP/MIME "Version: 1" control part
 		}
 		mt, params := p.MediaType()
 		name := p.Filename()
@@ -479,6 +512,7 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 			}
 			bodyN++
 			rep.Findings = append(rep.Findings, s.ScanText(prefix+"본문", text)...)
+			notePGPBlocks(rep, prefix+"본문", []byte(text))
 		case strings.HasPrefix(mt, "message/") && isMessageData(p.DecodeBody()):
 			if !s.opts.ScanAttachments {
 				return
@@ -517,6 +551,20 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 				loc = prefix + "첨부 (이름 없음)"
 			}
 			data := p.DecodeBody()
+			// Encrypted content cannot be inspected: report it as encrypted
+			// (dlp.actions.encrypted) rather than scanning ciphertext or
+			// armor as if it were text.
+			if mimeproc.IsSMIMEEnveloped(data) {
+				rep.Encrypted = append(rep.Encrypted, loc+": S/MIME 암호화 메시지")
+				return
+			}
+			switch mimeproc.ClassifyPGP(data) {
+			case mimeproc.PGPEncrypted:
+				rep.Encrypted = append(rep.Encrypted, loc+": PGP 암호화 메시지")
+				return
+			case mimeproc.PGPOther:
+				rep.Uninspectable = append(rep.Uninspectable, loc+": 해석할 수 없는 PGP 메시지")
+			}
 			ex := Extract(loc, name, data, s.opts.Limits)
 			for _, t := range ex.Texts {
 				rep.Findings = append(rep.Findings, s.ScanText(t.Location, t.Content)...)
@@ -533,6 +581,85 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 	// Bodies may appear twice (text + html alternative): merge duplicates.
 	if bodyN > 1 {
 		rep.Findings = mergeSameLocation(rep.Findings, prefix+"본문")
+	}
+}
+
+// maxAmbiguousInterpretations bounds how many alternative header
+// interpretations of ambiguous parts are scanned per message entity.
+const maxAmbiguousInterpretations = 32
+
+// contentInterpretations returns one header per combination of the distinct
+// Content-Type, Content-Transfer-Encoding and Content-Disposition values of
+// p, except the combination the parser already used (the first values).
+func contentInterpretations(p *mimeproc.Part) []textproto.Header {
+	keys := []string{"Content-Type", "Content-Transfer-Encoding", "Content-Disposition"}
+	opts := make([][]string, len(keys))
+	for i, k := range keys {
+		seen := map[string]bool{}
+		for _, v := range p.Header.Values(k) {
+			if v = strings.TrimSpace(v); !seen[v] {
+				seen[v] = true
+				opts[i] = append(opts[i], v)
+			}
+		}
+		if len(opts[i]) == 0 {
+			opts[i] = []string{""}
+		}
+	}
+	var out []textproto.Header
+	idx := make([]int, len(keys))
+	for {
+		first := true
+		for _, j := range idx {
+			first = first && j == 0
+		}
+		if !first {
+			h := p.Header.Copy()
+			for i, k := range keys {
+				h.Del(k)
+				if v := opts[i][idx[i]]; v != "" {
+					h.Set(k, v)
+				}
+			}
+			out = append(out, h)
+			if len(out) >= maxAmbiguousInterpretations {
+				return out
+			}
+		}
+		i := 0
+		for ; i < len(idx); i++ {
+			if idx[i]++; idx[i] < len(opts[i]) {
+				break
+			}
+			idx[i] = 0
+		}
+		if i == len(idx) {
+			return out
+		}
+	}
+}
+
+// notePGPBlocks records inline ASCII-armored PGP messages in a text body:
+// encrypted ones as encrypted, unreadable ones as uninspectable.
+func notePGPBlocks(rep *Report, loc string, body []byte) {
+	begin, end := []byte("-----BEGIN PGP MESSAGE-----"), []byte("-----END PGP MESSAGE-----")
+	for n := 0; n < 16; n++ {
+		i := bytes.Index(body, begin)
+		if i < 0 {
+			return
+		}
+		body = body[i:]
+		switch mimeproc.ClassifyPGP(body) {
+		case mimeproc.PGPEncrypted:
+			rep.Encrypted = append(rep.Encrypted, loc+": PGP 암호화 메시지 (본문 삽입)")
+		default:
+			rep.Uninspectable = append(rep.Uninspectable, loc+": 해석할 수 없는 PGP 메시지 (본문 삽입)")
+		}
+		j := bytes.Index(body, end)
+		if j < 0 {
+			return
+		}
+		body = body[j+len(end):]
 	}
 }
 

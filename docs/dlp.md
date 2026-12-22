@@ -56,6 +56,7 @@
 - 암호화된 zip 항목
 - 열람 암호가 걸린 Office·PDF·HWP 문서 (열람 암호 없이 편집·인쇄만 제한된 PDF는 poppler로 검사됨)
 - 한글 **배포용 문서**
+- `Content-Type`·`Content-Transfer-Encoding`·`Content-Disposition`이 서로 다른 값으로 중복된 파트 (수신 클라이언트가 어느 값을 쓸지 알 수 없음). 이런 파트는 가능한 모든 해석으로 검사한 뒤 검사 불가로도 보고합니다.
 - OCR 한도(이미지 수·시간·PDF 페이지 수)를 넘긴 이미지
 - 변환 도구가 설치되지 않은 환경의 HEIC/AVIF 사진, JBIG2/JPEG2000 스캔 PDF (Docker 이미지에는 모두 포함)
 
@@ -127,6 +128,8 @@ Go로 바로 디코딩하는 형식과, 외부 도구로 변환한 뒤 OCR하는
 - 발신자에게는 "암호 파일 대신 회사가 승인한 보안 전송 수단을 이용하라"는 안내를 보냅니다.
 - 관리자는 검토 화면에서 발신자에게 확인한 뒤 승인·반려합니다.
 - HWP 열람 암호·배포용 문서처럼 형식이 비공개라 열 수 없는 것도 이 정책을 따릅니다.
+- **암호화 메일**도 이 정책을 따릅니다: PGP/MIME(`multipart/encrypted`), 본문에 넣은 `-----BEGIN PGP MESSAGE-----` 블록, `.gpg/.pgp/.asc` 암호문 첨부, S/MIME `application/pkcs7-mime`(enveloped-data / authEnveloped-data, `.p7m`). 형식만 흉내 낸 것은 인정하지 않습니다. PGP는 armor를 풀고(CRC 확인) 첫 패킷이 PKESK/SKESK이고 그 뒤가 암호화 데이터 패킷(SEIPD/AEAD/SED)이어야 하며, S/MIME은 CMS ContentInfo의 첫 요소가 enveloped-data/authEnveloped-data OID여야 합니다. PGP armor인데 암호화가 아닌 것(literal/압축 데이터 등)은 **검사 불가**로 보고됩니다.
+- 서명만 된 메일(`multipart/signed`)의 분리 서명 파트(`application/pkcs7-signature`, `application/pgp-signature`)와 PGP/MIME 제어 파트(`Version: 1`)는 검사 불가로 보고하지 않습니다. 서명된 본문은 평소처럼 검사합니다.
 
 메일 한 통의 최종 동작은 발견 항목들의 등급별 동작 중 **가장 엄격한 것**입니다.
 

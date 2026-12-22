@@ -3,6 +3,7 @@ package portal
 import (
 	"context"
 	"os"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -140,5 +141,47 @@ func TestRedisCodesLockoutAcrossResends(t *testing.T) {
 	}
 	if ok, _ := codes.CheckFrom(ctx, email, "203.0.113.5", "123456", 3); !ok {
 		t.Fatal("other client must not be locked out")
+	}
+}
+
+// Regression (L4, redis store): reaching the per-address failure limit locked
+// every client out for an hour, so anyone could lock the real recipient out.
+// Only networks that failed themselves are refused; code issuance slows down.
+func TestRedisCodesAddressLockSparesCleanClient(t *testing.T) {
+	addr := os.Getenv("SECMAIL_TEST_REDIS")
+	if addr == "" {
+		t.Skip("SECMAIL_TEST_REDIS not set")
+	}
+	ctx := context.Background()
+	rdb := redis.NewClient(&redis.Options{Addr: addr})
+	defer rdb.Close()
+	prefix := "test-" + uuid.NewString()[:8]
+	t.Cleanup(func() {
+		keys, _ := rdb.Keys(ctx, prefix+":*").Result()
+		if len(keys) > 0 {
+			rdb.Del(ctx, keys...)
+		}
+	})
+	codes := NewRedisCodes(rdb, prefix)
+	email := "victim@example.com"
+	for i := 0; i < otpLockPerAddress; i++ {
+		rdb.Del(ctx, codes.prefix+"rl:"+hashKey(email)) // skip the resend throttle
+		if ok, err := codes.Put(ctx, email, "123456", time.Minute, time.Minute); err != nil || !ok {
+			t.Fatalf("put %d: %v %v", i, ok, err)
+		}
+		codes.CheckFrom(ctx, email, "2001:db8:"+strconv.Itoa(i)+"::/64", "000000", 99)
+	}
+	rdb.Del(ctx, codes.prefix+"rl:"+hashKey(email))
+	if ok, err := codes.Put(ctx, email, "123456", time.Minute, time.Millisecond); err != nil || !ok {
+		t.Fatalf("put after lock: %v %v", ok, err)
+	}
+	if ok, _ := codes.CheckFrom(ctx, email, "2001:db8:3::/64", "123456", 99); ok {
+		t.Fatal("network that failed must stay locked out")
+	}
+	if ok, _ := codes.CheckFrom(ctx, email, "198.51.100.20", "123456", 99); !ok {
+		t.Fatal("clean network must still log in with the right code")
+	}
+	if ttl := rdb.TTL(ctx, codes.prefix+"rl:"+hashKey(email)).Val(); ttl < otpLockedResendAfter-time.Minute {
+		t.Fatalf("locked address resend throttle = %v, want ~%v", ttl, otpLockedResendAfter)
 	}
 }

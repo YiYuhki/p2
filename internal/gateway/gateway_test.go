@@ -792,3 +792,213 @@ func TestConflictingTopLevelHeadersQuarantineWhole(t *testing.T) {
 		t.Fatalf("whole message must be quarantined, got %d", len(got))
 	}
 }
+
+// ---- Postfix-like upstream: nested MAIL is refused, MAIL can be rejected ----
+
+type pfUpstream struct {
+	mu    sync.Mutex
+	msgs  []delivered
+	cmds  []string
+	nests int
+}
+
+type pfSession struct {
+	u    *pfUpstream
+	inTx bool
+	from string
+	to   []string
+}
+
+func (u *pfUpstream) NewSession(*smtp.Conn) (smtp.Session, error) { return &pfSession{u: u}, nil }
+
+func (u *pfUpstream) log(c string) {
+	u.mu.Lock()
+	u.cmds = append(u.cmds, c)
+	u.mu.Unlock()
+}
+
+func (s *pfSession) Reset()        { s.inTx, s.from, s.to = false, "", nil; s.u.log("RSET") }
+func (s *pfSession) Logout() error { return nil }
+func (s *pfSession) Mail(f string, _ *smtp.MailOptions) error {
+	s.u.log("MAIL " + f)
+	if s.inTx {
+		s.u.mu.Lock()
+		s.u.nests++
+		s.u.mu.Unlock()
+		return &smtp.SMTPError{Code: 503, EnhancedCode: smtp.EnhancedCode{5, 5, 1}, Message: "Error: nested MAIL command"}
+	}
+	if strings.HasPrefix(f, "rejected@") {
+		return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 7, 1}, Message: "Sender address rejected"}
+	}
+	s.inTx, s.from = true, f
+	return nil
+}
+func (s *pfSession) Rcpt(to string, _ *smtp.RcptOptions) error {
+	s.u.log("RCPT " + to)
+	if !s.inTx {
+		return &smtp.SMTPError{Code: 503, EnhancedCode: smtp.EnhancedCode{5, 5, 1}, Message: "Error: need MAIL command"}
+	}
+	s.to = append(s.to, to)
+	return nil
+}
+func (s *pfSession) Data(r io.Reader) error {
+	b, _ := io.ReadAll(r)
+	s.u.mu.Lock()
+	s.u.msgs = append(s.u.msgs, delivered{s.from, s.to, b})
+	s.u.mu.Unlock()
+	return nil
+}
+
+// envProc records the envelope the processor saw.
+type envProc struct {
+	mu  sync.Mutex
+	env []Envelope
+}
+
+func (p *envProc) Process(_ context.Context, env Envelope, raw []byte) ([]byte, error) {
+	p.mu.Lock()
+	p.env = append(p.env, env)
+	p.mu.Unlock()
+	return raw, nil
+}
+
+// greyRecorder allows everything and records the sender it was asked about.
+type greyRecorder struct {
+	mu    sync.Mutex
+	froms []string
+}
+
+func (g *greyRecorder) Allow(_, from, _ string) bool {
+	g.mu.Lock()
+	g.froms = append(g.froms, from)
+	g.mu.Unlock()
+	return true
+}
+
+// Regression (M2): a second MAIL reset the session and was forwarded; the
+// upstream answered 503 (nested MAIL) and kept the first transaction, while
+// the gateway's sender stayed "" so later RCPTs skipped the greylist and the
+// processor saw an envelope different from the upstream's.
+func TestNestedMailKeepsEnvelopeInSync(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	up := &pfUpstream{}
+	proc := &envProc{}
+	grey := &greyRecorder{}
+	be := NewBackend(proc, BackendOptions{
+		RecipientDomains: []string{"example.com"},
+		Upstream:         UpstreamOptions{Addr: serve(t, up), Timeout: 5 * time.Second},
+		Greylist:         grey,
+	}, log)
+	c, err := smtp.Dial(serve(t, be))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.Mail("first@ext.org", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Rcpt("one@example.com", nil); err != nil {
+		t.Fatal(err)
+	}
+	var se *smtp.SMTPError
+	if err := c.Mail("second@ext.org", nil); !errors.As(err, &se) || se.Code != 503 {
+		t.Fatalf("nested MAIL: want 503, got %v", err)
+	}
+	if err := c.Rcpt("two@example.com", nil); err != nil {
+		t.Fatal(err)
+	}
+	w, err := c.Data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.WriteString(w, "Subject: x\r\n\r\nhi\r\n")
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	up.mu.Lock()
+	nests, msgs := up.nests, append([]delivered(nil), up.msgs...)
+	up.mu.Unlock()
+	if nests != 0 {
+		t.Fatalf("nested MAIL reached the upstream")
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("upstream got %d messages", len(msgs))
+	}
+	got := msgs[0]
+	proc.mu.Lock()
+	env := proc.env[0]
+	proc.mu.Unlock()
+	if env.MailFrom != got.from || strings.Join(env.RcptTo, ",") != strings.Join(got.to, ",") {
+		t.Fatalf("processor envelope %s %v != upstream %s %v", env.MailFrom, env.RcptTo, got.from, got.to)
+	}
+	if got.from != "first@ext.org" || strings.Join(got.to, ",") != "one@example.com,two@example.com" {
+		t.Fatalf("upstream envelope %s %v", got.from, got.to)
+	}
+	grey.mu.Lock()
+	defer grey.mu.Unlock()
+	for _, f := range grey.froms {
+		if f != "first@ext.org" {
+			t.Fatalf("greylist consulted with sender %q", f)
+		}
+	}
+
+	// After RSET a new MAIL is accepted.
+	if err := c.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Mail("third@ext.org", nil); err != nil {
+		t.Fatalf("MAIL after RSET: %v", err)
+	}
+}
+
+// Regression (M2): when the upstream refused MAIL, the session was left with
+// an empty sender and still accepted (and forwarded) RCPTs.
+func TestRcptRefusedAfterFailedMail(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	up := &pfUpstream{}
+	be := NewBackend(&envProc{}, BackendOptions{
+		RecipientDomains: []string{"example.com"},
+		Upstream:         UpstreamOptions{Addr: serve(t, up), Timeout: 5 * time.Second},
+	}, log)
+	c, err := smtp.Dial(serve(t, be))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var se *smtp.SMTPError
+	if err := c.Mail("rejected@ext.org", nil); !errors.As(err, &se) || se.Code != 550 {
+		t.Fatalf("MAIL: want upstream 550, got %v", err)
+	}
+	if err := c.Rcpt("one@example.com", nil); !errors.As(err, &se) || se.Code/100 != 5 {
+		t.Fatalf("RCPT without accepted MAIL: want 5xx, got %v", err)
+	}
+	// The session itself must refuse too: go-smtp only tracks whether some
+	// MAIL was ever accepted in the transaction, not whether the latest
+	// one reached the upstream.
+	s := &session{b: be, remote: "192.0.2.1:2525"}
+	defer s.Logout()
+	if err := s.Mail("ok@ext.org", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Mail("rejected@ext.org", nil); !errors.As(err, &se) || se.Code != 503 {
+		t.Fatalf("nested MAIL on session: want 503, got %v", err)
+	}
+	s.Reset()
+	if err := s.Mail("rejected@ext.org", nil); !errors.As(err, &se) || se.Code != 550 {
+		t.Fatalf("session MAIL: want 550, got %v", err)
+	}
+	if err := s.Rcpt("one@example.com", nil); !errors.As(err, &se) || se.Code != 503 {
+		t.Fatalf("session RCPT after failed MAIL: want 503, got %v", err)
+	}
+	if err := s.Data(strings.NewReader("x")); !errors.As(err, &se) || se.Code != 503 {
+		t.Fatalf("session DATA after failed MAIL: want 503, got %v", err)
+	}
+	up.mu.Lock()
+	defer up.mu.Unlock()
+	for _, cmd := range up.cmds {
+		if strings.HasPrefix(cmd, "RCPT") {
+			t.Fatalf("RCPT forwarded upstream without a transaction: %v", up.cmds)
+		}
+	}
+}

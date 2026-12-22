@@ -127,6 +127,14 @@ func containsEncrypted(p *Part) bool {
 // anyBlockedOrConflicting reports a blocked filename or a part with
 // conflicting Content-* headers anywhere in the subtree.
 func anyBlockedOrConflicting(p *Part, opts Options) bool {
+	return blockedOrConflicting(p, opts, 0)
+}
+
+// maxNestedMessageDepth bounds how deep anyBlockedOrConflicting unpacks
+// attached messages (message/rfc822 inside message/rfc822 ...).
+const maxNestedMessageDepth = 8
+
+func blockedOrConflicting(p *Part, opts Options, msgDepth int) bool {
 	if conflictingContentHeaders(p) {
 		return true
 	}
@@ -134,10 +142,24 @@ func anyBlockedOrConflicting(p *Part, opts Options) bool {
 		if n := p.Filename(); n != "" && opts.Blocked != nil && opts.Blocked(n) {
 			return true
 		}
-		return false
+		mt, _ := p.MediaType()
+		if !strings.HasPrefix(mt, "message/") || reportMessageType[mt] {
+			return false
+		}
+		// An attached message is not a leaf: a blocked file inside it must
+		// disable passthrough as well. One that is too deep or cannot be
+		// parsed is treated as suspicious.
+		if msgDepth >= maxNestedMessageDepth {
+			return true
+		}
+		inner, err := Parse(p.DecodeBody())
+		if err != nil {
+			return true
+		}
+		return blockedOrConflicting(inner, opts, msgDepth+1)
 	}
 	for _, c := range p.Children {
-		if anyBlockedOrConflicting(c, opts) {
+		if blockedOrConflicting(c, opts, msgDepth) {
 			return true
 		}
 	}
@@ -160,50 +182,22 @@ func conflictingContentHeaders(p *Part) bool {
 	return false
 }
 
-const maxSignatureBytes = 64 << 10
-
 // validSigned reports whether p is a well-formed multipart/signed: exactly a
-// content part and one genuine detached signature (PGP or CMS), small, with a
-// signature-like name (or none) and an armored / DER body.
+// content part and one genuine detached signature (see IsDetachedSignature).
 func validSigned(p *Part) bool {
 	if mt, _ := p.MediaType(); mt != "multipart/signed" || len(p.Children) != 2 {
 		return false
 	}
-	sig := p.Children[1]
-	if sig.IsMultipart() || conflictingContentHeaders(sig) || len(sig.Body) > maxSignatureBytes {
-		return false
-	}
-	smt, _ := sig.MediaType()
-	pgp := false
-	switch smt {
-	case "application/pgp-signature":
-		pgp = true
-	case "application/pkcs7-signature", "application/x-pkcs7-signature":
-	default:
-		return false
-	}
-	switch strings.ToLower(sig.Filename()) {
-	case "", "smime.p7s", "signature.asc", "openpgp_signature.asc", "openpgp_signature":
-	default:
-		return false
-	}
-	b := sig.DecodeBody()
-	if pgp {
-		return bytes.HasPrefix(bytes.TrimSpace(b), []byte("-----BEGIN PGP SIGNATURE-----"))
-	}
-	return len(b) > 0 && b[0] == 0x30 // DER SEQUENCE (CMS ContentInfo)
+	return IsDetachedSignature(p.Children[1])
 }
-
-var (
-	oidEnvelopedData     = []byte{0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x03}
-	oidAuthEnvelopedData = []byte{0x06, 0x0B, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x10, 0x01, 0x17}
-)
 
 // validEncrypted reports a structurally valid encrypted entity that may be
 // passed through uninspected: PGP/MIME (RFC 3156: protocol
 // application/pgp-encrypted, a "Version: 1" control part and an armored
-// application/octet-stream) or an S/MIME enveloped-data blob. Anything else
-// labelled encrypted is processed as ordinary parts.
+// application/octet-stream whose packets really are an encrypted message)
+// or an S/MIME blob whose CMS ContentInfo is enveloped-data or
+// authEnveloped-data. Anything else labelled encrypted is processed as
+// ordinary parts.
 func validEncrypted(p *Part) bool {
 	mt, params := p.MediaType()
 	switch mt {
@@ -215,19 +209,14 @@ func validEncrypted(p *Part) bool {
 		if ctl.IsMultipart() || data.IsMultipart() || conflictingContentHeaders(ctl) || conflictingContentHeaders(data) {
 			return false
 		}
-		if cmt, _ := ctl.MediaType(); cmt != "application/pgp-encrypted" {
+		if !IsPGPControlPart(ctl) {
 			return false
 		}
 		if dmt, _ := data.MediaType(); dmt != "application/octet-stream" {
 			return false
 		}
-		version := false
-		for _, ln := range strings.Split(string(ctl.DecodeBody()), "\n") {
-			if strings.TrimSpace(ln) == "Version: 1" {
-				version = true
-			}
-		}
-		return version && bytes.HasPrefix(bytes.TrimSpace(data.DecodeBody()), []byte("-----BEGIN PGP MESSAGE-----"))
+		b := data.DecodeBody()
+		return HasPGPArmor(b) && ClassifyPGP(b) == PGPEncrypted
 	case "application/pkcs7-mime", "application/x-pkcs7-mime":
 		switch strings.ToLower(strings.TrimSpace(params["smime-type"])) {
 		case "", "enveloped-data", "authenveloped-data":
@@ -237,10 +226,7 @@ func validEncrypted(p *Part) bool {
 		if n := strings.ToLower(p.Filename()); n != "" && !strings.HasSuffix(n, ".p7m") {
 			return false
 		}
-		b := p.DecodeBody()
-		head := b[:min(len(b), 64)]
-		return len(b) > 0 && b[0] == 0x30 &&
-			(bytes.Contains(head, oidEnvelopedData) || bytes.Contains(head, oidAuthEnvelopedData))
+		return IsSMIMEEnveloped(p.DecodeBody())
 	}
 	return false
 }

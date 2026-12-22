@@ -218,7 +218,11 @@ type session struct {
 	conn   *smtp.Conn
 	remote string
 
-	up     *smtp.Client
+	up *smtp.Client
+	// inTx is set once a MAIL command was accepted by the gateway and the
+	// upstream: only then are RCPT and DATA allowed. from alone cannot tell,
+	// since the null sender "" is a valid reverse-path.
+	inTx   bool
 	from   string
 	upOpts *smtp.MailOptions
 	rcpt   []string
@@ -235,6 +239,8 @@ var (
 		Message: "Upstream mail server unavailable, please retry"}
 	errNoMail = &smtp.SMTPError{Code: 503, EnhancedCode: smtp.EnhancedCode{5, 5, 1},
 		Message: "Need MAIL command"}
+	errNestedMail = &smtp.SMTPError{Code: 503, EnhancedCode: smtp.EnhancedCode{5, 5, 1},
+		Message: "Nested MAIL command"}
 	errGreylisted = &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 7, 1},
 		Message: "Greylisted, please retry shortly"}
 	errRateLimited = &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 7, 0},
@@ -258,6 +264,14 @@ var errSenderDenied = &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode
 	Message: "Sender domain not allowed"}
 
 func (s *session) Mail(from string, opts *smtp.MailOptions) error {
+	// go-smtp passes a second MAIL through while a transaction is open. It
+	// is refused here, before the upstream sees it: forwarding it would get
+	// the upstream's own 503 while the local state was already reset, so
+	// the upstream would keep the first transaction while later RCPTs were
+	// checked (greylist, envelope) against a different, empty one.
+	if s.inTx {
+		return errNestedMail
+	}
 	s.resetState()
 	// Per-IP message-rate cap, checked before the upstream is dialled.
 	if s.b.opts.RateLimit != nil && !s.b.opts.RateLimit.Allow(clientKeyString(s.remote)) {
@@ -283,14 +297,15 @@ func (s *session) Mail(from string, opts *smtp.MailOptions) error {
 		}
 	}
 	if err := s.up.Mail(from, upOpts); err != nil {
+		// No transaction is open: RCPT is refused until a MAIL succeeds.
 		return s.upstreamErr(err)
 	}
-	s.from, s.upOpts = from, upOpts
+	s.from, s.upOpts, s.inTx = from, upOpts, true
 	return nil
 }
 
 func (s *session) Rcpt(to string, _ *smtp.RcptOptions) error {
-	if s.up == nil {
+	if s.up == nil || !s.inTx {
 		return errNoMail
 	}
 	if len(s.b.opts.RecipientDomains) > 0 && !domainIn(to, s.b.opts.RecipientDomains) {
@@ -328,7 +343,7 @@ func domainIn(addr string, domains []string) bool {
 }
 
 func (s *session) Data(r io.Reader) error {
-	if s.up == nil || len(s.rcpt) == 0 {
+	if s.up == nil || !s.inTx || len(s.rcpt) == 0 {
 		return &smtp.SMTPError{Code: 503, EnhancedCode: smtp.EnhancedCode{5, 5, 1}, Message: "Need RCPT command"}
 	}
 	if d := s.b.opts.DataTimeout; d > 0 && s.conn != nil && s.conn.Conn() != nil {
@@ -363,8 +378,8 @@ func (s *session) Data(r io.Reader) error {
 	defer cancel()
 	out, err := s.b.proc.Process(ctx, env, raw)
 	if errors.Is(err, ErrHeld) {
-		s.abortUpstream()
 		s.b.log.Info("message held, not relayed", "from", s.from, "rcpt", s.rcpt)
+		s.abortUpstream()
 		s.resetState()
 		return nil
 	}
@@ -445,6 +460,7 @@ func (s *session) abortUpstream() {
 }
 
 func (s *session) resetState() {
+	s.inTx = false
 	s.from = ""
 	s.upOpts = nil
 	s.rcpt = nil
@@ -452,17 +468,21 @@ func (s *session) resetState() {
 }
 
 func (s *session) Reset() {
-	if s.from != "" || len(s.rcpt) > 0 {
+	if s.inTx || len(s.rcpt) > 0 {
 		s.abortUpstream()
 	}
 	s.resetState()
 }
 
+// closeUpstream drops the upstream connection. Any open transaction went
+// with it, so the local envelope is cleared too: it must never describe a
+// transaction the upstream does not hold.
 func (s *session) closeUpstream() {
 	if s.up != nil {
 		s.up.Close()
 		s.up = nil
 	}
+	s.resetState()
 }
 
 func (s *session) Logout() error {

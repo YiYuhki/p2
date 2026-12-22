@@ -43,6 +43,11 @@ type Part struct {
 	Children []*Part
 	// Preamble/Epilogue of multipart nodes (usually empty).
 	Preamble []byte
+	// Raw is the entity body exactly as parsed (for multipart nodes too),
+	// so a part can be re-parsed under another interpretation of its
+	// headers (see ParseEntity). It is not updated when the tree is
+	// modified and is not used for serialisation.
+	Raw []byte
 }
 
 // MediaType returns the lower-cased media type and params. Missing or broken
@@ -85,6 +90,14 @@ func Parse(raw []byte) (*Part, error) {
 	return ps.parseEntity(h, raw[n:], 0, &count)
 }
 
+// ParseEntity parses one entity from an already separated header and body
+// (e.g. Part.Raw under a different header interpretation).
+func ParseEntity(h textproto.Header, body []byte) (*Part, error) {
+	ps := &parser{}
+	count := 1
+	return ps.parseEntity(h, body, 0, &count)
+}
+
 // parser carries a reusable bufio.Reader for header parsing.
 type parser struct {
 	rd bytes.Reader
@@ -111,7 +124,7 @@ func (ps *parser) parseEntity(h textproto.Header, body []byte, depth int, count 
 	if depth > maxDepth {
 		return nil, ErrTooDeep
 	}
-	p := &Part{Header: h}
+	p := &Part{Header: h, Raw: body[:len(body):len(body)]}
 	mt, params := p.MediaType()
 	if !strings.HasPrefix(mt, "multipart/") {
 		p.Body = body[:len(body):len(body)]

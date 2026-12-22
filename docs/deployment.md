@@ -67,7 +67,9 @@ Set-TransportConfig -InternalSMTPServers @{Add="10.0.5.20"}
 - 반드시 HTTPS 리버스 프록시 뒤에 둡니다 (쿠키 `Secure` 플래그는 `public_base_url`이 `https://`면 자동 적용).
 - 프록시 뒤라면 `trust_proxy_headers: true`와 함께 **`trusted_proxies`에 프록시 주소(IP/CIDR)를 반드시 지정**하세요. 직접 연결한 상대가 이 목록에 있을 때만 `X-Forwarded-For`를 오른쪽부터 읽어 신뢰되지 않은 첫 주소를 클라이언트 IP로 씁니다(클라이언트가 위조한 값으로 IP별 제한을 우회하지 못함). `trusted_proxies` 없이 `trust_proxy_headers`만 켜면 설정 검증에서 거부됩니다.
 - `portal.auth.mode: header`(SSO 프록시가 인증 이메일 헤더를 넣는 방식)도 `trusted_proxies`가 필요합니다. 신뢰된 프록시에서 온 요청의 헤더만 인정합니다.
-- OTP 로그인은 주소별 실패 횟수를 코드 재발송과 무관하게 누적해 잠급니다(기본 1시간에 10회, `portal.auth.otp_lockout_failures` / `otp_lockout_window`).
+- OTP 로그인 실패는 코드 재발송과 무관하게 1시간 창으로 누적됩니다.
+  - **(주소, 클라이언트 네트워크)별 10회**: 해당 네트워크(IPv4 주소 / IPv6 /64)에서는 올바른 코드도 1시간 동안 거부합니다.
+  - **주소별 50회**(여러 네트워크에서 분산 대입): 스스로 실패한 적이 있는 네트워크만 거부하고, 실패 이력이 없는 네트워크에서 입력한 올바른 코드는 받아들입니다. 따라서 공격자가 일부러 틀려서 실제 수신자를 잠글 수 없습니다. 대신 그 주소의 새 코드 발송 간격을 10분으로 늘려, 분산 공격도 10분당 `otp_max_attempts`회(코드마다 새 네트워크 필요)로 제한합니다.
 
 ### 토큰 추측·열거 방어
 
@@ -162,6 +164,9 @@ submission inet n - n - - smtpd
   -o syslog_name=postfix/submission
   -o smtpd_tls_security_level=encrypt
   -o smtpd_sasl_auth_enable=yes
+  # 인증한 사용자가 자기 주소로만 보내도록 (발신자 위조 방지). 맵: "주소<TAB>SASL 로그인"
+  -o smtpd_sender_login_maps=hash:/etc/postfix/sender_login
+  -o smtpd_sender_restrictions=reject_sender_login_mismatch,permit_sasl_authenticated,reject
   -o content_filter=smtp:[10.0.5.20]:10025
 
 # 2) secmail이 검사를 마친 메일을 되돌려 받는 재주입 포트 (필터 없음)
@@ -175,6 +180,7 @@ submission inet n - n - - smtpd
 ```
 secmail 설정: `outbound.next_hop.addr: 10.0.5.10:10026`, `outbound.allowed_clients: [10.0.5.10/32]`.
 사내끼리 주고받는 메일도 content_filter를 거치지만, `dlp.scan_internal: false`(기본)면 검사 없이 통과합니다.
+재주입 포트에서는 `content_filter=`로 필터를 비우고 일반 라우팅에 맡기세요. 사내 도메인 수신자는 로컬(가상 메일박스)로, 나머지만 `default_transport`/`relayhost`로 나갑니다. 재주입 포트에 `content_filter=smtp:[스마트호스트]`를 걸면 사내 수신자 메일까지 외부로 보내게 됩니다(`deploy/postfix`의 데모는 `default_transport=out:[mailpit]:1025`, mailpit 웹 UI는 `127.0.0.1:8025`에만 공개).
 
 ### Microsoft Exchange Server
 

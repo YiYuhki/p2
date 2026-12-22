@@ -308,18 +308,31 @@ func hashKey(parts ...string) string {
 
 // CodeStore keeps one pending code per e-mail address.
 type CodeStore interface {
-	// Put stores code unless one was issued less than resendAfter ago, in
-	// which case it returns false.
+	// Put stores code unless one was issued less than resendAfter ago (or
+	// otpLockedResendAfter, while the address is over otpLockPerAddress
+	// failures), in which case it returns false.
 	Put(ctx context.Context, email, code string, ttl, resendAfter time.Duration) (bool, error)
 	// Check consumes the code on success. After maxAttempts wrong guesses
 	// the pending code is destroyed.
 	Check(ctx context.Context, email, code string, maxAttempts int) (bool, error)
 	// CheckFrom is Check with a failure lockout that survives resends: wrong
 	// guesses against a pending code are counted per (address, client network)
-	// and per address over otpLockWindow; at otpLockPerClient or
-	// otpLockPerAddress failures every guess (even a correct one) is refused
-	// until the window ends. Without it, requesting a fresh code each time the
-	// attempt budget ran out gave an attacker unlimited guesses.
+	// and per address over otpLockWindow.
+	//
+	//   - At otpLockPerClient failures from one client network, every guess
+	//     from that network (even a correct one) is refused until the window
+	//     ends.
+	//   - At otpLockPerAddress failures for the address (a distributed
+	//     attack), guesses are refused only from client networks that have
+	//     themselves failed in the window; a network with no failures can
+	//     still log in with the right code, so nobody can lock the real
+	//     recipient out just by failing on purpose. Instead, new codes for
+	//     the address are issued at most once per otpLockedResendAfter (see
+	//     Put), which bounds the attacker to maxAttempts guesses per such
+	//     interval, each from a fresh network.
+	//
+	// Without the lockout, requesting a fresh code each time the attempt
+	// budget ran out gave an attacker unlimited guesses.
 	CheckFrom(ctx context.Context, email, client, code string, maxAttempts int) (bool, error)
 }
 
@@ -328,6 +341,9 @@ const (
 	otpLockWindow     = time.Hour
 	otpLockPerClient  = 10
 	otpLockPerAddress = 50
+	// otpLockedResendAfter is the code resend interval for an address that
+	// reached otpLockPerAddress failures.
+	otpLockedResendAfter = 10 * time.Minute
 )
 
 // clientNet keys a client for the OTP lockout: the IPv4 address or the IPv6
@@ -356,6 +372,13 @@ func NewRedisCodes(rdb *redis.Client, prefix string) *RedisCodes {
 
 func (c *RedisCodes) Put(ctx context.Context, email, code string, ttl, resendAfter time.Duration) (bool, error) {
 	k := hashKey(email)
+	fa, err := c.rdb.Get(ctx, c.prefix+"fa:"+k).Int()
+	if err != nil && err != redis.Nil {
+		return false, err
+	}
+	if fa >= otpLockPerAddress {
+		resendAfter = max(resendAfter, otpLockedResendAfter)
+	}
 	ok, err := c.rdb.SetNX(ctx, c.prefix+"rl:"+k, 1, resendAfter).Result()
 	if err != nil || !ok {
 		return false, err
@@ -381,12 +404,13 @@ func (c *RedisCodes) Check(ctx context.Context, email, code string, maxAttempts 
 //
 // It also enforces the failure lockout: KEYS[2] counts failures per (address,
 // client), KEYS[3] per address, each in a fixed window (ARGV[5] seconds)
-// started by its first failure. A guess when no code is pending is not
-// counted.
+// started by its first failure. Over the per-address limit only clients that
+// have failed themselves are refused (see CodeStore.CheckFrom). A guess when
+// no code is pending is not counted.
 var checkCodeLockScript = redis.NewScript(`
 local fc = tonumber(redis.call('GET', KEYS[2]) or '0')
 local fa = tonumber(redis.call('GET', KEYS[3]) or '0')
-if fc >= tonumber(ARGV[3]) or fa >= tonumber(ARGV[4]) then return -1 end
+if fc >= tonumber(ARGV[3]) or (fa >= tonumber(ARGV[4]) and fc > 0) then return -1 end
 local stored = redis.call('HGET', KEYS[1], 'code')
 if not stored then return 0 end
 if stored == ARGV[1] then
@@ -484,6 +508,9 @@ func (c *MemoryCodes) Put(_ context.Context, email, code string, ttl, resendAfte
 	if until, ok := c.sentAt[email]; ok && now.Before(until) {
 		return false, nil
 	}
+	if c.failCount("a:"+email, now) >= otpLockPerAddress {
+		resendAfter = max(resendAfter, otpLockedResendAfter)
+	}
 	c.sentAt[email] = now.Add(resendAfter)
 	c.pending[email] = &memCode{hash: hashKey(email, code), exp: now.Add(ttl)}
 	return true, nil
@@ -498,7 +525,8 @@ func (c *MemoryCodes) CheckFrom(_ context.Context, email, client, code string, m
 	defer c.mu.Unlock()
 	now := time.Now()
 	ck, ak := "c:"+email+"\x00"+client, "a:"+email
-	if c.failCount(ck, now) >= otpLockPerClient || c.failCount(ak, now) >= otpLockPerAddress {
+	fc := c.failCount(ck, now)
+	if fc >= otpLockPerClient || (fc > 0 && c.failCount(ak, now) >= otpLockPerAddress) {
 		return false, nil
 	}
 	p, ok := c.pending[email]

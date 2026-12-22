@@ -361,14 +361,28 @@ func TestOTPLockoutAcrossResends(t *testing.T) {
 	if ok, _ := c.CheckFrom(ctx, email, "203.0.113.5", "123456", 3); !ok {
 		t.Fatal("another client is not locked out by the first one's failures")
 	}
-	// Per-address cap across many clients.
-	for i := 0; i < otpLockPerAddress; i++ {
+	// Per-address cap across many clients (the first client's failures
+	// already count towards it).
+	for i := 0; i < otpLockPerAddress-otpLockPerClient; i++ {
 		c.Put(ctx, email, "123456", time.Minute, 0)
 		c.CheckFrom(ctx, email, clientNet("2001:db8:"+strconv.Itoa(i)+"::1"), "000000", 99)
 	}
-	c.Put(ctx, email, "123456", time.Minute, 0)
-	if ok, _ := c.CheckFrom(ctx, email, "192.0.2.77", "123456", 3); ok {
-		t.Fatal("address-wide lockout must apply to every client")
+	// Over the per-address limit, a network that failed is refused even
+	// with the right code...
+	if ok, _ := c.Put(ctx, email, "123456", time.Minute, 0); !ok {
+		t.Fatal("first code after lockout should be issued")
+	}
+	if ok, _ := c.CheckFrom(ctx, email, clientNet("2001:db8:7::1"), "123456", 3); ok {
+		t.Fatal("address-wide lockout must apply to clients that failed")
+	}
+	// ...but a clean network (the real recipient) can still log in: the
+	// per-address lock must not let anyone lock a victim out (L4).
+	if ok, _ := c.CheckFrom(ctx, email, "192.0.2.77", "123456", 3); !ok {
+		t.Fatal("client with no failures must not be locked out by others")
+	}
+	// Instead, code issuance for the locked address is slowed down.
+	if ok, _ := c.Put(ctx, email, "654321", time.Minute, 0); ok {
+		t.Fatal("locked address must get codes at most once per otpLockedResendAfter")
 	}
 	if clientNet("2001:db8:1:2::1") != clientNet("2001:db8:1:2:ffff::2") {
 		t.Fatal("IPv6 clients are keyed by /64")

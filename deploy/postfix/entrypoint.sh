@@ -15,6 +15,7 @@ SECMAIL_IP="${SECMAIL_IP:?set SECMAIL_IP to the secmail container address}"
 
 # ---- generate mailbox maps (single source of truth: $USERS) ----
 : > /etc/postfix/vmailbox
+: > /etc/postfix/sender_login
 : > /etc/dovecot/users
 for pair in $USERS; do
   name="${pair%%:*}"
@@ -23,12 +24,16 @@ for pair in $USERS; do
   # Postfix only needs the key to exist to accept the recipient; the value is
   # unused because delivery goes through virtual_transport (LMTP), not virtual(8).
   printf '%s\tOK\n' "$addr" >> /etc/postfix/vmailbox
+  # Submission sender ownership (smtpd_sender_login_maps): the SASL login is
+  # the full address, and each user may only send as their own address.
+  printf '%s\t%s\n' "$addr" "$addr" >> /etc/postfix/sender_login
   # Full passwd-file columns (user:pass:uid:gid:gecos:home:shell:extra) so the
   # userdb lookup resolves uid/gid/home; a 2-column line is not a valid userdb entry.
   printf '%s:%s:5000:5000::/var/mail/vhosts/%s/%s::\n' "$addr" "$pass" "$DOMAIN" "$name" >> /etc/dovecot/users
   install -d -o vmail -g vmail -m 0700 "/var/mail/vhosts/$DOMAIN/$name"
 done
 postmap /etc/postfix/vmailbox
+postmap /etc/postfix/sender_login
 chown -R vmail:vmail /var/mail/vhosts
 # Readable by Dovecot's auth/LMTP processes (they run as the dovecot user/group),
 # not world-readable: it holds plaintext demo passwords.
@@ -48,6 +53,7 @@ postconf -e \
   "virtual_mailbox_domains=$DOMAIN" \
   "virtual_mailbox_maps=hash:/etc/postfix/vmailbox" \
   "virtual_transport=lmtp:inet:127.0.0.1:24" \
+  "default_transport=out:[mailpit]:1025" \
   "smtpd_recipient_restrictions=permit_mynetworks,reject_unauth_destination" \
   "message_size_limit=52428800" \
   "smtp_tls_security_level=may" \
@@ -100,6 +106,8 @@ smtps     inet  n       -       n       -       -       smtpd
   -o smtpd_sasl_path=private/auth
   -o smtpd_sasl_security_options=noanonymous
   -o smtpd_client_restrictions=permit_sasl_authenticated,reject
+  -o smtpd_sender_login_maps=hash:/etc/postfix/sender_login
+  -o smtpd_sender_restrictions=reject_sender_login_mismatch,permit_sasl_authenticated,reject
   -o smtpd_recipient_restrictions=permit_sasl_authenticated,reject
   -o smtpd_reject_unlisted_recipient=no
   -o content_filter=scan:[secmail]:10025
