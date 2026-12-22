@@ -174,6 +174,8 @@ func (c detectionCase) message(t *testing.T) string {
 	case "p":
 		msg = strings.Replace(mail("t", "<html><body>\n<p>"+strings.ReplaceAll(html.EscapeString(strings.Join(lines, "\n")),
 			"\n", "</p>\n<p>")+"</p>\n</body></html>"), "text/plain", "text/html", 1)
+	case "source":
+		msg = strings.Replace(mail("t", text), "text/plain", "text/html", 1)
 	case "txt":
 		msg = withAttachment("t.txt", []byte(text))
 	case "csv":

@@ -194,6 +194,70 @@ func costOf(t *testing.T, raw []byte) (alloc uint64, cpu time.Duration) {
 	return m1.TotalAlloc - m0.TotalAlloc, cpu
 }
 
+// The time a text takes does not grow faster than its size: a quadratic
+// decoder takes no time for 32 KB and half a minute for 12 MB.
+func TestBodiesScale(t *testing.T) {
+	small, big := 2<<20, 8<<20
+	if raceSlowdown > 1 {
+		small, big = small/8, big/8
+	}
+	const maxGrowth = 8 // for 4 times the size (16 when it is quadratic)
+	check := func(name string, work func(size int) time.Duration) {
+		a := max(work(small), 15*time.Millisecond)
+		b := work(big)
+		if b > maxGrowth*a {
+			b = min(b, work(big)) // the machine may be busy
+		}
+		if testing.Verbose() {
+			t.Logf("%v %v %s", a, b, name)
+		}
+		if b > maxGrowth*a {
+			t.Errorf("%s: %d bytes took %v, %d %v", name, small, a, big, b)
+		}
+	}
+	typ := func(cs string) string { return "Content-Type: text/plain; charset=" + cs + "\r\n" }
+	for _, c := range []struct {
+		head, line string
+		parts      int
+	}{
+		{typ("utf-7"), "+AGI-", 1},
+		{typ("utf-7"), "+", 1},
+		{typ("utf-7") + "Content-Transfer-Encoding: quoted-printable\r\n", "+AGI-=\r\n", 1},
+		{typ("utf-7"), "+AGI-egin 644 a\r\n", 8},
+		{typ("utf-8"), "=?utf-7?Q?+AGI-?= ", 1},
+		{typ("iso-2022-jp"), "\x1b$B\x1b(B", 1},
+		{"", "begin 644 a\r\n", 1},
+		{"Content-Type: text/html\r\n", "<meta charset=", 1},
+	} {
+		check(fmt.Sprintf("%q, %d of %q", c.head, c.parts, c.line), func(size int) time.Duration {
+			raw := "From: a@b\r\n" + c.head + "\r\n" + repeated(c.line, size)
+			if c.parts > 1 {
+				raw = "From: a@b\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n" +
+					strings.Repeat("--b\r\n"+c.head+"\r\n"+repeated(c.line, size/c.parts)+"\r\n", c.parts) + "--b--\r\n"
+			}
+			_, cpu := costOf(t, []byte(raw))
+			return cpu
+		})
+	}
+	// Reading a text in each charset a body may name. (The single-byte ones
+	// share one decoder.)
+	for _, cs := range strings.Fields(`utf-7 utf-8 utf-16 utf-16le utf-16be us-ascii euc-kr iso-2022-kr
+		iso-2022-jp shift_jis euc-jp gbk gb18030 big5 iso-8859-8 windows-1252 x-user-defined x-unknown`) {
+		for _, l := range []string{"+AGI-", "\x1b$B\xe9~{"} {
+			if l == "+AGI-" && !strings.Contains(cs, "utf") {
+				continue // ASCII there
+			}
+			check(fmt.Sprintf("text in %s, %q", cs, l), func(size int) time.Duration {
+				b := []byte(repeated(l, size))
+				start := time.Now()
+				DecodeText(cs, b)
+				CharsetReading(cs, b)
+				return time.Since(start)
+			})
+		}
+	}
+}
+
 func TestCostIsLinear(t *testing.T) {
 	check := func(c costCase, size int) {
 		one, two := c.make(size), c.make(2*size)

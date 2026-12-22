@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use secmail::mimeproc;
 use secmail::mimetree::{self, Banner, Options, MAX_FIELDS};
 
 struct Counting;
@@ -343,6 +344,165 @@ fn cost(raw: &str) -> (usize, Duration) {
         root.to_bytes();
     }
     (ALLOCATED.get() - alloc, cpu() - start)
+}
+
+/// A message whose body is one text (or `parts` of them) that repeats `l`.
+fn text_message(head: &str, l: &str, parts: usize, size: usize) -> String {
+    if parts == 1 {
+        return format!("From: a@b\r\nSubject: x\r\n{head}\r\n{}", repeated(l, size));
+    }
+    let part = format!("--b\r\n{head}\r\n{}\r\n", repeated(l, size / parts));
+    format!(
+        "From: a@b\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n{}--b--\r\n",
+        part.repeat(parts)
+    )
+}
+
+/// Every charset a body may name: its labels, what reads slowest in it.
+const CHARSETS: [&str; 45] = [
+    "utf-7",
+    "unicode-1-1-utf-7",
+    "utf-8",
+    "utf-16",
+    "utf-16le",
+    "utf-16be",
+    "us-ascii",
+    "euc-kr",
+    "cp949",
+    "ks_c_5601-1987",
+    "iso-2022-kr",
+    "iso-2022-jp",
+    "iso-2022-cn",
+    "hz-gb-2312",
+    "shift_jis",
+    "euc-jp",
+    "gbk",
+    "gb2312",
+    "gb18030",
+    "big5",
+    "big5-hkscs",
+    "ibm866",
+    "koi8-r",
+    "koi8-u",
+    "macintosh",
+    "x-mac-cyrillic",
+    "iso-8859-1",
+    "iso-8859-2",
+    "iso-8859-3",
+    "iso-8859-4",
+    "iso-8859-5",
+    "iso-8859-6",
+    "iso-8859-7",
+    "iso-8859-8",
+    "iso-8859-8-i",
+    "iso-8859-10",
+    "iso-8859-13",
+    "iso-8859-14",
+    "iso-8859-15",
+    "iso-8859-16",
+    "windows-874",
+    "windows-1250",
+    "windows-1252",
+    "x-user-defined",
+    "x-unknown",
+];
+
+/// The time a text takes does not grow faster than its size: 32 KB of
+/// UTF-7 in short runs took no time, 12 MB took 37 seconds.
+#[test]
+fn bodies_scale() {
+    const SMALL: usize = 2 << 20;
+    const BIG: usize = 8 << 20;
+    /// For 4 times the size (16 when it is quadratic).
+    const MAX_GROWTH: f64 = 8.0;
+    type Work = Box<dyn Fn(usize) -> Duration + Send + Sync>;
+    let mut all: Vec<(String, Work)> = Vec::new();
+    // All the work on a message.
+    let types = |cs: &str| format!("Content-Type: text/plain; charset={cs}\r\n");
+    for (head, l, parts) in [
+        (types("utf-7"), "+AGI-", 1),
+        (types("utf-7"), "+", 1),
+        (
+            types("utf-7") + "Content-Transfer-Encoding: quoted-printable\r\n",
+            "+AGI-=\r\n",
+            1,
+        ),
+        (types("utf-7"), "+AGI-egin 644 a\r\n", 8),
+        (types("utf-8"), "=?utf-7?Q?+AGI-?= ", 1),
+        (types("iso-2022-jp"), "\u{1b}$B\u{1b}(B", 1),
+        (String::new(), "begin 644 a\r\n", 1),
+        ("Content-Type: text/html\r\n".into(), "<meta charset=", 1),
+    ] {
+        let name = format!("{head:?}, {parts} of {l:?}");
+        let work = move |size| {
+            let raw = text_message(&head, l, parts, size);
+            let (_, change) = cost(&raw);
+            let start = cpu();
+            std::hint::black_box(mimeproc::parse(raw.as_bytes()).is_ok());
+            change + (cpu() - start)
+        };
+        all.push((name, Box::new(work)));
+    }
+    // Reading a text in each charset.
+    for cs in CHARSETS {
+        for l in ["+AGI-", "\u{1b}$B\u{e9}~{"] {
+            let head = types(cs);
+            let work = move |size| {
+                let raw = text_message(&head, l, 1, size);
+                let root = mimetree::parse(raw.as_bytes());
+                let start = cpu();
+                std::hint::black_box(root.text());
+                cpu() - start
+            };
+            all.push((format!("text in {cs}, {l:?}"), Box::new(work)));
+        }
+    }
+    let verbose = std::env::var_os("COST_VERBOSE").is_some();
+    let failed = Mutex::new(Vec::new());
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while let Some((name, work)) = all.get(next.fetch_add(1, Relaxed)) {
+                    let small = work(SMALL).max(Duration::from_millis(20));
+                    let limit = small.mul_f64(MAX_GROWTH);
+                    // Again if it was too slow: the machine may be busy.
+                    let mut big = work(BIG);
+                    if big > limit {
+                        big = big.min(work(BIG));
+                    }
+                    if verbose {
+                        println!("{small:?} {big:?} {name}");
+                    }
+                    if big > limit {
+                        let mut f = failed.lock().unwrap();
+                        f.push(format!("{name}: 2 MB took {small:?}, 8 MB {big:?}"));
+                    }
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner().unwrap();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// A name in UTF-7 as long as a header may be.
+#[test]
+fn header_values_scale() {
+    let work = |size: usize| {
+        let v = repeated("+AGI-", size);
+        let raw = format!(
+            "From: a@b\r\nSubject: =?utf-7?Q?{v}?=\r\nContent-Type: text/plain; name*=utf-7''{v}\r\n\
+             Content-Disposition: inline; filename*0*=utf-7''{v}\r\n\r\nx"
+        );
+        let (_, change) = cost(&raw);
+        let start = cpu();
+        std::hint::black_box(mimeproc::parse(raw.as_bytes()).is_ok());
+        change + (cpu() - start)
+    };
+    let small = work(512 << 10).max(Duration::from_millis(20));
+    let big = work(2 << 20).min(work(2 << 20));
+    assert!(big < small * 8, "512 KB took {small:?}, 2 MB {big:?}");
 }
 
 #[test]

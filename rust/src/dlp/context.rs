@@ -128,6 +128,182 @@ pub(super) fn mobile_key(v: &str) -> String {
     }
 }
 
+// ---- numbers in links, names and logs ----
+
+/// Bytes looked at before a value for the start of its link, and after it for
+/// the end of its file name.
+const LINK_WINDOW: usize = 1024;
+const NAME_WINDOW: usize = 100;
+
+const FILE_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "heic", "tif", "tiff", "pdf", "doc",
+    "docx", "xls", "xlsx", "ppt", "pptx", "hwp", "hwpx", "txt", "csv", "log", "json", "xml", "htm",
+    "html", "js", "css", "eml", "msg", "zip", "gz", "7z", "tar", "mp3", "mp4", "mov", "avi", "wav",
+];
+
+/// A byte that ends a link: text around it, not part of it. (A comma may be in
+/// one, but separates the columns of a table more often.)
+fn ends_link(b: &[u8], i: usize) -> bool {
+    match b[i] {
+        // "&amp;" in HTML source.
+        b';' => !b[..i].ends_with(b"&amp"),
+        c => c <= b' ' || c >= 0x7f || b"\"'`<>()[]{}|,".contains(&c),
+    }
+}
+
+/// The digits at [start, end) are part of the path or the query of a link, of
+/// a Content-ID or Message-ID, or of the name of a file.
+pub(super) fn in_link_or_name(text: &str, start: usize, end: usize) -> bool {
+    let b = text.as_bytes();
+    let lo = start.saturating_sub(LINK_WINDOW);
+    let s = (lo..start)
+        .rev()
+        .find(|&i| ends_link(b, i))
+        .map_or(lo, |i| i + 1);
+    let head = &b[s..start];
+    let has = |w: &[u8]| head.windows(w.len()).any(|x| x == w);
+    let starts = |w: &[u8]| head.len() >= w.len() && head[..w.len()].eq_ignore_ascii_case(w);
+    if has(b"://") || has(b":\\/\\/") || starts(b"www.") || starts(b"cid:") {
+        return true;
+    }
+    // A path without its host ("GET /api/orders/123", "/view?id=123"), not
+    // fields that slashes separate ("홍길동/123/서울").
+    if head.len() > 2
+        && head[0] == b'/'
+        && head[1].is_ascii_alphabetic()
+        && (s == 0 || b[s - 1] < 0x80)
+        && (head.contains(&b'?') || head.iter().filter(|&&c| c == b'/').count() > 2)
+    {
+        return true;
+    }
+    let hi = b.len().min(end + NAME_WINDOW);
+    let e = (end..hi).find(|&i| ends_link(b, i)).unwrap_or(hi);
+    let tail = &b[end..e];
+    if s > 0 && b[s - 1] == b'<' && b.get(e) == Some(&b'>') && tail.contains(&b'@') {
+        return true;
+    }
+    (0..tail.len()).filter(|&i| tail[i] == b'.').any(|i| {
+        let n = tail[i + 1..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .count();
+        n < 5 && {
+            let ext = &tail[i + 1..i + 1 + n];
+            FILE_EXTS
+                .iter()
+                .any(|w| ext.eq_ignore_ascii_case(w.as_bytes()))
+        }
+    })
+}
+
+/// What keys of ids, times and counters end in: "id", "orderId", "trace_id",
+/// "ts".
+const ID_KEYS: &[&str] = &[
+    "id",
+    "ids",
+    "uuid",
+    "guid",
+    "ts",
+    "timestamp",
+    "epoch",
+    "seq",
+    "nonce",
+    "idx",
+    "index",
+    "snowflake",
+    "tid",
+    "txid",
+    "trace",
+    "barcode",
+    "ean",
+    "gtin",
+    "upc",
+];
+/// The same, as the last word of several ("created_at").
+const ID_KEY_ENDS: &[&str] = &["at", "time", "date", "ms", "us", "ns", "millis"];
+/// Carriers, directly before a tracking number.
+const CARRIERS: &[&str] = &["fedex", "dhl", "usps", "ups", "ems"];
+const SHIPMENT_WORDS: &[&str] = &["tracking", "waybill", "awb", "운송장", "송장", "등기"];
+
+/// The last word of a key ("At" of "createdAt", "id" of "order_id") and
+/// whether there are others before it.
+fn last_key_word(key: &[u8]) -> (&[u8], bool) {
+    let i = (1..key.len())
+        .rev()
+        .find(|&i| {
+            !key[i - 1].is_ascii_alphanumeric()
+                || key[i - 1].is_ascii_lowercase() && key[i].is_ascii_uppercase()
+        })
+        .unwrap_or(0);
+    (&key[i..], i > 0)
+}
+
+fn is_key_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || c == b'.'
+}
+
+/// A key or a column header that names an id, a time or a counter.
+pub(super) fn is_id_key(key: &[u8]) -> bool {
+    let (word, compound) = last_key_word(key);
+    let is = |w: &&str| word.eq_ignore_ascii_case(w.as_bytes());
+    key.iter().all(|&c| is_key_byte(c))
+        && (ID_KEYS.iter().any(is) || compound && ID_KEY_ENDS.iter().any(is))
+}
+
+/// The value at `start` is that of a key which names an id, a time or (with the
+/// label before it) a reference (`"order_id": "123"`, "ts=123"), or a carrier
+/// stands before it. "ref 123" is prose.
+fn after_id_key(text: &str, start: usize, label: &str, numbered: bool) -> bool {
+    let b = &text.as_bytes()[..start];
+    let sep = b
+        .iter()
+        .rev()
+        .take(8)
+        .take_while(|c| b" \t:=\"'#".contains(c))
+        .count();
+    let (b, sep) = b.split_at(start - sep);
+    let n = b
+        .iter()
+        .rev()
+        .take(LABEL_WINDOW)
+        .take_while(|&&c| is_key_byte(c))
+        .count();
+    let key = &b[b.len() - n..];
+    let assigned = sep.iter().any(|c| b":=".contains(c));
+    assigned && is_id_key(key)
+        || (assigned || numbered) && is_ref_label(label, numbered)
+        || ends_with_any(label, SHIPMENT_WORDS)
+        || !sep.is_empty()
+            && CARRIERS
+                .iter()
+                .any(|w| key.eq_ignore_ascii_case(w.as_bytes()))
+}
+
+/// Whether a card number written without separators, with a word for a card
+/// near it, is one. One in ten numbers passes the check digit, and many ids
+/// begin like a card: in a link, after the key of an id or a reference, with
+/// 17 or 18 digits (Snowflake ids) or as a barcode it needs a label directly
+/// before it. `Pending`: it does not count in a column of ids.
+pub(super) fn check_plain_card(text: &str, lower: &str, start: usize, end: usize) -> Verdict {
+    let (label, numbered) = label_before(lower, start);
+    let word = label
+        .rsplit(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or("");
+    if word.contains("card") || word.contains("카드") || word == "pan" {
+        return Verdict::Confirmed;
+    }
+    let n = end - start;
+    if after_id_key(text, start, label, numbered)
+        || (n == 17 || n == 18)
+        || valid_ean13(&text[start..end])
+        || in_link_or_name(text, start, end)
+    {
+        return Verdict::Reject;
+    }
+    Verdict::Pending
+}
+
 // ---- accounts and licences ----
 
 /// Whether an account-shaped value is an account.
@@ -185,6 +361,9 @@ pub(super) fn direct_account(text: &str, lower: &str, start: usize) -> Option<us
     }
     let end = plain_account_end(text, start)?;
     let (label, numbered) = split_label(before);
+    if label.ends_with("_kb") {
+        return None; // kilobytes
+    }
     if label.ends_with("계좌") || label.ends_with("계좌는") {
         return Some(end);
     }

@@ -8,9 +8,7 @@
 //!
 //! This is the gateway's single MIME parser: quarantine *and* the DLP scanner
 //! ([`crate::mimeproc::parse`]) both walk this tree, so what is inspected is
-//! exactly the structure recipients are given. `mailparse` is only ever run on
-//! single, non-multipart leaves (with a synthesized Content-Type), so its
-//! unbounded multipart recursion can never be reached with attacker input.
+//! exactly the structure recipients are given.
 //!
 //! Hostile input is bounded: at most [`MAX_PARTS`] entities per message and
 //! [`MAX_FIELDS`] header fields per entity are parsed, nesting stops at
@@ -28,8 +26,6 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
-
-use mailparse::{parse_content_disposition, parse_content_type};
 
 use crate::paramread::{self, Limits};
 
@@ -1268,15 +1264,15 @@ impl Part {
             .collect()
     }
 
-    /// The Content-Disposition filename and Content-Type name as mailparse
-    /// reads them (it splits parameters on every `;`, quoted or not).
+    /// The Content-Disposition filename and Content-Type name as
+    /// [`naive_params`] reads them.
     fn naive_names(&self) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(v) = self.header("content-disposition") {
-            out.extend(parse_content_disposition(&v).params.remove("filename"));
+            out.extend(naive_params(&v).remove("filename"));
         }
         if let Some(v) = self.header("content-type") {
-            out.extend(parse_content_type(&v).params.remove("name"));
+            out.extend(naive_params(&v).remove("name"));
         }
         out.iter()
             .map(|n| crate::mimeproc::decode_header(tail_str(n, MAX_RAW_NAME)))
@@ -1285,7 +1281,7 @@ impl Part {
 
     /// The quote-aware reading of the entity's names differs from the naive
     /// one ([`Part::naive_names`]): what a recipient sees depends on its
-    /// parser. (Not of a value cut into RFC 2231 sections, which mailparse
+    /// parser. (Not of a value cut into RFC 2231 sections, which the naive one
     /// decodes one by one: a character may be cut in two.)
     fn names_disagree(&self) -> bool {
         let cut = |v: &str, base: &str| {
@@ -1294,13 +1290,11 @@ impl Part {
         };
         let cd = self.header("content-disposition").is_some_and(|v| {
             !cut(&v, "filename*")
-                && self.disposition().1.remove("filename")
-                    != parse_content_disposition(&v).params.remove("filename")
+                && self.disposition().1.remove("filename") != naive_params(&v).remove("filename")
         });
         let ct = self.header("content-type").is_some_and(|v| {
             !cut(&v, "name*")
-                && self.media().1.get("name")
-                    != parse_content_type(&v).params.remove("name").as_ref()
+                && self.media().1.get("name") != naive_params(&v).remove("name").as_ref()
         });
         cd || ct
     }
@@ -1415,20 +1409,17 @@ impl Part {
 
     /// `data` (a decoded body) as text in the entity's declared charset, as
     /// [`Part::text`] reads it (None for multiparts). A byte-order mark
-    /// overrides the charset (mailparse sniffs it).
+    /// overrides the charset. Linear for every charset.
     fn charset_text(&self, data: &[u8]) -> Option<String> {
-        let (mt, mut params) = self.media_type();
+        let (mt, params) = self.media_type();
         if mt.starts_with("multipart/") {
             return None;
         }
-        params.retain(|k, _| k == "charset");
-        for v in params.values_mut() {
-            *v = crate::mimeproc::charset_label(v);
-        }
-        let mut leaf =
-            format!("Content-Type: {}\r\n\r\n", format_media_type(&mt, &params)).into_bytes();
-        leaf.extend_from_slice(data);
-        mailparse::parse_mail(&leaf).ok()?.get_body().ok()
+        let cs = params.get("charset").map_or("us-ascii", String::as_str);
+        Some(match encoding_rs::Encoding::for_bom(data) {
+            Some((enc, n)) => enc.decode_without_bom_handling(&data[n..]).0.into_owned(),
+            None => crate::mimeproc::decode_label(cs, data).unwrap_or_else(|| ascii_text(data)),
+        })
     }
 
     /// The readings of `data` (a decoded body) in the entity's charset: the
@@ -1515,6 +1506,82 @@ impl Part {
         self.digest_child = src.digest_child;
         self.touch();
     }
+}
+
+/// ASCII, with U+FFFD for every other byte.
+fn ascii_text(data: &[u8]) -> String {
+    data.iter()
+        .map(|&c| if c < 0x80 { c as char } else { '\u{FFFD}' })
+        .collect()
+}
+
+/// The parameters of a Content-* field as a parser reads them that splits on
+/// every `;`, quoted or not, with RFC 2231 values decoded and sections joined
+/// (what `mailparse` does, whose UTF-7 decoder takes quadratic time).
+fn naive_params(v: &str) -> BTreeMap<String, String> {
+    let mut map: BTreeMap<String, String> = v
+        .split(';')
+        .skip(1)
+        .filter_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            let v = v.trim();
+            let v = v
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(v);
+            Some((k.trim().to_lowercase(), v.to_string()))
+        })
+        .collect();
+    // "x*" and "x*N*", but not next to a plain "x" or "x*N". A section is in
+    // the charset that section 0 names.
+    let starred: Vec<String> = map
+        .keys()
+        .filter_map(|k| k.strip_suffix('*'))
+        .filter(|k| !map.contains_key(*k))
+        .map(String::from)
+        .collect();
+    let label = |v: &str| v.split('\'').next().unwrap_or("").to_string();
+    let first: BTreeMap<String, String> = starred
+        .iter()
+        .filter_map(|k| {
+            Some((
+                k.strip_suffix("*0")?.to_string(),
+                label(&map[&format!("{k}*")]),
+            ))
+        })
+        .collect();
+    for k in starred {
+        let key = format!("{k}*");
+        let base = k.rsplit_once('*').map(|(base, _)| base);
+        let charset = base.and_then(|b| first.get(b));
+        // Only the first section (and a value in one piece) starts with it.
+        let whole = charset.is_none() || k.ends_with("*0");
+        let value = &map[&key];
+        let charset = charset.cloned().unwrap_or_else(|| label(value));
+        let raw = if whole {
+            value.splitn(3, '\'').nth(2).unwrap_or("")
+        } else {
+            value
+        };
+        if let Some(text) =
+            crate::mimeproc::decode_label(&charset, &paramread::percent_decode(raw.as_bytes()))
+        {
+            map.remove(&key);
+            map.insert(k, text);
+        }
+    }
+    let cut: Vec<String> = map
+        .keys()
+        .filter_map(|k| k.strip_suffix("*0"))
+        .filter(|k| !map.contains_key(*k))
+        .map(String::from)
+        .collect();
+    for k in cut {
+        let sections = (0..).map_while(|i| map.remove(&format!("{k}*{i}")));
+        let v: String = sections.collect();
+        map.insert(k, v);
+    }
+    map
 }
 
 /// The last `max` bytes of `s` (snapped to a char boundary).
@@ -2984,6 +3051,10 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    fn timed_out(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+
     /// Records an extracted attachment, or appends it to the overflow blob
     /// once [`MAX_ATTACHMENTS`] - 1 are recorded.
     fn push(&mut self, e: Extracted) {
@@ -3095,9 +3166,15 @@ pub fn extract_until(
         } else {
             defang_text(root, &mut ctx);
         }
+        if ctx.timed_out() {
+            return Err(ExtractError::TimedOut);
+        }
         return Ok(ctx.finish());
     }
     walk(root, &mut ctx)?;
+    if ctx.timed_out() {
+        return Err(ExtractError::TimedOut);
+    }
     if root.is_multipart() && root.children.is_empty() {
         root.make_multipart_mixed();
     }
@@ -3249,7 +3326,7 @@ fn walk_children(p: &mut Part, ctx: &mut Ctx) -> Result<bool, ExtractError> {
 /// Processes one child: returns the part to keep (if any) and whether anything
 /// was removed.
 fn process_child(c: Part, ctx: &mut Ctx) -> Result<(Option<Part>, bool), ExtractError> {
-    if ctx.deadline.is_some_and(|d| Instant::now() >= d) {
+    if ctx.timed_out() {
         return Err(ExtractError::TimedOut);
     }
     if is_opaque_encrypted(&c) {
@@ -3291,13 +3368,13 @@ fn process_child(c: Part, ctx: &mut Ctx) -> Result<(Option<Part>, bool), Extract
 /// copy of every non-empty block is extracted as an attachment named from
 /// its begin line, within the per-message entity budget (the text beyond
 /// it goes undecoded into the overflow blob). Returns true when the body
-/// changed.
+/// changed. Stops at the deadline (the caller then fails).
 fn defang_text(p: &mut Part, ctx: &mut Ctx) -> bool {
-    if !is_defang_target(p) {
+    if ctx.timed_out() || !is_defang_target(p) {
         return false;
     }
     let views = text_views(p);
-    if !views.iter().any(|v| has_encoded_line(v)) {
+    if ctx.timed_out() || !views.iter().any(|v| has_encoded_line(v)) {
         return false;
     }
     let mut prefix = DEFANG_PREFIX.to_vec();
@@ -3315,6 +3392,9 @@ fn defang_text(p: &mut Part, ctx: &mut Ctx) -> bool {
     let mut copies: Vec<EncodedBlock> = Vec::new();
     let mut rest: Option<Vec<u8>> = None;
     for v in &views {
+        if ctx.timed_out() {
+            return false;
+        }
         let (blocks, more) = encoded_blocks(v, max);
         let mut found = Vec::new();
         for b in blocks {
@@ -3343,6 +3423,9 @@ fn defang_text(p: &mut Part, ctx: &mut Ctx) -> bool {
     if let Some(r) = rest {
         // Beyond the budget: the rest of the text, undecoded, as one blob.
         ctx.push_raw(r);
+    }
+    if ctx.timed_out() {
+        return false;
     }
     let decoded = &views[0];
     let (text, mut n) = defang_encoded_lines(decoded, &prefix).unwrap_or((decoded.clone(), 0));
@@ -7518,6 +7601,34 @@ mod banner_charset_tests {
             "{t:?}"
         );
         assert!(!t.contains('\u{FFFD}'), "{t:?}");
+    }
+
+    /// [`naive_params`] reads parameters as `mailparse` does.
+    #[test]
+    fn naive_params_are_those_of_mailparse() {
+        for v in [
+            "a/b",
+            "a/b; name=x.pdf",
+            "a/b; Name = \"x y.pdf\" ; x; =y",
+            "a/b; name=\"a;b.exe\"",
+            "a/b; name=\"; name=\"x",
+            "a/b; name*=utf-8''%EA%B0%80.pdf",
+            "a/b; name*=utf-8''%EA%B0%80.pdf; name=x",
+            "a/b; name*=utf-7''+rAA-.pdf",
+            "a/b; name*=x-unknown''a.pdf",
+            "a/b; name*=a.pdf",
+            "a/b; name*0=a; name*1=\"b.pdf\"; name*3=c",
+            "a/b; name*0*=euc-kr''%B0; name*1*=%A1.pdf; name*2=x%41",
+            "a/b; name*0=a; name*1*=%41%4; name*2*=%",
+            "a/b; name*1*=utf-8''b; name*0*=utf-8'ko'a",
+            "a/b; name*0*=utf-8''a; name*0=c; name*1=d",
+        ] {
+            assert_eq!(
+                naive_params(v),
+                mailparse::parse_content_type(v).params,
+                "{v}"
+            );
+        }
     }
 
     /// (a) An unknown charset label: mailparse read every non-ASCII byte

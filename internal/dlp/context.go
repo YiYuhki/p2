@@ -139,6 +139,156 @@ func mobileKey(v string) string {
 	return d
 }
 
+// ---- numbers in links, names and logs ----
+
+const (
+	// linkWindow bounds the text looked at before a value for the start of
+	// its link, nameWindow that after it for the end of its file name.
+	linkWindow = 1024
+	nameWindow = 100
+)
+
+var fileExts = []string{"png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "heic", "tif", "tiff", "pdf", "doc",
+	"docx", "xls", "xlsx", "ppt", "pptx", "hwp", "hwpx", "txt", "csv", "log", "json", "xml", "htm", "html", "js", "css", "eml",
+	"msg", "zip", "gz", "7z", "tar", "mp3", "mp4", "mov", "avi", "wav"}
+
+// endsLink reports a byte that ends a link: text around it, not part of it. (A
+// comma may be in one, but separates the columns of a table more often.)
+func endsLink(s string, i int) bool {
+	c := s[i]
+	if c == ';' {
+		return !strings.HasSuffix(s[:i], "&amp") // HTML source
+	}
+	return c <= ' ' || c >= 0x7f || strings.IndexByte("\"'`<>()[]{}|,", c) >= 0
+}
+
+// inLinkOrName reports that the digits text[start:end] are part of the path or
+// the query of a link, of a Content-ID or Message-ID, or of the name of a file.
+func inLinkOrName(text string, start, end int) bool {
+	lo := max(0, start-linkWindow)
+	s := start
+	for s > lo && !endsLink(text, s-1) {
+		s--
+	}
+	head := text[s:start]
+	starts := func(w string) bool { return len(head) >= len(w) && strings.EqualFold(head[:len(w)], w) }
+	if strings.Contains(head, "://") || strings.Contains(head, `:\/\/`) || starts("www.") || starts("cid:") {
+		return true
+	}
+	// A path without its host ("GET /api/orders/123", "/view?id=123"), not
+	// fields that slashes separate ("홍길동/123/서울").
+	if len(head) > 2 && head[0] == '/' && isASCIILetter(head[1]) && (s == 0 || text[s-1] < utf8.RuneSelf) &&
+		(strings.Contains(head, "?") || strings.Count(head, "/") > 2) {
+		return true
+	}
+	hi := min(len(text), end+nameWindow)
+	e := end
+	for e < hi && !endsLink(text, e) {
+		e++
+	}
+	tail := text[end:e]
+	if s > 0 && text[s-1] == '<' && e < len(text) && text[e] == '>' && strings.Contains(tail, "@") {
+		return true
+	}
+	for i := range len(tail) {
+		if tail[i] != '.' {
+			continue
+		}
+		n := i + 1
+		for n < len(tail) && isAlnumByte(tail[n]) {
+			n++
+		}
+		if n-i < 6 && equalsAnyFold(tail[i+1:n], fileExts) {
+			return true
+		}
+	}
+	return false
+}
+
+func equalsAnyFold(s string, words []string) bool {
+	for _, w := range words {
+		if strings.EqualFold(s, w) {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	// idKeys are what keys of ids, times and counters end in: "id",
+	// "orderId", "trace_id", "ts".
+	idKeys = []string{"id", "ids", "uuid", "guid", "ts", "timestamp", "epoch", "seq", "nonce", "idx", "index", "snowflake",
+		"tid", "txid", "trace", "barcode", "ean", "gtin", "upc"}
+	// idKeyEnds are the same as the last word of several ("created_at").
+	idKeyEnds = []string{"at", "time", "date", "ms", "us", "ns", "millis"}
+	// carriers stand directly before a tracking number, and so do
+	// shipmentWords.
+	carriers      = []string{"fedex", "dhl", "usps", "ups", "ems"}
+	shipmentWords = []string{"tracking", "waybill", "awb", "운송장", "송장", "등기"}
+)
+
+func isKeyByte(c byte) bool { return isAlnumByte(c) || c == '_' || c == '-' || c == '.' }
+
+// isIDKey reports a key or a column header that names an id, a time or a
+// counter. Its last word is "At" in "createdAt", "id" in "order_id".
+func isIDKey(key string) bool {
+	word := 0
+	for i := range len(key) {
+		if !isKeyByte(key[i]) {
+			return false
+		}
+		if i == 0 {
+			continue
+		}
+		p, c := key[i-1], key[i]
+		if !isAlnumByte(p) || p >= 'a' && p <= 'z' && c >= 'A' && c <= 'Z' {
+			word = i
+		}
+	}
+	return equalsAnyFold(key[word:], idKeys) || word > 0 && equalsAnyFold(key[word:], idKeyEnds)
+}
+
+// afterIDKey reports that the value at start is that of a key which names an
+// id, a time or (with the label before it) a reference (`"order_id": "123"`,
+// "ts=123"), or that a carrier stands before it. "ref 123" is prose.
+func afterIDKey(text string, start int, label string, numbered bool) bool {
+	k := start
+	for k > 0 && start-k < 8 && strings.IndexByte(" \t:=\"'#", text[k-1]) >= 0 {
+		k--
+	}
+	a := k
+	for a > 0 && k-a < labelWindow && isKeyByte(text[a-1]) {
+		a--
+	}
+	key, assigned := text[a:k], strings.ContainsAny(text[k:start], ":=")
+	return assigned && isIDKey(key) || (assigned || numbered) && isRefLabel(label, numbered) ||
+		k < start && equalsAnyFold(key, carriers) || endsWithAny(label, shipmentWords)
+}
+
+// checkPlainCard decides whether a card number written without separators, with
+// a word for a card near it, is one. One in ten numbers passes the check
+// digit, and many ids begin like a card: in a link, after the key of an id or
+// a reference, with 17 or 18 digits (Snowflake ids) or as a barcode it needs a
+// label directly before it.
+func checkPlainCard(text, lower string, start, end int) ctxVerdict {
+	label, numbered := labelBefore(lower, start)
+	i := strings.LastIndexFunc(label, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
+	word := label
+	if i >= 0 {
+		_, n := utf8.DecodeRuneInString(label[i:])
+		word = label[i+n:]
+	}
+	if strings.Contains(word, "card") || strings.Contains(word, "카드") || word == "pan" {
+		return ctxConfirmed
+	}
+	n := end - start
+	if afterIDKey(text, start, label, numbered) || n == 17 || n == 18 || validEAN13(text[start:end]) ||
+		inLinkOrName(text, start, end) {
+		return ctxReject
+	}
+	return ctxPending
+}
+
 // ---- accounts and licences ----
 
 // checkAccount decides whether an account-shaped value is an account.
@@ -195,6 +345,9 @@ func directAccount(text, lower string, start int) int {
 		return 0
 	}
 	label, numbered := splitLabel(before)
+	if strings.HasSuffix(label, "_kb") {
+		return 0 // kilobytes
+	}
 	if strings.HasSuffix(label, "계좌") || strings.HasSuffix(label, "계좌는") {
 		return end
 	}

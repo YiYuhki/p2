@@ -152,6 +152,15 @@ pub fn is_barcode(d: &str) -> bool {
     ["880", "45", "49", "69"].iter().any(|p| d.starts_with(p)) && valid_ean13(d)
 }
 
+/// 13 digits without a separator that are a time in milliseconds between 2017
+/// and 2030 (Unix time 15... to 18...): "1801013456784" is 2027-01-27 and also
+/// a resident number, check digit included.
+pub fn is_epoch_millis(v: &str) -> bool {
+    v.len() == 13
+        && ["15", "16", "17", "18"].iter().any(|p| v.starts_with(p))
+        && v.bytes().all(|c| c.is_ascii_digit())
+}
+
 pub fn luhn(d: &str) -> bool {
     let mut sum = 0;
     let mut alt = false;

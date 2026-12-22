@@ -351,6 +351,18 @@ func (ts *textScan) count(di int, key string) {
 	}
 }
 
+// hold keeps a value (and its hash) for settle.
+func (ds *detectorScan) hold(h uint64, key string) {
+	if _, dup := ds.pendingSeen[h]; dup || len(ds.pending) >= maxTrackedValues {
+		return
+	}
+	if ds.pendingSeen == nil {
+		ds.pendingSeen = map[uint64]struct{}{}
+	}
+	ds.pendingSeen[h] = struct{}{}
+	ds.pending = append(ds.pending, key)
+}
+
 // forget takes back a counted value.
 func (ds *detectorScan) forget(h uint64, v string) bool {
 	if _, ok := ds.seen[h]; !ok {
@@ -366,9 +378,19 @@ func (ds *detectorScan) forget(h uint64, v string) bool {
 // settle applies what the table columns and the rest of the location say
 // about the values of detector di: a value from a reference column does not
 // count (a resident number only without a hyphen), and a pending one does when its column is an account or licence
-// column, or its shape is that of a confirmed value.
+// column, or its shape is that of a confirmed value. A card number without
+// separators does not count in a column of ids.
 func (ts *textScan) settle(di int) {
 	ds := &ts.dets[di]
+	if ts.s.detectors[di].CheckPlain != nil {
+		for _, v := range ds.pending {
+			if _, id := ts.cols.ids[v]; !id {
+				ts.count(di, v)
+			}
+		}
+		ds.pending = nil
+		return
+	}
 	if ts.s.detectors[di].ID == "kr_rrn" {
 		for _, v := range ds.pending {
 			_, ref := ts.cols.refResidents[v]
@@ -452,17 +474,21 @@ func (ts *textScan) feed(text string, lo, hi int) {
 					addTracked(ds.headed, key)
 					return
 				case ctxPending:
-					if _, dup := ds.pendingSeen[h]; !dup && len(ds.pending) < maxTrackedValues {
-						if ds.pendingSeen == nil {
-							ds.pendingSeen = map[uint64]struct{}{}
-						}
-						ds.pendingSeen[h] = struct{}{}
-						ds.pending = append(ds.pending, key)
-					}
+					ds.hold(h, key)
 					return
 				}
 			} else if needCtx && len(d.Context) > 0 && !hasContext(text, lower, start, end, d.Context) {
 				return
+			}
+			if d.CheckPlain != nil && digitCount([]byte(v)) == len(v) {
+				switch d.CheckPlain(text, lower, start, end) {
+				case ctxConfirmed:
+				case ctxPending:
+					ds.hold(h, key)
+					return
+				default:
+					return
+				}
 			}
 			ts.count(di, key)
 		}
@@ -494,7 +520,7 @@ func (ts *textScan) feed(text string, lo, hi int) {
 					w1 = w0 + i
 				}
 				seg := text[w0:w1]
-				for _, m := range d.Re.FindAllStringSubmatchIndex(seg, -1) {
+				for _, m := range findAll(d, seg) {
 					start, end := m[0], m[1]
 					if len(m) >= 4 && m[2] >= 0 {
 						start, end = m[2], m[3]
@@ -508,6 +534,30 @@ func (ts *textScan) feed(text string, lo, hi int) {
 	}
 }
 
+// findAll returns the matches of d in seg. The space after a number is also
+// the one before the next ("1801013456784 900101-1234567"), which
+// FindAllStringSubmatchIndex skips.
+func findAll(d *Detector, seg string) [][]int {
+	ms := d.Re.FindAllStringSubmatchIndex(seg, -1)
+	if !d.Digits || len(ms) == 0 {
+		return ms
+	}
+	var out [][]int
+	for from := 0; ; {
+		m := d.Re.FindStringSubmatchIndex(seg[from:])
+		if m == nil {
+			return out
+		}
+		for i := range m {
+			m[i] += from
+		}
+		out = append(out, m)
+		if from = m[1]; m[3] < len(seg) && seg[m[3]] == ' ' {
+			from = m[3]
+		}
+	}
+}
+
 // findings reports the detectors whose distinct values reached their
 // threshold over everything fed.
 func (ts *textScan) findings() []Finding {
@@ -515,7 +565,7 @@ func (ts *textScan) findings() []Finding {
 	ts.cols.finish()
 	for di, d := range ts.s.detectors {
 		ds := &ts.dets[di]
-		if d.Check != nil {
+		if d.Check != nil || d.CheckPlain != nil {
 			ts.settle(di)
 		}
 		if d.ID == "kr_mobile" && d.Find != nil {

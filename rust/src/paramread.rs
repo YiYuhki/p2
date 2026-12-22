@@ -356,7 +356,7 @@ fn value_readings(v: &[u8], ext: bool) -> Vec<Vec<u8>> {
     out
 }
 
-fn percent_decode(v: &[u8]) -> Vec<u8> {
+pub(crate) fn percent_decode(v: &[u8]) -> Vec<u8> {
     let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
     let mut out = Vec::with_capacity(v.len());
     let mut i = 0;

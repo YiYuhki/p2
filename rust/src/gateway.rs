@@ -1155,22 +1155,22 @@ impl Backend {
                     let env2 = env.clone();
                     // The DATA slot and permit move into the task: if it
                     // outlives the wait it still counts against capacity.
+                    // (The work itself stops earlier, see service::MAX_TIME.)
                     // They come back with the result and are held until the
-                    // processed message has been relayed upstream.
-                    let guards = (
-                        _data_slot,
-                        _data_permit,
-                        _budget,
-                        crate::shutdown::global().enter(),
-                    );
+                    // processed message has been relayed upstream, but not
+                    // past the answer: the client may send its next message
+                    // at once.
+                    let guards = (_data_slot, _data_permit, _budget);
+                    let running = crate::shutdown::global().enter();
                     let task = tokio::spawn(async move {
                         let r = proc.process_shared(&env2, raw).await;
-                        (r, guards)
+                        (r, guards, running)
                     });
-                    let mut _relay_guards = None;
+                    let (mut relay_guards, mut _running) = (None, None);
                     let outcome = match timeout(PROCESS_WAIT, task).await {
-                        Ok(Ok((o, g))) => {
-                            _relay_guards = Some(g);
+                        Ok(Ok((o, g, r))) => {
+                            _running = Some(r);
+                            relay_guards = o.is_ok().then_some(g);
                             o
                         }
                         Ok(Err(_)) => Err(ProcessError::TempFail),
@@ -1188,6 +1188,8 @@ impl Backend {
                                 Ok(c) => c.data_body(&out).await,
                                 Err(e) => Err(e),
                             };
+                            drop(out);
+                            drop(relay_guards.take());
                             match res {
                                 Ok(()) => {
                                     txn.open = false;
@@ -1699,6 +1701,41 @@ mod tests {
             upstream: upstream_opts(up),
             hostname: "gw.example.com".into(),
             ..Default::default()
+        }
+    }
+
+    /// The slot of a message is free once its client has the answer, whatever
+    /// the answer is.
+    #[tokio::test]
+    async fn data_slot_is_free_after_the_answer() {
+        struct Defer(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl MessageProcessor for Defer {
+            async fn process(&self, _e: &Envelope, raw: &[u8]) -> Result<Vec<u8>, ProcessError> {
+                match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) % 3 {
+                    0 => Ok(raw.to_vec()),
+                    1 => Err(ProcessError::TempFail),
+                    _ => Err(ProcessError::Held),
+                }
+            }
+        }
+        let (up, _rec) = fake_upstream().await;
+        let mut o = inbound(up);
+        (o.max_concurrent_data, o.max_data_per_ip) = (1, 1);
+        let backend = Arc::new(Backend::new(Arc::new(Defer(Default::default())), o));
+        let slots = backend.data_sem.clone();
+        let gw = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = gw.local_addr().unwrap().to_string();
+        tokio::spawn(backend.serve(gw));
+        for i in 0..30 {
+            let (mut r, mut w) = session(&addr).await;
+            assert_eq!(cmd(&mut r, &mut w, "MAIL FROM:<a@ext.org>").await, 250);
+            assert_eq!(cmd(&mut r, &mut w, "RCPT TO:<user@example.com>").await, 250);
+            assert_eq!(cmd(&mut r, &mut w, "DATA").await, 354, "message {i}");
+            w.write_all(b"Subject: x\r\n\r\nhi\r\n.\r\n").await.unwrap();
+            let want = [250, 451, 250][i % 3];
+            assert_eq!(read_reply(&mut r).await.0, want, "message {i}");
+            assert_eq!(slots.available_permits(), 1, "message {i}");
         }
     }
 

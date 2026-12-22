@@ -10,12 +10,12 @@ use serde::Serialize;
 
 use super::columns::ColumnScan;
 use super::context::{
-    check_account, check_licence, direct_account, is_fraction, mobile_key, mobile_spans,
-    number_shape, Verdict,
+    check_account, check_licence, check_plain_card, direct_account, in_link_or_name, is_fraction,
+    mobile_key, mobile_spans, number_shape, Verdict,
 };
 use super::detectors::{
-    builtin, is_barcode, mask_middle, Detector, Severity, CATEGORY_PII, CONTEXT_WINDOW,
-    SEP_CONTEXT_CHARS,
+    builtin, is_barcode, is_epoch_millis, mask_middle, Detector, Severity, CATEGORY_PII,
+    CONTEXT_WINDOW, SEP_CONTEXT_CHARS,
 };
 
 /// Words marking non-personal registration numbers with the RRN's 6-7 shape.
@@ -68,7 +68,8 @@ static RRN_POSITIVE: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new
     // match anywhere (a stray hit only adds a finding: fails safe).
     ["주민", "외국인"].iter().map(|s| s.to_string()).collect()
 });
-/// Words that make a resident number of digits that also are a barcode.
+/// Words that make a resident number of digits that also are a barcode or a
+/// time, or stand in a link or a file name.
 static BARCODE_CONTEXT: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
     [
         "주민",
@@ -277,11 +278,11 @@ struct DetAcc {
     /// of an account's or a licence's shape (see [`Verdict::Pending`]).
     pending: Vec<(String, String)>,
     pending_keys: HashSet<String>,
-    /// Resident numbers that are barcodes unless their column says otherwise
-    /// (key, masked).
+    /// Resident numbers that are barcodes, times or part of a link unless their
+    /// column says otherwise (key, masked).
     barcodes: HashMap<String, String>,
-    /// Resident numbers without a hyphen, which do not count in a reference
-    /// column (key, masked).
+    /// Resident and card numbers without separators, which do not count in a
+    /// reference column (key, masked).
     loose: Vec<(String, String)>,
     loose_keys: HashSet<String>,
 }
@@ -558,6 +559,8 @@ impl Scanner {
                         card_spans(seg)
                     } else if mobile {
                         mobile_spans(seg)
+                    } else if d.digits {
+                        number_spans(&d.re, seg)
                     } else {
                         d.re.captures_iter(seg)
                             .map(|caps| {
@@ -650,7 +653,9 @@ impl Scanner {
                             continue;
                         }
                         if plain_rrn
-                            && is_barcode(&key)
+                            && (is_barcode(&key)
+                                || is_epoch_millis(v)
+                                || v.len() == 13 && in_link_or_name(src, abs_start, abs_end))
                             && !has_context(src, src_lower, abs_start, abs_end, &BARCODE_CONTEXT)
                         {
                             if barcodes.len() < MAX_KEYS {
@@ -694,6 +699,18 @@ impl Scanner {
                             && !has_context(src, src_lower, abs_start, abs_end, &d.context)
                         {
                             continue;
+                        }
+                        if card && v.bytes().all(|c| c.is_ascii_digit()) {
+                            match check_plain_card(src, src_lower, abs_start, abs_end) {
+                                Verdict::Confirmed => {}
+                                Verdict::Reject => continue,
+                                Verdict::Pending => {
+                                    if loose.len() < MAX_KEYS && loose_keys.insert(key.clone()) {
+                                        loose.push((key, (d.mask)(v)));
+                                    }
+                                    continue;
+                                }
+                            }
                         }
                         if seen.len() >= MAX_KEYS {
                             continue;
@@ -752,8 +769,9 @@ impl Scanner {
             // not count, unless a resident number column has them too.
             let reference =
                 |k: &String| cols.ref_residents.contains(k) && !cols.residents.contains(k);
+            let id = |k: &String| d.id == "credit_card" && cols.ids.contains(k);
             for (k, masked) in loose {
-                if !reference(&k) {
+                if !reference(&k) && !id(&k) {
                     add(&mut seen, &mut samples, k, masked);
                 }
             }
@@ -1852,6 +1870,26 @@ fn hint_windows(
             }
         }
         out.push((lo, hi));
+    }
+    out
+}
+
+/// The matches of a number detector (its group 1) in `seg`. The space after a
+/// number is also the one before the next ("1801013456784 900101-1234567"),
+/// which `captures_iter` skips.
+fn number_spans(re: &Regex, seg: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(c) = re.captures(&seg[from..]) {
+        let whole = c.get(0).unwrap();
+        let m = c.get(1).unwrap_or(whole);
+        let end = from + m.end();
+        out.push((from + m.start(), end));
+        from = if seg.as_bytes().get(end) == Some(&b' ') {
+            end
+        } else {
+            from + whole.end()
+        };
     }
     out
 }

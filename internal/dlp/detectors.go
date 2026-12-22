@@ -78,6 +78,10 @@ type Detector struct {
 	// Check, if set, replaces the Context rule: it decides from the text
 	// around lower[start:end] (Context holds its keywords).
 	Check func(d *Detector, text, lower string, start, end int) ctxVerdict
+	// CheckPlain, if set, decides about digits without separators that pass
+	// the Context rule. ctxPending: the value does not count in a column of
+	// ids.
+	CheckPlain func(text, lower string, start, end int) ctxVerdict
 
 	// Pre-filters so that regexes only run near plausible matches:
 	//   Digits    - run on number-like tokens (>= 10 digits) only
@@ -168,11 +172,20 @@ func isBarcode(d string) bool {
 		strings.HasPrefix(d, "49") || strings.HasPrefix(d, "69"))
 }
 
+// isEpochMillis reports 13 digits without a separator that are a time in
+// milliseconds between 2017 and 2030 (Unix time 15... to 18...):
+// "1801013456784" is 2027-01-27 and also a resident number, check digit
+// included.
+func isEpochMillis(v string) bool {
+	return len(v) == 13 && v[0] == '1' && v[1] >= '5' && v[1] <= '8' && len(digits(v)) == 13
+}
+
 // checkRRN decides whether a number that passes validRRN is a resident
 // number. With a hyphen it is. Without one it is not when it is the decimals
 // of a number, and it does not count when it stands in a reference column
-// (ctxPending, see textScan.settle). One that is also a barcode, or that was
-// joined across two cells of a PDF, needs a label or its column's header.
+// (ctxPending, see textScan.settle). One that is also a barcode or a time,
+// that stands in a link or a file name, or that was joined across two cells of
+// a PDF, needs a label or its column's header.
 func checkRRN(d *Detector, text, lower string, start, end int) ctxVerdict {
 	v := text[start:end]
 	switch joined := strings.Contains(v, cellJoin); {
@@ -181,7 +194,8 @@ func checkRRN(d *Detector, text, lower string, start, end int) ctxVerdict {
 	case isFraction(text, start):
 		return ctxReject
 	case joined && !hasContext(text, lower, start, end, joinedRRNLabels),
-		!joined && isBarcode(digits(v)) && !hasContext(text, lower, start, end, d.Context):
+		!joined && (isBarcode(digits(v)) || isEpochMillis(v) || len(v) == 13 && inLinkOrName(text, start, end)) &&
+			!hasContext(text, lower, start, end, d.Context):
 		return ctxHeaded
 	}
 	return ctxPending
@@ -611,7 +625,7 @@ func Builtin() []*Detector {
 		{ID: "credit_card", Name: "신용카드번호", Category: CategoryPII, Severity: SeverityHigh,
 			Context: []string{"카드", "card", "신용", "체크", "결제", "visa", "master", "amex", "비자", "마스터", "credit", "debit", "expir", "pan",
 				"diners", "jcb", "unionpay", "유효기간", "cvc", "cvv"},
-			Find: findCards, Validate: validCard, Mask: maskCard},
+			Find: findCards, Validate: validCard, CheckPlain: checkPlainCard, Mask: maskCard},
 		{ID: "kr_passport", Name: "여권번호", Category: CategoryPII, Severity: SeverityMedium,
 			HintsFold: []string{"여권", "passport"}, Back: 200, Ahead: 200,
 			Re:      regexp.MustCompile(na + `([MSRGDmsrgd]\d{8}|[MSRGD]\d{3}[A-Z]\d{4})` + naE),

@@ -1488,6 +1488,18 @@ Content-Type: multipart/related; boundary=\"B\"\r\n\r\n\
         }
     }
 
+    /// The limit holds for a message that is one text, too.
+    #[tokio::test]
+    async fn single_text_stops_at_the_limit() {
+        let (mut s, _store, _q) = svc(&[]).await;
+        s.max_time = std::time::Duration::ZERO;
+        for ct in ["text/plain; charset=utf-7", "text/plain", "text/html"] {
+            let raw = format!("From: a@x.org\r\nContent-Type: {ct}\r\n\r\nHi +AGI-\r\n");
+            let r = s.quarantine(&Envelope::default(), raw.as_bytes()).await;
+            assert!(matches!(r, Err(ProcessError::TempFail)), "{ct}");
+        }
+    }
+
     /// Mail with a hundred attachments goes through as mail with one does;
     /// with thousands, their number and the notice stay bounded, and each has
     /// its link.

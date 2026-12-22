@@ -2055,6 +2055,7 @@ mod tests {
                         &format!("<html><body>\n<p>{b}</p>\n</body></html>"),
                     )
                 }
+                "source" => mail("text/html", &text),
                 "txt" => attach("t.txt", text.as_bytes()),
                 "csv" => attach("t.csv", text.replace('\t', ",").as_bytes()),
                 "tsv" => attach("t.tsv", text.as_bytes()),

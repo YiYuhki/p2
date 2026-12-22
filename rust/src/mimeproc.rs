@@ -1,9 +1,8 @@
 //! MIME parsing and filename sanitization. Port of the Go `internal/mimeproc`
 //! parsing/extraction surface used by the DLP scanner. Structure comes from
 //! [`crate::mimetree`] (the same parser the quarantine rewrite uses, so DLP
-//! inspects exactly what recipients receive); `mailparse` only decodes single
-//! leaves (transfer encodings). RFC 2047 header decoding and charset
-//! decoding are done here in linear time ([`decode_header`], [`decode_text`]).
+//! inspects exactly what recipients receive). RFC 2047 header decoding and
+//! charset decoding are done here in linear time ([`decode_header`], [`decode_text`]).
 
 use base64::Engine;
 
@@ -541,8 +540,8 @@ fn walk(
         }
         let mut text = match decode_text(&body, charset.as_deref()) {
             Decoded::Text(t) => t,
-            // A charset encoding_rs does not know (e.g. UTF-7): mailparse's
-            // charset support, then the heuristic text.
+            // A charset encoding_rs does not know (UTF-7): what the
+            // label says, then the heuristic text.
             Decoded::UnknownCharset(t) | Decoded::Lossy(t) => part.text().unwrap_or(t),
         };
         text = all_readings(text, &body, charset.as_deref());
@@ -898,7 +897,7 @@ pub fn decode_text(data: &[u8], charset: Option<&str>) -> Decoded {
 
 /// Charset labels mail clients send that the WHATWG label list
 /// (encoding_rs) lacks, with the label of the encoding they mean.
-const CHARSET_ALIASES: [(&str, &str); 13] = [
+const CHARSET_ALIASES: [(&str, &str); 38] = [
     ("cp949", "euc-kr"),
     ("ms949", "euc-kr"),
     ("x-windows-949", "euc-kr"),
@@ -912,6 +911,32 @@ const CHARSET_ALIASES: [(&str, &str); 13] = [
     ("latin-1", "windows-1252"),
     ("x-cp949", "euc-kr"),
     ("ks_c_5601", "euc-kr"),
+    // Names Java uses.
+    ("euc_kr", "euc-kr"),
+    ("ms936", "gbk"),
+    ("euc_cn", "gbk"),
+    ("ms950", "big5"),
+    ("x-windows-950", "big5"),
+    ("ms950_hkscs", "big5"),
+    ("ms874", "windows-874"),
+    ("x-windows-874", "windows-874"),
+    ("tis620", "windows-874"),
+    ("euc_jp", "euc-jp"),
+    ("iso2022jp", "iso-2022-jp"),
+    ("koi8_r", "koi8-r"),
+    ("koi8_u", "koi8-u"),
+    ("iso8859_1", "windows-1252"),
+    ("iso8859_2", "iso-8859-2"),
+    ("iso8859_3", "iso-8859-3"),
+    ("iso8859_4", "iso-8859-4"),
+    ("iso8859_5", "iso-8859-5"),
+    ("iso8859_6", "iso-8859-6"),
+    ("iso8859_7", "iso-8859-7"),
+    ("iso8859_8", "iso-8859-8"),
+    ("iso8859_9", "windows-1254"),
+    ("iso8859_13", "iso-8859-13"),
+    ("iso8859_15", "iso-8859-15"),
+    ("sjis", "shift_jis"),
 ];
 
 /// A charset label (surrounding quotes and whitespace removed) with the
@@ -1289,10 +1314,28 @@ pub fn decode_charset(cs: &str, bytes: &[u8]) -> String {
     }
     decode_text_with(bytes, Some(cs), false).into_string()
 }
+
+/// `data` in the charset `label` names, as it says (no byte-order mark, no
+/// guess); None when it names none that is known. Linear.
+pub(crate) fn decode_label(label: &str, data: &[u8]) -> Option<String> {
+    let label = charset_label(label);
+    if is_utf7_label(&label) {
+        return Some(decode_utf7(data));
+    }
+    charset_encoding(&label)
+        .filter(|e| *e != encoding_rs::REPLACEMENT)
+        .map(|e| e.decode_without_bom_handling(data).0.into_owned())
+}
+
 fn is_utf7_label(cs: &str) -> bool {
     matches!(
         cs.trim().to_ascii_lowercase().as_str(),
-        "utf-7" | "utf7" | "unicode-1-1-utf-7" | "csunicode11utf7" | "x-unicode-1-1-utf-7"
+        "utf-7"
+            | "utf7"
+            | "unicode-1-1-utf-7"
+            | "csunicode11utf7"
+            | "x-unicode-1-1-utf-7"
+            | "x-unicode-2-0-utf-7"
     )
 }
 
@@ -1723,6 +1766,23 @@ JVBERi0xLjQK\r\n--B--\r\n";
             }
         }
         assert_eq!(charset_label("\"Latin-1\""), "windows-1252");
+        // Names Java uses, and those of UTF-7.
+        for (label, bytes, want) in [
+            ("tis620", &b"\xa1"[..], "\u{e01}"),
+            ("iso8859_1", b"\xe9", "\u{e9}"),
+            ("x-windows-949", b"\xb0\xa1", "\u{ac00}"),
+            ("x-unicode-2-0-utf-7", b"+rAA-", "\u{ac00}"),
+            (" UTF-7 ", b"+rAA-", "\u{ac00}"),
+        ] {
+            assert_eq!(decode_label(label, bytes).as_deref(), Some(want), "{label}");
+        }
+        for (_, to) in CHARSET_ALIASES {
+            assert!(
+                encoding_rs::Encoding::for_label(to.as_bytes()).is_some(),
+                "{to}"
+            );
+        }
+        assert_eq!(decode_label("x-unknown", b"a"), None);
         assert_eq!(charset_encoding("cp932"), Some(encoding_rs::SHIFT_JIS));
         assert_eq!(charset_encoding("cp936"), Some(encoding_rs::GBK));
         assert_eq!(charset_encoding("euc-cn"), Some(encoding_rs::GBK));

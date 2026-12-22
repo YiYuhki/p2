@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 
-use super::context::{ends_with_any, is_ref_label, mobile_key, split_ref_label};
+use super::context::{ends_with_any, is_id_key, is_ref_label, mobile_key, split_ref_label};
 use super::detectors::digits;
 use super::scan::CELL;
 
@@ -54,6 +54,8 @@ struct TableHead {
     /// The `refs` columns named by a word like 계약서 or 참조 without
     /// "number".
     weak_refs: u64,
+    /// The `weak_refs` columns that had a 13-digit value.
+    valued: u64,
     /// The header line had one cell with text, and only bare values have
     /// followed it.
     single: bool,
@@ -76,12 +78,18 @@ pub(super) struct ColumnScan {
     pub residents: HashSet<String>,
     /// 13-digit values (digits only) of reference columns.
     pub ref_residents: HashSet<String>,
+    /// 13-19 digits without separators of columns of references and ids.
+    pub ids: HashSet<String>,
 
     line: Vec<u8>,
     /// The line is over [`MAX_LINE`]: not a table row.
     long: bool,
     pending_nl: bool,
     head: TableHead,
+    /// The columns whose header is the key of an id or a time ("order_id",
+    /// "created_at"), and the delimiter of their table.
+    id_cols: u64,
+    id_delim: u8,
     /// Lines in another layout since the last row.
     misses: usize,
     /// The last line without long numbers, and its delimiter.
@@ -165,6 +173,9 @@ impl ColumnScan {
         if filled > 0 {
             self.end_single(delim, filled, bare_line);
         }
+        if delim != self.id_delim {
+            self.id_cols = 0;
+        }
         if self.head.active && delim != self.head.delim {
             self.misses += 1;
             if self.misses > 3 {
@@ -200,11 +211,17 @@ impl ColumnScan {
             let bit = 1u64 << i;
             let mut is_ref = head.refs & bit != 0;
             if head.weak_refs & bit != 0 {
-                self.end_weak_ref(bit, cell);
+                self.end_weak_ref(line, cells, i);
                 is_ref = is_bare_value(cell) && !labelled_cell(line, &cells[..i]);
             }
             if is_ref {
                 self.ref_numbers(cell);
+            }
+            if (is_ref || self.id_cols & bit != 0)
+                && (13..=19).contains(&cell.len())
+                && digit_count(cell) == cell.len()
+            {
+                add(&mut self.ids, text(cell));
             }
             if head.account & bit != 0 && is_plain_account(cell) {
                 add(&mut self.accounts, text(cell));
@@ -273,9 +290,21 @@ impl ColumnScan {
     }
 
     /// Ends a reference column at a cell of words: the columns of a form
-    /// ("제출서류 | 근로계약서", "부서 | 영업팀") hold no references.
-    fn end_weak_ref(&mut self, bit: u64, cell: &[u8]) {
-        if self.head.weak_refs & bit != 0 && is_words(cell) {
+    /// ("제출서류 | 근로계약서", "부서 | 영업팀") hold no references. A state in
+    /// place of a number ("취소", "합계", "N/A") does not end it, except in what
+    /// looks like a form: a word and the state, and no reference number yet.
+    fn end_weak_ref(&mut self, line: &[u8], cells: &[(usize, usize)], i: usize) {
+        let cell = |i: usize| &line[cells[i].0..cells[i].1];
+        let bit = 1u64 << i;
+        if self.head.weak_refs & bit == 0 {
+            return;
+        }
+        if digit_count(cell(i)) == 13 && is_bare_value(cell(i)) {
+            self.head.valued |= bit;
+        }
+        let form =
+            self.head.valued & bit == 0 && i > 0 && filled(cells) == 2 && is_words(cell(i - 1));
+        if is_words(cell(i)) && (form || !is_state(cell(i))) {
             self.head.refs &= !bit;
             self.head.weak_refs &= !bit;
         }
@@ -346,10 +375,11 @@ impl ColumnScan {
     fn header(&mut self, line: &[u8], cells: &[(usize, usize)], delim: u8, filled: usize) {
         self.set_label(line, delim);
         if delim == self.head.delim {
-            for (i, &(a, b)) in cells.iter().enumerate() {
-                self.end_weak_ref(1 << i, &line[a..b]);
+            for i in 0..cells.len() {
+                self.end_weak_ref(line, cells, i);
             }
         }
+        self.id_header(line, cells, delim, filled);
         let mut next = TableHead {
             active: true,
             delim,
@@ -371,12 +401,16 @@ impl ColumnScan {
                 continue; // a title or sentence within a table
             }
             let bit = 1u64 << i;
+            if next.rows && next.refs & bit != 0 && is_state(&line[a..b]) {
+                continue; // "합계" in place of a number
+            }
             next.phone &= !bit;
             next.number &= !bit;
             next.refs &= !bit;
             next.resident &= !bit;
             next.account &= !bit;
             next.weak_refs &= !bit;
+            next.valued &= !bit;
             named |= k != Header::Other;
             match k {
                 Header::Phone => next.phone |= bit,
@@ -403,6 +437,27 @@ impl ColumnScan {
         if !named && delim == 0 {
             // Prose after the word: a number further down is not its value.
             self.head.account = 0;
+        }
+    }
+
+    /// Records the columns of ids and times a line without long numbers names.
+    fn id_header(&mut self, line: &[u8], cells: &[(usize, usize)], delim: u8, filled: usize) {
+        let mut cols = 0;
+        if filled > 1 {
+            for (i, &(a, b)) in cells.iter().enumerate() {
+                if a < b && is_id_key(&line[a..b]) {
+                    cols |= 1u64 << i;
+                }
+            }
+        }
+        let strict = strict_header(delim, filled);
+        let named = || {
+            cells
+                .iter()
+                .any(|&(a, b)| header_kind(&line[a..b], strict) != Header::None)
+        };
+        if cols != 0 || self.id_cols != 0 && named() {
+            (self.id_cols, self.id_delim) = (cols, delim);
         }
     }
 
@@ -565,7 +620,62 @@ fn is_bare_value(b: &[u8]) -> bool {
 
 /// A cell with text but no digit.
 fn is_words(b: &[u8]) -> bool {
-    digit_count(b) == 0 && b.iter().any(|c| !b"- ".contains(c))
+    digit_count(b) == 0 && b.iter().any(|c| *c >= 0x80 || c.is_ascii_alphabetic())
+}
+
+/// What stands in a column of numbers for a missing one, or for their sum.
+const STATES: &[&str] = &[
+    "취소",
+    "취소됨",
+    "취소건",
+    "합계",
+    "총계",
+    "소계",
+    "누계",
+    "총합계",
+    "계",
+    "미정",
+    "보류",
+    "완료",
+    "대기",
+    "대기중",
+    "진행",
+    "진행중",
+    "처리중",
+    "반려",
+    "승인",
+    "미승인",
+    "발행",
+    "미발행",
+    "폐기",
+    "삭제",
+    "없음",
+    "해당없음",
+    "n/a",
+    "na",
+    "none",
+    "null",
+    "nil",
+    "tbd",
+    "total",
+    "subtotal",
+    "cancelled",
+    "canceled",
+    "cancel",
+    "void",
+    "pending",
+    "done",
+    "hold",
+];
+
+fn is_state(cell: &[u8]) -> bool {
+    if cell.len() > 24 {
+        return false;
+    }
+    let s = text(cell).to_ascii_lowercase();
+    let s = s.replace(' ', "");
+    let s = s.trim_matches(['(', ')', '[', ']', '.', ':', '*', '-']);
+    STATES.contains(&s)
 }
 
 fn digit_count(b: &[u8]) -> usize {

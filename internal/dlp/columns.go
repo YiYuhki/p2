@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // columnScan reads a location's text as tables, line by line, to use what a
@@ -26,6 +27,11 @@ type columnScan struct {
 
 	cells [][2]int
 
+	// idCols are the columns whose header is the key of an id or a time
+	// ("order_id", "created_at"), idDelim the delimiter of their table.
+	idCols  uint64
+	idDelim byte
+
 	head   tableHead
 	misses int // lines in another layout since the last row
 
@@ -46,6 +52,9 @@ type columnScan struct {
 	// the 13-digit values (digits only) of resident number columns,
 	// refResidents those of reference columns.
 	refMobiles, colMobiles, residents, refResidents map[string]struct{}
+	// ids are 13-19 digits without separators of columns of references and
+	// ids.
+	ids map[string]struct{}
 }
 
 func addTracked(m map[string]struct{}, v string) {
@@ -74,6 +83,7 @@ const (
 	colAccount  // colNumber too: its values may lack hyphens
 	colBirth    // colResident too: names only a birth date
 	colWeakRef  // colRef too: a word like 계약서 or 참조 without "number"
+	colValued   // colWeakRef too: it had a 13-digit value
 	colKinds
 	colOther // a header that rules the others out
 	colNone
@@ -95,7 +105,7 @@ func newColumnScan(phone, account func(string)) *columnScan {
 	return &columnScan{phone: phone, account: account,
 		headed: map[string]struct{}{}, refs: map[string]struct{}{},
 		refMobiles: map[string]struct{}{}, colMobiles: map[string]struct{}{}, residents: map[string]struct{}{},
-		refResidents: map[string]struct{}{}}
+		refResidents: map[string]struct{}{}, ids: map[string]struct{}{}}
 }
 
 func (c *columnScan) feed(s string) {
@@ -159,6 +169,9 @@ func (c *columnScan) endLine() {
 	if filled > 0 {
 		c.endSingle(delim, filled, bareLine)
 	}
+	if delim != c.idDelim {
+		c.idCols = 0
+	}
 	if c.head.active && delim != c.head.delim {
 		if c.misses++; c.misses > 3 {
 			c.head = tableHead{}
@@ -188,11 +201,14 @@ func (c *columnScan) endLine() {
 		joined := bytes.IndexByte(cell, cellJoin[0]) >= 0
 		ref := in(colRef)
 		if in(colWeakRef) {
-			c.endWeakRef(i, cell)
+			c.endWeakRef(line, i)
 			ref = isBareValue(cell) && !c.labelledCell(line, i)
 		}
 		if ref {
 			c.refNumbers(cell)
+		}
+		if n := len(cell); (ref || c.idCols&(1<<i) != 0) && n >= 13 && n <= 19 && digitCount(cell) == n {
+			addTracked(c.ids, string(cell))
 		}
 		switch {
 		case in(colAccount) && isPlainAccount(cell):
@@ -263,12 +279,34 @@ func (c *columnScan) endSingle(delim byte, filled int, bare bool) {
 }
 
 // endWeakRef ends the reference column i at a cell of words: the columns of a
-// form ("제출서류 | 근로계약서", "부서 | 영업팀") hold no references.
-func (c *columnScan) endWeakRef(i int, cell []byte) {
-	if c.head.cols[colWeakRef]&(1<<i) != 0 && isWords(cell) {
+// form ("제출서류 | 근로계약서", "부서 | 영업팀") hold no references. A state in
+// place of a number ("취소", "합계", "N/A") does not end it, except in what
+// looks like a form: a word and the state, and no reference number yet.
+func (c *columnScan) endWeakRef(line []byte, i int) {
+	if c.head.cols[colWeakRef]&(1<<i) == 0 {
+		return
+	}
+	at := func(i int) []byte { return line[c.cells[i][0]:c.cells[i][1]] }
+	cell := at(i)
+	if digitCount(cell) == 13 && isBareValue(cell) {
+		c.head.cols[colValued] |= 1 << i
+	}
+	form := c.head.cols[colValued]&(1<<i) == 0 && i > 0 && c.filled() == 2 && isWords(at(i-1))
+	if isWords(cell) && (form || !isState(cell)) {
 		c.head.cols[colRef] &^= 1 << i
 		c.head.cols[colWeakRef] &^= 1 << i
 	}
+}
+
+// filled is the number of cells with text.
+func (c *columnScan) filled() int {
+	n := 0
+	for _, r := range c.cells {
+		if r[0] < r[1] {
+			n++
+		}
+	}
+	return n
 }
 
 // labelledCell reports that the cell before cell i says what it is: a phone,
@@ -375,10 +413,11 @@ func (c *columnScan) mobile(v string) {
 func (c *columnScan) header(line []byte, delim byte, filled int) {
 	c.label, c.labelDelim = append(c.label[:0], line...), delim
 	if delim == c.head.delim {
-		for i, r := range c.cells {
-			c.endWeakRef(i, line[r[0]:r[1]])
+		for i := range c.cells {
+			c.endWeakRef(line, i)
 		}
 	}
+	c.idHeader(line, delim, filled)
 	next := tableHead{active: true, delim: delim, n: len(c.cells), single: filled == 1}
 	if c.head.active && c.head.rows && delim == c.head.delim {
 		next = c.head // a row without numbers, or a header further down
@@ -393,6 +432,9 @@ func (c *columnScan) header(line []byte, delim byte, filled int) {
 		}
 		if filled == 1 && next.rows && !next.single && (k == colRef || k == colOther) {
 			continue // a title or sentence within a table
+		}
+		if next.rows && next.cols[colRef]&(1<<i) != 0 && isState(cell) {
+			continue // "합계" in place of a number
 		}
 		for j := range next.cols {
 			next.cols[j] &^= 1 << i
@@ -421,6 +463,25 @@ func (c *columnScan) header(line []byte, delim byte, filled int) {
 	}
 }
 
+// idHeader records the columns of ids and times a line without long numbers
+// names.
+func (c *columnScan) idHeader(line []byte, delim byte, filled int) {
+	var cols uint64
+	named := false
+	strict := strictHeader(delim, filled)
+	for i, r := range c.cells {
+		if cell := line[r[0]:r[1]]; len(cell) > 0 {
+			if filled > 1 && isIDKey(string(cell)) {
+				cols |= 1 << i
+			}
+			named = named || c.idCols != 0 && headerKind(cell, strict) != colNone
+		}
+	}
+	if cols != 0 || named {
+		c.idCols, c.idDelim = cols, delim
+	}
+}
+
 func (c *columnScan) labelRejects(col int, delim byte) bool {
 	if len(c.label) == 0 || c.labelDelim != delim {
 		return false
@@ -429,12 +490,7 @@ func (c *columnScan) labelRejects(col int, delim byte) bool {
 	if col >= len(c.cells) {
 		return false
 	}
-	filled := 0
-	for _, r := range c.cells {
-		if r[0] < r[1] {
-			filled++
-		}
-	}
+	filled := c.filled()
 	r := c.cells[col]
 	cell := c.label[r[0]:r[1]]
 	switch headerKind(cell, strictHeader(delim, filled)) {
@@ -559,7 +615,20 @@ func isBareValue(b []byte) bool {
 
 // isWords reports a cell with text but no digit.
 func isWords(b []byte) bool {
-	return digitCount(b) == 0 && len(bytes.Trim(b, "- ")) > 0
+	return digitCount(b) == 0 && bytes.ContainsFunc(b, func(r rune) bool { return r >= utf8.RuneSelf || isASCIILetter(byte(r)) })
+}
+
+// states stand in a column of numbers for a missing one, or for their sum.
+var states = []string{"취소", "취소됨", "취소건", "합계", "총계", "소계", "누계", "총합계", "계", "미정", "보류", "완료", "대기", "대기중",
+	"진행", "진행중", "처리중", "반려", "승인", "미승인", "발행", "미발행", "폐기", "삭제", "없음", "해당없음", "n/a", "na", "none", "null",
+	"nil", "tbd", "total", "subtotal", "cancelled", "canceled", "cancel", "void", "pending", "done", "hold"}
+
+func isState(cell []byte) bool {
+	if len(cell) > 24 {
+		return false
+	}
+	s := strings.ReplaceAll(asciiLower(string(cell)), " ", "")
+	return slices.Contains(states, strings.Trim(s, "()[].:*-"))
 }
 
 func isDashedNumber(b []byte) bool {
