@@ -62,7 +62,12 @@ type Service struct {
 	log        *slog.Logger
 	now        func() time.Time
 	notices    notify.Pending
+	uploads    atomic.Int64 // when unfinished uploads were last removed (Unix)
 }
+
+// staleUpload is how old an unfinished upload is before it is removed, and how
+// often they are looked for.
+const staleUpload = 24 * time.Hour
 
 func New(st store.Store, obj storage.Storage, q queue.Queue, opts Options, log *slog.Logger) *Service {
 	s := &Service{store: st, storage: obj, queue: q, opts: opts, log: log, now: time.Now}
@@ -140,16 +145,14 @@ func (s *Service) Quarantine(ctx context.Context, msg *model.Message, extracted 
 	atts := make([]*model.Attachment, 0, len(extracted))
 	links := make([]Link, 0, len(extracted))
 	blocked := map[string]bool{}
-	var stored []string
-	cleanup := func() {
-		for _, k := range stored {
-			if err := s.storage.Delete(context.WithoutCancel(ctx), k); err != nil {
-				s.log.Warn("cleanup: delete object", "key", k, "err", err)
-			}
-		}
-	}
+	objects := storage.NewBatch(s.storage)
 
 	for _, e := range extracted {
+		// The sender is gone, or was told to retry.
+		if err := ctx.Err(); err != nil {
+			objects.Abort(ctx)
+			return nil, err
+		}
 		sum := sha256.Sum256(e.Data)
 		a := &model.Attachment{
 			ID:          uuid.NewString(),
@@ -184,11 +187,10 @@ func (s *Service) Quarantine(ctx context.Context, msg *model.Message, extracted 
 			}
 		}
 
-		if err := s.storage.Put(ctx, a.StorageKey, bytes.NewReader(e.Data), a.Size); err != nil {
-			cleanup()
+		if err := objects.Put(ctx, a.StorageKey, bytes.NewReader(e.Data), a.Size); err != nil {
+			objects.Abort(ctx)
 			return nil, fmt.Errorf("store attachment: %w", err)
 		}
-		stored = append(stored, a.StorageKey)
 		atts = append(atts, a)
 		links = append(links, Link{
 			AttachmentID: a.ID,
@@ -199,12 +201,13 @@ func (s *Service) Quarantine(ctx context.Context, msg *model.Message, extracted 
 		})
 	}
 
+	objects.Commit()
 	if err := s.store.CreateMessage(ctx, msg, atts); err != nil {
 		if errors.Is(err, store.ErrUnknown) {
 			// The records may exist: they must not lose their files.
 			s.log.Error("message may not have been recorded; attachments kept", "message", msg.ID, "err", err)
 		} else {
-			cleanup()
+			objects.Abort(ctx)
 		}
 		return nil, fmt.Errorf("record message: %w", err)
 	}
@@ -510,6 +513,14 @@ func (s *Service) SweepOnce(ctx context.Context) {
 		}
 		if err := s.store.MarkExpired(ctx, a.ID, now); err != nil {
 			s.log.Error("janitor: mark expired", "attachment", a.ID, "err", err)
+		}
+	}
+
+	if last := s.uploads.Load(); now.Unix()-last >= int64(staleUpload/time.Second) && s.uploads.CompareAndSwap(last, now.Unix()) {
+		if n, err := storage.RemoveStaleUploads(ctx, s.storage, now.Add(-staleUpload)); err != nil {
+			s.log.Error("janitor: unfinished uploads", "err", err)
+		} else if n > 0 {
+			s.log.Info("janitor: removed unfinished uploads", "files", n)
 		}
 	}
 

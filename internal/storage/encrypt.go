@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 )
 
 // Encrypted wraps a Storage so object bodies are encrypted at rest with
@@ -60,6 +61,29 @@ func NewEncrypted(inner Storage, key []byte) (*Encrypted, error) {
 }
 
 func (e *Encrypted) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	return e.encrypt(ctx, key, r, size, e.Storage.Put)
+}
+
+func (e *Encrypted) put(ctx context.Context, key string, r io.Reader, size int64) error {
+	put := e.Storage.Put
+	if s, ok := e.Storage.(batcher); ok {
+		put = s.put
+	}
+	return e.encrypt(ctx, key, r, size, put)
+}
+
+func (e *Encrypted) commit(keys []string) {
+	if s, ok := e.Storage.(batcher); ok {
+		s.commit(keys)
+	}
+}
+
+func (e *Encrypted) removeStaleUploads(ctx context.Context, before time.Time) (int, error) {
+	return RemoveStaleUploads(ctx, e.Storage, before)
+}
+
+func (e *Encrypted) encrypt(ctx context.Context, key string, r io.Reader, size int64,
+	put func(ctx context.Context, key string, r io.Reader, size int64) error) error {
 	er, err := newEncReader(e.aead, r, key)
 	if err != nil {
 		return err
@@ -67,7 +91,7 @@ func (e *Encrypted) Put(ctx context.Context, key string, r io.Reader, size int64
 	// The frame format makes the ciphertext length a function of the plaintext
 	// length, so the backend gets an exact size. Passing -1 instead makes the S3
 	// client assume a 5 TiB object and allocate a ~537 MiB part buffer per upload.
-	return e.Storage.Put(ctx, key, er, ciphertextLen(size, e.aead.Overhead()))
+	return put(ctx, key, er, ciphertextLen(size, e.aead.Overhead()))
 }
 
 // ciphertextLen returns the exact encrypted length of a size-byte plaintext:

@@ -512,7 +512,19 @@ async fn otp_login_flow() {
     let r = c
         .post(&format!("{}/auth", f.base), "email=alice%40example.com")
         .await;
-    assert!(r.body.contains("이미 발송되었습니다"));
+    assert_eq!(f.mailer.sent().len(), 1);
+
+    // The page does not tell a recipient from anyone else.
+    // (Each has a nonce of its own.)
+    let nonce = regex::Regex::new(" nonce=\"[^\"]*\"").unwrap();
+    let plain = |body: &str, email| nonce.replace_all(body, "").replace(email, "EMAIL");
+    let page = plain(&r.body, "alice@example.com");
+    for _ in 0..2 {
+        let r = Browser::new(&f.addr)
+            .post(&format!("{}/auth", f.base), "email=carol%40example.org")
+            .await;
+        assert_eq!(plain(&r.body, "carol@example.org"), page);
+    }
     assert_eq!(f.mailer.sent().len(), 1);
 
     // Wrong code.

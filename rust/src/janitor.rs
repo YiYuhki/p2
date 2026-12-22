@@ -453,6 +453,10 @@ pub struct Janitor {
     pub metrics: Option<Arc<Metrics>>,
 }
 
+/// How old an unfinished upload (left by a crash) is before it is removed, and
+/// how often they are looked for.
+const STALE_UPLOAD: Duration = Duration::from_secs(24 * 3600);
+
 /// Builds the analysis job for an attachment (analyzer contract). With an
 /// `advertise_url` (the internal API base the analyzer reaches) the job
 /// carries `content_url`/`verdict_url`; the bundled analyzer needs both.
@@ -651,8 +655,18 @@ impl Janitor {
         } else {
             interval
         };
+        let mut uploads = std::time::UNIX_EPOCH; // when to look for unfinished ones
         loop {
             self.sweep_once(Utc::now()).await;
+            let now = std::time::SystemTime::now();
+            if now >= uploads {
+                uploads = now + STALE_UPLOAD;
+                match self.storage.remove_stale_uploads(now - STALE_UPLOAD).await {
+                    Ok(0) => {}
+                    Ok(n) => eprintln!("janitor: removed {n} unfinished upload(s)"),
+                    Err(e) => eprintln!("janitor: unfinished uploads: {e}"),
+                }
+            }
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {}
                 r = shutdown.changed() => { if r.is_err() || *shutdown.borrow() { return; } }

@@ -342,7 +342,7 @@ func ClassifyPGP(b []byte) PGPKind {
 // IsPGPControlPart reports the PGP/MIME (RFC 3156) control part: an
 // application/pgp-encrypted body holding only "Version: 1".
 func IsPGPControlPart(p *Part) bool {
-	if mt, _ := p.MediaType(); mt != "application/pgp-encrypted" || p.IsMultipart() {
+	if mt, _ := p.mediaType(); mt != "application/pgp-encrypted" || p.IsMultipart() {
 		return false
 	}
 	b := p.DecodeBody()
@@ -374,7 +374,7 @@ func IsDetachedSignature(sig *Part) bool {
 	if sig.IsMultipart() || conflictingContentHeaders(sig) || len(sig.Body) > maxSignatureBytes {
 		return false
 	}
-	smt, _ := sig.MediaType()
+	smt, _ := sig.mediaType()
 	pgp := false
 	switch smt {
 	case "application/pgp-signature":

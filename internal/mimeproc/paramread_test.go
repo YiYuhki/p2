@@ -55,7 +55,7 @@ func TestDelimiterReadings(t *testing.T) {
 func TestHostileFieldsBounded(t *testing.T) {
 	for _, s := range []string{"name(", "name*", "name(name)", "name=", "name\"", "name\\("} {
 		start := time.Now()
-		if _, _, ok := nameReadings([]byte(strings.Repeat(s, 200000))); ok {
+		if _, _, ok := nameReadings([]byte(strings.Repeat(s, 200000)), nil); ok {
 			t.Errorf("%s: read", s)
 		}
 		if d := time.Since(start); d > 5*time.Second {

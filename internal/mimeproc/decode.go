@@ -490,7 +490,7 @@ func (p *Part) Filename() string {
 		name = unescapedParam(cd, "filename", params)
 	}
 	if name == "" {
-		_, params := p.MediaType()
+		_, params := p.mediaType()
 		name = unescapedParam(p.Header.Get("Content-Type"), "name", params)
 	}
 	if n := cleanFilename(name); n != "" {
@@ -534,18 +534,12 @@ func unescapedParam(v, key string, params map[string]string) string {
 // must consider all of them: a client may prefer the Content-Type name
 // (e.g. when the disposition's filename is empty or sanitises to nothing).
 func (p *Part) Filenames() []string {
-	var out []string
-	add := func(n string) {
-		if n == "" {
-			return
-		}
-		for _, o := range out {
-			if o == n {
-				return
-			}
-		}
-		out = append(out, n)
-	}
+	return once(&p.cached().all, p.readFilenames)
+}
+
+func (p *Part) readFilenames() []string {
+	var out distinctNames
+	add := out.add
 	addRaw := func(raw string) {
 		if raw == "" {
 			return
@@ -590,16 +584,15 @@ func (p *Part) Filenames() []string {
 			}
 		}
 	}
-	for _, k := range []string{"Content-Disposition", "Content-Type"} {
-		names, _, _ := nameReadings(p.rawValue(k))
-		for _, n := range names {
+	for _, k := range nameFields {
+		for _, n := range p.fieldNames(k).names {
 			addRaw(n)
 		}
 	}
 	if n := p.uuTransferName(); n != "" {
 		addBytes("", []byte(n))
 	}
-	return out
+	return out.list()
 }
 
 // maxRFC2231Sections bounds the continuation sections rfc2231Value joins

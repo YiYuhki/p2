@@ -131,7 +131,7 @@ func (p *Processor) Process(ctx context.Context, env Envelope, raw []byte) ([]by
 
 	stripGatewayHeaders(&root.Header)
 
-	res, err := mimeproc.Extract(root, p.opts.Rewrite)
+	res, err := mimeproc.ExtractContext(ctx, root, p.opts.Rewrite)
 	if errors.Is(err, mimeproc.ErrEncrypted) {
 		log.Info("rejected encrypted message by policy")
 		return nil, errEncrypted

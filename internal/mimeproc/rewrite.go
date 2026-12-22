@@ -2,10 +2,12 @@ package mimeproc
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"image"
 	_ "image/gif" // header decoders for keepInlineImage
@@ -39,6 +41,8 @@ type Options struct {
 	// nil blocks nothing.
 	Blocked func(name string) bool
 
+	// ctx ends the work on the message (set by Extract).
+	ctx context.Context
 	// inline is the per-message allowance of bytes keepInlineImage
 	// validates (set by Extract).
 	inline *inlineBudget
@@ -46,6 +50,9 @@ type Options struct {
 	// defangText extracts (set by Extract).
 	encoded *encodedBudget
 }
+
+// ended reports that the work on the message is to stop.
+func (o *Options) ended() bool { return o.ctx != nil && o.ctx.Err() != nil }
 
 // encodedBudget is what is left of MaxEncodedFiles for one message, and the
 // blob holding the undecoded text beyond it.
@@ -91,47 +98,92 @@ type Result struct {
 	// BinHex begin lines in kept text parts): the message was modified even
 	// when nothing was extracted.
 	Defanged int
+
+	overflow *Extracted // see MaxAttachments
+}
+
+// MaxAttachments is the most attachments extracted from one message. The last
+// one holds everything beyond the others (OverflowName, uninspectable), so a
+// hostile message never turns into an unbounded number of stored objects,
+// rows, analysis jobs and links. The same as in the Rust mimetree.rs.
+const MaxAttachments = 500
+
+// OverflowName names the blob with everything beyond MaxAttachments.
+const OverflowName = "remaining-attachments.bin"
+
+// add records attachments, or appends them to the overflow blob.
+func (r *Result) add(es ...*Extracted) {
+	for _, e := range es {
+		if r.overflow == nil && len(r.Attachments)+1 < MaxAttachments {
+			r.Attachments = append(r.Attachments, e)
+			continue
+		}
+		if r.overflow == nil {
+			r.overflow = &Extracted{Filename: OverflowName, Names: []string{OverflowName}, ContentType: "application/octet-stream"}
+		}
+		r.overflow.Data = fmt.Appendf(r.overflow.Data, "\r\n----- %s (%s, %d bytes) -----\r\n", e.Filename, e.ContentType, len(e.Data))
+		r.overflow.Data = append(r.overflow.Data, e.Data...)
+	}
 }
 
 // Extract removes attachment parts from root in place.
 func Extract(root *Part, opts Options) (*Result, error) {
-	res := &Result{}
+	return ExtractContext(context.Background(), root, opts)
+}
+
+// ExtractContext is Extract; it stops with the error of ctx when that ends
+// (root is then of no use).
+func ExtractContext(ctx context.Context, root *Part, opts Options) (*Result, error) {
+	opts.ctx = ctx
 	opts.inline = &inlineBudget{left: maxInlineBytes}
 	opts.encoded = &encodedBudget{left: MaxEncodedFiles}
-	defer func() {
-		if o := opts.encoded.overflow; o != nil {
-			res.Attachments = append(res.Attachments, o)
-		}
-	}()
+	res, err := extract(root, opts)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if o := opts.encoded.overflow; o != nil {
+		res.add(o)
+	}
+	if res.overflow != nil {
+		res.Attachments = append(res.Attachments, res.overflow)
+	}
+	return res, nil
+}
+
+func extract(root *Part, opts Options) (*Result, error) {
+	res := &Result{}
 	if opts.EncryptedReject && containsEncrypted(root) {
 		return nil, ErrEncrypted
 	}
 	if conflictingContentHeaders(root) {
 		return nil, ErrConflictingHeaders
 	}
-	mt, _ := root.MediaType()
+	mt, _ := root.mediaType()
 
 	// Passthrough is only for genuine signed/encrypted structures with nothing
 	// suspicious anywhere inside (blocked names, ambiguous headers, a line
 	// Thunderbird would open an embedded attachment at: it must be defanged,
 	// which breaks the signature).
-	if !anyBlockedOrConflicting(root, opts) && !hasEncodedText(root) {
-		if validEncrypted(root) {
-			res.Skipped = "encrypted"
-			return res, nil
-		}
+	skip := ""
+	if validEncrypted(root) {
+		skip = "encrypted"
+	} else if mt == "multipart/signed" && opts.SignedPassthrough && validSigned(root, opts) && !root.Children[0].hasStrayDelimiter() {
 		// (A new boundary inside the signed content breaks the signature; one
 		// for the wrapper itself does not.)
-		if mt == "multipart/signed" && opts.SignedPassthrough && validSigned(root, opts) && !root.Children[0].hasStrayDelimiter() {
-			res.Skipped = "signed"
-			return res, nil
-		}
+		skip = "signed"
+	}
+	if skip != "" && !anyBlockedOrConflicting(root, opts) && !hasEncodedText(root) {
+		res.Skipped = skip
+		return res, nil
 	}
 
 	if !root.IsMultipart() {
 		switch {
 		case isAttachment(root, opts):
-			res.Attachments = append(res.Attachments, extractLeaves(root, opts.encoded)...)
+			res.add(extractLeaves(root, opts.encoded)...)
 		case defangText(root, opts, res) == textQuarantine:
 			// Only the content headers go with the body.
 			ent := &Part{Body: root.Body}
@@ -141,7 +193,7 @@ func Extract(root *Part, opts Options) (*Result, error) {
 					ent.Header.Add(fields.Key(), fields.Value())
 				}
 			}
-			res.Attachments = append(res.Attachments, extractRaw(ent))
+			res.add(extractRaw(ent))
 		default:
 			return res, nil
 		}
@@ -181,7 +233,7 @@ func hasEncodedText(p *Part) bool {
 		}
 		return false
 	}
-	if mt, _ := p.MediaType(); mt != "text/plain" {
+	if mt, _ := p.mediaType(); mt != "text/plain" {
 		return false
 	}
 	return isUUTransferEncoding(p) || textHasEncodedReading(p)
@@ -201,7 +253,7 @@ func textHasEncodedReading(p *Part) bool {
 	if HasEncodedLine(body) {
 		return true
 	}
-	_, params := p.MediaType()
+	_, params := p.mediaType()
 	cs := CharsetReading(params["charset"], body)
 	return cs != nil && HasEncodedLine(cs)
 }
@@ -368,7 +420,7 @@ func quarantineEncoded(b []byte, opts Options, res *Result, seen map[[sha256.Siz
 			continue
 		}
 		budget.left--
-		res.Attachments = append(res.Attachments, encodedCopy(f))
+		res.add(encodedCopy(f))
 	}
 	if more >= 0 {
 		budget.addOverflow(b[more:])
@@ -430,7 +482,7 @@ func isEncrypted(mt string, _ map[string]string) bool {
 }
 
 func containsEncrypted(p *Part) bool {
-	if mt, params := p.MediaType(); isEncrypted(mt, params) {
+	if mt, params := p.mediaType(); isEncrypted(mt, params) {
 		return true
 	}
 	for _, c := range p.Children {
@@ -462,10 +514,10 @@ func blockedOrConflicting(p *Part, opts Options, msgDepth int) bool {
 		if _, ok := p.nameParts(); !ok || p.hasInvalidType() || p.hidesParts() {
 			return true // whoever reads it as a multipart sees other parts
 		}
-		if r, ok := p.headerlessReading(); !ok || r != nil && suspiciousReading(r, opts, msgDepth) {
+		if r, ok := p.headerlessReading(); !ok || r != nil && (msgDepth >= maxNestedMessageDepth || suspiciousReading(r, opts, msgDepth+1)) {
 			return true
 		}
-		mt, _ := p.MediaType()
+		mt, _ := p.mediaType()
 		if !strings.HasPrefix(mt, "message/") || reportMessageType[mt] {
 			return false
 		}
@@ -476,15 +528,15 @@ func blockedOrConflicting(p *Part, opts Options, msgDepth int) bool {
 			return true
 		}
 		decoded := p.DecodeBody()
-		if suspiciousMessage(decoded, opts, msgDepth+1) {
+		if p.suspiciousMessage(decoded, opts, msgDepth+1) {
 			return true
 		}
 		// Software that ignores the transfer encoding (Dovecot) reads the
 		// body as it is (without a colon, as base64, it holds no header).
-		return !bytes.Equal(decoded, p.Body) && bytes.IndexByte(p.Body, ':') >= 0 && suspiciousMessage(p.Body, opts, msgDepth+1)
+		return !bytes.Equal(decoded, p.Body) && bytes.IndexByte(p.Body, ':') >= 0 && p.suspiciousMessage(p.Body, opts, msgDepth+1)
 	}
 	for _, c := range p.Children {
-		if blockedOrConflicting(c, opts, msgDepth) {
+		if opts.ended() || blockedOrConflicting(c, opts, msgDepth) {
 			return true
 		}
 	}
@@ -501,8 +553,8 @@ func suspiciousReading(r *Part, opts Options, msgDepth int) bool {
 
 // suspiciousMessage is suspiciousReading for an attached message, which must
 // also parse.
-func suspiciousMessage(raw []byte, opts Options, msgDepth int) bool {
-	inner, err := Parse(raw)
+func (p *Part) suspiciousMessage(raw []byte, opts Options, msgDepth int) bool {
+	inner, err := p.parseInside(raw)
 	return err != nil || suspiciousReading(inner, opts, msgDepth)
 }
 
@@ -521,6 +573,10 @@ func conflictingContentHeaders(p *Part) bool {
 			return true
 		}
 	}
+	return once(&p.cached().conflict, p.conflictingFields)
+}
+
+func (p *Part) conflictingFields() bool {
 	for _, k := range []string{"Content-Type", "Content-Transfer-Encoding", "Content-Disposition"} {
 		vals := p.Header.Values(k)
 		for _, v := range vals[min(1, len(vals)):] {
@@ -576,7 +632,7 @@ func asciiLower(s string) string {
 // content part and one genuine detached signature (see IsDetachedSignature)
 // without a blocked name.
 func validSigned(p *Part, opts Options) bool {
-	if mt, _ := p.MediaType(); mt != "multipart/signed" || len(p.Children) != 2 {
+	if mt, _ := p.mediaType(); mt != "multipart/signed" || len(p.Children) != 2 {
 		return false
 	}
 	sig := p.Children[1]
@@ -591,7 +647,7 @@ func validSigned(p *Part, opts Options) bool {
 // authEnveloped-data. Anything else labelled encrypted is processed as
 // ordinary parts.
 func validEncrypted(p *Part) bool {
-	mt, params := p.MediaType()
+	mt, params := p.mediaType()
 	switch mt {
 	case "multipart/encrypted":
 		if !strings.EqualFold(strings.TrimSpace(params["protocol"]), "application/pgp-encrypted") || len(p.Children) != 2 {
@@ -604,7 +660,7 @@ func validEncrypted(p *Part) bool {
 		if !IsPGPControlPart(ctl) {
 			return false
 		}
-		if dmt, _ := data.MediaType(); dmt != "application/octet-stream" {
+		if dmt, _ := data.mediaType(); dmt != "application/octet-stream" {
 			return false
 		}
 		b := data.DecodeBody()
@@ -656,14 +712,13 @@ func defangFrames(p *Part, opts Options, res *Result) bool {
 		out, n := DefangEncodedLines(b, DefangPrefix)
 		if part || HasEncodedLine(out) {
 			names := []string{fr.name}
-			raw, parts, _ := nameReadings(b)
+			raw, parts, _ := nameReadings(b, p.limits())
 			for _, r := range append(raw, parts...) {
 				if r := cleanFilename(r); r != "" {
 					names = append(names, r)
 				}
 			}
-			res.Attachments = append(res.Attachments, &Extracted{Filename: fr.name, Names: names,
-				ContentType: "text/plain", Data: append([]byte(nil), b...)})
+			res.add(&Extracted{Filename: fr.name, Names: names, ContentType: "text/plain", Data: append([]byte(nil), b...)})
 			*fr.b = nil
 			continue
 		}
@@ -675,7 +730,7 @@ func defangFrames(p *Part, opts Options, res *Result) bool {
 
 // walkFrom is walk after the preamble and epilogue.
 func walkFrom(p *Part, opts Options, res *Result) bool {
-	mt, params := p.MediaType()
+	mt, params := p.mediaType()
 
 	if mt == "multipart/signed" {
 		if validSigned(p, opts) {
@@ -698,11 +753,11 @@ func walkSigned(p *Part, opts Options, res *Result) bool {
 	sub := false
 	switch {
 	case conflictingContentHeaders(content):
-		res.Attachments = append(res.Attachments, extractRaw(content))
+		res.add(extractRaw(content))
 		content = nil
 		sub = true
 	case content.IsMultipart():
-		cmt, _ := content.MediaType()
+		cmt, _ := content.mediaType()
 		if !(isEncrypted(cmt, nil) && validEncrypted(content) && !anyBlockedOrConflicting(content, opts) && !hasEncodedText(content)) {
 			sub = walk(content, opts, res)
 		}
@@ -710,7 +765,7 @@ func walkSigned(p *Part, opts Options, res *Result) bool {
 		// regenerated, see prepareBoundaries) counts as changed.
 		sub = sub || content.hasStrayDelimiter()
 	case isAttachment(content, opts):
-		res.Attachments = append(res.Attachments, extractLeaves(content, opts.encoded)...)
+		res.add(extractLeaves(content, opts.encoded)...)
 		content = nil
 		sub = true
 	default:
@@ -718,7 +773,7 @@ func walkSigned(p *Part, opts Options, res *Result) bool {
 		case textDefanged:
 			sub = true
 		case textQuarantine:
-			res.Attachments = append(res.Attachments, extractRaw(content))
+			res.add(extractRaw(content))
 			content = nil
 			sub = true
 		}
@@ -741,14 +796,17 @@ func walkChildren(p *Part, opts Options, res *Result) bool {
 	changed := false
 	kept := p.Children[:0]
 	for _, c := range p.Children {
+		if opts.ended() {
+			return true
+		}
 		if conflictingContentHeaders(c) {
 			// Ambiguous part: quarantine it whole, headers included.
-			res.Attachments = append(res.Attachments, extractRaw(c))
+			res.add(extractRaw(c))
 			changed = true
 			continue
 		}
 		if c.IsMultipart() {
-			cmt, _ := c.MediaType()
+			cmt, _ := c.mediaType()
 			if isEncrypted(cmt, nil) && validEncrypted(c) && !anyBlockedOrConflicting(c, opts) && !hasEncodedText(c) {
 				kept = append(kept, c)
 				continue
@@ -763,7 +821,7 @@ func walkChildren(p *Part, opts Options, res *Result) bool {
 			continue
 		}
 		if isAttachment(c, opts) {
-			res.Attachments = append(res.Attachments, extractLeaves(c, opts.encoded)...)
+			res.add(extractLeaves(c, opts.encoded)...)
 			changed = true
 			continue
 		}
@@ -771,7 +829,7 @@ func walkChildren(p *Part, opts Options, res *Result) bool {
 		case textDefanged:
 			changed = true
 		case textQuarantine:
-			res.Attachments = append(res.Attachments, extractRaw(c))
+			res.add(extractRaw(c))
 			changed = true
 			continue
 		}
@@ -826,7 +884,7 @@ func clearContentHeaders(p *Part) {
 }
 
 func isAttachment(p *Part, opts Options) bool {
-	mt, _ := p.MediaType()
+	mt, _ := p.mediaType()
 	names := p.Filenames()
 
 	switch {
@@ -1271,7 +1329,7 @@ func extractLeaves(p *Part, budget *encodedBudget) []*Extracted {
 }
 
 func extractLeaf(p *Part) *Extracted {
-	mt, _ := p.MediaType()
+	mt, _ := p.mediaType()
 	name, names := p.Filename(), p.Filenames()
 	if name == "" && len(names) > 0 {
 		name = names[0]
@@ -1363,7 +1421,7 @@ func nodeAt(root *Part, path []int) *Part {
 // 2387): the child whose Content-ID the start parameter names, else the
 // first one.
 func relatedRootIndex(p *Part) int {
-	_, params := p.MediaType()
+	_, params := p.mediaType()
 	if start := trimContentID(params["start"]); start != "" {
 		for i, c := range p.Children {
 			if trimContentID(c.Header.Get("Content-ID")) == start {
@@ -1386,7 +1444,7 @@ func trimContentID(s string) string {
 func displayedNode(root *Part, path []int) []int {
 	for len(path) > 0 {
 		parent := nodeAt(root, path[:len(path)-1])
-		if mt, _ := parent.MediaType(); mt != "multipart/related" || relatedRootIndex(parent) != path[len(path)-1] {
+		if mt, _ := parent.mediaType(); mt != "multipart/related" || relatedRootIndex(parent) != path[len(path)-1] {
 			break
 		}
 		path = path[:len(path)-1]
@@ -1399,7 +1457,7 @@ func displayedNode(root *Part, path []int) []int {
 func signedAncestor(root *Part, path []int) []int {
 	n := root
 	for k, i := range path {
-		if mt, _ := n.MediaType(); mt == "multipart/signed" {
+		if mt, _ := n.mediaType(); mt == "multipart/signed" {
 			return path[:k:k]
 		}
 		n = n.Children[i]
@@ -1469,7 +1527,7 @@ func wrapWithBanner(p *Part, banner *Part) {
 // into.
 func findBody(p *Part, path []int, want string) (found []int, isBody bool) {
 	if p.IsMultipart() {
-		mt, params := p.MediaType()
+		mt, params := p.mediaType()
 		if isEncrypted(mt, params) || len(p.Children) == 0 {
 			return nil, false
 		}
@@ -1498,7 +1556,7 @@ func findBody(p *Part, path []int, want string) (found []int, isBody bool) {
 	if p.isAttachmentDisposition() {
 		return nil, false
 	}
-	if mt, _ := p.MediaType(); mt == want {
+	if mt, _ := p.mediaType(); mt == want {
 		return append([]int{}, path...), true
 	}
 	return nil, false
@@ -1509,7 +1567,7 @@ func findBody(p *Part, path []int, want string) (found []int, isBody bool) {
 // or any multipart that is not encrypted (text/calendar, say, is shown as
 // an invitation beside the body, not instead of it).
 func displayableAlternative(p *Part) bool {
-	mt, params := p.MediaType()
+	mt, params := p.mediaType()
 	if strings.HasPrefix(mt, "multipart/") {
 		return !isEncrypted(mt, params) && len(p.Children) > 0
 	}
@@ -1519,7 +1577,7 @@ func displayableAlternative(p *Part) bool {
 // hasTextBody reports a leaf of type want that is not an attachment anywhere
 // in p (encrypted content not looked into).
 func hasTextBody(p *Part, want string) bool {
-	mt, params := p.MediaType()
+	mt, params := p.mediaType()
 	if strings.HasPrefix(mt, "multipart/") {
 		if isEncrypted(mt, params) {
 			return false
@@ -1712,7 +1770,7 @@ func addBannerPart(root *Part, b Banner) {
 	alt.Header.Set("Content-Type", mime.FormatMediaType("multipart/alternative", map[string]string{"boundary": NewBoundary()}))
 	alt.Children = []*Part{bannerLeaf(b, false), bannerLeaf(b, true)}
 
-	mt, _ := root.MediaType()
+	mt, _ := root.mediaType()
 	if mt == "multipart/mixed" {
 		root.Children = append([]*Part{alt}, root.Children...)
 		return

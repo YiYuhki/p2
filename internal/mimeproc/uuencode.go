@@ -98,7 +98,7 @@ func IsUUTransferEncoding(p *Part) bool { return isUUTransferEncoding(p) }
 // body (base64, quoted-printable): Thunderbird ignores the transfer
 // encoding of an untyped body and opens the begin lines it finds there.
 func RawEncodedFiles(p *Part) []EncodedFile {
-	if mt, _ := p.MediaType(); mt != "text/plain" || !transferEncoded(p) {
+	if mt, _ := p.mediaType(); mt != "text/plain" || !transferEncoded(p) {
 		return nil
 	}
 	return EncodedFiles(p.Body)

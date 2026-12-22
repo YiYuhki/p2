@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"slices"
 	"strings"
@@ -135,6 +136,8 @@ type Part struct {
 	// collides: a line of the part as it is to be written may pass for one of
 	// its delimiters (set by write to a collisionSink).
 	collides bool
+	// cache holds what was read from the headers.
+	cache partCache
 }
 
 // origState records a parsed part: the slices it was parsed into (compared
@@ -170,6 +173,7 @@ type origState struct {
 type parsedTree struct {
 	root    *origState
 	checked bool
+	limits  *limits // shared with the message it was found in
 }
 
 // snapshot records p as just parsed; rawHeader is its header block as in
@@ -239,7 +243,7 @@ func (p *Part) bodyUnmodified() bool {
 	if o == nil || !sameSlice(p.Raw, o.raw) {
 		return false
 	}
-	mt, params := p.MediaType()
+	mt, params := p.mediaType()
 	if mp := strings.HasPrefix(mt, "multipart/"); mp != o.multipart {
 		return false
 	} else if !mp {
@@ -298,7 +302,7 @@ func (p *Part) hasDigest() bool {
 	if len(p.Children) == 0 {
 		return false
 	}
-	if mt, _ := p.MediaType(); mt == "multipart/digest" {
+	if mt, _ := p.mediaType(); mt == "multipart/digest" {
 		return true
 	}
 	return slices.ContainsFunc(p.Children, (*Part).hasDigest)
@@ -391,7 +395,21 @@ func (p *Part) HeaderBytes() ([]byte, error) {
 // Content-Type defaults to text/plain as per RFC 2045, or to message/rfc822
 // in a multipart/digest (RFC 2046 5.1.5).
 func (p *Part) MediaType() (string, map[string]string) {
-	ct := p.Header.Get("Content-Type")
+	mt, params := p.mediaType()
+	return mt, maps.Clone(params)
+}
+
+// mediaType is MediaType; the parameters must not be changed.
+func (p *Part) mediaType() (string, map[string]string) {
+	m := &p.cache.media
+	if ct := p.Header.Get("Content-Type"); !m.done || m.ct != ct || m.def != p.defaultType {
+		m.done, m.ct, m.def = true, ct, p.defaultType
+		m.mt, m.params = p.readMediaType(ct)
+	}
+	return m.mt, m.params
+}
+
+func (p *Part) readMediaType(ct string) (string, map[string]string) {
 	if ct == "" {
 		if p.defaultType != "" {
 			return p.defaultType, map[string]string{}
@@ -417,7 +435,7 @@ func (p *Part) MediaType() (string, map[string]string) {
 }
 
 func (p *Part) IsMultipart() bool {
-	mt, _ := p.MediaType()
+	mt, _ := p.mediaType()
 	return strings.HasPrefix(mt, "multipart/")
 }
 
@@ -428,7 +446,11 @@ func (p *Part) IsMultipart() bool {
 // made at each nesting level: a deeply nested message costs O(len(raw))
 // memory, not O(depth*len(raw)). Callers must not modify raw afterwards.
 func Parse(raw []byte) (*Part, error) {
-	ps := &parser{}
+	return parse(raw, newLimits(len(raw)))
+}
+
+func parse(raw []byte, l *limits) (*Part, error) {
+	ps := &parser{limits: l}
 	h, n, err := ps.readHeader(raw)
 	if err != nil {
 		return nil, fmt.Errorf("mimeproc: read header: %w", err)
@@ -439,7 +461,7 @@ func Parse(raw []byte) (*Part, error) {
 // ParseEntity parses one entity from an already separated header and body
 // (e.g. Part.Raw under a different header interpretation).
 func ParseEntity(h textproto.Header, body []byte) (*Part, error) {
-	ps := &parser{}
+	ps := &parser{limits: newLimits(len(body))}
 	return ps.parseRoot(h, nil, body, "")
 }
 
@@ -447,7 +469,11 @@ func ParseEntity(h textproto.Header, body []byte) (*Part, error) {
 // context: a part of a multipart/digest stays message/rfc822 without a
 // Content-Type.
 func (p *Part) Reparse(h textproto.Header) (*Part, error) {
-	ps := &parser{}
+	l := p.limits()
+	if l == nil {
+		l = newLimits(len(p.Raw))
+	}
+	ps := &parser{limits: l}
 	return ps.parseRoot(h, nil, p.Raw, p.defaultType)
 }
 
@@ -458,11 +484,12 @@ type parser struct {
 	// digests is the number of multipart/digest entities being parsed.
 	digests int
 	tree    *parsedTree
+	limits  *limits
 }
 
 // parseRoot is parseEntity for the outermost entity.
 func (ps *parser) parseRoot(h textproto.Header, rawHeader, body []byte, defaultType string) (*Part, error) {
-	ps.tree = &parsedTree{}
+	ps.tree = &parsedTree{limits: ps.limits}
 	count := 1 // the root entity itself
 	p, err := ps.parseEntity(h, rawHeader, body, 0, &count, defaultType)
 	if err != nil {
@@ -499,7 +526,7 @@ func (ps *parser) parseEntity(h textproto.Header, rawHeader, body []byte, depth 
 		return nil, ErrTooDeep
 	}
 	p := &Part{Header: h, Raw: body[:len(body):len(body)], defaultType: defaultType, inDigest: ps.digests > 0}
-	mt, params := p.MediaType()
+	mt, params := p.mediaType()
 	childType := ""
 	if mt == "multipart/digest" {
 		childType = "message/rfc822"
@@ -791,7 +818,7 @@ func (p *Part) markClean() {
 	}
 	p.bodyClean, p.collides = p.bodyUnmodified(), false
 	if !p.bodyClean && p.IsMultipart() {
-		if _, params := p.MediaType(); params["boundary"] == "" {
+		if _, params := p.mediaType(); params["boundary"] == "" {
 			p.newBoundary()
 		}
 	}
@@ -859,7 +886,7 @@ func (p *Part) write(w writer) error {
 		_, err := w.Write(p.Raw)
 		return err
 	}
-	_, params := p.MediaType()
+	_, params := p.mediaType()
 	boundary := params["boundary"]
 	if boundary == "" {
 		return errors.New("mimeproc: multipart without boundary")

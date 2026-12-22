@@ -35,7 +35,8 @@ const (
 	// parameter may have. With more, any line starting with "--" may be one.
 	maxNeedles = 32
 	// maxNameReadings is the most bytes in all readings of the names in one
-	// field; one with more is not read at all.
+	// field; one with more is not read at all. (For a whole message, see
+	// maxMessageReadings.)
 	maxNameReadings = 512 << 10
 	// maxBetween is the most bytes looked at between names and their "=" in
 	// one field (a comment without an end is looked at to the end of the
@@ -244,17 +245,28 @@ func valueReadings(v []byte, ext bool) (out [][]byte) {
 			vals = append(vals, untilByte(s, notToken), trimWS(untilByte(s, isSemicolon)))
 		}
 	}
-	for _, v := range vals {
-		for _, t := range [][]byte{v, trimWS(v)} {
-			out = append(out, t)
+	add := func(v []byte) { // most of them are the same
+		if !slices.ContainsFunc(out, func(o []byte) bool { return bytes.Equal(o, v) }) {
+			out = append(out, v)
+		}
+	}
+	for i, v := range vals {
+		if slices.ContainsFunc(vals[:i], func(o []byte) bool { return bytes.Equal(o, v) }) {
+			continue
+		}
+		for j, t := range [][]byte{v, trimWS(v)} {
+			if j == 1 && len(t) == len(v) {
+				continue
+			}
+			add(t)
 			if n := len(t); n >= 2 && (t[0] == '<' && t[n-1] == '>' || t[0] == '\'' && t[n-1] == '\'') {
-				out = append(out, t[1:n-1])
+				add(t[1 : n-1])
 			}
 			if bytes.IndexByte(t, '\\') >= 0 {
-				out = append(out, slices.DeleteFunc(slices.Clone(t), func(c byte) bool { return c == '\\' || c == '"' }))
+				add(slices.DeleteFunc(slices.Clone(t), func(c byte) bool { return c == '\\' || c == '"' }))
 			}
 			if bytes.Contains(t, []byte("=?")) {
-				out = append(out, []byte(DecodeHeader(string(t))))
+				add([]byte(DecodeHeader(string(t))))
 			}
 			if ext {
 				// charset'language'value, percent-encoded.
@@ -262,7 +274,11 @@ func valueReadings(v []byte, ext bool) (out [][]byte) {
 				if p := bytes.SplitN(t, []byte("'"), 3); len(p) == 3 {
 					bare = p[2]
 				}
-				out = append(out, bare, percentDecodeLenient(string(t)), percentDecodeLenient(string(bare)))
+				add(bare)
+				if bytes.IndexByte(t, '%') >= 0 {
+					add(percentDecodeLenient(string(t)))
+					add(percentDecodeLenient(string(bare)))
+				}
 			}
 		}
 	}
@@ -350,6 +366,10 @@ func capNeedles(needles [][]byte) [][]byte {
 // multipart/digest with header fields in its body: it is a message to
 // software that does not read its Content-Type field ("Content-Type\t: x").
 func (p *Part) hidesParts() bool {
+	return once(&p.cached().hides, p.readHidesParts)
+}
+
+func (p *Part) readHidesParts() bool {
 	if p.IsMultipart() {
 		return false
 	}
@@ -496,45 +516,55 @@ func isStrictValue(raw []byte) bool {
 // has the sections joined; parts has every reading of each section by itself,
 // which is no name (most mailers cut a long one anywhere) but what software
 // that does not know RFC 2231 may show, so only good for finding a blocked
-// extension. ok is false when there are too many places to read.
-func nameReadings(raw []byte) (names, parts []string, ok bool) {
+// extension. ok is false when there are too many places to read, or too much
+// for what is left of l.
+func nameReadings(raw []byte, l *limits) (names, parts []string, ok bool) {
 	var all, cut [][]byte
 	size := 0
+	charge := func(read [][]byte) bool {
+		for _, v := range read {
+			if size += len(v); size > maxNameReadings || !l.takeReading(len(v)) {
+				return false
+			}
+		}
+		return true
+	}
 	for _, v := range unfoldings(raw) {
 		occ, ok := occurrences(v, "name", maxNameOccurrences)
 		if !ok {
 			return nil, nil, false
 		}
-		sections := map[string][]occurrence{}
+		sections := map[string][]section{}
+		var open span // a quoted string without an end: what is in it
 		for _, o := range occ {
 			key, exact := nameParam(v, o.at)
 			if !exact {
 				continue
 			}
-			o.val = o.val[:min(len(o.val), maxNameRead)]
+			o.val = ownValue(o.val[:min(len(o.val), maxNameRead)], len(v)-len(o.val), &open)
 			read := valueReadings(o.val, o.ext)
-			for _, v := range read {
-				size += len(v)
-			}
-			if size > maxNameReadings {
+			if !charge(read) {
 				return nil, nil, false
 			}
 			if o.sect != "" {
-				sections[key] = append(sections[key], o)
+				sections[key] = append(sections[key], newSection(o, read))
 				cut = append(cut, read...)
 			} else {
 				all = append(all, read...)
 			}
 		}
 		for _, s := range sections {
-			all = append(all, joinSections(s)...)
+			joined, again := joinSections(s)
+			if !charge(joined) {
+				return nil, nil, false
+			}
+			all = append(append(all, joined...), again...)
 		}
 	}
 	blank := func(v []byte) bool { return len(bytes.TrimSpace(v)) == 0 }
 	all = distinct(slices.DeleteFunc(all, blank))
-	for _, v := range all {
-		start := func(o []byte) bool { return len(o) > len(v) && bytes.HasPrefix(o, v) }
-		if bytes.IndexByte(v, '.') >= 0 || !slices.ContainsFunc(all, start) {
+	for i, v := range all { // sorted, what starts with a value follows it
+		if bytes.IndexByte(v, '.') >= 0 || i+1 == len(all) || !bytes.HasPrefix(all[i+1], v) {
 			names = append(names, string(v))
 		}
 	}
@@ -542,6 +572,34 @@ func nameReadings(raw []byte) (names, parts []string, ok bool) {
 		parts = append(parts, string(v))
 	}
 	return names, parts, true
+}
+
+// span is a range of a field.
+type span struct{ from, to int }
+
+// ownValue is the start of v (at pos in the field) up to the end of the
+// parameter value there: the ";" after it, or the end of v for a quoted string
+// without an end (open is set to it). One that starts inside such a string has
+// no end either, and whoever gets to it ended the one before at a ";": it is
+// ended there as well, so that all of them together are not much longer than
+// the field.
+func ownValue(v []byte, pos int, open *span) []byte {
+	s := skipCFWS(v)
+	at := len(v) - len(s)
+	if q := pos + at; len(s) > 0 && s[0] == '"' && (q <= open.from || q >= open.to) {
+		i := 1
+		for ; i < len(s) && s[i] != '"'; i++ {
+			if s[i] == '\\' {
+				i++
+			}
+		}
+		if i >= len(s) {
+			*open = span{q, pos + len(v)}
+			return v
+		}
+		at += i + 1
+	}
+	return v[:at+len(untilByte(v[at:], isSemicolon))]
 }
 
 // nameParam is the parameter ("name" or "filename") whose "name" is at at in
@@ -554,32 +612,37 @@ func nameParam(v []byte, at int) (key string, ok bool) {
 	return key, at == 0 || !isTokenChar(v[at-1])
 }
 
+// section is one RFC 2231 section of a parameter.
+type section struct {
+	n    int // -1: not a number
+	star bool
+	val  []byte
+	read [][]byte // every reading of it (valueReadings)
+}
+
+func newSection(o occurrence, read [][]byte) section {
+	num, star := strings.CutSuffix(o.sect, "*")
+	n, err := strconv.ParseUint(num, 10, 31)
+	sec := section{int(n), star, skipCFWS(o.val), read}
+	if err != nil {
+		sec.n = -1
+	}
+	if len(sec.val) > 0 && sec.val[0] == '"' {
+		sec.val, _, _ = quotedString(sec.val)
+	} else {
+		sec.val = trimWS(untilByte(sec.val, isSemicolon))
+	}
+	return sec
+}
+
 // joinSections reads the RFC 2231 sections of one parameter, in the order of
 // the field: joined, in that order, in the order of their numbers and up to
 // the first number missing. Each by itself is a reading of the whole value too
-// when a number is repeated or nothing is left joined.
-func joinSections(s []occurrence) (joined [][]byte) {
-	type section struct {
-		n    int // -1: not a number
-		star bool
-		val  []byte
-	}
-	var secs []section
+// (again) when a number is repeated or nothing is left joined.
+func joinSections(secs []section) (joined, again [][]byte) {
 	repeated := false
-	for _, o := range s {
-		num, star := strings.CutSuffix(o.sect, "*")
-		n, err := strconv.ParseUint(num, 10, 31)
-		sec := section{int(n), star, skipCFWS(o.val)}
-		if err != nil {
-			sec.n = -1
-		}
-		if len(sec.val) > 0 && sec.val[0] == '"' {
-			sec.val, _, _ = quotedString(sec.val)
-		} else {
-			sec.val = trimWS(untilByte(sec.val, isSemicolon))
-		}
-		repeated = repeated || slices.ContainsFunc(secs, func(o section) bool { return o.n == sec.n && sec.n >= 0 })
-		secs = append(secs, sec)
+	for i, sec := range secs {
+		repeated = repeated || slices.ContainsFunc(secs[:i], func(o section) bool { return o.n == sec.n && sec.n >= 0 })
 	}
 	join := func(secs []section) (out []byte) {
 		for i, s := range secs {
@@ -604,11 +667,11 @@ func joinSections(s []occurrence) (joined [][]byte) {
 		}
 	}
 	if repeated || len(trimWS(joined[0])) == 0 {
-		for _, o := range s {
-			joined = append(joined, valueReadings(o.val, true)...)
+		for _, s := range secs {
+			again = append(again, s.read...)
 		}
 	}
-	return joined
+	return joined, again
 }
 
 // rawValue is what follows the colon of p's first field k, as received.
@@ -628,18 +691,38 @@ func (p *Part) rawValue(k string) []byte {
 // nameReadings): only for the blocked-extension check. ok is false when a
 // field has too many places to read.
 func (p *Part) nameParts() (out []string, ok bool) {
-	for _, k := range []string{"Content-Disposition", "Content-Type"} {
-		_, parts, ok := nameReadings(p.rawValue(k))
-		if !ok {
-			return nil, false
-		}
-		for _, n := range parts {
-			if n = cleanFilename(n); n != "" && !slices.Contains(out, n) {
-				out = append(out, n)
+	r := once(&p.cached().parts, func() partNames {
+		var out distinctNames
+		for _, k := range nameFields {
+			r := p.fieldNames(k)
+			if !r.ok {
+				return partNames{}
+			}
+			for _, n := range r.parts {
+				out.add(cleanFilename(n))
 			}
 		}
+		return partNames{out.list(), true}
+	})
+	return r.names, r.ok
+}
+
+// nameFields are the fields that name a file.
+var nameFields = [...]string{"Content-Disposition", "Content-Type"}
+
+// fieldNames is nameReadings of p's field k.
+func (p *Part) fieldNames(k string) *fieldNames {
+	c := p.cached()
+	r := c.names[k]
+	if r == nil {
+		r = &fieldNames{}
+		r.names, r.parts, r.ok = nameReadings(p.rawValue(k), p.limits())
+		if c.names == nil {
+			c.names = map[string]*fieldNames{}
+		}
+		c.names[k] = r
 	}
-	return out, true
+	return r
 }
 
 // blockedNames is every name of p the blocked-extension check looks at.
@@ -651,8 +734,8 @@ func (p *Part) blockedNames() []string {
 // mayHaveName reports that some software may read a file name from p's
 // headers, whether or not one that means anything here.
 func (p *Part) mayHaveName() bool {
-	for _, k := range []string{"Content-Disposition", "Content-Type"} {
-		if names, _, ok := nameReadings(p.rawValue(k)); !ok || len(names) > 0 {
+	for _, k := range nameFields {
+		if r := p.fieldNames(k); !r.ok || len(r.names) > 0 {
 			return true
 		}
 	}
@@ -697,6 +780,14 @@ func (p *Part) headerlessReading() (r *Part, ok bool) {
 	if p.IsMultipart() || p.Header.Len() > 0 {
 		return nil, true
 	}
+	in := once(&p.cached().inner, func() innerPart {
+		r, ok := p.readHeaderless()
+		return innerPart{r, ok}
+	})
+	return in.p, in.ok
+}
+
+func (p *Part) readHeaderless() (r *Part, ok bool) {
 	body := bytes.TrimLeft(p.Body, " \t\r\n")
 	head, rest := body, []byte(nil)
 	for _, sep := range []string{"\r\n\r\n", "\n\n"} {
@@ -719,7 +810,7 @@ func (p *Part) headerlessReading() (r *Part, ok bool) {
 		}
 	}
 	raw = append(append(bytes.TrimRight(raw, "\r\n"), "\r\n\r\n"...), rest...)
-	r, err := Parse(raw)
+	r, err := p.parseInside(raw)
 	return r, err == nil
 }
 

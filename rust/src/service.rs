@@ -17,7 +17,7 @@ use crate::gateway::{Envelope, MessageProcessor, ProcessError};
 use crate::metrics::Metrics;
 use crate::model::{Attachment, Job, Message, Status};
 use crate::queue::{Priority, Queue};
-use crate::storage::Storage;
+use crate::storage::{Batch, Storage};
 use crate::store::Store;
 
 /// A quarantined attachment's banner link.
@@ -50,10 +50,18 @@ pub struct Service {
     /// within the reuse window does not post the event again (a different
     /// message with the same content does).
     reuse_announced: std::sync::Mutex<std::collections::HashMap<ReuseKey, std::time::Instant>>,
+    /// [`MAX_TIME`], shorter in tests.
+    max_time: std::time::Duration,
 }
 
 /// (attachment sha256, sorted lowercase recipients, message identity).
 type ReuseKey = (String, Vec<String>, String);
+
+/// How long the work on one message may take until its attachments are
+/// recorded; past it nothing is kept and the client retries. (The gateway stops
+/// waiting later, and what a task it no longer waits for recorded would be of
+/// no use.)
+const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Most remembered reuse announcements (older ones are forgotten first).
 const MAX_REUSE_ANNOUNCED: usize = 10_000;
@@ -92,6 +100,7 @@ impl Service {
             verdict_reuse_window: None,
             verdicts: None,
             reuse_announced: Default::default(),
+            max_time: MAX_TIME,
         }
     }
 
@@ -149,12 +158,13 @@ impl Service {
         let set = self.blocked_extensions.clone();
         let opts = self.rewrite.clone();
         let owned = raw;
+        let deadline = std::time::Instant::now() + self.max_time;
         let (mut root, res) = tokio::task::spawn_blocking(move || {
             let mut root = crate::mimetree::parse(&owned);
             // The blocked-extension gate also applies to parts the rewrite
             // policy would keep (e.g. an inline image named "x.exe").
             let blocked = |name: &str| is_blocked(&set, name);
-            let r = crate::mimetree::extract_with(&mut root, &opts, &blocked);
+            let r = crate::mimetree::extract_until(&mut root, &opts, &blocked, Some(deadline));
             (root, r)
         })
         .await
@@ -166,6 +176,10 @@ impl Service {
                     554,
                     "5.7.1 Encrypted messages are not accepted by policy",
                 )))
+            }
+            Err(crate::mimetree::ExtractError::TimedOut) => {
+                eprintln!("service: message processing took too long; deferring client");
+                return Err(ProcessError::TempFail);
             }
         };
         if res.attachments.is_empty() {
@@ -200,8 +214,14 @@ impl Service {
         let mut links: Vec<Link> = Vec::new();
         let mut jobs: Vec<Job> = Vec::new();
         let mut reused: Vec<String> = Vec::new();
+        let mut objects = Batch::new(self.storage.as_ref());
 
         for a in &res.attachments {
+            if std::time::Instant::now() >= deadline {
+                eprintln!("service: message processing took too long; deferring client");
+                objects.abort().await;
+                return Err(ProcessError::TempFail);
+            }
             let id = uuid::Uuid::new_v4().to_string();
             let key = format!("attachments/{}/{}", now.format("%Y/%m/%d"), id);
             let token = random_token();
@@ -236,7 +256,10 @@ impl Service {
                 }
             };
 
-            if self.storage.put(&key, &a.data).await.is_err() {
+            let data = bytes::Bytes::copy_from_slice(&a.data);
+            if let Err(e) = objects.put(&key, data).await {
+                eprintln!("service: store attachment: {e}");
+                objects.abort().await;
                 return Err(ProcessError::TempFail);
             }
             let att = Attachment {
@@ -302,7 +325,13 @@ impl Service {
             received_at: Some(now),
             attachment_count: atts.len() as i64,
         };
-        if self.store.create_message(&msg, &atts).await.is_err() {
+        objects.commit().await;
+        if let Err(e) = self.store.create_message(&msg, &atts).await {
+            eprintln!("service: record message {msg_id}: {e}");
+            // When the records may exist, they must not lose their files.
+            if !matches!(e, crate::store::StoreError::Unknown(_)) {
+                objects.abort().await;
+            }
             return Err(ProcessError::TempFail);
         }
         // A job that cannot be queued (queue outage) is not lost: the
@@ -504,6 +533,24 @@ fn html_escape(s: &str) -> String {
     o
 }
 
+/// Most attachments listed with a button each (the styling of a long list would
+/// be some hundred KB), and in longer lists the most characters shown of a name.
+const MAX_STYLED_LINKS: usize = 100;
+const MAX_PLAIN_NAME: usize = 40;
+
+/// The start and the extension of a name longer than [`MAX_PLAIN_NAME`].
+fn short_name(name: &str) -> String {
+    const TAIL: usize = 12;
+    let c: Vec<char> = name.chars().collect();
+    if c.len() <= MAX_PLAIN_NAME {
+        return name.to_string();
+    }
+    let head = c[..MAX_PLAIN_NAME - TAIL - 1].iter();
+    head.chain(['…'].iter())
+        .chain(&c[c.len() - TAIL..])
+        .collect()
+}
+
 /// Renders the download banner (text + HTML). Port of the Go `buildBanner`.
 pub fn build_banner(
     links: &[Link],
@@ -533,8 +580,25 @@ pub fn build_banner(
         ));
     }
     h.push_str("</div>\r\n<table cellpadding=\"0\" cellspacing=\"0\" style=\"border-collapse:collapse;width:100%;\">\r\n");
+    let plain = links.len() > MAX_STYLED_LINKS;
+    let name = |l: &Link| {
+        if plain {
+            short_name(&l.filename)
+        } else {
+            l.filename.clone()
+        }
+    };
     for l in links {
         let url = html_escape(&l.url);
+        if plain {
+            h.push_str(&format!(
+                "<tr><td><a href=\"{url}\">{}</a> ({}){}</td></tr>\r\n",
+                html_escape(&name(l)),
+                human_size(l.size),
+                mark(l)
+            ));
+            continue;
+        }
         h.push_str(&format!(
             "<tr><td style=\"padding:6px 0;border-top:1px solid #e0e7ff;\"><a href=\"{url}\" style=\"color:#4338ca;font-weight:bold;text-decoration:none;\">{}</a> <span style=\"color:#6b7280;\">({}){}</span></td><td style=\"padding:6px 0;border-top:1px solid #e0e7ff;text-align:right;\"><a href=\"{url}\" style=\"display:inline-block;padding:4px 12px;border-radius:4px;background:#4f46e5;color:#ffffff;text-decoration:none;font-size:13px;\">검사 결과 확인 / 다운로드</a></td></tr>\r\n",
             html_escape(&l.filename),
@@ -560,7 +624,7 @@ pub fn build_banner(
         t.push_str(&format!(
             " {}. {} ({}){}\r\n    {}\r\n",
             i + 1,
-            l.filename,
+            name(l),
             human_size(l.size),
             mark(l),
             l.url
@@ -1317,5 +1381,120 @@ Content-Type: multipart/related; boundary=\"B\"\r\n\r\n\
         // Nothing to assert on download here (covered by portal tests); just that
         // the token resolves to the stored attachment.
         let _ = Page::default();
+    }
+
+    /// Counts the objects, and slows down or fails from the third on.
+    struct Third {
+        fs: Fs,
+        puts: std::sync::atomic::AtomicUsize,
+        slow: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Storage for Third {
+        async fn put_bytes(&self, k: &str, d: bytes::Bytes) -> crate::storage::Result<()> {
+            use std::sync::atomic::Ordering;
+            if self.puts.fetch_add(1, Ordering::SeqCst) == 2 {
+                if !self.slow {
+                    return Err(crate::storage::StorageError::Io("disk full".into()));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            }
+            self.fs.put_bytes(k, d).await
+        }
+        async fn get(&self, k: &str) -> crate::storage::Result<Vec<u8>> {
+            self.fs.get(k).await
+        }
+        async fn delete(&self, k: &str) -> crate::storage::Result<()> {
+            self.fs.delete(k).await
+        }
+        fn kind(&self) -> &str {
+            "fs"
+        }
+        fn bucket(&self) -> &str {
+            ""
+        }
+        async fn ping(&self) -> crate::storage::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn files(dir: &std::path::Path) -> usize {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries
+            .map(|e| match e.file_type().unwrap().is_dir() {
+                true => files(&e.path()),
+                false => 1,
+            })
+            .sum()
+    }
+
+    fn with_attachments(n: usize, name: impl Fn(usize) -> String) -> Vec<u8> {
+        let parts: String = (0..n)
+            .map(|i| {
+                format!(
+                    "--B\r\nContent-Type: a/b; name=\"{}\"\r\n\r\ndata {i}\r\n",
+                    name(i)
+                )
+            })
+            .collect();
+        format!(
+            "From: a@x.org\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n{parts}--B--\r\n"
+        )
+        .into_bytes()
+    }
+
+    /// A message that takes too long, or that cannot be stored whole, leaves
+    /// nothing behind.
+    #[tokio::test]
+    async fn stopped_quarantine_leaves_nothing() {
+        for slow in [true, false] {
+            let (mut s, _store, q) = svc(&[]).await;
+            let dir = std::env::temp_dir().join(format!("secmail-svc-{}", uuid::Uuid::new_v4()));
+            let third = Arc::new(Third {
+                fs: Fs::new(dir.to_str().unwrap()).await.unwrap(),
+                puts: Default::default(),
+                slow,
+            });
+            s.storage = third.clone();
+            s.max_time = std::time::Duration::from_secs(1);
+            let raw = with_attachments(100, |i| format!("{i}.pdf"));
+            let r = s.quarantine(&Envelope::default(), &raw).await;
+            assert!(matches!(r, Err(ProcessError::TempFail)), "{slow}");
+            assert_eq!(third.puts.load(std::sync::atomic::Ordering::SeqCst), 3);
+            assert_eq!((files(&dir), q.snapshot().len()), (0, 0), "{slow}");
+            // The extraction stops too.
+            s.max_time = std::time::Duration::ZERO;
+            let r = s.quarantine(&Envelope::default(), &raw).await;
+            assert!(matches!(r, Err(ProcessError::TempFail)), "{slow}");
+            assert_eq!(third.puts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        }
+    }
+
+    /// Mail with a hundred attachments goes through as mail with one does;
+    /// with thousands, their number and the notice stay bounded, and each has
+    /// its link.
+    #[tokio::test]
+    async fn many_attachments() {
+        let long = |i| format!("{i}차 {} 최종본.hwp", "분기별 매출 현황 ".repeat(6));
+        for (n, want) in [(100, 100), (9990, 500)] {
+            let (s, _store, q) = svc(&[]).await;
+            let out = s
+                .quarantine(&Envelope::default(), &with_attachments(n, long))
+                .await
+                .unwrap();
+            assert_eq!(q.snapshot().len(), want);
+            assert!(out.len() < 600 << 10, "{} bytes", out.len());
+            let text = bodies(&out);
+            assert_eq!(
+                text.matches("/dl/").count(),
+                want * if n > 100 { 2 } else { 3 }
+            );
+            if n == 100 {
+                for i in 0..n {
+                    assert!(text.contains(&format!(" {}. {} (", i + 1, long(i))), "{i}");
+                }
+            }
+        }
     }
 }

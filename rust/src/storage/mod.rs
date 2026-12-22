@@ -64,11 +64,60 @@ pub trait Storage: Send + Sync {
         Ok(Box::pin(stream::once(async move { Ok(Bytes::from(data)) })))
     }
     async fn delete(&self, key: &str) -> Result<()>;
+    /// [`Storage::put_bytes`] of an object of a [`Batch`]: what can be done
+    /// once for all of them may be left to [`Storage::commit`].
+    async fn put_batched(&self, key: &str, data: Bytes) -> Result<()> {
+        self.put_bytes(key, data).await
+    }
+    /// Returns once the objects put with [`Storage::put_batched`] are durable.
+    async fn commit(&self, _keys: &[String]) {}
+    /// Removes what uploads cut short by a crash left before the given time;
+    /// returns how many there were.
+    async fn remove_stale_uploads(&self, _before: std::time::SystemTime) -> Result<usize> {
+        Ok(0)
+    }
     /// Backend type ("fs"; "fs+aes-gcm" when encrypted at rest), published
     /// in analysis jobs.
     fn kind(&self) -> &str;
     fn bucket(&self) -> &str;
     async fn ping(&self) -> Result<()>;
+}
+
+/// Stores the objects of one message: what makes them durable is done once for
+/// all of them where the backend can (see [`Fs`]). None counts as stored until
+/// [`Batch::commit`] returns; [`Batch::abort`] removes them.
+pub struct Batch<'a> {
+    s: &'a dyn Storage,
+    keys: Vec<String>,
+}
+
+impl<'a> Batch<'a> {
+    pub fn new(s: &'a dyn Storage) -> Self {
+        Batch {
+            s,
+            keys: Vec::new(),
+        }
+    }
+
+    pub async fn put(&mut self, key: &str, data: Bytes) -> Result<()> {
+        self.s.put_batched(key, data).await?;
+        self.keys.push(key.to_string());
+        Ok(())
+    }
+
+    pub async fn commit(&self) {
+        if !self.keys.is_empty() {
+            self.s.commit(&self.keys).await;
+        }
+    }
+
+    pub async fn abort(self) {
+        for k in &self.keys {
+            if let Err(e) = self.s.delete(k).await {
+                eprintln!("storage: cleanup: delete object {k}: {e}");
+            }
+        }
+    }
 }
 
 /// Wraps a [`Storage`] so object bodies are encrypted at rest with AES-256-GCM,
@@ -98,6 +147,17 @@ impl Storage for Encrypted {
         let ct = self.enc.encrypt(&data, key);
         drop(data);
         self.inner.put_bytes(key, Bytes::from(ct)).await
+    }
+    async fn put_batched(&self, key: &str, data: Bytes) -> Result<()> {
+        let ct = self.enc.encrypt(&data, key);
+        drop(data);
+        self.inner.put_batched(key, Bytes::from(ct)).await
+    }
+    async fn commit(&self, keys: &[String]) {
+        self.inner.commit(keys).await
+    }
+    async fn remove_stale_uploads(&self, before: std::time::SystemTime) -> Result<usize> {
+        self.inner.remove_stale_uploads(before).await
     }
     async fn get(&self, key: &str) -> Result<Vec<u8>> {
         let ct = self.inner.get(key).await?;
