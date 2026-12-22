@@ -81,3 +81,66 @@ func TestCreditCardNotFromSpreadsheetCells(t *testing.T) {
 		}
 	}
 }
+
+// M1: the trailing guard of the grouped-card pattern rejected any number
+// followed by a space and a digit, so a card followed by its expiry date,
+// CVC or a short number was missed, as were 19-digit and Diners groupings
+// and separators other than one space or dash. Separators of up to three
+// spaces, tabs, dashes or dots now join digit groups in free text (cell
+// boundaries never do), and only a longer run of same-style groups rejects
+// a card.
+func TestCreditCardFreeTextForms(t *testing.T) {
+	s := newScanner(t)
+	for text, want := range map[string]bool{
+		"카드번호 4111 1111 1111 1111 12/27":                  true,
+		"카드번호: 4111-1111-1111-1111 12/27 CVC 123":         true,
+		"카드번호 4111111111111111 1227":                      true,
+		"카드번호 6212 3456 7890 1234 569":                    true, // 19 digits, 4-4-4-4-3
+		"다이너스 카드 3056 930902 5904":                        true, // Diners 4-6-4
+		"카드 결제 1 4111 1111 1111 1111":                     true,
+		"카드번호 4111.1111.1111.1111":                        true,
+		"카드번호 4111  1111  1111  1111":                     true, // double spaces
+		"카드번호 4111 - 1111 - 1111 - 1111":                  true,
+		"카드번호 4111-1111 1111.1111":                        true, // mixed separators
+		"카드번호\t4111\t1111\t1111\t1111 입니다":                true, // tabs in free text
+		"4111 1111 1111 1111":                             true, // canonical grouping needs no keyword
+		"결제 5555-5555-5555-4444 (유효기간 12/27)":             true,
+		"카드번호 4111 1111 1111 1111 123":                    true,  // CVC after the number (4-4-4-4-3 fails Luhn)
+		"4111 1111 1111 1111 123":                         false, // a short trailing group needs a keyword
+		"카드 4111 1111 1111 1111 1234":                     false, // 4+ digit group of the same style: a longer run
+		"카드 123 4111 1111 1111 1111":                      false, // 3+ digit group before: a longer run
+		"4111.1111.1111.1111":                             false, // unusual separators need a keyword
+		"4111 1111 1111 1111 12":                          false, // short same-style group without a keyword
+		"카드 1234 4111 1111 1111 1111":                     false,
+		"카드 4111 1111 1111 1111 1111 1111":                false, // serial / table row
+		"카드 4111\x1f1111\x1f1111\x1f1111":                 false, // cell boundaries never join
+		"카드 4111\n1111\n1111\n1111":                       false,
+		"카드 4111    1111    1111    1111":                 false, // 4 spaces: column alignment
+		"카드번호 6212 3456 7890 1234 563":                    false, // Luhn fails
+		"카드 3056 930902 59041":                            false,
+		"카드 4111 111111 11111":                            false, // 4-6-5 is Amex only
+		"amex 3782 822463 10005, diners 3056 930902 5904": true,
+	} {
+		_, got := ids(s.ScanText("t", text))["credit_card"]
+		if got != want {
+			t.Errorf("%q: credit_card = %v, want %v", text, got, want)
+		}
+	}
+	// A cellSep byte in the input is invisible, so the digits around it are
+	// one number to a reader: it is removed, not treated as a boundary.
+	for _, raw := range []string{"카드번호 4111\x1f1111\x1f1111\x1f1111\n", "카드번호 4111 1111\x1f 1111 1111\n"} {
+		rep := scanRaw(t, attachmentsMail(map[string][]byte{"c.txt": []byte(raw)}))
+		if _, ok := ids(rep.Findings)["credit_card"]; !ok {
+			t.Errorf("%q: card hidden by an input cell separator", raw)
+		}
+	}
+	// Cells of an HTML table and of a TSV file are boundaries.
+	html := "From: a@corp.example\nContent-Type: text/html\n\n<table><tr><td>5469</td><td>5473</td><td>2353</td><td>1007</td></tr></table>\n"
+	if _, ok := ids(scanRaw(t, html).Findings)["credit_card"]; ok {
+		t.Error("HTML table cells joined into a card number")
+	}
+	tsv := "a\tb\tc\td\n5469\t5473\t2353\t1007\n"
+	if _, ok := ids(scanRaw(t, attachmentsMail(map[string][]byte{"t.tsv": []byte(tsv)})).Findings)["credit_card"]; ok {
+		t.Error("TSV columns joined into a card number")
+	}
+}

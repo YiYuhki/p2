@@ -69,6 +69,10 @@ type Detector struct {
 	// NeedsContext, if set, makes Context mandatory only for values it
 	// returns true for (e.g. card numbers written without separators).
 	NeedsContext func(value string) bool
+	// Find, if set, replaces Re: it calls emit with the byte range of each
+	// candidate value in text and whether Context is mandatory for it.
+	// It must treat cellSep as a hard boundary.
+	Find func(text string, emit func(start, end int, needContext bool))
 
 	// Pre-filters so that regexes only run near plausible matches:
 	//   Digits    - run on number-like tokens (>= 10 digits) only
@@ -221,25 +225,163 @@ func validIBAN(v string) bool {
 
 func validCard(v string) bool {
 	d := digits(v)
-	// 14+ digits: a 13-digit number is far more likely a resident number.
-	if len(d) < 14 || len(d) > 19 || !luhn(d) {
+	if len(d) < 13 || len(d) > 19 || !luhn(d) {
 		return false
 	}
-	// Issuer prefixes: Visa, Mastercard, Amex, JCB, Discover, UnionPay,
-	// Korean domestic (9xxx).
+	// Issuer prefixes: Visa, Mastercard, Amex, Diners, JCB, Discover,
+	// UnionPay, Korean domestic (9xxx).
 	p2, _ := strconv.Atoi(d[:2])
+	p3, _ := strconv.Atoi(d[:3])
 	p4, _ := strconv.Atoi(d[:4])
 	switch {
+	case len(d) == 13:
+		// Only old Visa numbers have 13 digits (most 13-digit numbers are
+		// resident registration numbers).
+		if d[0] != '4' {
+			return false
+		}
 	case d[0] == '4':
 	case d[0] == '9' && len(d) == 16:
 	case p2 >= 51 && p2 <= 55, p4 >= 2221 && p4 <= 2720:
-	case p2 == 34 || p2 == 37 || p2 == 35 || p2 == 62 || p2 == 65 || p4 == 6011:
+	case p2 == 34 || p2 == 37:
+		if len(d) != 15 {
+			return false
+		}
+	case p2 == 36 || p2 == 38 || p2 == 30:
+		if len(d) < 14 {
+			return false
+		}
+	case p2 == 35 || p2 == 62 || p2 == 65 || p4 == 6011 || (p3 >= 644 && p3 <= 649):
 	default:
 		return false
 	}
 	// Reject trivially repetitive numbers (0000..., 4111 1111 ... is a
 	// well-known test number but still a PAN format; keep it).
 	return strings.Trim(d, d[:1]) != ""
+}
+
+// cardGroupings are the digit-group layouts of written card numbers, tried
+// longest first at each group: 4-4-4-4-3 (19 digits), 4-4-4-4, Amex 4-6-5,
+// Diners 4-6-4, and 0 for contiguous 13-19 digits.
+var cardGroupings = [][]int{{4, 4, 4, 4, 3}, {4, 4, 4, 4}, {4, 6, 5}, {4, 6, 4}, {0}}
+
+// maxCardSep is the longest separator between two digit groups of a card
+// number ("4111 - 1111", double spaces).
+const maxCardSep = 3
+
+func isCardSep(c byte) bool { return c == ' ' || c == '\t' || c == '-' || c == '.' }
+
+func isDigitByte(c byte) bool { return c >= '0' && c <= '9' }
+
+// findCards finds card numbers in free text. Digit groups joined by
+// separators of up to maxCardSep spaces, tabs, dashes or dots form a run;
+// newlines, cell boundaries (cellSep) and any other character end it, so
+// numbers in neighbouring cells or rows never combine. Within a run a card
+// is a known grouping (cardGroupings) with a valid issuer prefix and Luhn
+// digit; groupings are tried longest first, so a 4-4-4-4-3 reading that
+// fails Luhn falls back to 4-4-4-4. A card is rejected when it is part of
+// a longer run of groups of the same style (joined to it by one of its own
+// separators: a group of 3+ digits before it or 4+ digits after it, i.e. a
+// row of a table or a serial number); a shorter group joined that way (a
+// CVC "4111 1111 1111 1111 123"), contiguous digits and unusual separators
+// (tabs, dots, several characters, mixed) require a card keyword nearby.
+// Numbers that follow in another style (an expiry date "12/27", a CVC after
+// the dashes of "4111-1111-1111-1111 123") do not matter.
+func findCards(text string, emit func(start, end int, needContext bool)) {
+	var gs [][2]int
+	n := len(text)
+	for i := 0; i < n; {
+		if !isDigitByte(text[i]) {
+			i++
+			continue
+		}
+		gs = gs[:0]
+		j := i
+		for {
+			k := j
+			for k < n && isDigitByte(text[k]) {
+				k++
+			}
+			gs = append(gs, [2]int{j, k})
+			m := k
+			for m < n && m-k < maxCardSep && isCardSep(text[m]) {
+				m++
+			}
+			if m == k || m >= n || !isDigitByte(text[m]) {
+				j = k
+				break
+			}
+			j = m
+		}
+		cardsInRun(text, gs, emit)
+		i = j
+	}
+}
+
+func cardsInRun(text string, gs [][2]int, emit func(int, int, bool)) {
+	glen := func(i int) int { return gs[i][1] - gs[i][0] }
+	sep := func(i int) string { return text[gs[i][1]:gs[i+1][0]] } // between group i and i+1
+	for i := 0; i < len(gs); {
+		adv := 1
+	patterns:
+		for _, pat := range cardGroupings {
+			k := len(pat)
+			if i+k > len(gs) {
+				continue
+			}
+			for t, want := range pat {
+				l := glen(i + t)
+				if (want == 0 && (l < 13 || l > 19)) || (want != 0 && l != want) {
+					continue patterns
+				}
+			}
+			start, end := gs[i][0], gs[i+k-1][1]
+			d := digits(text[start:end])
+			if !validCard(d) {
+				continue
+			}
+			switch {
+			case k == 3 && pat[2] == 5 && d[:2] != "34" && d[:2] != "37":
+				continue // 4-6-5 is Amex only
+			case k == 3 && pat[2] == 4 && d[:2] != "30" && d[:2] != "36" && d[:2] != "38":
+				continue // 4-6-4 is Diners only
+			}
+			own := map[string]bool{}
+			for t := i; t < i+k-1; t++ {
+				own[sep(t)] = true
+			}
+			needCtx := k == 1 || len(own) != 1 || !(own[" "] || own["-"])
+			reject := false
+			// A neighbouring group in the card's own separator style makes
+			// it part of a longer run (a table row, a serial) when it is
+			// long enough to be another column: 3+ digits before, 4+
+			// digits after (a 3-digit group after is a CVC). Shorter ones
+			// only require a keyword.
+			neighbour := func(g int, s string, long int) {
+				if !own[s] {
+					return // another style: unrelated (a date, a CVC)
+				}
+				if glen(g) >= long {
+					reject = true
+				} else {
+					needCtx = true
+				}
+			}
+			if i > 0 {
+				neighbour(i-1, sep(i-1), 3)
+			}
+			if i+k < len(gs) {
+				neighbour(i+k, sep(i+k-1), 4)
+			}
+			if reject {
+				continue
+			}
+			emit(start, end, needCtx)
+			adv = k
+			break
+		}
+		i += adv
+	}
 }
 
 // entropy returns the Shannon entropy in bits per character.
@@ -350,17 +492,10 @@ func Builtin() []*Detector {
 		// --- personal information ---
 		{ID: "kr_rrn", Name: "주민등록번호/외국인등록번호", Category: CategoryPII, Severity: SeverityHigh, Digits: true,
 			Re: regexp.MustCompile(nd + `(\d{6}[- ]?[1-8]\d{6})` + ndE), Validate: validRRN, Mask: maskRRN},
-		{ID: "credit_card", Name: "신용카드번호", Category: CategoryPII, Severity: SeverityHigh, Digits: true,
-			Context:      []string{"카드", "card", "신용", "체크", "결제", "visa", "master", "amex", "비자", "마스터", "pan"},
-			NeedsContext: func(v string) bool { return v == digits(v) }, // contiguous digits need context
-			// Separated forms need the exact grouping with one separator
-			// throughout (4-4-4-4, Amex 4-6-5), and the number must not be
-			// part of a longer run of separated digit groups (a row of
-			// numeric cells or table columns); tabs and newlines (cell and
-			// row breaks) never join groups.
-			Re: regexp.MustCompile(`(?:^[ -]?|[^0-9 -]|[^0-9][ -])(\d{4} \d{4} \d{4} \d{4}|\d{4}-\d{4}-\d{4}-\d{4}|` +
-				`3[47]\d{2} \d{6} \d{5}|3[47]\d{2}-\d{6}-\d{5}|\d{14,19})(?:[^0-9 -]|[ -][^0-9]|[ -]?$)`),
-			Validate: validCard, Mask: maskCard},
+		{ID: "credit_card", Name: "신용카드번호", Category: CategoryPII, Severity: SeverityHigh,
+			Context: []string{"카드", "card", "신용", "체크", "결제", "visa", "master", "amex", "비자", "마스터", "pan",
+				"diners", "jcb", "unionpay", "유효기간", "cvc", "cvv"},
+			Find: findCards, Validate: validCard, Mask: maskCard},
 		{ID: "kr_passport", Name: "여권번호", Category: CategoryPII, Severity: SeverityMedium,
 			HintsFold: []string{"여권", "passport"}, Back: 200, Ahead: 200,
 			Re:      regexp.MustCompile(na + `([MSRGDmsrgd]\d{8}|[MSRGD]\d{3}[A-Z]\d{4})` + naE),

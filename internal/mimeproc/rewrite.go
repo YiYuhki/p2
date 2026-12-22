@@ -2,9 +2,11 @@ package mimeproc
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"image"
-	_ "image/gif" // decoders for keepInlineImage
+	_ "image/gif" // header decoders for keepInlineImage
 	_ "image/jpeg"
 	_ "image/png"
 	"mime"
@@ -32,6 +34,10 @@ type Options struct {
 	// those policies can never carry a blocked file type past the gateway.
 	// nil blocks nothing.
 	Blocked func(name string) bool
+
+	// inline is the per-message allowance of bytes keepInlineImage
+	// validates (set by Extract).
+	inline *inlineBudget
 }
 
 var (
@@ -64,6 +70,7 @@ type Result struct {
 // Extract removes attachment parts from root in place.
 func Extract(root *Part, opts Options) (*Result, error) {
 	res := &Result{}
+	opts.inline = &inlineBudget{left: maxInlineBytes}
 	if opts.EncryptedReject && containsEncrypted(root) {
 		return nil, ErrEncrypted
 	}
@@ -384,7 +391,7 @@ func isAttachment(p *Part, opts Options) bool {
 		// message/external-body reassemble or fetch content in the client.
 		return true
 	}
-	if opts.KeepInlineImages && keepInlineImage(p, mt, name) {
+	if opts.KeepInlineImages && keepInlineImage(p, mt, name, opts.inline) {
 		return false
 	}
 	if name != "" {
@@ -413,9 +420,13 @@ var reportMessageType = map[string]bool{
 // an image extension, Content-Type / Content-Disposition values that parse
 // strictly (a lenient reading of a malformed one may differ from the
 // recipient's, e.g. on a quoted ';' in the name), and a body whose magic
-// bytes match the declared type and that decodes as that image (a GIF
-// header in front of a script is not a picture).
-func keepInlineImage(p *Part, mt, name string) bool {
+// bytes match the declared type and whose structure is that of a complete
+// image of that type, of at most maxInlinePixels (a GIF header in front of
+// a script is not a picture). The picture is never decoded (see
+// validImage), and at most maxInlineBytes are validated per message (budget;
+// nil: no message context, one allowance for this part); anything else is
+// extracted like any attachment.
+func keepInlineImage(p *Part, mt, name string, budget *inlineBudget) bool {
 	if p.Header.Get("Content-Id") == "" {
 		return false
 	}
@@ -435,29 +446,274 @@ func keepInlineImage(p *Part, mt, name string) bool {
 		return false
 	}
 	b := p.DecodeBody()
+	if budget == nil {
+		budget = &inlineBudget{left: maxInlineBytes}
+	}
+	if int64(len(b)) > budget.left {
+		return false
+	}
+	budget.left -= int64(len(b))
 	for _, m := range magic {
 		if bytes.HasPrefix(b, m) {
-			if mt == "image/webp" && (len(b) < 12 || string(b[8:12]) != "WEBP") {
-				return false
-			}
-			return decodesAs(b, rasterFormat[mt])
+			return validImage(b, rasterFormat[mt])
 		}
 	}
 	return false
 }
 
-// maxInlinePixels bounds the pictures keepInlineImage decodes; larger ones
-// are extracted like any attachment.
-const maxInlinePixels = 40 << 20
+const (
+	// maxInlinePixels bounds the pictures keepInlineImage keeps; larger
+	// ones are extracted like any attachment.
+	maxInlinePixels = 16 << 20
+	// maxInlineBytes bounds the bytes keepInlineImage validates per
+	// message; pictures past it are extracted.
+	maxInlineBytes = 32 << 20
+)
 
-// decodesAs reports whether b is a complete image of the given format.
-func decodesAs(b []byte, format string) bool {
+// inlineBudget is what is left of maxInlineBytes for one message.
+type inlineBudget struct{ left int64 }
+
+// validImage reports whether b is a complete image of the given format
+// within maxInlinePixels. The dimensions come from the header
+// (image.DecodeConfig); the rest of the file is checked by walking its
+// structure (chunks, markers, blocks) without decoding a pixel, so a small
+// file declaring a huge or deep picture costs no more than its own size.
+func validImage(b []byte, format string) bool {
 	cfg, f, err := image.DecodeConfig(bytes.NewReader(b))
-	if err != nil || f != format || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width*cfg.Height > maxInlinePixels {
+	if err != nil || f != format || cfg.Width <= 0 || cfg.Height <= 0 ||
+		int64(cfg.Width)*int64(cfg.Height) > maxInlinePixels {
 		return false
 	}
-	_, f, err = image.Decode(bytes.NewReader(b))
-	return err == nil && f == format
+	switch format {
+	case "png":
+		return validPNG(b)
+	case "jpeg":
+		return validJPEG(b)
+	case "gif":
+		return validGIF(b)
+	case "webp":
+		return validWebP(b)
+	case "bmp":
+		return validBMP(b, cfg.Width, cfg.Height)
+	}
+	return false
+}
+
+// validPNG walks the chunks from IHDR to IEND, checking every CRC; nothing
+// may follow IEND.
+func validPNG(b []byte) bool {
+	p := b[8:]
+	first, idat := true, false
+	for len(p) >= 12 {
+		n := binary.BigEndian.Uint32(p)
+		if n > 0x7fffffff || uint64(n)+12 > uint64(len(p)) {
+			return false
+		}
+		typ := p[4:8]
+		for _, c := range typ {
+			if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') {
+				return false
+			}
+		}
+		if crc32.ChecksumIEEE(p[4:8+n]) != binary.BigEndian.Uint32(p[8+n:]) {
+			return false
+		}
+		if first != (string(typ) == "IHDR") {
+			return false
+		}
+		first = false
+		switch string(typ) {
+		case "IDAT":
+			idat = true
+		case "IEND":
+			return idat && n == 0 && len(p) == 12
+		}
+		p = p[12+n:]
+	}
+	return false
+}
+
+// validJPEG walks the markers from SOI to EOI (through the entropy-coded
+// data of every scan, so progressive files with many scans are fine). Data
+// after EOI is allowed: cameras and editors append trailers there.
+func validJPEG(b []byte) bool {
+	if len(b) < 4 || b[0] != 0xFF || b[1] != 0xD8 {
+		return false
+	}
+	sof, sos := false, false
+	for i := 2; i < len(b); {
+		if b[i] != 0xFF {
+			return false
+		}
+		for i < len(b) && b[i] == 0xFF { // fill bytes
+			i++
+		}
+		if i >= len(b) {
+			return false
+		}
+		m := b[i]
+		i++
+		switch {
+		case m == 0xD9:
+			return sof && sos
+		case m >= 0xD0 && m <= 0xD7, m == 0x01:
+			continue // no length
+		case m == 0x00 || m == 0xD8:
+			return false
+		}
+		if i+2 > len(b) {
+			return false
+		}
+		l := int(binary.BigEndian.Uint16(b[i:]))
+		if l < 2 || i+l > len(b) {
+			return false
+		}
+		if m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC {
+			sof = true
+		}
+		i += l
+		if m != 0xDA {
+			continue
+		}
+		if !sof {
+			return false
+		}
+		sos = true
+		// Entropy-coded data runs to the next marker other than a
+		// stuffed 0xFF00 or a restart marker.
+		for {
+			j := bytes.IndexByte(b[i:], 0xFF)
+			if j < 0 || i+j+1 >= len(b) {
+				return false
+			}
+			i += j
+			if nx := b[i+1]; nx == 0x00 || (nx >= 0xD0 && nx <= 0xD7) {
+				i += 2
+				continue
+			}
+			break
+		}
+	}
+	return false
+}
+
+// validGIF walks the blocks (extensions and images with their colour
+// tables and data sub-blocks) up to the trailer; at least one image, and
+// nothing but NUL padding after the trailer.
+func validGIF(b []byte) bool {
+	if len(b) < 14 {
+		return false
+	}
+	i := 13
+	if f := b[10]; f&0x80 != 0 {
+		i += 3 << (f&7 + 1)
+	}
+	subBlocks := func() bool {
+		for {
+			if i >= len(b) {
+				return false
+			}
+			n := int(b[i])
+			i++
+			if n == 0 {
+				return true
+			}
+			if i += n; i > len(b) {
+				return false
+			}
+		}
+	}
+	frames := 0
+	for i < len(b) {
+		switch b[i] {
+		case 0x21: // extension: introducer, label, sub-blocks
+			if i += 2; i > len(b) || !subBlocks() {
+				return false
+			}
+		case 0x2C: // image descriptor, local colour table, LZW code size, data
+			if i+10 > len(b) {
+				return false
+			}
+			f := b[i+9]
+			i += 10
+			if f&0x80 != 0 {
+				i += 3 << (f&7 + 1)
+			}
+			if i++; i > len(b) || !subBlocks() {
+				return false
+			}
+			frames++
+		case 0x3B:
+			return frames > 0 && len(bytes.Trim(b[i+1:], "\x00")) == 0
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// validWebP walks the RIFF chunks: the RIFF size must cover the file
+// exactly and the first chunk must be an image (VP8, VP8L) or the extended
+// header (VP8X).
+func validWebP(b []byte) bool {
+	if len(b) < 20 || string(b[:4]) != "RIFF" || string(b[8:12]) != "WEBP" {
+		return false
+	}
+	if uint64(binary.LittleEndian.Uint32(b[4:]))+8 != uint64(len(b)) {
+		return false
+	}
+	p := b[12:]
+	first := true
+	for len(p) > 0 {
+		if len(p) < 8 {
+			return false
+		}
+		id := string(p[:4])
+		n := uint64(binary.LittleEndian.Uint32(p[4:]))
+		if first && id != "VP8 " && id != "VP8L" && id != "VP8X" {
+			return false
+		}
+		first = false
+		padded := n + n&1
+		switch {
+		case 8+padded <= uint64(len(p)):
+			p = p[8+padded:]
+		case 8+n == uint64(len(p)): // unpadded last chunk
+			p = nil
+		default:
+			return false
+		}
+	}
+	return !first
+}
+
+// validBMP checks the headers and that the declared file size and the
+// pixel array fit the file.
+func validBMP(b []byte, w, h int) bool {
+	if len(b) < 26 {
+		return false
+	}
+	size := uint64(binary.LittleEndian.Uint32(b[2:]))
+	off := uint64(binary.LittleEndian.Uint32(b[10:]))
+	dib := uint64(binary.LittleEndian.Uint32(b[14:]))
+	switch dib {
+	case 12, 40, 52, 56, 64, 108, 124:
+	default:
+		return false
+	}
+	if size != 0 && size != uint64(len(b)) || off < 14+dib || off > uint64(len(b)) {
+		return false
+	}
+	if dib >= 40 && len(b) >= 34 {
+		bpp := uint64(binary.LittleEndian.Uint16(b[28:]))
+		if comp := binary.LittleEndian.Uint32(b[30:]); comp == 0 || comp == 3 {
+			stride := (uint64(w)*bpp + 31) / 32 * 4
+			if off+stride*uint64(h) > uint64(len(b)) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 var (

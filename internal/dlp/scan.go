@@ -278,37 +278,52 @@ func (ts *textScan) feed(text string, lo, hi int) {
 			windows = [][2]int{{0, len(text)}}
 		}
 		ds := &ts.dets[di]
+		consider := func(start, end int, needCtx bool) {
+			if start < lo || start >= hi {
+				return // owned by the neighbouring chunk
+			}
+			v := text[start:end]
+			h := maphash.String(ts.seed, v)
+			if _, dup := ds.seen[h]; dup || (d.Validate != nil && !d.Validate(v)) {
+				return
+			}
+			if needCtx && len(d.Context) > 0 && !hasContext(lower, start, end, d.Context) {
+				return
+			}
+			if ds.seen == nil {
+				ds.seen = map[uint64]struct{}{}
+			}
+			if len(ds.seen) < maxTrackedValues {
+				ds.seen[h] = struct{}{}
+			} else {
+				ds.extra++
+			}
+			if len(ds.samples) < 3 {
+				ds.samples = append(ds.samples, d.Mask(v))
+			}
+		}
+		if d.Find != nil {
+			d.Find(text, consider)
+			continue
+		}
 		for _, w := range windows {
-			seg := text[w[0]:w[1]]
-			for _, m := range d.Re.FindAllStringSubmatchIndex(seg, -1) {
-				start, end := m[0], m[1]
-				if len(m) >= 4 && m[2] >= 0 {
-					start, end = m[2], m[3]
+			// A cell boundary is a hard boundary: patterns are matched
+			// within the text between two of them only.
+			for w0 := w[0]; w0 < w[1]; {
+				w1 := w[1]
+				if i := strings.IndexByte(text[w0:w1], cellSep[0]); i >= 0 {
+					w1 = w0 + i
 				}
-				v := seg[start:end]
-				start, end = start+w[0], end+w[0]
-				if start < lo || start >= hi {
-					continue // owned by the neighbouring chunk
+				seg := text[w0:w1]
+				for _, m := range d.Re.FindAllStringSubmatchIndex(seg, -1) {
+					start, end := m[0], m[1]
+					if len(m) >= 4 && m[2] >= 0 {
+						start, end = m[2], m[3]
+					}
+					v := seg[start:end]
+					consider(start+w0, end+w0, d.NeedsContext == nil || d.NeedsContext(v))
 				}
-				h := maphash.String(ts.seed, v)
-				if _, dup := ds.seen[h]; dup || (d.Validate != nil && !d.Validate(v)) {
-					continue
-				}
-				if len(d.Context) > 0 && (d.NeedsContext == nil || d.NeedsContext(v)) &&
-					!hasContext(lower, start, end, d.Context) {
-					continue
-				}
-				if ds.seen == nil {
-					ds.seen = map[uint64]struct{}{}
-				}
-				if len(ds.seen) < maxTrackedValues {
-					ds.seen[h] = struct{}{}
-				} else {
-					ds.extra++
-				}
-				if len(ds.samples) < 3 {
-					ds.samples = append(ds.samples, d.Mask(v))
-				}
+				w0 = w1 + 1
 			}
 		}
 	}
@@ -454,7 +469,7 @@ func (s *Scanner) ScanMessage(ctx context.Context, raw []byte) *Report {
 		rep.Escalated = true
 	}
 	if st.limited {
-		rep.Uninspectable = append(rep.Uninspectable, "첨부 압축 해제 한도 초과 (압축폭탄 의심): 일부 내용 미검사 (엄격한 조치 적용)")
+		rep.Uninspectable = append(rep.Uninspectable, "첨부 검사 한도(중첩·파일 수·압축 해제) 초과: 일부 내용 미검사 (엄격한 조치 적용)")
 		rep.Escalated = true
 	}
 	if st.stopped {
@@ -589,8 +604,8 @@ type scanState struct {
 	interp map[ambiguousKey]interpretations
 	// truncated is set when an interpretation was skipped for lack of
 	// budget, stopped when ctx ended the scan early, limited when an
-	// attachment was left partly unread in a way that suggests evasion (a
-	// bomb-like inflate ratio), malformed when an interpretation of an
+	// attachment was left partly unread by a limit (nesting, entries,
+	// inflate allowance), malformed when an interpretation of an
 	// ambiguous part could not be parsed.
 	truncated, stopped, limited, malformed bool
 	// inflateLeft is what remains of Limits.MaxMessageInflate; size is the
@@ -657,7 +672,7 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 		return
 	}
 	if subj := root.Header.Get("Subject"); subj != "" {
-		rep.Findings = append(rep.Findings, s.ScanText(prefix+"제목", mimeproc.DecodeHeader(subj))...)
+		rep.Findings = append(rep.Findings, s.ScanText(prefix+"제목", stripCellSep(mimeproc.DecodeHeader(subj)))...)
 	}
 	bodyN := 0
 	var walk func(p *mimeproc.Part)
@@ -734,7 +749,7 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 			if err != nil {
 				b = []byte(decodeText(p.DecodeBody()))
 			}
-			text := string(b)
+			text := stripCellSep(string(b))
 			if mt == "text/html" {
 				text = htmlToText(text)
 			}
@@ -810,16 +825,13 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 			ex := extract(st.ctx, loc, name, data, s.opts.Limits, budget, s.overlap, sink)
 			st.inflateLeft -= ex.Inflated
 			rep.Uninspectable = append(rep.Uninspectable, ex.Problems...)
-			// A cancelled extraction is reported as stopped by done().
-			st.limited = st.limited || (ex.Truncated && !st.done())
-			// Cut short by the per-message allowance: escalate when the
-			// message as a whole expanded at a bomb-like ratio (e.g. one
-			// archive re-read under many ambiguous interpretations), so
-			// spending the allowance cannot hide a later attachment.
-			if ex.OverBudget && budget < s.opts.Limits.MaxInflate &&
-				s.opts.Limits.MaxMessageInflate-st.inflateLeft >= bombRatio*int64(max(st.size, 1)) {
-				st.limited = true
-			}
+			// A cancelled extraction is reported as stopped by done(). Every
+			// other truncation (nesting or entry limits, the attachment's or
+			// the message's inflate allowance running out with content
+			// unread) escalates: the limits are far above ordinary mail, so
+			// reaching one is a sign of evasion, and spending the message
+			// allowance on padding must not hide a later attachment.
+			st.limited = st.limited || ((ex.Truncated || ex.OverBudget) && !st.done())
 			rep.Encrypted = append(rep.Encrypted, ex.Encrypted...)
 			st.images = append(st.images, ex.Images...)
 			if ex.Unknown && len(data) > 0 {
@@ -1129,7 +1141,8 @@ var (
 func htmlToText(s string) string {
 	s = reScriptStyle.ReplaceAllString(s, " ")
 	s = reBlockTag.ReplaceAllString(s, "\n")
-	s = reCellTag.ReplaceAllString(s, "\t")
+	s = stripCellSep(s)
+	s = reCellTag.ReplaceAllString(s, cellSep)
 	s = reTag.ReplaceAllString(s, "")
 	return html.UnescapeString(s)
 }

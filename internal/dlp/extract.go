@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"reflect"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -51,8 +52,8 @@ func DefaultLimits() Limits {
 }
 
 // bombRatio is the decompressed-to-compressed ratio past which running out
-// of the inflate budget is treated as a decompression bomb (escalated)
-// rather than as an ordinary size limit (uninspectable).
+// of the inflate budget is reported as a suspected decompression bomb
+// (running out escalates either way).
 const bombRatio = 100
 
 // textSink opens a consumer for the text of one location. The consumer is
@@ -72,9 +73,9 @@ type extractor struct {
 	over    bool  // the budget ran out (reported once)
 	stopped bool  // ctx ended the extraction
 	images  []Image
-	// problems are parts left unread for ordinary reasons (formats, size
-	// and shape limits); truncated is set on top of that for signs of
-	// evasion (a bomb-like inflate ratio, cancellation).
+	// problems are parts left unread (formats, parse errors, limits);
+	// truncated is set on top of that when a limit left content unread or
+	// the context ended the extraction (see Extracted.Truncated).
 	problems  []string
 	encrypted []string
 	unknown   bool // the top-level file matched no readable format
@@ -98,11 +99,12 @@ type Extracted struct {
 	// extractor can read (media, executables, unknown binaries): nothing in
 	// it was inspected, so the caller reports it as uninspectable.
 	Unknown bool
-	// Truncated is set when part of the attachment was left unread in a
-	// way that suggests evasion: the inflate budget ran out at a bomb-like
-	// ratio, or the context ended the extraction. Problems says where; the
-	// caller escalates. Ordinary limits (entry count, nesting, a budget
-	// exhausted by ordinary content) are only Problems.
+	// Truncated is set when a limit left part of the attachment unread or
+	// the context ended the extraction. The limits (nesting, entries per
+	// archive or document, the inflate budget, PDF structure bounds) are
+	// far above what real mail needs, so reaching one suggests evasion
+	// whatever the compression ratio. Problems says where; the caller
+	// escalates. Unreadable formats and parse errors are only Problems.
 	Truncated bool
 	// Inflated is the part of the inflate budget that was used.
 	Inflated int64
@@ -296,9 +298,12 @@ func (x *extractor) charge(loc string, n int64) bool {
 	return true
 }
 
-// overBudget records that the budget ran out at loc (want more bytes were
-// asked for on top of what was used). At a bomb-like ratio to the size of
-// the attachment it escalates; otherwise it is an ordinary size limit.
+// overBudget records that the budget ran out at loc with content still
+// unread (want more bytes were asked for on top of what was used). The
+// limits are far above what ordinary mail needs (200 MiB per attachment,
+// 512 MiB per message), so running out is escalated whatever the
+// compression ratio: padding an attachment with ordinary-looking content
+// must not hide what follows it.
 func (x *extractor) overBudget(loc string, want int64) {
 	if x.over {
 		return
@@ -306,10 +311,23 @@ func (x *extractor) overBudget(loc string, want int64) {
 	x.over = true
 	used := x.start - x.budget + want
 	if used >= bombRatio*int64(max(x.size, 1)) {
-		x.limit(loc, "압축 해제 한도 초과 (압축폭탄 의심)")
+		x.limit(loc, "압축 해제 한도 초과 (압축폭탄 의심, 일부 미검사)")
 		return
 	}
-	x.problem(loc, "압축 해제 한도 초과 (일부 미검사)")
+	x.limit(loc, "압축 해제 한도 초과 (일부 미검사)")
+}
+
+// tooDeep records (escalated) that loc is nested past MaxDepth. The limit
+// is far deeper than real documents nest, so reaching it is a sign of
+// evasion.
+func (x *extractor) tooDeep(loc string) {
+	x.limit(loc, "압축·문서 중첩 한도 초과 (검사 생략)")
+}
+
+// tooMany records (escalated) that loc holds more entries than MaxEntries;
+// the rest is unread.
+func (x *extractor) tooMany(loc, what string) {
+	x.limit(loc, what+" 내 파일 수 한도 초과 (일부 미검사)")
 }
 
 // ctxReader fails reads once ctx has ended, so long decompression stops at
@@ -344,18 +362,22 @@ func (x *extractor) locked(loc, why string) {
 	x.encrypted = append(x.encrypted, loc+": "+why)
 }
 
-func (x *extractor) file(loc, name string, data []byte, depth int) {
+// file classifies data by its magic bytes (and name) and extracts it. It
+// reports false when data is in no format it can read (executables, media,
+// unknown binaries); at depth 0 that marks the attachment Unknown.
+func (x *extractor) file(loc, name string, data []byte, depth int) (known bool) {
 	defer func() {
 		if r := recover(); r != nil { // third-party parsers on hostile input
 			x.problem(loc, fmt.Sprintf("분석 중 오류 (%v)", r))
+			known = true
 		}
 	}()
 	ext := strings.ToLower(path.Ext(name))
 	switch {
 	case bytes.HasPrefix(data, []byte("PK\x03\x04")) || bytes.HasPrefix(data, []byte("PK\x05\x06")):
 		x.zip(loc, data, depth)
-	case bytes.HasPrefix(data, []byte{0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}):
-		x.ole(loc, data)
+	case bytes.HasPrefix(data, oleMagic):
+		x.ole(loc, data, depth)
 	case bytes.HasPrefix(data, []byte("%PDF")):
 		x.pdf(loc, data)
 		x.pdfImages(loc, data)
@@ -381,7 +403,13 @@ func (x *extractor) file(loc, name string, data []byte, depth int) {
 		x.images = append(x.images, Image{Location: loc, Data: data, Kind: KindHEIF,
 			Reason: "HEIC/AVIF 이미지 (변환 도구 없음, 검사 불가)"})
 	case isTextLike(ext, data):
-		x.add(loc, decodeText(data))
+		t := decodeText(data)
+		if ext == ".tsv" {
+			// Tab-separated cells: a cell boundary, not a separator inside
+			// one value (see cellSep).
+			t = strings.ReplaceAll(t, "\t", cellSep)
+		}
+		x.add(loc, t)
 	case ext == ".eml" || bytes.HasPrefix(data, []byte("From:")) || bytes.HasPrefix(data, []byte("Received:")):
 		x.add(loc, decodeText(data))
 	default:
@@ -389,7 +417,62 @@ func (x *extractor) file(loc, name string, data []byte, depth int) {
 		if depth == 0 {
 			x.unknown = true
 		}
+		return false
 	}
+	return true
+}
+
+var oleMagic = []byte{0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}
+
+// cellSep marks the boundary between two cells of a spreadsheet or table
+// (OOXML / ODF / HWPX cells, HTML table cells, TSV columns, separate
+// strings of a legacy Office stream). It is a hard boundary: no detector
+// joins values across it (see Scanner.feed), so numbers in neighbouring
+// cells never combine into one value. The same byte in the input itself is
+// removed (stripCellSep): it is invisible, so a reader sees the digits on
+// either side as one number.
+const cellSep = "\x1f"
+
+// stripCellSep removes cellSep bytes that came with the input.
+func stripCellSep(s string) string {
+	if strings.IndexByte(s, cellSep[0]) < 0 {
+		return s
+	}
+	return strings.ReplaceAll(s, cellSep, "")
+}
+
+// isContainer reports magic bytes of a format file() unpacks (archives,
+// documents), whatever the entry is called.
+func isContainer(b []byte) bool {
+	for _, m := range [][]byte{[]byte("PK\x03\x04"), []byte("PK\x05\x06"), oleMagic, []byte("%PDF"),
+		{0x1f, 0x8b}, []byte("BZh"), []byte("7z\xbc\xaf\x27\x1c"), []byte("Rar!\x1a\x07"),
+		[]byte("\xfd7zXZ\x00"), []byte("\x28\xb5\x2f\xfd")} {
+		if bytes.HasPrefix(b, m) {
+			return true
+		}
+	}
+	return isTar(b)
+}
+
+// isMedia reports audio, video and vector-picture formats that hold no text
+// to inspect (they are only skipped inside an office package's media
+// folders; see officeBinary).
+func isMedia(b []byte) bool {
+	has := func(off int, m string) bool { return len(b) >= off+len(m) && string(b[off:off+len(m)]) == m }
+	switch {
+	case has(4, "ftyp"), // MP4 / MOV / M4A
+		has(0, "RIFF") && (has(8, "WAVE") || has(8, "AVI ")),
+		has(0, "ID3"), len(b) > 2 && b[0] == 0xFF && b[1]&0xE0 == 0xE0, // MP3
+		has(0, "OggS"), has(0, "fLaC"), has(0, "MThd"),
+		has(0, "\x1a\x45\xdf\xa3"),                                                         // Matroska / WebM
+		has(0, "\x30\x26\xb2\x75\x8e\x66\xcf\x11"),                                         // ASF / WMV / WMA
+		has(0, "\x01\x00\x00\x00") && has(40, " EMF"),                                      // EMF
+		has(0, "\xd7\xcd\xc6\x9a"), has(0, "\x01\x00\x09\x00"), has(0, "\x02\x00\x09\x00"), // WMF
+		has(0, "II\xbc"),           // JPEG XR (HD Photo, .wdp)
+		has(0, "\x00\x00\x01\x00"): // ICO
+		return true
+	}
+	return false
 }
 
 var textExt = map[string]bool{
@@ -418,8 +501,13 @@ func isTextLike(ext string, data []byte) bool {
 	return printable*100/n > 95
 }
 
-// decodeText handles UTF-8 (with BOM), UTF-16 (BOM) and EUC-KR/CP949.
+// decodeText handles UTF-8 (with BOM), UTF-16 (BOM) and EUC-KR/CP949. A
+// cellSep byte in the input is removed (see cellSep).
 func decodeText(b []byte) string {
+	return stripCellSep(decodeTextRaw(b))
+}
+
+func decodeTextRaw(b []byte) string {
 	switch {
 	case bytes.HasPrefix(b, []byte{0xEF, 0xBB, 0xBF}):
 		return string(b[3:])
@@ -484,7 +572,7 @@ func (x *extractor) zip(loc string, data []byte, depth int) {
 	// Office packages count as a nesting level too: their media folders
 	// may hold further packages.
 	if depth >= x.lim.MaxDepth {
-		x.problem(loc, "압축·문서 중첩 한도 초과 (검사 생략)")
+		x.tooDeep(loc)
 		return
 	}
 	if isOfficeZip(zr) {
@@ -500,7 +588,7 @@ func (x *extractor) zip(loc string, data []byte, depth int) {
 			continue
 		}
 		if examined++; examined > x.lim.MaxEntries {
-			x.problem(loc, "압축파일 내 파일 수 한도 초과 (일부 미검사)")
+			x.tooMany(loc, "압축파일")
 			return
 		}
 		sub := loc + " > " + f.Name
@@ -529,10 +617,13 @@ func isOfficeZip(zr *zip.Reader) bool {
 }
 
 // officeZip extracts text from the XML parts of docx/xlsx/pptx, HWPX and
-// ODF documents. The text of each part is streamed to the scanner as it is
-// read. The entry limit counts the entries actually read (XML parts and
-// media alike), so a large deck with many slides, notes and pictures is
-// read whole; the inflate budget bounds the bytes.
+// ODF documents, streaming the text of each part to the scanner as it is
+// read. Every other part is classified like any file (embedded workbooks
+// and documents, OLE objects, attached files, pictures for OCR); one that
+// cannot be read is reported, so an object embedded in a document is never
+// skipped silently. The entry limit counts the entries actually read, so a
+// large deck with many slides, notes and pictures is read whole; the
+// inflate budget bounds the bytes.
 func (x *extractor) officeZip(loc string, zr *zip.Reader, depth int) {
 	w := x.newText(loc, false)
 	defer w.close()
@@ -541,16 +632,16 @@ func (x *extractor) officeZip(loc string, zr *zip.Reader, depth int) {
 		if x.cancelled(loc) {
 			return
 		}
+		if f.FileInfo().IsDir() {
+			continue
+		}
 		n := strings.ToLower(f.Name)
-		media := isMediaPath(n) && !f.FileInfo().IsDir()
-		if !media && (!strings.HasSuffix(n, ".xml") || strings.Contains(n, "_rels/") ||
-			strings.Contains(n, "theme") || strings.Contains(n, "styles") ||
-			strings.HasPrefix(n, "[content_types]") || strings.Contains(n, "settings") ||
-			strings.Contains(n, "fonttable") || strings.Contains(n, "manifest")) {
+		kind := officePartKind(n)
+		if kind == officeSkip {
 			continue
 		}
 		if examined++; examined > x.lim.MaxEntries {
-			x.problem(loc, "문서 내 파일 수 한도 초과 (일부 미검사)")
+			x.tooMany(loc, "문서")
 			return
 		}
 		sub := loc + " > " + f.Name
@@ -558,19 +649,71 @@ func (x *extractor) officeZip(loc string, zr *zip.Reader, depth int) {
 		if stop {
 			return
 		}
-		if b == nil {
+		if len(b) == 0 {
 			continue
 		}
-		if media {
-			// Pictures go to OCR; anything else in a media folder (a text
-			// file, an archive) is classified like any other file.
-			x.file(sub, f.Name, b, depth+1)
+		if kind == officeXML {
+			var sb strings.Builder
+			xmlText(&sb, b)
+			sb.WriteByte('\n')
+			w.write(sb.String())
 			continue
 		}
-		var sb strings.Builder
-		xmlText(&sb, b)
-		sb.WriteByte('\n')
-		w.write(sb.String())
+		x.officeBinary(sub, f.Name, n, b, depth, kind == officeQuiet)
+	}
+}
+
+const (
+	officeSkip   = iota // package metadata
+	officeXML           // an XML part: its text is extracted
+	officeBinary        // anything else: classified like a file
+	officeQuiet         // a known non-content part (printer settings, fonts, thumbnails)
+)
+
+// officePartKind classifies a (lower-cased) entry name of an office package.
+func officePartKind(n string) int {
+	base := path.Base(n)
+	switch {
+	case strings.Contains(n, "_rels/") || strings.HasSuffix(n, ".rels") ||
+		strings.HasPrefix(n, "[content_types]") || n == "mimetype" || strings.HasPrefix(n, "meta-inf/"):
+		return officeSkip
+	case strings.HasSuffix(n, ".xml"):
+		if strings.Contains(n, "theme") || strings.Contains(n, "styles") || strings.Contains(n, "settings") ||
+			strings.Contains(n, "fonttable") || strings.Contains(n, "manifest") {
+			return officeSkip
+		}
+		return officeXML
+	case strings.HasPrefix(base, "printersettings"),
+		strings.Contains(n, "/fonts/") || strings.HasPrefix(n, "fonts/"),
+		strings.HasPrefix(n, "docprops/thumbnail"), strings.HasPrefix(n, "thumbnails/"),
+		strings.HasPrefix(n, "preview/prvimage"), n == "layout-cache",
+		strings.HasPrefix(n, "objectreplacements/"), strings.HasPrefix(base, "binaryindex"):
+		return officeQuiet
+	}
+	switch path.Ext(n) {
+	case ".odttf", ".fntdata", ".ttf", ".otf", ".woff", ".woff2", ".eot":
+		return officeQuiet
+	}
+	return officeBinary
+}
+
+// officeBinary handles a non-XML part of an office package. Pictures go to
+// OCR; audio, video and vector pictures in a media folder hold nothing to
+// read; known non-content parts (quiet) are only read when they turn out to
+// be a document, an archive or text after all. Anything else goes through
+// file(), and is reported when it is in no readable format.
+func (x *extractor) officeBinary(loc, name, n string, b []byte, depth int, quiet bool) {
+	switch {
+	case quiet && !isContainer(b) && !isTextLike(path.Ext(n), b):
+		return
+	case isImage(b) || (isMediaPath(n) && isMedia(b)):
+		if !quiet {
+			x.file(loc, name, b, depth+1)
+		}
+		return
+	}
+	if !x.file(loc, name, b, depth+1) {
+		x.problem(loc, "검사할 수 없는 내장 개체")
 	}
 }
 
@@ -583,7 +726,7 @@ func isMediaPath(n string) bool {
 // Element local names that end a line / cell in OOXML, HWPX and ODF.
 var xmlBreak = map[string]string{
 	"p": "\n", "si": "\n", "row": "\n", "tr": "\n", "br": "\n", "h": "\n",
-	"c": "\t", "tc": "\t", "tab": "\t", "table-cell": "\t",
+	"c": cellSep, "tc": cellSep, "tab": "\t", "table-cell": cellSep,
 }
 
 func xmlText(sb *strings.Builder, b []byte) {
@@ -596,7 +739,7 @@ func xmlText(sb *strings.Builder, b []byte) {
 		}
 		switch t := tok.(type) {
 		case xml.CharData:
-			sb.Write(t)
+			sb.WriteString(stripCellSep(string(t)))
 		case xml.EndElement:
 			if s, ok := xmlBreak[t.Name.Local]; ok {
 				sb.WriteString(s)
@@ -611,7 +754,7 @@ func xmlText(sb *strings.Builder, b []byte) {
 
 // ---- OLE compound files: HWP 5, legacy Office, encrypted OOXML ----
 
-func (x *extractor) ole(loc string, data []byte) {
+func (x *extractor) ole(loc string, data []byte, depth int) {
 	doc, err := mscfb.New(bytes.NewReader(data))
 	if err != nil {
 		x.problem(loc, "손상된 문서")
@@ -624,7 +767,7 @@ func (x *extractor) ole(loc string, data []byte) {
 			continue
 		}
 		if f.Size > 100<<20 {
-			x.problem(loc, "문서 스트림이 너무 큼 (일부 미검사)")
+			x.limit(loc, "문서 스트림이 너무 큼 (일부 미검사)")
 			continue
 		}
 		// Charged to the budget: a sector chain can repeat sectors, so the
@@ -645,22 +788,93 @@ func (x *extractor) ole(loc string, data []byte) {
 		return
 	}
 	if fh, ok := streams["FileHeader"]; ok && bytes.HasPrefix(fh, []byte("HWP Document File")) {
-		x.hwp(loc, fh, streams, order)
+		x.hwp(loc, fh, streams, order, depth)
 		return
 	}
-	// Legacy .doc/.xls/.ppt: pull UTF-16 and ASCII runs out of every stream.
+	// Legacy .doc/.xls/.ppt and embedded OLE objects: files embedded in a
+	// stream (an OLE package's Ole10Native, an OOXML "Package" stream, any
+	// stream holding a document or archive) are extracted like any file;
+	// UTF-16 and ASCII runs are pulled out of every other stream.
 	w := x.newText(loc, false)
 	defer w.close()
 	for _, k := range order {
 		if x.cancelled(loc) {
 			return
 		}
-		w.write(printableRuns(streams[k]) + "\n")
+		b := streams[k]
+		if strings.HasSuffix(k, "Ole10Native") {
+			if name, inner, ok := ole10Native(b); ok {
+				x.embedded(loc+" > "+name, name, inner, depth)
+				continue
+			}
+		}
+		if isContainer(b) {
+			x.embedded(loc+" > "+k, k, b, depth)
+			continue
+		}
+		w.write(printableRuns(b) + "\n")
 	}
 }
 
+// embedded extracts a file embedded in a document, reporting one in no
+// readable format.
+func (x *extractor) embedded(loc, name string, b []byte, depth int) {
+	if depth+1 > x.lim.MaxDepth {
+		x.tooDeep(loc)
+		return
+	}
+	if len(b) > 0 && !x.file(loc, name, b, depth+1) {
+		x.problem(loc, "검사할 수 없는 내장 개체")
+	}
+}
+
+// ole10Native unwraps the file of an OLE package object (the
+// \x01Ole10Native stream): size, flags, label, original path, a reserved
+// word pair, the temporary path and the file data, each length-prefixed or
+// NUL-terminated.
+func ole10Native(b []byte) (name string, data []byte, ok bool) {
+	if len(b) < 6 {
+		return "", nil, false
+	}
+	p := b[6:] // total size, flags
+	cstr := func() (string, bool) {
+		i := bytes.IndexByte(p, 0)
+		if i < 0 {
+			return "", false
+		}
+		v := string(p[:i])
+		p = p[i+1:]
+		return v, true
+	}
+	label, ok1 := cstr()
+	orig, ok2 := cstr()
+	if !ok1 || !ok2 || len(p) < 8 {
+		return "", nil, false
+	}
+	p = p[4:]
+	n := binary.LittleEndian.Uint32(p)
+	p = p[4:]
+	if uint64(n) > uint64(len(p)) {
+		return "", nil, false
+	}
+	p = p[n:]
+	if len(p) < 4 {
+		return "", nil, false
+	}
+	size := binary.LittleEndian.Uint32(p)
+	p = p[4:]
+	if uint64(size) > uint64(len(p)) {
+		return "", nil, false
+	}
+	name = path.Base(strings.ReplaceAll(orig, "\\", "/"))
+	if name == "." || name == "/" || name == "" {
+		name = label
+	}
+	return name, p[:size], true
+}
+
 // hwp decodes HWP 5.x body text (BodyText/SectionN, raw-deflate records).
-func (x *extractor) hwp(loc string, fh []byte, streams map[string][]byte, order []string) {
+func (x *extractor) hwp(loc string, fh []byte, streams map[string][]byte, order []string, depth int) {
 	if len(fh) < 40 {
 		x.problem(loc, "손상된 HWP 문서")
 		return
@@ -720,9 +934,16 @@ func (x *extractor) hwp(loc string, fh []byte, streams map[string][]byte, order 
 				b = d
 			}
 		}
-		if isImage(b) {
+		switch {
+		case isImage(b):
 			x.addImage(loc+" > "+k, b)
-		} else if isTextLike("", b) {
+		case len(b) > 4 && bytes.HasPrefix(b[4:], oleMagic):
+			// An embedded OLE object (BINxxxx.OLE): a length, then the
+			// compound file.
+			x.embedded(loc+" > "+k, k, b[4:], depth)
+		case isContainer(b):
+			x.embedded(loc+" > "+k, k, b, depth)
+		case isTextLike("", b):
 			x.add(loc+" > "+k, decodeText(b))
 		}
 	}
@@ -786,7 +1007,7 @@ func printableRuns(b []byte) string {
 	flush := func() {
 		if len(run) >= 4 {
 			sb.WriteString(string(utf16.Decode(run)))
-			sb.WriteByte(' ')
+			sb.WriteString(cellSep) // separate strings / records
 		}
 		run = run[:0]
 	}
@@ -810,9 +1031,12 @@ func printableRuns(b []byte) string {
 		}
 		if start >= 0 && i-start >= 6 {
 			sb.Write(b[start:i])
-			sb.WriteByte(' ')
+			sb.WriteString(cellSep)
 		}
 		start = -1
+	}
+	if start >= 0 && len(b)-start >= 6 {
+		sb.Write(b[start:])
 	}
 	return sb.String()
 }
@@ -833,12 +1057,24 @@ func (x *extractor) addPDFRender(loc string, data []byte, reason string, needTex
 // pdf extracts the text layer. When the built-in parser cannot open the file
 // (owner/user password, unusual structure), the whole PDF is handed to the
 // OCR stage for poppler (pdftotext + page rendering); it returns false then.
+//
+// The parser follows references without guarding against cycles (a /Prev
+// chain of cross-reference sections, an object stream that /Extends
+// itself, a page tree whose /Kids or /Parent point back), so it reads the
+// file through a pdfGuard that stops it at the scan deadline and after a
+// bounded amount of reading, and the page tree is walked here with a
+// visited set (see pdfText).
 func (x *extractor) pdf(loc string, data []byte) bool {
 	fallback := func(reason string) bool {
 		x.addPDFRender(loc, data, reason, true)
 		return false
 	}
-	r, err := pdf.NewReader(bytes.NewReader(data), int64(len(data)))
+	g := newPDFGuard(x.ctx, data)
+	r, err := pdf.NewReader(g, int64(len(data)))
+	if g.tripped {
+		x.pdfGuardTripped(loc)
+		return true
+	}
 	if err != nil {
 		if err == pdf.ErrInvalidPassword || bytes.Contains(data, []byte("/Encrypt")) {
 			return fallback("암호가 설정된 PDF")
@@ -849,128 +1085,367 @@ func (x *extractor) pdf(loc string, data []byte) bool {
 	defer w.close()
 	switch err := x.pdfText(loc, r, w); {
 	case err == errPDFStop:
-		return true // the budget or ctx stopped it (recorded)
+		return true // the budget, ctx or a structure limit stopped it (recorded)
 	case err != nil:
 		return fallback("PDF 텍스트 추출 실패")
 	}
 	return true
 }
 
-// errPDFStop aborts PDF text extraction when the budget or ctx ran out.
+// pdfGuard is the io.ReaderAt the PDF parser reads through. Every object
+// lookup reads the file again, so a parser loop on cyclic input shows up
+// as reading without end: past the read allowance or the scan deadline the
+// guard panics (pdfGuardStop), which unwinds the parser.
+type pdfGuard struct {
+	ctx     context.Context
+	r       *bytes.Reader
+	left    int64
+	tripped bool
+}
+
+// pdfReadFactor and pdfReadFloor size a pdfGuard's allowance: far more
+// than reading every object of the file many times over. Each read is
+// charged at least pdfReadMin bytes (the parser's buffer size), so a loop
+// over a tiny section of the file runs out as surely as one over a large
+// one.
+const (
+	pdfReadFactor = 64
+	pdfReadFloor  = 512 << 20
+	pdfReadMin    = 4 << 10
+)
+
+func newPDFGuard(ctx context.Context, data []byte) *pdfGuard {
+	return &pdfGuard{ctx: ctx, r: bytes.NewReader(data), left: max(pdfReadFactor*int64(len(data)), pdfReadFloor)}
+}
+
+func (g *pdfGuard) ReadAt(p []byte, off int64) (int, error) {
+	if g.tripped || g.left <= 0 || g.ctx.Err() != nil {
+		g.tripped = true
+		panic(pdfGuardStop{})
+	}
+	g.left -= int64(max(len(p), pdfReadMin))
+	return g.r.ReadAt(p, off)
+}
+
+// pdfGuardStop is the guard's panic value. It is a runtime.Error so the
+// parser's own recovery from malformed operands re-panics it instead of
+// carrying on.
+type pdfGuardStop struct{}
+
+func (pdfGuardStop) Error() string { return "pdf: read allowance exhausted" }
+func (pdfGuardStop) RuntimeError() {}
+
+// pdfGuardTripped records why the guard stopped the parser.
+func (x *extractor) pdfGuardTripped(loc string) {
+	if x.cancelled(loc) {
+		return
+	}
+	x.limit(loc, "PDF 구조 반복 해석 한도 초과 (순환 참조 의심, 일부 미검사)")
+}
+
+// errPDFStop aborts PDF text extraction when the budget, ctx or a
+// structure limit ran out (already recorded).
 var errPDFStop = errors.New("pdf: stopped")
 
-// pdfText streams the text of every page to w. It follows the parser's own
-// Page.GetPlainText, but the inflated content streams (and font ToUnicode
-// maps) are measured against the inflate budget before they are
-// interpreted, the text is charged as it is produced, and ctx is checked
-// while interpreting: one small PDF cannot expand into gigabytes of text.
+// Bounds on the PDF structures walked by pdfText.
+const (
+	maxPDFTreeDepth = 64      // page tree levels, /Parent steps
+	maxPDFNodes     = 1 << 17 // page tree nodes
+	maxPDFFormDepth = 12      // Form XObjects drawn inside each other
+)
+
+// pdfRef identifies a PDF object: the reference a value was read through,
+// or for a direct value the object that holds it.
+type pdfRef struct {
+	id  uint32
+	gen uint16
+}
+
+// pdfRefOf reads the reference the parser keeps (unexported) in a Value.
+// Values read through a reference carry it; direct values carry the
+// enclosing object's.
+func pdfRefOf(v pdf.Value) pdfRef {
+	f := reflect.ValueOf(v).FieldByName("ptr")
+	if !f.IsValid() || f.Kind() != reflect.Struct || f.NumField() < 2 ||
+		!f.Field(0).CanUint() || !f.Field(1).CanUint() {
+		return pdfRef{}
+	}
+	return pdfRef{uint32(f.Field(0).Uint()), uint16(f.Field(1).Uint())}
+}
+
+// pdfFontKey identifies a font: by its reference, or (a direct font
+// dictionary) by the object holding it and its resource name.
+type pdfFontKey struct {
+	ref  pdfRef
+	name string
+}
+
+// pdfWalk is the state of one PDF's text extraction.
+type pdfWalk struct {
+	x       *extractor
+	loc     string
+	w       *textWriter
+	fonts   map[pdfFontKey]*pdf.Font // parsed once per font object, whatever it is called
+	forms   map[[2]pdfRef]bool       // Form XObjects (with their resources) already read
+	nodes   int
+	cycle   bool // a /Kids or /Parent reference pointed back
+	tooDeep bool // a nesting limit was reported
+}
+
+func (pw *pdfWalk) stop() { panic(errPDFStop) }
+
+// limit reports a structure limit once and stops when stop is set.
+func (pw *pdfWalk) limit(why string, stop bool) {
+	if !pw.tooDeep {
+		pw.tooDeep = true
+		pw.x.limit(pw.loc, why)
+	}
+	if stop {
+		pw.stop()
+	}
+}
+
+// pdfText streams the text of every page to w. The page tree is walked
+// here (not with the parser's Page/NumPage, which loop on cyclic /Kids)
+// with a set of visited objects and depth and node limits; inherited
+// resources follow /Parent with a visited set. Fonts are cached by object,
+// so pages that use one resource name for different fonts decode each
+// with its own. Form XObjects drawn with Do are read too (once per form
+// and resources, within a nesting limit). Inflated content streams and
+// font ToUnicode maps are measured against the inflate budget before they
+// are interpreted, the text is charged as it is produced, and ctx is
+// checked throughout: one small PDF cannot expand into gigabytes of text.
 func (x *extractor) pdfText(loc string, r *pdf.Reader, w *textWriter) (err error) {
 	defer func() {
 		if p := recover(); p != nil {
-			if e, ok := p.(error); ok && e == errPDFStop {
+			switch e := p.(type) {
+			case pdfGuardStop:
+				x.pdfGuardTripped(loc)
 				err = errPDFStop
-				return
+			case error:
+				if e == errPDFStop {
+					err = errPDFStop
+					return
+				}
+				err = fmt.Errorf("pdf: %v", p)
+			default:
+				err = fmt.Errorf("pdf: %v", p)
 			}
-			err = fmt.Errorf("pdf: %v", p)
 		}
 	}()
-	stop := func() {
-		panic(errPDFStop)
-	}
-	fonts := map[string]*pdf.Font{}
-	for i := 1; i <= r.NumPage(); i++ {
-		if x.cancelled(loc) {
-			stop()
-		}
-		p := r.Page(i)
-		if p.V.IsNull() {
-			break // past the last page (Count may lie)
-		}
-		strm := p.V.Key("Contents")
-		if strm.Kind() == pdf.Null {
-			continue
-		}
-		for _, name := range p.Fonts() {
-			if _, ok := fonts[name]; !ok {
-				f := p.Font(name)
-				if !x.pdfMeasure(loc, f.V.Key("ToUnicode")) {
-					stop()
-				}
-				fonts[name] = &f
-			}
-		}
-		if !x.pdfMeasure(loc, strm) {
-			stop()
-		}
-		var enc pdf.TextEncoding = pdfNop{}
-		show := func(s string) {
-			if !w.write(s) {
-				stop()
-			}
-		}
-		showEnc := func(raw string) {
-			t := enc.Decode(raw)
-			if !utf8.ValidString(t) {
-				t = strings.ToValidUTF8(t, "\uFFFD")
-			}
-			show(t)
-		}
-		ops := 0
-		pdf.Interpret(strm, func(stk *pdf.Stack, op string) {
-			if ops++; ops%4096 == 0 && x.cancelled(loc) {
-				stop()
-			}
-			n := stk.Len()
-			args := make([]pdf.Value, n)
-			for i := n - 1; i >= 0; i-- {
-				args[i] = stk.Pop()
-			}
-			switch op {
-			case "BT":
-				show("\n")
-			case "T*":
-				show("\n")
-			case "Tf":
-				if len(args) != 2 {
-					panic("bad Tf")
-				}
-				if f, ok := fonts[args[0].Name()]; ok {
-					enc = f.Encoder()
-				} else {
-					enc = pdfNop{}
-				}
-			case "\"":
-				if len(args) != 3 {
-					panic("bad \" operator")
-				}
-				showEnc(args[2].RawString())
-			case "'", "Tj":
-				if len(args) != 1 {
-					panic("bad " + op + " operator")
-				}
-				showEnc(args[0].RawString())
-			case "TJ":
-				if len(args) != 1 {
-					panic("bad TJ operator")
-				}
-				v := args[0]
-				for i := 0; i < v.Len(); i++ {
-					if e := v.Index(i); e.Kind() == pdf.String {
-						showEnc(e.RawString())
-					}
-				}
-			}
-		})
+	pw := &pdfWalk{x: x, loc: loc, w: w, fonts: map[pdfFontKey]*pdf.Font{}, forms: map[[2]pdfRef]bool{}}
+	root := r.Trailer().Key("Root").Key("Pages")
+	pw.pages(root, 0, map[pdfRef]bool{pdfRefOf(root): true})
+	if pw.cycle {
+		x.problem(loc, "PDF 페이지 트리 순환 참조 (반복 부분 무시)")
 	}
 	return nil
+}
+
+// pages walks the page tree below node in document order.
+func (pw *pdfWalk) pages(node pdf.Value, depth int, visited map[pdfRef]bool) {
+	if pw.x.cancelled(pw.loc) {
+		pw.stop()
+	}
+	if pw.nodes++; pw.nodes > maxPDFNodes {
+		pw.limit("PDF 페이지 수 한도 초과 (일부 미검사)", true)
+	}
+	if node.Kind() != pdf.Dict {
+		return
+	}
+	kids := node.Key("Kids")
+	if typ := node.Key("Type").Name(); typ == "Page" || (typ != "Pages" && kids.Kind() != pdf.Array) {
+		pw.page(node)
+		return
+	}
+	self := pdfRefOf(node)
+	for i := 0; i < kids.Len(); i++ {
+		kid := kids.Index(i)
+		if kid.Kind() != pdf.Dict {
+			continue
+		}
+		// A kid read through a reference is visited once (a reference
+		// back up the tree is a cycle). A direct kid carries its parent's
+		// reference and cannot form a cycle on its own; the depth and
+		// node limits bound it (and a kid that refers to its own node).
+		if ref := pdfRefOf(kid); ref != self {
+			if visited[ref] {
+				pw.cycle = true
+				continue
+			}
+			visited[ref] = true
+		}
+		if depth+1 > maxPDFTreeDepth {
+			pw.limit("PDF 페이지 트리 중첩 한도 초과 (일부 미검사)", false)
+			continue
+		}
+		pw.pages(kid, depth+1, visited)
+	}
+}
+
+// inherited looks key up on the page and its ancestors (/Parent), visiting
+// each object once.
+func (pw *pdfWalk) inherited(page pdf.Value, key string) pdf.Value {
+	seen := map[pdfRef]bool{}
+	v := page
+	for i := 0; i < maxPDFTreeDepth && v.Kind() == pdf.Dict; i++ {
+		if r := v.Key(key); !r.IsNull() {
+			return r
+		}
+		ref := pdfRefOf(v)
+		if seen[ref] {
+			pw.cycle = true
+			return pdf.Value{}
+		}
+		seen[ref] = true
+		v = v.Key("Parent")
+	}
+	if v.Kind() == pdf.Dict {
+		pw.cycle = true // longer than any real tree
+	}
+	return pdf.Value{}
+}
+
+func (pw *pdfWalk) page(p pdf.Value) {
+	pw.content(p.Key("Contents"), pw.inherited(p, "Resources"), 0)
+}
+
+// fontsOf returns the fonts of a resource dictionary by resource name.
+func (pw *pdfWalk) fontsOf(res pdf.Value) map[string]*pdf.Font {
+	fd := res.Key("Font")
+	out := map[string]*pdf.Font{}
+	holder := pdfRefOf(fd)
+	for _, name := range fd.Keys() {
+		fv := fd.Key(name)
+		if fv.Kind() != pdf.Dict {
+			continue
+		}
+		key := pdfFontKey{ref: pdfRefOf(fv)}
+		if key.ref == holder {
+			key.name = name // a direct font dictionary
+		}
+		f, ok := pw.fonts[key]
+		if !ok {
+			if !pw.x.pdfMeasure(pw.loc, fv.Key("ToUnicode")) {
+				pw.stop()
+			}
+			f = &pdf.Font{V: fv}
+			pw.fonts[key] = f
+		}
+		out[name] = f
+	}
+	return out
+}
+
+// content interprets a content stream (or array of streams) with the given
+// resources, writing the text shown.
+func (pw *pdfWalk) content(strm, res pdf.Value, depth int) {
+	if strm.Kind() != pdf.Stream && strm.Kind() != pdf.Array {
+		return
+	}
+	x, loc := pw.x, pw.loc
+	fonts := pw.fontsOf(res)
+	if !x.pdfMeasure(loc, strm) {
+		pw.stop()
+	}
+	var enc pdf.TextEncoding = pdfNop{}
+	show := func(s string) {
+		if !pw.w.write(s) {
+			pw.stop()
+		}
+	}
+	showEnc := func(raw string) {
+		t := enc.Decode(raw)
+		if !utf8.ValidString(t) {
+			t = strings.ToValidUTF8(t, "\uFFFD")
+		}
+		show(stripCellSep(t))
+	}
+	ops := 0
+	pdf.Interpret(strm, func(stk *pdf.Stack, op string) {
+		if ops++; ops%4096 == 0 && x.cancelled(loc) {
+			pw.stop()
+		}
+		n := stk.Len()
+		args := make([]pdf.Value, n)
+		for i := n - 1; i >= 0; i-- {
+			args[i] = stk.Pop()
+		}
+		switch op {
+		case "BT":
+			show("\n")
+		case "T*":
+			show("\n")
+		case "Tf":
+			if len(args) != 2 {
+				panic("bad Tf")
+			}
+			if f, ok := fonts[args[0].Name()]; ok {
+				enc = f.Encoder()
+			} else {
+				enc = pdfNop{}
+			}
+		case "\"":
+			if len(args) != 3 {
+				panic("bad \" operator")
+			}
+			showEnc(args[2].RawString())
+		case "'", "Tj":
+			if len(args) != 1 {
+				panic("bad " + op + " operator")
+			}
+			showEnc(args[0].RawString())
+		case "TJ":
+			if len(args) != 1 {
+				panic("bad TJ operator")
+			}
+			v := args[0]
+			for i := 0; i < v.Len(); i++ {
+				if e := v.Index(i); e.Kind() == pdf.String {
+					showEnc(e.RawString())
+				}
+			}
+		case "Do":
+			if len(args) == 1 {
+				pw.form(res, args[0].Name(), depth)
+				show("\n")
+			}
+		}
+	})
+}
+
+// form reads the text of the Form XObject drawn by "/name Do": once per
+// form and resources (which also ends a form that draws itself), within
+// maxPDFFormDepth.
+func (pw *pdfWalk) form(res pdf.Value, name string, depth int) {
+	xo := res.Key("XObject").Key(name)
+	if xo.Kind() != pdf.Stream || xo.Key("Subtype").Name() != "Form" {
+		return
+	}
+	if depth+1 > maxPDFFormDepth {
+		pw.limit("PDF 양식 개체 중첩 한도 초과 (일부 미검사)", false)
+		return
+	}
+	fres := xo.Key("Resources")
+	if fres.Kind() != pdf.Dict {
+		fres = res
+	}
+	key := [2]pdfRef{pdfRefOf(xo), pdfRefOf(fres)}
+	if pw.forms[key] {
+		return
+	}
+	pw.forms[key] = true
+	pw.content(xo, fres, depth+1)
 }
 
 // pdfMeasure charges the decompressed size of a content stream (or array
 // of streams) to the budget without keeping it; false when it ran out.
 func (x *extractor) pdfMeasure(loc string, v pdf.Value) bool {
 	if v.Kind() == pdf.Array {
+		// One level only: the elements of a content array are streams
+		// (an array that contains itself would recurse without end).
 		for i := 0; i < v.Len(); i++ {
-			if !x.pdfMeasure(loc, v.Index(i)) {
+			if e := v.Index(i); e.Kind() == pdf.Stream && !x.pdfMeasure(loc, e) {
 				return false
 			}
 		}

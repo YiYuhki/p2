@@ -179,18 +179,19 @@ func TestLargeDeckAndManyFilesNotEscalated(t *testing.T) {
 	if rep.Escalated || len(rep.Uninspectable) != 0 || !hasRRN(rep) {
 		t.Errorf("1200-file zip: escalated=%v rrn=%v %v", rep.Escalated, hasRRN(rep), rep.Uninspectable)
 	}
-	// Past the (configurable) entry limit the rest is uninspectable, not
-	// escalated.
+	// Past the (configurable) entry limit the rest is unread: the limit is
+	// far above real archives, so that is escalated (H1).
 	lim := smallLimits()
 	lim.MaxEntries = 100
 	rep = scanWith(t, lim, attachmentsMail(map[string][]byte{"many.zip": zipOrdered(t, es)}))
-	if rep.Escalated || !strings.Contains(strings.Join(rep.Uninspectable, " "), "파일 수") {
+	if !rep.Escalated || !strings.Contains(strings.Join(rep.Uninspectable, " "), "파일 수") {
 		t.Errorf("entry limit: escalated=%v %v", rep.Escalated, rep.Uninspectable)
 	}
 }
 
 // Regression (LOW): office packages nested in each other's media folders
-// were followed without a depth limit. Too deep is an ordinary limit.
+// were followed without a depth limit. Nesting past the (generous) limit is
+// escalated (H1).
 func TestNestedOfficeDepthLimited(t *testing.T) {
 	doc := zipOrdered(t, []zipEntry{{"[Content_Types].xml", []byte("<Types/>")},
 		{"word/document.xml", []byte("<d><p>" + testRRN + "</p></d>")}})
@@ -200,13 +201,14 @@ func TestNestedOfficeDepthLimited(t *testing.T) {
 			{"word/media/inner.docx", doc}})
 	}
 	rep := scanRaw(t, attachmentsMail(map[string][]byte{"deep.docx": doc}))
-	if hasRRN(rep) || rep.Escalated || !strings.Contains(strings.Join(rep.Uninspectable, " "), "중첩") {
+	if hasRRN(rep) || !rep.Escalated || !strings.Contains(strings.Join(rep.Uninspectable, " "), "중첩") {
 		t.Fatalf("office nesting not limited: rrn=%v escalated=%v %v", hasRRN(rep), rep.Escalated, rep.Uninspectable)
 	}
 }
 
 // (c) The inflate budget is also bounded per message: many attachments do
-// not multiply it. Running out on ordinary content is uninspectable.
+// not multiply it. Running out with content unread is escalated whatever
+// the compression ratio (H1): padding must not hide a later attachment.
 func TestMessageInflateCap(t *testing.T) {
 	lim := smallLimits()
 	lim.MaxInflate, lim.MaxMessageInflate = 256<<10, 512<<10
@@ -219,7 +221,7 @@ func TestMessageInflateCap(t *testing.T) {
 		files[fmt.Sprintf("log%d.zip", i)] = zipFiles(t, map[string][]byte{"log.txt": []byte(b.String())})
 	}
 	rep := scanWith(t, lim, attachmentsMail(files))
-	if rep.Escalated || !strings.Contains(strings.Join(rep.Uninspectable, " "), "압축 해제 한도") {
+	if !rep.Escalated || !strings.Contains(strings.Join(rep.Uninspectable, " "), "압축 해제 한도") {
 		t.Fatalf("message inflate cap: escalated=%v %v", rep.Escalated, rep.Uninspectable)
 	}
 	// Attachments that each stay within their own budget but together

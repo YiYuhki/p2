@@ -270,7 +270,10 @@ const (
 
 type RewriteConfig struct {
 	// KeepInlineImages keeps image/* parts carrying a Content-ID inside
-	// multipart/related (images embedded in HTML bodies).
+	// multipart/related (images embedded in HTML bodies) when they are
+	// structurally complete PNG/JPEG/GIF/WebP/BMP files of at most 16
+	// megapixels (validated without decoding, at most 32 MiB per message);
+	// anything else is extracted like an attachment.
 	KeepInlineImages bool `yaml:"keep_inline_images"`
 	// SignedPolicy: rewrite (strip attachments, signature breaks) | passthrough.
 	SignedPolicy string `yaml:"signed_policy"`

@@ -220,7 +220,8 @@ func TestSevenZipListingFailureRefusesExtraction(t *testing.T) {
 }
 
 // The listing is only a pre-check: the extracted tree is measured again and
-// refused as a whole when it exceeds the budget or the entry count.
+// refused as a whole when it exceeds the budget or the entry count. The
+// limits are far above real archives, so hitting one escalates (H1).
 func TestSevenZipExtractedTreeEnforced(t *testing.T) {
 	small := "----------\nPath = a.txt\nSize = 10\n\n"
 	t.Run("ok", func(t *testing.T) {
@@ -233,16 +234,16 @@ func TestSevenZipExtractedTreeEnforced(t *testing.T) {
 		n := fewEntries().MaxEntries + 1
 		fake7z(t, small, 0, "i=0; while [ $i -lt "+strconv.Itoa(n)+" ]; do echo x > \"$out/f$i\"; i=$((i+1)); done; printf '"+rrnText+"' > \"$out/z.txt\"")
 		rep := scan7zWith(t, fewEntries())
-		if hasRRN(rep) || !strings.Contains(strings.Join(rep.Uninspectable, " "), "파일 수") || rep.Escalated {
-			t.Fatalf("entry count not enforced as an ordinary limit: rrn=%v escalated=%v %v", hasRRN(rep), rep.Escalated, rep.Uninspectable)
+		if hasRRN(rep) || !strings.Contains(strings.Join(rep.Uninspectable, " "), "파일 수") || !rep.Escalated {
+			t.Fatalf("entry limit not enforced and escalated: rrn=%v escalated=%v %v", hasRRN(rep), rep.Escalated, rep.Uninspectable)
 		}
 	})
 	t.Run("too many dirs", func(t *testing.T) {
 		n := 2*fewEntries().MaxEntries + 1
 		fake7z(t, small, 0, "i=0; while [ $i -lt "+strconv.Itoa(n)+" ]; do mkdir \"$out/d$i\"; i=$((i+1)); done; printf '"+rrnText+"' > \"$out/z.txt\"")
 		rep := scan7zWith(t, fewEntries())
-		if hasRRN(rep) || !strings.Contains(strings.Join(rep.Uninspectable, " "), "파일 수") || rep.Escalated {
-			t.Fatalf("entry count not enforced as an ordinary limit: rrn=%v escalated=%v %v", hasRRN(rep), rep.Escalated, rep.Uninspectable)
+		if hasRRN(rep) || !strings.Contains(strings.Join(rep.Uninspectable, " "), "파일 수") || !rep.Escalated {
+			t.Fatalf("entry limit not enforced and escalated: rrn=%v escalated=%v %v", hasRRN(rep), rep.Escalated, rep.Uninspectable)
 		}
 	})
 	t.Run("over budget", func(t *testing.T) {
