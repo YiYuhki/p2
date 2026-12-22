@@ -1401,7 +1401,10 @@ func TestEncodedBodyFileDefanged(t *testing.T) {
 			t.Fatal(err)
 		}
 		text := relayedText(t, out)
-		if want := "see below\r\n\r\n" + strings.Replace(c.body, c.begin, " "+c.begin, 1) + "thanks\r\n"; !strings.HasPrefix(text, want) {
+		// A body with no charset that is not UTF-8 (the yEnc data) keeps
+		// its bytes; the banner goes in a part of its own, before it.
+		want := "see below\r\n\r\n" + strings.Replace(c.body, c.begin, " "+c.begin, 1) + "thanks\r\n"
+		if ok := strings.HasPrefix(text, want); !ok && !(c.begin == "=ybegin size=4" && strings.HasSuffix(text, "\r\n"+want)) {
 			t.Errorf("%q: relayed text\n%q\nwant prefix\n%q", c.begin, text, want)
 		}
 		switch {

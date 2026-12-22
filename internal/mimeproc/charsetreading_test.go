@@ -1,0 +1,356 @@
+package mimeproc
+
+import (
+	"bytes"
+	"encoding/base64"
+	"io"
+	"math/rand"
+	"mime/quotedprintable"
+	"strings"
+	"testing"
+	"unicode/utf16"
+)
+
+func utf16le(s string) string {
+	var b strings.Builder
+	for _, u := range utf16.Encode([]rune(s)) {
+		b.WriteByte(byte(u))
+		b.WriteByte(byte(u >> 8))
+	}
+	return b.String()
+}
+
+// assertNoReadingHasBeginLine checks every text/plain leaf of a relayed
+// message: no begin line in its body as transmitted, decoded, or read in
+// its declared charset.
+func assertNoReadingHasBeginLine(t *testing.T, what, out string) {
+	t.Helper()
+	assertNoEncodedLines(t, what, out)
+	p, err := Parse([]byte(out))
+	if err != nil {
+		t.Fatalf("%s: reparse: %v", what, err)
+	}
+	var walk func(*Part)
+	walk = func(p *Part) {
+		for _, c := range p.Children {
+			walk(c)
+		}
+		if mt, _ := p.MediaType(); !p.IsMultipart() && mt == "text/plain" && textHasEncodedReading(p) {
+			t.Errorf("%s: begin line in a reading of %q", what, p.Body)
+		}
+	}
+	walk(p)
+}
+
+func hasAttachment(res *Result, name string, data []byte) bool {
+	for _, a := range res.Attachments {
+		if a.Filename == name && bytes.Equal(a.Data, data) {
+			return true
+		}
+	}
+	return false
+}
+
+func utf16Part(body string) string {
+	return "From: a@b.c\r\nContent-Type: text/plain; charset=utf-16le\r\nContent-Transfer-Encoding: base64\r\n\r\n" +
+		base64.StdEncoding.EncodeToString([]byte(body)) + "\r\n"
+}
+
+// A begin line in the UTF-16 reading of a text is defanged and its file
+// quarantined however many begin lines the bytes as they are have, and
+// however poorly the charset fits the data (ToUTF8 refuses it).
+func TestCharsetReadingBeginLinesDefanged(t *testing.T) {
+	evil := utf16le(lf2crlf("\n" + uuencode("evil.exe", testExe)))
+	ascii := "begin 644 x\nend\nbegin 644 y\nend\n"
+	if len(ascii) != 32 {
+		t.Fatal(len(ascii))
+	}
+	cases := map[string]string{
+		// (a) more begin lines in the bytes as they are than in the
+		// charset reading
+		"more raw lines": ascii + evil,
+		// (b) a reading ToUTF8 rejects (mostly U+FFFD)
+		"lone surrogates": evil + strings.Repeat("\x00\xd8", 40),
+		"both":            ascii + evil + strings.Repeat("\x00\xd8", 200),
+	}
+	if _, err := ToUTF8("utf-16le", []byte(cases["lone surrogates"])); err == nil {
+		t.Fatal("repro (b): ToUTF8 accepts the text")
+	}
+	for what, body := range cases {
+		res, out, got := extractText(t, utf16Part(body), Options{})
+		if !hasAttachment(res, "evil.exe", testExe) {
+			t.Errorf("%s: evil.exe not quarantined: %v", what, names(res))
+		}
+		if !strings.Contains(got, "\r\n begin 644 evil.exe\r\n") {
+			t.Errorf("%s: not defanged: %q", what, got)
+		}
+		if !strings.Contains(out, "charset=utf-8") || !strings.Contains(out, "quoted-printable") {
+			t.Errorf("%s: not rewritten in UTF-8 quoted-printable:\n%s", what, out)
+		}
+		assertNoReadingHasBeginLine(t, what, out)
+	}
+}
+
+// An ASCII-compatible charset keeps its charset: defanging the bytes
+// defangs its reading too.
+func TestCharsetReadingASCIICompatibleKept(t *testing.T) {
+	raw := "From: a@b.c\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\nhi\r\n" + lf2crlf(uuencode("a.exe", testExe))
+	res, out, _ := extractText(t, raw, Options{})
+	if !strings.Contains(out, "charset=iso-8859-1") || res.Defanged != 1 || len(res.Attachments) != 1 {
+		t.Errorf("%+v\n%s", res, out)
+	}
+}
+
+// Defanging the bytes can realign a UTF-16 reading into a begin line: the
+// part is then quarantined whole.
+func TestDefangRealigningCharsetReadingQuarantined(t *testing.T) {
+	body := "begin 644 a\n" + "\x00" + utf16le("\nbegin 644 b.exe\n"+uuencode("b.exe", testExe))
+	if HasEncodedLine(CharsetReading("utf-16le", []byte(body))) {
+		t.Fatal("test text: the original reading already has a begin line")
+	}
+	if !HasEncodedLine(CharsetReading("utf-16le", []byte(" "+body))) {
+		t.Fatal("test text: defanging does not realign")
+	}
+	raw := "From: a@b.c\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n--M\r\nContent-Type: text/plain\r\n\r\nhi\r\n--M\r\n" +
+		"Content-Type: text/plain; charset=utf-16le\r\nContent-Transfer-Encoding: base64\r\n\r\n" +
+		base64.StdEncoding.EncodeToString([]byte(body)) + "\r\n--M--\r\n"
+	res, out, _ := extractText(t, raw, Options{})
+	if !hasName(res, "ambiguous-part.eml") {
+		t.Errorf("not quarantined whole: %v", names(res))
+	}
+	assertNoReadingHasBeginLine(t, "realigned", out)
+}
+
+// A validly signed message whose UTF-16 text has a begin line is not
+// passed through.
+func TestSignedPassthroughRefusedForCharsetBeginLines(t *testing.T) {
+	enc := base64.StdEncoding.EncodeToString([]byte(utf16le("see\r\n" + lf2crlf(uuencode("evil.exe", testExe)))))
+	raw := "From: a@b.c\r\nContent-Type: multipart/signed; boundary=B; protocol=\"application/pgp-signature\"\r\n\r\n--B\r\n" +
+		"Content-Type: text/plain; charset=utf-16le\r\nContent-Transfer-Encoding: base64\r\n\r\n" + enc + "\r\n" +
+		"--B\r\nContent-Type: application/pgp-signature\r\n\r\n" + lf2crlf(pgpSig) + "\r\n--B--\r\n"
+	if !hasEncodedText(mustParse(t, []byte(raw))) {
+		t.Error("hasEncodedText: no begin line seen")
+	}
+	res, out, _ := extractText(t, raw, Options{SignedPassthrough: true})
+	if res.Skipped != "" || !hasAttachment(res, "evil.exe", testExe) {
+		t.Errorf("%+v %v", res, names(res))
+	}
+	assertNoReadingHasBeginLine(t, "signed", out)
+	// Without the begin line it still passes through.
+	ok := strings.Replace(raw, enc, base64.StdEncoding.EncodeToString([]byte(utf16le("hello\r\n"))), 1)
+	if res, _, _ := extractText(t, ok, Options{SignedPassthrough: true}); res.Skipped != "signed" {
+		t.Errorf("plain UTF-16 signed mail not passed through: %+v", res)
+	}
+}
+
+// encodeQP lines are at most 76 characters, also after a first character
+// is encoded, and none starts with '-' or a begin line.
+func TestEncodeQPLineLength(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	ins := []string{
+		strings.Repeat("-", 200),
+		strings.Repeat("-", 75) + "\r\n" + strings.Repeat("-", 76) + "\r\n" + strings.Repeat("-", 77),
+		strings.Repeat("=", 100),
+		strings.Repeat("a", 75) + "begin 644 evil.exe" + strings.Repeat("x", 80) + "\r\n",
+		strings.Repeat("\xea\xb0\x80", 40) + "\n-x \t\n\n",
+		"trailing  \r\nbare\rcr",
+	}
+	alphabet := []byte("ab -=\t\r\n\xea(begin 644 x")
+	for range 300 {
+		b := make([]byte, rng.Intn(400))
+		for i := range b {
+			b[i] = alphabet[rng.Intn(len(alphabet))]
+		}
+		ins = append(ins, string(b))
+	}
+	for _, s := range ins {
+		enc := encodeQP([]byte(s))
+		forEachLine(enc, func(line []byte, _ int) bool {
+			if len(line) > 76 {
+				t.Errorf("%q: line of %d: %q", s, len(line), line)
+			}
+			if k, _ := encodedBegin(line); k != 0 || bytes.HasPrefix(line, []byte("-")) {
+				t.Errorf("%q: line %q", s, line)
+			}
+			return true
+		})
+		// The text is unchanged (line breaks as CRLF).
+		want := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n"), "\n", "\r\n")
+		if got := string(decodeQPLenient(enc)); got != want {
+			t.Errorf("%q: decodes to %q", s, got)
+		}
+		std, err := io.ReadAll(quotedprintable.NewReader(bytes.NewReader(enc)))
+		if err != nil || string(std) != want {
+			t.Errorf("%q: standard decoder: %q %v", s, std, err)
+		}
+	}
+}
+
+// On valid quoted-printable, decodeQPLenient is mime/quotedprintable's
+// Reader.
+func TestDecodeQPLenientMatchesStandard(t *testing.T) {
+	rng := rand.New(rand.NewSource(2))
+	ins := []string{
+		"a  \r\nb\t\nc = \r\nd=\ne=3D=3d\r\n", "end=", "x=  ", "trailing \t", "\r\n\r\n", "=\r\n=\r\n",
+		"a\r\r\nb", "soft=\t\r\nnext",
+	}
+	text := []byte("ab -=\t\r\n\xea\x00(")
+	for range 500 {
+		b := make([]byte, rng.Intn(300))
+		for i := range b {
+			b[i] = text[rng.Intn(len(text))]
+		}
+		var buf bytes.Buffer
+		w := quotedprintable.NewWriter(&buf)
+		w.Write(b)
+		w.Close()
+		ins = append(ins, buf.String(), string(encodeQP(b)))
+	}
+	for _, s := range ins {
+		std, err := io.ReadAll(quotedprintable.NewReader(strings.NewReader(s)))
+		if err != nil {
+			t.Fatalf("%q: not valid: %v", s, err)
+		}
+		if got := decodeQPLenient([]byte(s)); !bytes.Equal(got, std) {
+			t.Errorf("%q: %q, standard %q", s, got, std)
+		}
+	}
+}
+
+// A uuencode transfer encoding: the first non-empty file is the part, and
+// every other non-empty file is quarantined too.
+func TestUUTransferEncodingAllBlocks(t *testing.T) {
+	second := uuencode("second.doc", testExe)
+	third := uuencode("third.exe", []byte("MZ third"))
+	for what, body := range map[string]string{
+		"empty first": "begin 644 first.txt\nend\n" + second,
+		"two files":   "begin 644 first.txt\nend\n" + second + "text\n" + third,
+	} {
+		for _, ct := range []string{"application/octet-stream", "text/plain"} {
+			raw := "From: a@b.c\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n--M\r\nContent-Type: text/plain\r\n\r\nhi\r\n--M\r\n" +
+				"Content-Type: " + ct + "\r\nContent-Transfer-Encoding: x-uuencode\r\n\r\n" + lf2crlf(body) + "--M--\r\n"
+			res, out, _ := extractText(t, raw, Options{})
+			if !hasAttachment(res, "second.doc", testExe) {
+				t.Errorf("%s %s: second.doc lost: %v", what, ct, names(res))
+			}
+			if what == "two files" && attachmentWith(res, []byte("MZ third")) == nil {
+				t.Errorf("%s %s: third.exe lost: %v", what, ct, names(res))
+			}
+			assertNoEncodedLines(t, what, out)
+		}
+	}
+	p := mustParse(t, []byte("Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: x-uuencode\r\n\r\n"+
+		lf2crlf("begin 644 first.txt\nend\n"+second)))
+	if !bytes.Equal(p.DecodeBody(), testExe) || p.Filename() != "second.doc" {
+		t.Errorf("DecodeBody %q, Filename %q", p.DecodeBody(), p.Filename())
+	}
+}
+
+// Files already quarantined from another reading do not use up the
+// per-message budget when they come again.
+func TestDuplicateBlocksDoNotConsumeBudget(t *testing.T) {
+	a := uuencode("a.exe", []byte("MZ a"))
+	opts := Options{encoded: &encodedBudget{left: MaxEncodedFiles}}
+	res := &Result{}
+	seen := map[[32]byte]bool{}
+	quarantineEncoded([]byte(a), opts, res, seen, false)
+	quarantineEncoded([]byte(strings.Repeat(a, MaxEncodedFiles+5)+uuencode("c.exe", []byte("MZ c"))), opts, res, seen, true)
+	if len(res.Attachments) != 2 || attachmentWith(res, []byte("MZ c")) == nil || opts.encoded.overflow != nil {
+		t.Errorf("%v overflow=%v", names(res), opts.encoded.overflow != nil)
+	}
+}
+
+// ---- banner ----
+
+func bannerPart(t *testing.T, raw string) (*Part, string) {
+	t.Helper()
+	root := mustParse(t, []byte(raw))
+	InsertBanner(root, banner)
+	out, err := root.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mustParse(t, out), string(out)
+}
+
+func findLeaf(p *Part, mt string) *Part {
+	if !p.IsMultipart() {
+		if m, _ := p.MediaType(); m == mt {
+			return p
+		}
+		return nil
+	}
+	for _, c := range p.Children {
+		if l := findLeaf(c, mt); l != nil {
+			return l
+		}
+	}
+	return nil
+}
+
+// A text the banner cannot be added to without changing it (an unknown
+// or "replacement" charset, decoding errors, no charset and not UTF-8)
+// is kept byte-identical; the banner goes in its own part.
+func TestBannerKeepsUndecodableText(t *testing.T) {
+	euckr := "\xc7\xd1\xb1\xdb \xc5\xd8\xbd\xba\xc6\xae\r\n" // 한글 텍스트
+	for what, part := range map[string]string{
+		"unknown-8bit": "Content-Type: text/plain; charset=unknown-8bit\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" + euckr,
+		"iso-2022-kr":  "Content-Type: text/plain; charset=iso-2022-kr\r\n\r\n\x1b$)C\x0e\x47\x51\x0f\r\n",
+		"hz-gb-2312":   "Content-Type: text/plain; charset=hz-gb-2312\r\n\r\n~{<:Ky~}\r\n",
+		"errors":       "Content-Type: text/plain; charset=euc-kr\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" + euckr + "\xff\xff\r\n",
+		"no charset":   "Content-Type: text/plain\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" + euckr,
+		"html no charset": "Content-Type: text/html\r\nContent-Transfer-Encoding: 8bit\r\n\r\n<html><body>" + euckr +
+			"</body></html>\r\n",
+	} {
+		raw := "From: a@b.c\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n--M\r\n" + part + "\r\n--M--\r\n"
+		orig := mustParse(t, []byte(raw)).Children[0]
+		p, out := bannerPart(t, raw)
+		mt, _ := orig.MediaType()
+		var kept *Part
+		for _, c := range p.Children {
+			if !c.IsMultipart() {
+				kept = c
+			}
+		}
+		if kept == nil || !bytes.Equal(kept.Body, orig.Body) || kept.Header.Get("Content-Type") != orig.Header.Get("Content-Type") {
+			t.Errorf("%s: %s part changed:\n%s", what, mt, out)
+		}
+		if !strings.Contains(decodedText(t, out), banner.Text) {
+			t.Errorf("%s: no banner part:\n%s", what, out)
+		}
+	}
+}
+
+// Text with no charset that is UTF-8 (8bit or base64), and HTML whose
+// <meta> names the charset, gets the banner in place with its text intact.
+func TestBannerNoCharset(t *testing.T) {
+	han := "\xed\x95\x9c\xea\xb8\x80 \xed\x85\x8d\xec\x8a\xa4\xed\x8a\xb8" // 한글 텍스트
+	for what, c := range map[string]struct{ part, mt, want string }{
+		"utf-8 8bit":   {"Content-Type: text/plain\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" + han + "\r\n", "text/plain", han},
+		"utf-8 base64": {"Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.StdEncoding.EncodeToString([]byte(han+"\r\n")) + "\r\n", "text/plain", han},
+		"ascii":        {"Content-Type: text/plain\r\n\r\nhello\r\n", "text/plain", "hello"},
+		"meta utf-8": {"Content-Type: text/html\r\nContent-Transfer-Encoding: 8bit\r\n\r\n<html><head><meta charset=\"utf-8\"></head><body>" +
+			han + "</body></html>\r\n", "text/html", han},
+		"meta euc-kr": {"Content-Type: text/html\r\nContent-Transfer-Encoding: 8bit\r\n\r\n<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=euc-kr\"></head><body>" +
+			"\xc7\xd1\xb1\xdb \xc5\xd8\xbd\xba\xc6\xae</body></html>\r\n", "text/html", han},
+	} {
+		raw := "From: a@b.c\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n--M\r\n" + c.part + "\r\n--M--\r\n"
+		p, out := bannerPart(t, raw)
+		if len(p.Children) != 1 {
+			t.Errorf("%s: banner not in place:\n%s", what, out)
+			continue
+		}
+		l := findLeaf(p, c.mt)
+		if l == nil {
+			t.Fatalf("%s: no %s:\n%s", what, c.mt, out)
+		}
+		txt := string(l.DecodeBody())
+		want := banner.Text
+		if c.mt == "text/html" {
+			want = banner.HTML
+		}
+		if !strings.Contains(txt, c.want) || !strings.Contains(txt, want) || !strings.Contains(l.Header.Get("Content-Type"), "utf-8") {
+			t.Errorf("%s: %q\n%s", what, txt, out)
+		}
+	}
+}
