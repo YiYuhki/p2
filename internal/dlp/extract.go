@@ -12,6 +12,7 @@ import (
 	"io"
 	"path"
 	"reflect"
+	"strconv"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -607,8 +608,9 @@ func (x *extractor) text(loc, name, mt string, params map[string]string, data []
 	t := mimeproc.JoinReadings(rs)
 	if ext == ".tsv" {
 		// Tab-separated cells: a cell boundary, not a separator inside
-		// one value (see cellSep).
-		t = strings.ReplaceAll(t, "\t", cellSep)
+		// one value (see cellSep). Rows end with one too, so an empty first
+		// cell does not join a row to the one before.
+		t = strings.NewReplacer("\t", cellSep, "\n", cellSep+"\n").Replace(t)
 	}
 	x.add(loc, t)
 	if mimeproc.HasBinHex(data) {
@@ -739,6 +741,21 @@ func isOfficeZip(zr *zip.Reader) bool {
 func (x *extractor) officeZip(loc string, zr *zip.Reader, depth int) {
 	w := x.newText(loc, false)
 	defer w.close()
+	// The string table of a workbook is needed to read its sheets, which
+	// usually come first.
+	var table []byte
+	var tableFile *zip.File
+	for _, f := range zr.File {
+		if n := strings.ToLower(f.Name); strings.HasSuffix(n, "/sharedstrings.xml") {
+			b, stop := x.readZip(loc+" > "+f.Name, f)
+			if stop {
+				return
+			}
+			table, tableFile = b, f
+			break
+		}
+	}
+	shared := sharedStrings(table)
 	examined := 0
 	for _, f := range zr.File {
 		if x.cancelled(loc) {
@@ -757,7 +774,10 @@ func (x *extractor) officeZip(loc string, zr *zip.Reader, depth int) {
 			return
 		}
 		sub := loc + " > " + f.Name
-		b, stop := x.readZip(sub, f)
+		b, stop := table, false
+		if f != tableFile {
+			b, stop = x.readZip(sub, f)
+		}
 		if stop {
 			return
 		}
@@ -766,7 +786,11 @@ func (x *extractor) officeZip(loc string, zr *zip.Reader, depth int) {
 		}
 		if kind == officeXML {
 			var sb strings.Builder
-			xmlText(&sb, b)
+			if bytes.Contains(b, []byte("sheetData")) {
+				xmlTextShared(&sb, b, shared)
+			} else {
+				xmlText(&sb, b)
+			}
 			sb.WriteByte('\n')
 			w.write(sb.String())
 			continue
@@ -841,13 +865,85 @@ func isMediaPath(n string) bool {
 // ODF cell (also a covered one), so adjacent numbers never run together
 // into one (a card number, say).
 var xmlBreak = map[string]string{
-	"p": "\n", "si": "\n", "row": "\n", "tr": "\n", "br": "\n", "h": "\n",
+	"p": "\n", "si": cellSep + "\n", "row": "\n", "table-row": "\n", "tr": "\n", "br": "\n", "h": "\n",
 	"line-break": "\n", "lineBreak": "\n", "cr": "\n",
 	"c": cellSep, "tc": cellSep, "tab": "\t", "table-cell": cellSep, "covered-table-cell": cellSep,
 	"pt": cellSep, "v": cellSep,
+	"f": cellSep, // a formula, before the value computed from it
 }
 
 func xmlText(sb *strings.Builder, b []byte) {
+	xmlTextShared(sb, b, nil)
+}
+
+// maxSharedCell is the longest shared string (bytes) repeated in the cells
+// that refer to it; longer ones are scanned once, in the string table. It
+// bounds how far a sheet can grow.
+const maxSharedCell = 64
+
+// maxPadCells bounds the empty cells added for one gap in a row.
+const maxPadCells = 64
+
+// sharedStrings reads the string table of a workbook ("" for a string
+// over maxSharedCell). Line breaks in a cell do not end its row.
+func sharedStrings(b []byte) []string {
+	out := []string{}
+	d := xml.NewDecoder(bytes.NewReader(b))
+	d.Strict = false
+	var cur strings.Builder
+	in := false
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			return out
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			if t.Name.Local == "si" {
+				in = true
+				cur.Reset()
+			}
+		case xml.CharData:
+			if in && cur.Len() <= maxSharedCell {
+				cur.Write(t)
+			}
+		case xml.EndElement:
+			if t.Name.Local == "si" {
+				in = false
+				v := ""
+				if cur.Len() <= maxSharedCell {
+					v = strings.NewReplacer("\n", "\v", "\r", "\v", "\t", "\v", cellSep, "").Replace(plainSeparators(cur.String()))
+				}
+				out = append(out, v)
+			}
+		}
+	}
+}
+
+// cellColumn is the 0-based column of a cell reference ("C5" is 2), or -1.
+func cellColumn(ref string) int {
+	n := 0
+	for i := 0; i < len(ref) && i < 3 && ref[i] >= 'A' && ref[i] <= 'Z'; i++ {
+		n = n*26 + int(ref[i]-'A') + 1
+	}
+	return n - 1
+}
+
+// xmlTextShared is xmlText; with a string table (not nil) the XML is a
+// worksheet, whose rows are written as they are displayed: one cellSep after
+// each cell, gaps included, shared strings in place of their index, and
+// formulas after the sheet, apart from the values computed from them.
+func xmlTextShared(sb *strings.Builder, b []byte, shared []string) {
+	var formulas, value strings.Builder
+	col, inCell, inValue, inFormula, isShared := 0, false, false, false, false
+	if shared != nil {
+		defer func() {
+			if inValue {
+				sb.WriteString(value.String())
+			}
+			sb.WriteString("\n" + formulas.String())
+		}()
+	}
 	d := xml.NewDecoder(bytes.NewReader(b))
 	d.Strict = false
 	for {
@@ -857,8 +953,39 @@ func xmlText(sb *strings.Builder, b []byte) {
 		}
 		switch t := tok.(type) {
 		case xml.CharData:
-			sb.WriteString(stripCellSep(string(t)))
+			text := plainSeparators(stripCellSep(string(t)))
+			switch {
+			case inFormula:
+				formulas.WriteString(text)
+			case inValue:
+				value.WriteString(text)
+			default:
+				sb.WriteString(text)
+			}
 		case xml.EndElement:
+			if inCell {
+				switch t.Name.Local {
+				case "f":
+					inFormula = false
+					formulas.WriteString("\n")
+					continue
+				case "v":
+					if !inValue {
+						continue // the end of the cell separates it
+					}
+					inValue = false
+					i, err := strconv.Atoi(strings.TrimSpace(value.String()))
+					if err == nil && i >= 0 && i < len(shared) {
+						sb.WriteString(shared[i])
+					} else {
+						sb.WriteString(value.String()) // not an index: scanned as written
+					}
+					continue
+				case "c":
+					inCell = false
+					col++
+				}
+			}
 			if s, ok := xmlBreak[t.Name.Local]; ok {
 				sb.WriteString(s)
 			}
@@ -866,6 +993,35 @@ func xmlText(sb *strings.Builder, b []byte) {
 			switch t.Name.Local {
 			case "br", "tab", "s": // <text:s/> is ODF's run of spaces
 				sb.WriteString(" ")
+			case "noBreakHyphen":
+				sb.WriteString("-")
+			}
+			if shared == nil {
+				continue
+			}
+			switch t.Name.Local {
+			case "row":
+				col = 0
+			case "c":
+				inCell, isShared = true, false
+				for _, a := range t.Attr {
+					switch a.Name.Local {
+					case "t":
+						isShared = a.Value == "s"
+					case "r":
+						if at := cellColumn(a.Value); at > col && at-col <= maxPadCells {
+							sb.WriteString(strings.Repeat(cellSep, at-col))
+							col = at
+						}
+					}
+				}
+			case "v":
+				if inCell && isShared {
+					inValue = true
+					value.Reset()
+				}
+			case "f":
+				inFormula = inCell
 			}
 		}
 	}

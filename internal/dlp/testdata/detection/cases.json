@@ -1,0 +1,1076 @@
+[
+ {
+  "name": "payroll, short bank names",
+  "kind": "body",
+  "head": "성명\t은행\t계좌번호\t금액\n",
+  "row": "직원{100+i}\t{국민|우리|하나|기업}\t{110+i}-{100+i}-{400000+7i}\t{3000000+1000i}\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "bank_account": 30,
+   "pii_combination": 1
+  }
+ },
+ {
+  "name": "payroll, short bank names",
+  "kind": "tsv",
+  "head": "성명\t은행\t계좌번호\t금액\n",
+  "row": "직원{100+i}\t{국민|우리|하나|기업}\t{110+i}-{100+i}-{400000+7i}\t{3000000+1000i}\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "bank_account": 30,
+   "pii_combination": 1
+  }
+ },
+ {
+  "name": "payroll, short bank names",
+  "kind": "csv",
+  "head": "성명\t은행\t계좌번호\t금액\n",
+  "row": "직원{100+i}\t{국민|우리|하나|기업}\t{110+i}-{100+i}-{400000+7i}\t{3000000+1000i}\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "bank_account": 30,
+   "pii_combination": 1
+  }
+ },
+ {
+  "name": "payroll, short bank names",
+  "kind": "xlsx",
+  "head": "성명\t은행\t계좌번호\t금액\n",
+  "row": "직원{100+i}\t{국민|우리|하나|기업}\t{110+i}-{100+i}-{400000+7i}\t{3000000+1000i}\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "bank_account": 30,
+   "pii_combination": 1
+  }
+ },
+ {
+  "name": "payroll, short bank names",
+  "kind": "html",
+  "head": "성명\t은행\t계좌번호\t금액\n",
+  "row": "직원{100+i}\t{국민|우리|하나|기업}\t{110+i}-{100+i}-{400000+7i}\t{3000000+1000i}\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "bank_account": 30,
+   "pii_combination": 1
+  }
+ },
+ {
+  "name": "payroll, short bank names",
+  "kind": "docx",
+  "head": "성명\t은행\t계좌번호\t금액\n",
+  "row": "직원{100+i}\t{국민|우리|하나|기업}\t{110+i}-{100+i}-{400000+7i}\t{3000000+1000i}\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "bank_account": 30,
+   "pii_combination": 1
+  }
+ },
+ {
+  "name": "payroll, 신한",
+  "kind": "body",
+  "head": "성명\t은행\t계좌번호\t금액\n",
+  "row": "직원{100+i}\t신한\t{110+i}-{100+i}-{400000+7i}\t{3000000+1000i}\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "bank_account": 30
+  }
+ },
+ {
+  "name": "payroll, 국민은행 only (shared string stored once)",
+  "kind": "xlsx",
+  "head": "성명\t은행\t계좌번호\t금액\n",
+  "row": "직원{100+i}\t국민은행\t{110+i}-{100+i}-{400000+7i}\t{3000000+1000i}\n",
+  "n": 50,
+  "action": "hold",
+  "counts": {
+   "bank_account": 50
+  }
+ },
+ {
+  "name": "payroll, bank after account",
+  "kind": "csv",
+  "head": "성명\t번호\t은행명\n",
+  "row": "직원{100+i}\t{110+i}-{100+i}-{400000+7i}\t{국민|우리|하나|기업}\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "bank_account": 30
+  }
+ },
+ {
+  "name": "payroll, no bank column, wide",
+  "kind": "xlsx",
+  "head": "성명\t소속 회사와 부서 이름\t근무지 주소(도로명 주소 기준)\t계좌번호\n",
+  "row": "직원{100+i}\t주식회사 한빛소프트 경영지원본부\t서울특별시 강남구 테헤란로 {100+i}\t{110+i}-{100+i}-{400000+7i}\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "bank_account": 30
+  }
+ },
+ {
+  "name": "spaces between bank and account",
+  "kind": "body",
+  "row": "홍길동 국민 123-45-678901 3,000,000\n",
+  "n": 1,
+  "action": "notify",
+  "counts": {
+   "bank_account": 1
+  }
+ },
+ {
+  "name": "bank in parentheses after account",
+  "kind": "body",
+  "row": "110-123-456789 (우리)\n",
+  "n": 1,
+  "action": "notify",
+  "counts": {
+   "bank_account": 1
+  }
+ },
+ {
+  "name": "우리/하나/기업 as ordinary words",
+  "kind": "body",
+  "row": "우리 회사 1234-5678-9012 자료입니다.\n하나 더 문의 1234-5678-9013 드립니다.\n한빛기업(주) 1234-5678-9014 견적\n자료 1234-5678-9015 하나 더 부탁드립니다.\n",
+  "n": 1,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "ordinary words near phone and business numbers",
+  "kind": "body",
+  "row": "우리 회사 02-1234-5678\n하나 더 문의 010-2345-6789\n한빛기업(주) 214-86-18758\n우리 010-2345-6789\n기업 214-86-18758\n",
+  "n": 1,
+  "action": "notify",
+  "none": [
+   "bank_account",
+   "pii_combination"
+  ]
+ },
+ {
+  "name": "customer list, +82 10-",
+  "kind": "body",
+  "head": "Name,Email,Phone\n",
+  "row": "Customer{100+i},cust{100+i}@example.com,+82 10-{2000+i}-{3000+i}\n",
+  "n": 100,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 100
+  }
+ },
+ {
+  "name": "customer list, +82-10-",
+  "kind": "body",
+  "head": "Name,Email,Phone\n",
+  "row": "Customer{100+i},cust{100+i}@example.com,+82-10-{2000+i}-{3000+i}\n",
+  "n": 100,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 100
+  }
+ },
+ {
+  "name": "customer list, +82 (0)10 ",
+  "kind": "body",
+  "head": "Name,Email,Phone\n",
+  "row": "Customer{100+i},cust{100+i}@example.com,+82 (0)10 {2000+i} {3000+i}\n",
+  "n": 100,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 100
+  }
+ },
+ {
+  "name": "customer list, +8210",
+  "kind": "body",
+  "head": "Name,Email,Phone\n",
+  "row": "Customer{100+i},cust{100+i}@example.com,+8210{2000+i}{3000+i}\n",
+  "n": 100,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 100
+  }
+ },
+ {
+  "name": "customer list, bare 10",
+  "kind": "body",
+  "head": "Name,Email,Phone\n",
+  "row": "Customer{100+i},cust{100+i}@example.com,10{2000+i}{3000+i}\n",
+  "n": 100,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 100
+  }
+ },
+ {
+  "name": "customer list, +82 10-",
+  "kind": "csv",
+  "head": "Name,Email,Phone\n",
+  "row": "Customer{100+i},cust{100+i}@example.com,+82 10-{2000+i}-{3000+i}\n",
+  "n": 100,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 100
+  }
+ },
+ {
+  "name": "customer list, +82-10-",
+  "kind": "csv",
+  "head": "Name,Email,Phone\n",
+  "row": "Customer{100+i},cust{100+i}@example.com,+82-10-{2000+i}-{3000+i}\n",
+  "n": 100,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 100
+  }
+ },
+ {
+  "name": "customer list, +82 (0)10 ",
+  "kind": "csv",
+  "head": "Name,Email,Phone\n",
+  "row": "Customer{100+i},cust{100+i}@example.com,+82 (0)10 {2000+i} {3000+i}\n",
+  "n": 100,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 100
+  }
+ },
+ {
+  "name": "customer list, +8210",
+  "kind": "csv",
+  "head": "Name,Email,Phone\n",
+  "row": "Customer{100+i},cust{100+i}@example.com,+8210{2000+i}{3000+i}\n",
+  "n": 100,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 100
+  }
+ },
+ {
+  "name": "customer list, bare 10",
+  "kind": "csv",
+  "head": "Name,Email,Phone\n",
+  "row": "Customer{100+i},cust{100+i}@example.com,10{2000+i}{3000+i}\n",
+  "n": 100,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 100
+  }
+ },
+ {
+  "name": "customer list, +82 10-",
+  "kind": "xlsx",
+  "head": "Name,Email,Phone\n",
+  "row": "Customer{100+i},cust{100+i}@example.com,+82 10-{2000+i}-{3000+i}\n",
+  "n": 100,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 100
+  }
+ },
+ {
+  "name": "customer list, +82-10-",
+  "kind": "xlsx",
+  "head": "Name,Email,Phone\n",
+  "row": "Customer{100+i},cust{100+i}@example.com,+82-10-{2000+i}-{3000+i}\n",
+  "n": 100,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 100
+  }
+ },
+ {
+  "name": "customer list, +82 (0)10 ",
+  "kind": "xlsx",
+  "head": "Name,Email,Phone\n",
+  "row": "Customer{100+i},cust{100+i}@example.com,+82 (0)10 {2000+i} {3000+i}\n",
+  "n": 100,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 100
+  }
+ },
+ {
+  "name": "customer list, +8210",
+  "kind": "xlsx",
+  "head": "Name,Email,Phone\n",
+  "row": "Customer{100+i},cust{100+i}@example.com,+8210{2000+i}{3000+i}\n",
+  "n": 100,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 100
+  }
+ },
+ {
+  "name": "customer list, bare 10",
+  "kind": "xlsx",
+  "head": "Name,Email,Phone\n",
+  "row": "Customer{100+i},cust{100+i}@example.com,10{2000+i}{3000+i}\n",
+  "n": 100,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 100
+  }
+ },
+ {
+  "name": "customer list, bare 10, sequential",
+  "kind": "csv",
+  "head": "이름,휴대폰번호\n",
+  "row": "고객{100+i},{1020003000+i}\n",
+  "n": 100,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 100
+  }
+ },
+ {
+  "name": "customer list, bare 10",
+  "kind": "html",
+  "head": "이름\t연락처\n",
+  "row": "고객{100+i}\t10{2000+i}{3000+i}\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 30
+  }
+ },
+ {
+  "name": "customer list, bare 10, first cell empty",
+  "kind": "tsv",
+  "head": "이름\t이메일\t연락처\t주문번호\n",
+  "row": "\tcust{100+i}@example.com\t10{2000+i}{3000+i}\t서울\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 30
+  }
+ },
+ {
+  "name": "customer list, bare 10, amount after it",
+  "kind": "html",
+  "head": "이름\t연락처\t금액\n",
+  "row": "고객{100+i}\t10{2000+i}{3000+i}\t{10000+i}\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 30
+  }
+ },
+ {
+  "name": "order numbers under their header",
+  "kind": "html",
+  "head": "이름\t연락처\t주문번호\n",
+  "row": "고객{100+i}\t서울\t10{2000+i}{3000+i}\n",
+  "n": 30,
+  "action": "allow",
+  "none": [
+   "kr_mobile"
+  ]
+ },
+ {
+  "name": "customer list, bare 10",
+  "kind": "docx",
+  "head": "이름\t연락처\n",
+  "row": "고객{100+i}\t10{2000+i}{3000+i}\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 30
+  }
+ },
+ {
+  "name": "quoted csv fields",
+  "kind": "csv",
+  "head": "\"Name\",\"Mobile No.\"\n",
+  "row": "\"Kim, {100+i}\",\"10{2000+i}{3000+i}\"\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 30
+  }
+ },
+ {
+  "name": "bare 10 without header, one per row",
+  "kind": "body",
+  "row": "10{2000+i}{3000+i}\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 30
+  }
+ },
+ {
+  "name": "same numbers in several forms count once",
+  "kind": "body",
+  "row": "010-2000-3000\n01020003000\n+82 10-2000-3000\n+82-10-2000-3000\n+82 (0)10 2000 3000\n",
+  "n": 1,
+  "action": "allow",
+  "none": [
+   "kr_mobile"
+  ]
+ },
+ {
+  "name": "four +82 mobiles in signatures",
+  "kind": "body",
+  "row": "M. +82-10-{2000+i}-{3000+i}\n",
+  "n": 4,
+  "action": "allow",
+  "none": [
+   "kr_mobile"
+  ]
+ },
+ {
+  "name": "order numbers under their header",
+  "kind": "csv",
+  "head": "주문번호,상품명\n",
+  "row": "{1020003000+i},상품{1+i}\n",
+  "n": 30,
+  "action": "allow",
+  "none": [
+   "kr_mobile"
+  ]
+ },
+ {
+  "name": "amounts under their header",
+  "kind": "xlsx",
+  "head": "내역\t금액\n",
+  "row": "항목{1+i}\t{1020003000+1000i}\n",
+  "n": 30,
+  "action": "allow",
+  "none": [
+   "kr_mobile"
+  ]
+ },
+ {
+  "name": "mobile charges are not numbers",
+  "kind": "csv",
+  "head": "부서,휴대폰 요금\n",
+  "row": "부서{1+i},{1020003000+1000i}\n",
+  "n": 30,
+  "action": "allow",
+  "none": [
+   "kr_mobile"
+  ]
+ },
+ {
+  "name": "10-digit ids in prose",
+  "kind": "body",
+  "row": "주문 {1020003000+i} 배송 완료\n",
+  "n": 30,
+  "action": "allow",
+  "none": [
+   "kr_mobile"
+  ]
+ },
+ {
+  "name": "sequence ids without header",
+  "kind": "body",
+  "row": "{1000000001+i}\n",
+  "n": 30,
+  "action": "allow",
+  "none": [
+   "kr_mobile"
+  ]
+ },
+ {
+  "name": "reference, ref year-4-4",
+  "kind": "body",
+  "row": "Bank transfer ref 2026-{1100+i}-3000 paid\n",
+  "n": 25,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "reference, year-4-4 without ref",
+  "kind": "body",
+  "row": "Bank transfer 2026-{1100+i}-3000 paid\n",
+  "n": 25,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "reference, 거래번호",
+  "kind": "body",
+  "row": "2026-11-01 입금 거래번호 2026-1101-{100000+i}\n",
+  "n": 25,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "reference, 거래번호 non-date",
+  "kind": "body",
+  "row": "입금 거래번호: 3345-1101-{100000+i}\n",
+  "n": 25,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "reference, 주문번호",
+  "kind": "body",
+  "row": "입금 확인 주문번호 {110+i}-123-456789\n",
+  "n": 25,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "reference, 전표",
+  "kind": "body",
+  "row": "은행 전표 {1100+i}-22-333444\n",
+  "n": 25,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "reference, 송장번호",
+  "kind": "body",
+  "row": "입금 완료 (송장번호 {1100+i}-2222-3333)\n",
+  "n": 25,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "reference, year-month serial",
+  "kind": "body",
+  "row": "송금 2026-11-{100000+i} 처리\n",
+  "n": 25,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "reference column",
+  "kind": "tsv",
+  "head": "날짜\t적요\t거래번호\n",
+  "row": "2026-11-01\t입금\t{3345+i}-1101-100000\n",
+  "n": 25,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "reference column",
+  "kind": "xlsx",
+  "head": "날짜\t적요\t거래번호\n",
+  "row": "2026-11-01\t입금\t{3345+i}-1101-100000\n",
+  "n": 25,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "dropped references confirm nothing",
+  "kind": "csv",
+  "head": "거래번호,적요,비고\n1111-1101-1000,신한은행 입금,\n다음 분기 일정과 회의 자료를 정리한 내용입니다 다음 분기 일정과 회의 자료를 정리한 내용입니다 ,,\n",
+  "row": "{3345+i}-1101-1000,메모,{5345+i}-1101-1000\n",
+  "n": 20,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "reference rows",
+  "kind": "html",
+  "row": "입금\t거래번호\t{3345+i}-1101-100000\n",
+  "n": 25,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "no-break spaces and dashes",
+  "kind": "body",
+  "head": "주민등록번호 900101 – 1234567\n",
+  "row": "+82 10‑{2000+i}‑{3000+i}\n",
+  "n": 25,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 25,
+   "kr_rrn": 1
+  }
+ },
+ {
+  "name": "references of an account's shape beside one account",
+  "kind": "body",
+  "head": "입금계좌: 신한은행 110-123-456789\n",
+  "row": "주문번호 110-123-{400000+i}\n",
+  "n": 25,
+  "action": "notify",
+  "counts": {
+   "bank_account": 1
+  },
+  "none": [
+   "pii_combination"
+  ]
+ },
+ {
+  "name": "accounts starting with 20",
+  "kind": "body",
+  "row": "계좌번호 2012-345-678901\n입금 계좌: 201-12-345678\n송금 2012-34-567890\n신한은행 2012-11-123456\n국민 2026-1101-100000\n20-1234-567890 은행\n",
+  "n": 1,
+  "action": "notify",
+  "counts": {
+   "bank_account": 6
+  }
+ },
+ {
+  "name": "ordinary accounts",
+  "kind": "body",
+  "row": "입금 계좌: 신한 110-123-456789 예금주 홍길동\nBank account number: 1002-345-678901\nIBK 123-456789-01-011\nKB 123456-78-901234\nPlease transfer to bank account 123-456789-01-234.\n",
+  "n": 1,
+  "action": "notify",
+  "counts": {
+   "bank_account": 5
+  }
+ },
+ {
+  "name": "+82 number near a bank name",
+  "kind": "body",
+  "row": "신한은행 담당자 +82-10-1234-5678\n우리은행 +82 10-1234-5679\n은행 +82 31-1234-5678\n",
+  "n": 1,
+  "action": "allow",
+  "none": [
+   "bank_account"
+  ]
+ },
+ {
+  "name": "account and six quoted signatures",
+  "kind": "body",
+  "head": "입금계좌: 신한은행 110-123-456789\n",
+  "row": "> 감사합니다. 담당자{1+i} 과장 | (주)한빛 | T. 02-{1000+i}-{2000+i} | M. 010-{3000+i}-{4000+i}\n",
+  "n": 6,
+  "action": "notify",
+  "counts": {
+   "bank_account": 1,
+   "kr_mobile": 6
+  },
+  "none": [
+   "pii_combination"
+  ]
+ },
+ {
+  "name": "account and five quoted signatures",
+  "kind": "body",
+  "head": "입금계좌: 신한은행 110-123-456789\n",
+  "row": "> 감사합니다. 담당자{1+i} 과장 | (주)한빛 | T. 02-{1000+i}-{2000+i} | M. 010-{3000+i}-{4000+i}\n",
+  "n": 5,
+  "action": "notify",
+  "counts": {
+   "bank_account": 1,
+   "kr_mobile": 5
+  },
+  "none": [
+   "pii_combination"
+  ]
+ },
+ {
+  "name": "account and nine signatures",
+  "kind": "body",
+  "head": "입금계좌: 신한은행 110-123-456789\n",
+  "row": "> 감사합니다. 담당자{1+i} 과장 | (주)한빛 | T. 02-{1000+i}-{2000+i} | M. 010-{3000+i}-{4000+i}\n",
+  "n": 9,
+  "action": "notify",
+  "counts": {
+   "kr_mobile": 9
+  },
+  "none": [
+   "pii_combination"
+  ]
+ },
+ {
+  "name": "account and ten mobiles",
+  "kind": "body",
+  "head": "입금계좌: 신한은행 110-123-456789\n",
+  "row": "> 감사합니다. 담당자{1+i} 과장 | (주)한빛 | T. 02-{1000+i}-{2000+i} | M. 010-{3000+i}-{4000+i}\n",
+  "n": 10,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 10,
+   "pii_combination": 1
+  }
+ },
+ {
+  "name": "six signatures and 22 addresses",
+  "kind": "body",
+  "head": "> 감사합니다. 담당자0 과장 | (주)한빛 | T. 02-1000-2000 | M. 010-3000-4000\n> 감사합니다. 담당자1 과장 | (주)한빛 | T. 02-1001-2001 | M. 010-3001-4001\n> 감사합니다. 담당자2 과장 | (주)한빛 | T. 02-1002-2002 | M. 010-3002-4002\n> 감사합니다. 담당자3 과장 | (주)한빛 | T. 02-1003-2003 | M. 010-3003-4003\n> 감사합니다. 담당자4 과장 | (주)한빛 | T. 02-1004-2004 | M. 010-3004-4004\n> 감사합니다. 담당자5 과장 | (주)한빛 | T. 02-1005-2005 | M. 010-3005-4005\n",
+  "row": "> Cc: user{1+i}@partner.example.com\n",
+  "n": 22,
+  "action": "notify",
+  "counts": {
+   "kr_mobile": 6,
+   "email_address": 22
+  },
+  "none": [
+   "pii_combination"
+  ]
+ },
+ {
+  "name": "five signatures and 20 addresses",
+  "kind": "body",
+  "head": "> 감사합니다. 담당자0 과장 | (주)한빛 | T. 02-1000-2000 | M. 010-3000-4000\n> 감사합니다. 담당자1 과장 | (주)한빛 | T. 02-1001-2001 | M. 010-3001-4001\n> 감사합니다. 담당자2 과장 | (주)한빛 | T. 02-1002-2002 | M. 010-3002-4002\n> 감사합니다. 담당자3 과장 | (주)한빛 | T. 02-1003-2003 | M. 010-3003-4003\n> 감사합니다. 담당자4 과장 | (주)한빛 | T. 02-1004-2004 | M. 010-3004-4004\n",
+  "row": "> Cc: user{1+i}@partner.example.com\n",
+  "n": 20,
+  "action": "notify",
+  "counts": {
+   "kr_mobile": 5,
+   "email_address": 20
+  },
+  "none": [
+   "pii_combination"
+  ]
+ },
+ {
+  "name": "six mobiles and an IBAN",
+  "kind": "body",
+  "head": "IBAN DE89370400440532013000\n",
+  "row": "> 감사합니다. 담당자{1+i} 과장 | (주)한빛 | T. 02-{1000+i}-{2000+i} | M. 010-{3000+i}-{4000+i}\n",
+  "n": 6,
+  "action": "notify",
+  "counts": {
+   "iban": 1,
+   "kr_mobile": 6
+  },
+  "none": [
+   "pii_combination"
+  ]
+ },
+ {
+  "name": "25 mobiles",
+  "kind": "body",
+  "row": "고객{1+i} 010-{2000+i}-{3000+i}\n",
+  "n": 25,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 25,
+   "pii_combination": 1
+  }
+ },
+ {
+  "name": "resident number and five mobiles",
+  "kind": "body",
+  "head": "주민등록번호 900101-1234567\n",
+  "row": "고객{1+i} 010-{2000+i}-{3000+i}\n",
+  "n": 5,
+  "action": "hold",
+  "counts": {
+   "kr_rrn": 1,
+   "pii_combination": 1
+  }
+ },
+ {
+  "name": "card and account",
+  "kind": "body",
+  "row": "카드번호 4111-1111-1111-1111 결제 계좌 국민은행 123456-01-234567\n",
+  "n": 1,
+  "action": "hold",
+  "counts": {
+   "credit_card": 1,
+   "pii_combination": 1
+  }
+ },
+ {
+  "name": "passport and account",
+  "kind": "body",
+  "row": "여권번호 M12345678\n계좌 국민은행 123-45-678901 예금주 홍길동\n",
+  "n": 1,
+  "action": "hold",
+  "counts": {
+   "pii_combination": 1
+  }
+ },
+ {
+  "name": "resident number, separator ' - '",
+  "kind": "body",
+  "row": "주민등록번호 900101 - 1234567\n",
+  "n": 1,
+  "action": "hold",
+  "counts": {
+   "kr_rrn": 1
+  }
+ },
+ {
+  "name": "resident number, separator ' -'",
+  "kind": "body",
+  "row": "주민등록번호 900101 -1234567\n",
+  "n": 1,
+  "action": "hold",
+  "counts": {
+   "kr_rrn": 1
+  }
+ },
+ {
+  "name": "resident number, separator '- '",
+  "kind": "body",
+  "row": "주민등록번호 900101- 1234567\n",
+  "n": 1,
+  "action": "hold",
+  "counts": {
+   "kr_rrn": 1
+  }
+ },
+ {
+  "name": "resident number, separator '  -  '",
+  "kind": "body",
+  "row": "주민등록번호 900101  -  1234567\n",
+  "n": 1,
+  "action": "hold",
+  "counts": {
+   "kr_rrn": 1
+  }
+ },
+ {
+  "name": "resident number, one value in two forms",
+  "kind": "body",
+  "row": "주민등록번호 900101 - 1234567\n주민등록번호 900101-1234567\n",
+  "n": 1,
+  "action": "hold",
+  "counts": {
+   "kr_rrn": 1
+  }
+ },
+ {
+  "name": "spaced number with an impossible date",
+  "kind": "body",
+  "row": "번호 901301 - 1234567\n번호 900132 - 1234567\n번호 900101 - 9234567\n",
+  "n": 1,
+  "action": "allow",
+  "none": [
+   "kr_rrn"
+  ]
+ },
+ {
+  "name": "300 customers with addresses",
+  "kind": "csv",
+  "row": "고객{1+i},cust{1+i}@example.com,서울시 강남구 {1+i}\n",
+  "n": 300,
+  "action": "hold",
+  "counts": {
+   "email_address": 300,
+   "pii_combination": 1
+  }
+ },
+ {
+  "name": "200 addresses",
+  "kind": "body",
+  "row": "cust{1+i}@example.com\n",
+  "n": 200,
+  "action": "hold",
+  "counts": {
+   "pii_combination": 1
+  }
+ },
+ {
+  "name": "199 addresses",
+  "kind": "body",
+  "row": "cust{1+i}@example.com\n",
+  "n": 199,
+  "action": "allow",
+  "none": [
+   "pii_combination"
+  ]
+ },
+ {
+  "name": "one address in many spellings",
+  "kind": "body",
+  "row": "{A|a}{B|B|b}c{1+i}@Example.com abc{1+i}@example.com\n",
+  "n": 110,
+  "action": "allow",
+  "none": [
+   "pii_combination"
+  ]
+ },
+ {
+  "name": "quoted thread, 50 addresses",
+  "kind": "body",
+  "row": "> From: 담당자{1+i} <person{1+i}@partner.example.com>\n",
+  "n": 50,
+  "action": "allow",
+  "counts": {
+   "email_address": 50
+  },
+  "none": [
+   "pii_combination"
+  ]
+ },
+ {
+  "name": "tax invoice list",
+  "kind": "body",
+  "head": "세금계산서 발행 대상 거래처\n",
+  "row": "거래처{1+i} {120-81-10005|127-82-11375|134-83-12743|141-84-14111|148-85-15480|155-86-16859|162-87-18226|169-88-19596|176-81-20961|183-82-22339|190-83-23707|197-84-25076|204-85-26443|211-86-27812|218-87-29180|225-88-30552|232-81-31924|239-82-33293|246-83-34661|253-84-36039|260-85-37407|267-86-38777|274-87-40147|281-88-41516|288-81-42889}\n",
+  "n": 25,
+  "action": "notify",
+  "counts": {
+   "kr_biz_reg": 25
+  },
+  "none": [
+   "pii_combination",
+   "bank_account"
+  ]
+ },
+ {
+  "name": "tax invoice list",
+  "kind": "xlsx",
+  "head": "거래처명\t사업자등록번호\n",
+  "row": "거래처{1+i}\t{120-81-10005|127-82-11375|134-83-12743|141-84-14111|148-85-15480|155-86-16859|162-87-18226|169-88-19596|176-81-20961|183-82-22339|190-83-23707|197-84-25076|204-85-26443|211-86-27812|218-87-29180|225-88-30552|232-81-31924|239-82-33293|246-83-34661|253-84-36039|260-85-37407|267-86-38777|274-87-40147|281-88-41516|288-81-42889}\n",
+  "n": 25,
+  "action": "notify",
+  "counts": {
+   "kr_biz_reg": 25
+  },
+  "none": [
+   "pii_combination",
+   "bank_account"
+  ]
+ },
+ {
+  "name": "business signature",
+  "kind": "body",
+  "row": "감사합니다.\n(주)한빛 | 사업자등록번호 214-86-18758 | 법인등록번호 110111-0012346\n입금계좌 신한은행 110-123-456789\n",
+  "n": 1,
+  "action": "notify",
+  "none": [
+   "pii_combination"
+  ]
+ },
+ {
+  "name": "formula glued to a resident number",
+  "kind": "xlsx",
+  "head": "성명\t값\n",
+  "row": "홍길동\t=B2&\"-\"&C2=>900101-1234567\n",
+  "n": 1,
+  "action": "hold",
+  "counts": {
+   "kr_rrn": 1
+  }
+ },
+ {
+  "name": "formula glued to a card number",
+  "kind": "xlsx",
+  "head": "성명\t값\n",
+  "row": "홍길동\t=B2=>4111-1111-1111-1111\n",
+  "n": 1,
+  "action": "hold",
+  "counts": {
+   "credit_card": 1
+  }
+ },
+ {
+  "name": "formula beside mobiles",
+  "kind": "xlsx",
+  "head": "이름\t연락처\n",
+  "row": "고객{1+i}\t=B{2+i}=>10{2000+i}{3000+i}\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 30
+  }
+ },
+ {
+  "name": "Word non-breaking hyphen",
+  "kind": "docx",
+  "row": "주민등록번호 900101‑1234567\n",
+  "n": 1,
+  "action": "hold",
+  "counts": {
+   "kr_rrn": 1
+  }
+ },
+ {
+  "name": "document number shaped like a licence",
+  "kind": "body",
+  "row": "견적번호 24-12-000123-01\n입금계좌: 신한은행 110-123-456789\n",
+  "n": 1,
+  "action": "notify",
+  "counts": {
+   "bank_account": 1
+  },
+  "none": [
+   "kr_driver_license",
+   "pii_combination"
+  ]
+ },
+ {
+  "name": "licence and account",
+  "kind": "body",
+  "row": "운전면허번호 11-12-345678-90\n입금계좌: 신한은행 110-123-456789\n",
+  "n": 1,
+  "action": "hold",
+  "counts": {
+   "kr_driver_license": 1,
+   "pii_combination": 1
+  }
+ },
+ {
+  "name": "licence list",
+  "kind": "xlsx",
+  "head": "성명\t주소\t면허번호\n",
+  "row": "직원{1+i}\t서울특별시 강남구 테헤란로 {100+i} 한빛빌딩 본관\t11-12-{345678+i}-90\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "kr_driver_license": 30
+  }
+ },
+ {
+  "name": "licence list, English",
+  "kind": "csv",
+  "head": "Name,License No\n",
+  "row": "Driver{1+i},11-12-{345678+i}-90\n",
+  "n": 30,
+  "action": "hold",
+  "counts": {
+   "kr_driver_license": 30
+  }
+ },
+ {
+  "name": "payroll-libreoffice.xlsx",
+  "kind": "file",
+  "action": "hold",
+  "counts": {
+   "bank_account": 30
+  }
+ },
+ {
+  "name": "customers-libreoffice.xlsx",
+  "kind": "file",
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 100
+  }
+ },
+ {
+  "name": "customers-libreoffice.ods",
+  "kind": "file",
+  "action": "hold",
+  "counts": {
+   "kr_mobile": 100
+  }
+ }
+]

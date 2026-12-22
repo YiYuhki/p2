@@ -6,6 +6,8 @@
 //! ([`extract`]). OCR, PDF, HWP 5 and 7z/RAR extraction are Go-only; those
 //! files are reported uninspectable.
 
+mod columns;
+mod context;
 pub mod detectors;
 pub mod extract;
 pub mod scan;

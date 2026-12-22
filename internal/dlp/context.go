@@ -1,0 +1,337 @@
+package dlp
+
+import (
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// What surrounds a number decides whether it is a mobile number, an account
+// or a reference. rust/src/dlp/context.rs holds the same rules; both are
+// tested with testdata/detection/cases.json.
+
+// ctxVerdict is what Detector.Check says about one candidate value.
+type ctxVerdict int
+
+const (
+	// ctxReject: the surroundings show it is something else.
+	ctxReject ctxVerdict = iota
+	// ctxPending: nothing says what it is. It counts when its column's
+	// header does, or once a value of the same shape is confirmed in the
+	// same location.
+	ctxPending
+	ctxConfirmed
+)
+
+// ---- mobile numbers ----
+
+// findMobiles finds mobile numbers: 01X-XXX(X)-XXXX, and the international
+// form (+82 10-..., +82-10-..., +82 (0)10 ..., +8210...). Groups are joined
+// by nothing or by up to 3 of space, '-' and '.', at most one of them not a
+// space.
+func findMobiles(text string, emit func(start, end int, needContext bool)) {
+	n := len(text)
+	for i := 0; i < n; i++ {
+		c := text[i]
+		if c != '0' && c != '+' || i > 0 && isDigitByte(text[i-1]) {
+			continue
+		}
+		p := i
+		if c == '+' {
+			if !strings.HasPrefix(text[i:], "+82") {
+				continue
+			}
+			p += 3
+			for k := 0; k < 3 && p < n && strings.IndexByte(" .-)", text[p]) >= 0; k++ {
+				p++
+			}
+			if strings.HasPrefix(text[p:], "(0)") {
+				p += 3
+				for k := 0; k < 2 && p < n && strings.IndexByte(" .-", text[p]) >= 0; k++ {
+					p++
+				}
+			} else if p < n && text[p] == '0' {
+				p++
+			}
+		} else {
+			p++
+		}
+		if end := mobileEnd(text, p); end > 0 {
+			emit(i, end, false)
+			i = end - 1
+		}
+	}
+}
+
+// mobileEnd returns the end of a mobile number whose carrier code without
+// its 0 (10, 11, 16...) starts at p, or 0.
+func mobileEnd(text string, p int) int {
+	if p+2 > len(text) || text[p] != '1' || strings.IndexByte("016789", text[p+1]) < 0 {
+		return 0
+	}
+	run := func(p int) int {
+		q := p
+		for q < len(text) && q-p < 9 && isDigitByte(text[q]) {
+			q++
+		}
+		return q
+	}
+	a := skipGroupSep(text, p+2)
+	b := run(a)
+	switch b - a {
+	case 7, 8:
+		return b
+	case 3, 4:
+		if c := skipGroupSep(text, b); c > b {
+			if d := run(c); d-c == 4 {
+				return d
+			}
+		}
+	}
+	return 0
+}
+
+func skipGroupSep(text string, p int) int {
+	punct := 0
+	for q := p; q < len(text) && q-p <= 3; q++ {
+		switch text[q] {
+		case ' ':
+			continue
+		case '-', '.':
+			if punct++; punct <= 1 {
+				continue
+			}
+		}
+		return q
+	}
+	return p
+}
+
+// mobileKey is the domestic form of a mobile number, digits only: the same
+// number written in several ways is one value.
+func mobileKey(v string) string {
+	d := digits(v)
+	if strings.HasPrefix(v, "+") {
+		d = strings.TrimPrefix(d, "82")
+	}
+	if !strings.HasPrefix(d, "0") {
+		d = "0" + d
+	}
+	return d
+}
+
+// ---- accounts and licences ----
+
+// checkAccount decides whether an account-shaped value is an account.
+func checkAccount(d *Detector, text, lower string, start, end int) ctxVerdict {
+	label, numbered := labelBefore(lower, start)
+	if afterCountryCode(text, start) || isRefLabel(label, numbered) {
+		return ctxReject
+	}
+	bank := besideShortBankName(text, start, end)
+	if startsWithDate(text[start:end]) && !bank && !isAccountLabel(label) {
+		return ctxReject
+	}
+	if bank || hasContext(text, lower, start, end, d.Context) {
+		return ctxConfirmed
+	}
+	return ctxPending
+}
+
+// checkLicence does the same for driver licence numbers, whose shape
+// document numbers share.
+func checkLicence(d *Detector, text, lower string, start, end int) ctxVerdict {
+	if label, numbered := labelBefore(lower, start); isRefLabel(label, numbered) {
+		return ctxReject
+	}
+	if hasContext(text, lower, start, end, d.Context) {
+		return ctxConfirmed
+	}
+	return ctxPending
+}
+
+// numberShape is v with every digit replaced, so values compare by layout.
+func numberShape(v string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= '0' && r <= '9' {
+			return '9'
+		}
+		return r
+	}, v)
+}
+
+// startsWithDate reports a value whose first groups read as a date: a year
+// (1990-2049), then MM or MMDD ("2026-1101-100000", "2026-11-000123"; day
+// 00 is accepted, serial numbers have it). "2012-345-678901" and
+// "2012-34-567890" are not dates.
+func startsWithDate(v string) bool {
+	g := strings.Split(v, "-")
+	if len(g) < 3 || len(g[0]) != 4 || g[0] < "1990" || g[0] > "2049" {
+		return false
+	}
+	switch m := g[1]; len(m) {
+	case 2:
+		return m >= "01" && m <= "12"
+	case 4:
+		return m[:2] >= "01" && m[:2] <= "12" && m[2:] <= "31"
+	}
+	return false
+}
+
+// afterCountryCode reports a value that is the rest of an international
+// phone number ("+82-10-...", "+82 (0)10-...", "+1 415-...").
+func afterCountryCode(text string, start int) bool {
+	p := start
+	back := func(set string, limit int) {
+		for k := 0; k < limit && p > 0 && strings.IndexByte(set, text[p-1]) >= 0; k++ {
+			p--
+		}
+	}
+	back(" .-", 2)
+	if strings.HasSuffix(text[:p], "(0)") {
+		p -= 3
+	}
+	back(" .-)", 3)
+	back("0123456789", 3)
+	return p > 0 && text[p-1] == '+'
+}
+
+// labelSeps may stand between a label and its value ("거래번호: ", "ref #").
+const labelSeps = " \t\x1f:#.([=\"'-/_"
+
+func trimLabelSeps(s string) string {
+	for {
+		t := strings.TrimSuffix(strings.TrimRight(s, labelSeps), "：")
+		if t == s {
+			return s
+		}
+		s = t
+	}
+}
+
+// labelWindow bounds the text looked at for a label right before a value.
+const labelWindow = 64
+
+// maxLabelTags and maxTagLen bound the markup skipped before a value.
+const (
+	maxLabelTags = 12
+	maxTagLen    = 256
+)
+
+// labelBefore returns the text directly before a value, without separators
+// and without a word for "number", and whether there was one. In HTML source
+// the markup between them is skipped, up to a line or row of the document.
+func labelBefore(lower string, start int) (label string, numbered bool) {
+	p := start
+	for range maxLabelTags {
+		q := p
+		for q > 0 && p-q < maxTagLen && strings.IndexByte(" \t\r\n", lower[q-1]) >= 0 {
+			q--
+		}
+		if q == 0 || lower[q-1] != '>' {
+			break
+		}
+		lo := max(0, q-maxTagLen)
+		i := strings.LastIndexByte(lower[lo:q], '<')
+		if i < 0 {
+			break
+		}
+		tag := strings.TrimPrefix(lower[lo+i+1:q], "/")
+		if strings.HasPrefix(tag, "br") || strings.HasPrefix(tag, "tr") {
+			break
+		}
+		p = lo + i
+	}
+	if p < start {
+		p = len(strings.TrimRight(lower[:p], " \t\r\n"))
+	}
+	return splitLabel(lower[max(0, p-labelWindow):p])
+}
+
+func splitLabel(s string) (label string, numbered bool) {
+	s = trimLabelSeps(s)
+	for _, w := range []string{"번호는", "번호", "코드", "number", "num", "no", "id"} {
+		if endsWithWord(s, w) {
+			return trimLabelSeps(s[:len(s)-len(w)]), true
+		}
+	}
+	return s, false
+}
+
+// endsWithWord reports that s ends with w; an ASCII w must be a whole word.
+func endsWithWord(s, w string) bool {
+	if !strings.HasSuffix(s, w) {
+		return false
+	}
+	i := len(s) - len(w)
+	return w[0] >= utf8.RuneSelf || i == 0 || !isASCIILetter(s[i-1])
+}
+
+func endsWithAny(s string, words []string) bool {
+	for _, w := range words {
+		if endsWithWord(s, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// refWords name a reference number by themselves, refNumberWords only
+// together with a word for "number" ("거래번호" is one, "거래" is not).
+var (
+	refWords = []string{"전표", "송장", "운송장", "인보이스", "청구서", "견적서", "발주서", "계약서", "영수증",
+		"세금계산서", "참조", "ref", "refno", "reference", "order", "orderno", "invoice", "invoiceno", "inv", "receipt",
+		"tracking", "transaction", "txn", "voucher", "shipment", "waybill", "awb", "ticket", "quote", "quotation",
+		"contract", "document", "doc", "po", "serial"}
+	refNumberWords = []string{"거래", "주문", "접수", "문서", "관리", "승인", "예약", "계약", "견적", "발주", "청구",
+		"품의", "배송", "등기", "고객", "회원", "신청", "요청", "처리", "일련", "제품", "상품", "결제", "이체", "사건"}
+	accountLabels = []string{"계좌", "은행", "뱅크", "농협", "신한", "수협", "신협", "우체국", "새마을", "새마을금고",
+		"토스", "kb", "ibk", "account", "acct", "a/c"}
+)
+
+func isRefLabel(label string, numbered bool) bool {
+	return endsWithAny(label, refWords) || numbered && endsWithAny(label, refNumberWords)
+}
+
+func isAccountLabel(label string) bool { return endsWithAny(label, accountLabels) }
+
+// shortBankNames are bank names that are also ordinary words (우리 "we",
+// 하나 "one", 기업 "company"): they only count as a whole cell or word
+// directly beside an account-shaped value.
+var shortBankNames = []string{"국민", "우리", "하나", "기업"}
+
+// maxBankGap bounds the separators between a bank name and its account.
+const maxBankGap = 24
+
+func besideShortBankName(text string, start, end int) bool {
+	p := start
+	for p > 0 && start-p < maxBankGap && strings.IndexByte(" \t\x1f\r\n,|\"':([-/", text[p-1]) >= 0 {
+		p--
+	}
+	if p < start {
+		for _, w := range shortBankNames {
+			if !strings.HasSuffix(text[:p], w) {
+				continue
+			}
+			// "한빛기업" and "(주)하나" are company names.
+			r, size := utf8.DecodeLastRuneInString(text[:p-len(w)])
+			return size == 0 || r != ')' && r != '㈜' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		}
+	}
+	// After the value the name must fill its cell: "... 하나 더" does not.
+	p = end
+	for p < len(text) && p-end < maxBankGap && strings.IndexByte(" \t\x1f\r\n,|\"'(/", text[p]) >= 0 {
+		p++
+	}
+	gap := text[end:p]
+	if nl := strings.LastIndexByte(gap, '\n'); gap == "" || nl >= 0 && strings.IndexByte(gap, cellSep[0]) < nl {
+		return false // the name starts the next row
+	}
+	for _, w := range shortBankNames {
+		if strings.HasPrefix(text[p:], w) {
+			rest := strings.TrimLeft(text[p+len(w):min(len(text), p+len(w)+maxBankGap)], " ")
+			return rest == "" || strings.IndexByte("\t\x1f\r\n,|)\"'/;", rest[0]) >= 0
+		}
+	}
+	return false
+}

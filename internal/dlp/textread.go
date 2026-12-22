@@ -19,7 +19,7 @@ import (
 func textReadings(mt string, params map[string]string, b []byte, htmlDoc bool) []string {
 	rs := mimeproc.DecodeTextReadings(params["charset"], b)
 	for i := range rs {
-		rs[i] = stripCellSep(rs[i])
+		rs[i] = plainSeparators(stripCellSep(rs[i]))
 	}
 	var extra []string
 	if mt == "text/plain" && strings.EqualFold(strings.TrimSpace(params["format"]), "flowed") {
@@ -38,9 +38,27 @@ func textReadings(mt string, params map[string]string, b []byte, htmlDoc bool) [
 		if strings.TrimSpace(r) == "" {
 			continue
 		}
-		rs = appendDistinct(rs, r)
+		rs = appendDistinct(rs, plainSeparators(r))
 	}
 	return rs
+}
+
+// separatorReplacer maps Unicode spaces (NBSP, ...) to ' ' and dash variants
+// to '-', the separators the number patterns know.
+var separatorReplacer = strings.NewReplacer(
+	"\u00a0", " ", "\u1680", " ", "\u2000", " ", "\u2001", " ", "\u2002", " ", "\u2003", " ", "\u2004", " ",
+	"\u2005", " ", "\u2006", " ", "\u2007", " ", "\u2008", " ", "\u2009", " ", "\u200a", " ", "\u202f", " ",
+	"\u205f", " ", "\u3000", " ",
+	"\u2010", "-", "\u2011", "-", "\u2012", "-", "\u2013", "-", "\u2014", "-", "\u2015", "-", "\u2043", "-",
+	"\u2212", "-", "\ufe58", "-", "\ufe63", "-", "\uff0d", "-")
+
+// plainSeparators writes the spaces and dashes of s as ASCII ones, as the
+// Rust scanner does.
+func plainSeparators(s string) string {
+	if isASCII(s) {
+		return s
+	}
+	return separatorReplacer.Replace(s)
 }
 
 // appendDistinct adds r to rs unless a reading already holds it.
@@ -85,9 +103,14 @@ var htmlBlockTags = map[string]bool{
 // form fields), hidden the comments and script/style contents. Linear in
 // len(s).
 func htmlReadings(s string) (text, attrs, hidden string) {
-	var tb, ab, hb strings.Builder
+	var ab, hb strings.Builder
+	var tb []byte
+	cellAt := 0 // where the open table cell's text starts in tb
 	z := html.NewTokenizer(strings.NewReader(s))
 	inHidden := ""
+	// edge: at the start of a table row or cell, or after a cell. White
+	// space there is not displayed, and a line break would split the row.
+	edge := false
 	for {
 		tt := z.Next()
 		switch tt {
@@ -95,16 +118,20 @@ func htmlReadings(s string) (text, attrs, hidden string) {
 			if z.Err() != io.EOF {
 				// The tokenizer only fails on read errors (none from a
 				// strings.Reader) or a buffer limit (none is set).
-				tb.WriteString(" ")
+				tb = append(tb, ' ')
 			}
-			return tb.String(), ab.String(), hb.String()
+			return string(tb), ab.String(), hb.String()
 		case html.TextToken:
 			t := stripCellSep(string(z.Text()))
 			if inHidden != "" {
 				hb.WriteString(t)
 				hb.WriteByte('\n')
-			} else {
-				tb.WriteString(t)
+			} else if !edge || strings.Trim(t, " \t\r\n") != "" {
+				if edge {
+					t = strings.TrimLeft(t, " \t\r\n")
+				}
+				tb = append(tb, t...)
+				edge = false
 			}
 		case html.CommentToken:
 			hb.WriteString(stripCellSep(string(z.Text())))
@@ -127,10 +154,23 @@ func htmlReadings(s string) (text, attrs, hidden string) {
 				inHidden = tag
 			case tt == html.EndTagToken && tag == inHidden:
 				inHidden = ""
-			case tt == html.EndTagToken && (tag == "td" || tag == "th"):
-				tb.WriteString(cellSep)
-			case htmlBlockTags[tag]:
-				tb.WriteByte('\n')
+			case tag == "td" || tag == "th":
+				// The end tag is optional: "<td>a<td>b" are two cells.
+				if n := len(tb); tt == html.EndTagToken {
+					for n > cellAt && strings.IndexByte(" \t\r\n", tb[n-1]) >= 0 {
+						n--
+					}
+					tb = append(tb[:n], cellSep...)
+				} else if n > 0 && tb[n-1] != '\n' && tb[n-1] != cellSep[0] {
+					tb = append(tb, cellSep...)
+				}
+				cellAt = len(tb)
+				edge = true
+			case tag == "tr" || tag == "table":
+				tb = append(tb, '\n')
+				edge = true
+			case htmlBlockTags[tag] && !edge:
+				tb = append(tb, '\n')
 			}
 		}
 	}
