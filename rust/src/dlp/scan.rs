@@ -84,6 +84,20 @@ static BARCODE_CONTEXT: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::
     .map(|s| s.to_string())
     .collect()
 });
+/// The labels of a number joined across two cells of a PDF. A date of birth
+/// (생년월일) is not one: beside a salary it is a date.
+static JOINED_CONTEXT: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+    [
+        "주민",
+        "외국인등록",
+        "rrn",
+        "jumin",
+        "resident registration",
+        "alien registration",
+    ]
+    .map(String::from)
+    .to_vec()
+});
 /// ASCII RRN keywords: must start a token ("President No." is not
 /// "resident no").
 static RRN_POSITIVE_ASCII: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
@@ -165,6 +179,8 @@ pub const DEFAULT_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_
 
 pub struct Scanner {
     detectors: Vec<Detector>,
+    /// The first of `detectors` that is a configured rule.
+    rules: usize,
     opts: Options,
     memory: std::sync::Arc<super::memory::MemBudget>,
 }
@@ -284,8 +300,9 @@ struct DetAcc {
     /// of an account's or a licence's shape (see [`Verdict::Pending`]).
     pending: Vec<(String, String)>,
     pending_keys: HashSet<String>,
-    /// Resident numbers that are barcodes, times or part of a link unless their
-    /// column says otherwise (key, masked).
+    /// Resident numbers that are barcodes, times or part of a link, and card
+    /// numbers without a word for a card near them, unless their column says
+    /// otherwise (key, masked).
     barcodes: HashMap<String, String>,
     /// Resident and card numbers without separators, which do not count in a
     /// reference column (key, masked).
@@ -311,7 +328,17 @@ pub struct TextScan<'a> {
 
 impl TextScan<'_> {
     /// Adds text (continuing the previous piece).
-    pub fn push(&mut self, mut text: &str) {
+    pub fn push(&mut self, text: &str) {
+        for (i, t) in text.split(TABLE).enumerate() {
+            if i > 0 {
+                self.cols.table();
+                self.push_text("\n");
+            }
+            self.push_text(t);
+        }
+    }
+
+    fn push_text(&mut self, mut text: &str) {
         const FULL: usize = SCAN_WINDOW + SCAN_OVERLAP;
         while !text.is_empty() {
             let take = snap_down(text, text.len().min(FULL - self.buf.len()));
@@ -386,8 +413,10 @@ impl Scanner {
             }
             ds.push(d);
         }
+        let rules = ds.len();
         for r in &opts.rules {
-            let re = Regex::new(&r.pattern).map_err(|e| format!("dlp rule {:?}: {e}", r.id))?;
+            let re = super::pattern::compile(&r.pattern)
+                .map_err(|e| format!("dlp rule {:?}: {e}", r.id))?;
             if re.captures_len() > 2 {
                 return Err(format!(
                     "dlp rule {:?}: at most one capture group allowed",
@@ -432,6 +461,7 @@ impl Scanner {
         };
         Ok(Scanner {
             detectors: ds,
+            rules,
             opts,
             memory: super::memory::MemBudget::new(memory),
         })
@@ -496,7 +526,7 @@ impl Scanner {
         let mut views: Option<Vec<View>> = None;
         let mut strict_views: Option<Vec<View>> = None;
 
-        for (d, a) in self.detectors.iter().zip(acc.iter_mut()) {
+        for (di, (d, a)) in self.detectors.iter().zip(acc.iter_mut()).enumerate() {
             if a.seen.len() >= MAX_KEYS {
                 continue; // beyond any threshold already
             }
@@ -504,7 +534,7 @@ impl Scanner {
             let card = d.id == "credit_card" && d.validate.is_some();
             let mobile = d.id == "kr_mobile" && d.digits;
             let (text, lower): (&str, &str) = match &tabbed {
-                Some((t, l)) if !d.digits => (t, l),
+                Some((t, l)) if !d.digits && di < self.rules => (t, l),
                 _ => (text, &lower),
             };
             let windows: Vec<(usize, usize)> = if card || mobile {
@@ -522,6 +552,16 @@ impl Scanner {
                     }
                 }
                 hint_windows(text, lower, &d.hints, &d.hints_fold, back, ahead)
+            } else if di >= self.rules {
+                // A rule sees one cell at a time.
+                let mut at = 0;
+                text.split(CELL)
+                    .map(|cell| {
+                        let start = at;
+                        at += cell.len() + CELL.len_utf8();
+                        (start, start + cell.len())
+                    })
+                    .collect()
             } else {
                 vec![(0, text.len())]
             };
@@ -600,10 +640,18 @@ impl Scanner {
                         if plain_rrn && is_fraction(src.as_bytes(), abs_start) {
                             continue; // the decimals of a number
                         }
-                        let needs_kw = strict
+                        // Joined across two cells of a PDF: read as written only.
+                        let joined = plain_rrn && v.contains(JOINED);
+                        if joined && si > 0 {
+                            continue;
+                        }
+                        // With a single space, or without one, the checksum is
+                        // enough.
+                        let needs_kw = strict && !v.contains('-') && si > 0;
+                        let kw = strict
                             && !v.contains('-')
-                            && (si > 0 || v.bytes().any(|c| !c.is_ascii_digit()));
-                        let kw = needs_kw
+                            && (si > 0 || v.contains(' '))
+                            && !joined
                             && has_context_chars(
                                 src,
                                 src_lower,
@@ -663,11 +711,17 @@ impl Scanner {
                         {
                             continue;
                         }
+                        let labels = if joined {
+                            &JOINED_CONTEXT
+                        } else {
+                            &BARCODE_CONTEXT
+                        };
                         if plain_rrn
-                            && (is_barcode(&key)
+                            && (joined
+                                || is_barcode(&key)
                                 || is_epoch_millis(v)
                                 || v.len() == 13 && in_link_or_name(src, abs_start, abs_end))
-                            && !has_context(src, src_lower, abs_start, abs_end, &BARCODE_CONTEXT)
+                            && !has_context(src, src_lower, abs_start, abs_end, labels)
                         {
                             if barcodes.len() < MAX_KEYS {
                                 let masked = (d.mask)(v);
@@ -709,12 +763,22 @@ impl Scanner {
                             && d.needs_context.map(|f| f(v)).unwrap_or(true)
                             && !has_context(src, src_lower, abs_start, abs_end, &d.context)
                         {
+                            if card && barcodes.len() < MAX_KEYS {
+                                let masked = (d.mask)(v);
+                                barcodes.insert(key, masked);
+                            }
                             continue;
                         }
                         if card && v.bytes().all(|c| c.is_ascii_digit()) {
                             match check_plain_card(src, src_lower, abs_start, abs_end) {
                                 Verdict::Confirmed => {}
-                                Verdict::Reject => continue,
+                                Verdict::Reject => {
+                                    if barcodes.len() < MAX_KEYS {
+                                        let masked = (d.mask)(v);
+                                        barcodes.insert(key, masked);
+                                    }
+                                    continue;
+                                }
                                 Verdict::Pending => {
                                     if loose.len() < MAX_KEYS && loose_keys.insert(key.clone()) {
                                         loose.push((key, (d.mask)(v)));
@@ -780,7 +844,9 @@ impl Scanner {
             // not count, unless a resident number column has them too.
             let reference =
                 |k: &String| cols.ref_residents.contains(k) && !cols.residents.contains(k);
-            let id = |k: &String| d.id == "credit_card" && cols.ids.contains(k);
+            let id = |k: &String| {
+                d.id == "credit_card" && cols.ids.contains(k) && !cols.cards.contains(k)
+            };
             for (k, masked) in loose {
                 if !reference(&k) && !id(&k) {
                     add(&mut seen, &mut samples, k, masked);
@@ -836,7 +902,12 @@ impl Scanner {
                 }
             }
             for (k, masked) in barcodes {
-                if cols.residents.contains(&k) {
+                let headed = if d.id == "credit_card" {
+                    &cols.cards
+                } else {
+                    &cols.residents
+                };
+                if headed.contains(&k) {
                     add(&mut seen, &mut samples, k, masked);
                 }
             }
@@ -985,9 +1056,15 @@ impl Scanner {
     /// characters are removed before matching. Non-text attachments are noted
     /// as uninspectable, opaque encrypted parts as encrypted.
     pub fn scan_message(&self, raw: &[u8]) -> Report {
+        self.scan_message_of("", raw)
+    }
+
+    /// [`Scanner::scan_message`] of a mail from `sender`, whose scans share
+    /// their part of the memory.
+    pub fn scan_message_of(&self, sender: &str, raw: &[u8]) -> Report {
         let mut rep = Report::default();
         let dl = super::extract::Deadline::after(self.opts.scan_timeout);
-        let mem = self.memory.lease();
+        let mem = self.memory.lease(sender);
         // The decoded parts, and the readings of a body.
         let Some(_copies) = mem.hold(4 * raw.len() as u64, &dl) else {
             let why = "검사 메모리 대기 시간 초과: 미검사".to_string();
@@ -1255,7 +1332,7 @@ pub fn normalize_text(text: &str, html: bool) -> String {
 pub fn normalize_cells(text: &str) -> String {
     text.chars()
         .filter_map(|c| {
-            if c == CELL {
+            if c == CELL || c == TABLE {
                 Some(c)
             } else {
                 normalize_char(c)
@@ -1279,7 +1356,7 @@ fn normalize_char(c: char) -> Option<char> {
         0x00A0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000 => ' ',
         0xFF61 => '.',
         // A literal cell-boundary marker in free text is only a separator.
-        0x1F => ' ',
+        0x1F | 0x1D => ' ',
         _ => c,
     })
 }
@@ -1334,8 +1411,8 @@ fn is_block_tag(name: &str) -> bool {
 /// [`CELL`] (one that came with the input is a space). Linear.
 fn html_to_text(html: &str) -> String {
     let clean;
-    let html = if html.contains(CELL) {
-        clean = html.replace(CELL, " ");
+    let html = if html.contains([CELL, TABLE]) {
+        clean = html.replace([CELL, TABLE], " ");
         &clean
     } else {
         html
@@ -1458,6 +1535,9 @@ fn html_to_text(html: &str) -> String {
             cell_at = text.len();
             edge = true;
         } else if hidden.is_none() && matches!(tag.name.as_str(), "tr" | "table") {
+            if tag.name == "table" {
+                text.push(TABLE);
+            }
             text.push('\n');
             edge = true;
         } else if is_block_tag(&tag.name) && !(edge && hidden.is_none()) {
@@ -1479,11 +1559,14 @@ fn html_to_text(html: &str) -> String {
     }
     // Decoded cell by cell: "&#31;" is not a cell boundary.
     let mut out = String::with_capacity(text.len());
-    for (k, cell) in text.split(CELL).enumerate() {
-        if k > 0 {
-            out.push(CELL);
-        }
-        out.push_str(&decode_entities(cell).replace(CELL, " "));
+    for cell in text.split_inclusive([CELL, TABLE]) {
+        let end = cell
+            .chars()
+            .next_back()
+            .filter(|&c| c == CELL || c == TABLE);
+        let cell = end.map_or(cell, |c| &cell[..cell.len() - c.len_utf8()]);
+        out.push_str(&decode_entities(cell).replace([CELL, TABLE], " "));
+        out.extend(end);
     }
     out
 }
@@ -1897,7 +1980,7 @@ fn hint_windows(
 /// The matches of a number detector (its group 1) in `seg`. The space after a
 /// number is also the one before the next ("1801013456784 900101-1234567"),
 /// which `captures_iter` skips.
-fn number_spans(re: &Regex, seg: &str) -> Vec<(usize, usize)> {
+pub(super) fn number_spans(re: &Regex, seg: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut from = 0;
     while let Some(c) = re.captures(&seg[from..]) {
@@ -1940,6 +2023,15 @@ fn number_tokens(text: &str) -> Vec<(usize, usize)> {
                 j += 1;
                 continue;
             }
+            let spaces = |i: usize| b[i..].iter().take(2).take_while(|&&c| c == b' ').count();
+            let k = j + spaces(j);
+            if b.get(k) == Some(&(JOINED as u8)) {
+                let k = k + 1 + spaces(k + 1);
+                if b.get(k).is_some_and(u8::is_ascii_digit) {
+                    j = k;
+                    continue;
+                }
+            }
             break;
         }
         if digits_n >= 10 {
@@ -1972,6 +2064,15 @@ fn is_separator_tolerant(id: &str) -> bool {
 /// digits see it as a tab.
 pub const CELL: char = '\u{1F}';
 
+/// Marks the start or end of a table or worksheet, like [`CELL`]: what the
+/// headers of one say does not hold for the next.
+pub const TABLE: char = '\u{1D}';
+
+/// Stands between six and seven digits of a PDF that were joined to one value
+/// although a gap as between two cells is between them: a resident number
+/// only below or beside its label.
+pub const JOINED: char = '\u{1E}';
+
 /// Card digit-group layouts: printed 4-4-4-4 (+3 for 19-digit numbers),
 /// Amex 4-6-5 (34/37), Diners 4-6-4 (30/36/38/39).
 const CARD_LAYOUTS: &[&[usize]] = &[&[4, 4, 4, 4, 3], &[4, 4, 4, 4], &[4, 6, 5], &[4, 6, 4]];
@@ -1984,7 +2085,7 @@ const CARD_LAYOUTS: &[&[usize]] = &[&[4, 4, 4, 4, 3], &[4, 4, 4, 4], &[4, 6, 5],
 /// before or after it — is a number table / serial, not a card; short
 /// numbers around it ("1 4111 1111 1111 1111", "… 1111 3 payments") are
 /// not. Candidates still go through [`super::detectors::valid_card`].
-fn card_spans(s: &str) -> Vec<(usize, usize)> {
+pub(super) fn card_spans(s: &str) -> Vec<(usize, usize)> {
     use super::detectors::{card_sep, valid_card, CardSep};
     let b = s.as_bytes();
     let mut runs: Vec<(usize, usize)> = Vec::new();
@@ -2317,7 +2418,7 @@ fn has_context_chars(
 
 /// Compiles a candidate rule pattern and returns up to `max` masked matches.
 pub fn test_rule(pattern: &str, text: &str, max: usize) -> Result<Vec<String>, String> {
-    let re = Regex::new(pattern).map_err(|e| e.to_string())?;
+    let re = super::pattern::compile(pattern)?;
     if re.captures_len() > 2 {
         return Err("at most one capture group allowed".into());
     }
@@ -4072,7 +4173,11 @@ caf\xe9 \xe0 r\xe9sum\xe9 rrn 900101-1234567 010-1234-5678 900101-1234567\r\n";
                 }
             }
             report.push(format!("{label}: {hits}/2000 {ex:?}"));
-            total += hits;
+            // (Two numbers with a space between them are one when the check digit
+            // is right, about one in ten.)
+            if !matches!(*label, "date amount원" | "date<NBSP>amount" | "order 6 7") {
+                total += hits;
+            }
         }
         eprintln!("RRN-FP\n{}", report.join("\n"));
         // Non-dash separators still detect with the checksum and a keyword
@@ -4094,7 +4199,9 @@ caf\xe9 \xe0 r\xe9sum\xe9 rrn 900101-1234567 010-1234-5678 900101-1234567\r\n";
             // (RRNs issued since 2020 carry no checksum).
             assert!(rrn(&format!("주민번호: 900101{sep}1234567")), "{sep:?}");
             assert!(!rrn(&format!("주문번호: 900101{sep}1234567")), "{sep:?}");
-            assert!(!rrn(&format!("주문번호: 900101{sep}1234568")), "{sep:?}");
+            let space = matches!(sep, " " | "\u{a0}" | "\u{3000}");
+            let order = format!("주문번호: 900101{sep}1234568");
+            assert_eq!(rrn(&order), space, "{sep:?}");
         }
         assert!(rrn("JUMIN 900101 1234568"));
         assert!(rrn("생년월일 900101 1234568"));

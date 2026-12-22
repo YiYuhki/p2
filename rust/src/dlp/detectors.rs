@@ -1,9 +1,11 @@
 //! Built-in DLP detectors (personal data and credentials) and their validators
 //! and maskers. Port of the Go `internal/dlp/detectors.go`. The regex crate is
-//! RE2-based like Go's regexp, so the patterns (and the explicit non-digit /
-//! non-word guards that stand in for look-around) port directly.
+//! RE2-based like Go's regexp, and [`super::pattern`] gives the patterns their
+//! meaning in Go.
 
 use regex::Regex;
+
+use super::scan::JOINED;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
@@ -600,7 +602,7 @@ fn sv(list: &[&str]) -> Vec<String> {
 
 /// Builds the list of built-in detectors.
 pub fn builtin() -> Vec<Detector> {
-    let re = |p: &str| Regex::new(p).expect("builtin regex");
+    let re = |p: &str| super::pattern::compile(p).expect("builtin regex");
     vec![
         Detector {
             id: "kr_rrn".into(),
@@ -608,7 +610,9 @@ pub fn builtin() -> Vec<Detector> {
             category: CATEGORY_PII.into(),
             severity: Severity::High,
             digits: true,
-            re: re(&format!(r"{ND}(\d{{6}}[- ]?[1-8]\d{{6}}){NDE}")),
+            re: re(&format!(
+                r"{ND}(\d{{6}}(?:[- ]?| ?{JOINED} ?)[1-8]\d{{6}}){NDE}"
+            )),
             validate: Some(valid_rrn),
             context: vec![],
             min_count: 0,

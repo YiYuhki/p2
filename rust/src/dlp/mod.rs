@@ -11,10 +11,11 @@ mod context;
 pub mod detectors;
 pub mod extract;
 pub mod memory;
+mod pattern;
 pub mod scan;
 
 pub use detectors::{Detector, Severity};
 pub use scan::{test_rule, Finding, Options, Report, Rule, Scanner};
 
 #[cfg(test)]
-pub(crate) use {columns::heads_bare_values, context::reference_lines, scan::CELL};
+pub(crate) use {columns::heads_bare_values, context::reference_lines, scan::CELL, scan::TABLE};

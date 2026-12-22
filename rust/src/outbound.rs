@@ -615,7 +615,8 @@ impl MessageProcessor for Service {
             t if t.is_zero() => MAX_SCAN_WAIT,
             t => (t + SCAN_GRACE).min(MAX_SCAN_WAIT),
         };
-        let scan = tokio::task::spawn_blocking(move || scanner.scan_message(&shared));
+        let sender = env.mail_from.to_lowercase();
+        let scan = tokio::task::spawn_blocking(move || scanner.scan_message_of(&sender, &shared));
         let report = match tokio::time::timeout(wait, scan).await {
             Ok(r) => r.map_err(|_| ProcessError::TempFail)?,
             Err(_) => {
@@ -1905,6 +1906,10 @@ mod tests {
         "/../internal/dlp/testdata/detection/"
     );
 
+    /// What Rust reads better than Go. A line "---" starts another table (a
+    /// worksheet in xlsx).
+    const OWN_CASES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/detection/cases.json");
+
     fn esc(s: &str) -> String {
         s.replace('&', "&amp;")
             .replace('<', "&lt;")
@@ -1943,39 +1948,44 @@ mod tests {
         /// sharedStrings.xml (after the sheet), numbers in place, no cell
         /// elements for empty cells; "=F=>V" is formula F with value V.
         fn xlsx(lines: &[&str]) -> Vec<u8> {
-            let (mut sheet, mut sst) = (String::new(), String::new());
+            let (mut sheet_texts, mut sst) = (String::new(), String::new());
             let mut index = std::collections::HashMap::new();
             for (r, line) in lines.iter().enumerate() {
-                sheet += &format!("<row r=\"{}\">", r + 1);
+                if *line == "---" {
+                    sheet_texts.push('\u{C}');
+                    continue;
+                }
+                sheet_texts += &format!("<row r=\"{}\">", r + 1);
                 for (i, v) in case_cells(line).into_iter().enumerate() {
                     let at = format!("{}{}", (b'A' + i as u8) as char, r + 1);
                     if v.is_empty() {
                     } else if let Some((f, val)) = v.split_once("=>") {
-                        sheet += &format!(
+                        sheet_texts += &format!(
                             "<c r=\"{at}\" t=\"str\"><f>{}</f><v>{}</v></c>",
                             esc(&f[1..]),
                             esc(val)
                         );
                     } else if !v.starts_with('0') && v.bytes().all(|c| c.is_ascii_digit()) {
-                        sheet += &format!("<c r=\"{at}\"><v>{v}</v></c>");
+                        sheet_texts += &format!("<c r=\"{at}\"><v>{v}</v></c>");
                     } else {
                         let next = index.len();
                         let k = *index.entry(v).or_insert(next);
                         if k == next {
                             sst += &format!("<si><t>{}</t></si>", esc(v));
                         }
-                        sheet += &format!("<c r=\"{at}\" t=\"s\"><v>{k}</v></c>");
+                        sheet_texts += &format!("<c r=\"{at}\" t=\"s\"><v>{k}</v></c>");
                     }
                 }
-                sheet += "</row>";
+                sheet_texts += "</row>";
             }
-            let sheet = format!("<worksheet><sheetData>{sheet}</sheetData></worksheet>");
+            let sheet = |s| format!("<worksheet><sheetData>{s}</sheetData></worksheet>");
+            let sheet = |(i, s)| (format!("xl/worksheets/sheet{}.xml", i + 1), sheet(s));
+            let sheets: Vec<_> = sheet_texts.split('\u{C}').enumerate().map(sheet).collect();
             let sst = format!("<sst>{sst}</sst>");
-            crate::dlp::extract::tests::build_zip(&[
-                ("[Content_Types].xml", CASE_TYPES.as_bytes()),
-                ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
-                ("xl/sharedStrings.xml", sst.as_bytes()),
-            ])
+            let mut parts = vec![("[Content_Types].xml", CASE_TYPES.as_bytes())];
+            parts.extend(sheets.iter().map(|(n, s)| (n.as_str(), s.as_bytes())));
+            parts.push(("xl/sharedStrings.xml", sst.as_bytes()));
+            crate::dlp::extract::tests::build_zip(&parts)
         }
 
         fn docx(lines: &[&str]) -> Vec<u8> {
@@ -1986,6 +1996,13 @@ mod tests {
             let mut b = String::new();
             let mut table = false;
             for line in lines {
+                if *line == "---" {
+                    if table {
+                        b += "</w:tbl>";
+                    }
+                    table = false;
+                    continue;
+                }
                 let row = line.contains('\t');
                 if row != table {
                     b += if row { "<w:tbl>" } else { "</w:tbl>" };
@@ -2012,7 +2029,10 @@ mod tests {
         }
 
         fn message(&self) -> String {
-            let text = self.text();
+            let mut text = self.text();
+            if !matches!(self.kind.as_str(), "xlsx" | "docx" | "html") {
+                text = text.replace("---\n", "");
+            }
             let lines: Vec<&str> = text
                 .strip_suffix('\n')
                 .unwrap_or(&text)
@@ -2040,6 +2060,10 @@ mod tests {
                 "html" => {
                     let mut b = String::from("<html><body>\n<table>\n");
                     for line in &lines {
+                        if *line == "---" {
+                            b += "</table>\n<table>\n";
+                            continue;
+                        }
                         b += " <tr>\n";
                         for v in line.split('\t') {
                             b += &format!("  <td width=\"64\">\n   <p>{}</p>\n  </td>\n", esc(v));
@@ -2074,8 +2098,11 @@ mod tests {
     /// The shared table with the default thresholds and actions.
     #[test]
     fn detection_table() {
-        let raw = std::fs::read(format!("{DETECTION_DIR}cases.json")).unwrap();
-        let cases: Vec<DetectionCase> = serde_json::from_slice(&raw).unwrap();
+        let read = |f: &str| -> Vec<DetectionCase> {
+            serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap()
+        };
+        let mut cases = read(&format!("{DETECTION_DIR}cases.json"));
+        cases.extend(read(OWN_CASES));
         let cfg = crate::config::Dlp::default();
         let s = Scanner::new(cfg.scanner_options()).unwrap();
         let p = policy(ACTION_HOLD);
@@ -2165,6 +2192,101 @@ mod tests {
             parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
         });
         let shown = failed[..failed.len().min(40)].join("\n");
+        assert!(failed.is_empty(), "{} in all\n{shown}", failed.len());
+    }
+
+    /// No table hides personal data in the table after it, however their
+    /// columns match and whatever tells them apart.
+    #[test]
+    fn tables_hide_nothing_in_the_next() {
+        use crate::dlp::{CELL, TABLE};
+        let mut cases: Vec<DetectionCase> = Vec::new();
+        for f in [&format!("{DETECTION_DIR}cases.json"), OWN_CASES] {
+            let read = std::fs::read(f).unwrap();
+            cases.extend(serde_json::from_slice::<Vec<_>>(&read).unwrap());
+        }
+        let mut texts = std::collections::BTreeSet::new();
+        for mut c in cases {
+            if c.kind != "file" && c.head.contains('\t') && !c.counts.is_empty() {
+                c.n = c.n.min(12);
+                let text = c.text();
+                texts.insert(text.rsplit("---\n").next().unwrap_or("").to_string());
+            }
+        }
+        let texts: Vec<String> = texts.into_iter().collect();
+        // Every header that excludes or finds something, in each of the first
+        // columns.
+        let mut before = Vec::new();
+        for (head, value) in [
+            ("주문번호", 2605123250000u64),
+            ("계약서", 2605123250000),
+            ("ID", 1000000),
+            ("order_id", 4512345678901230),
+            ("송장", 600012345678),
+            ("금액", 12345678),
+            ("계좌번호", 110234567801),
+            ("전화", 1023456701),
+            ("주민등록번호", 2605123250000),
+            ("비고", 12345678),
+        ] {
+            for col in 0..3 {
+                let row = |v: &str, word: &str| {
+                    let cells = (0..3).map(|i| if i == col { v } else { word });
+                    cells.collect::<Vec<_>>().join("\t") + "\n"
+                };
+                let rows = (0..3).map(|i| row(&(value + i).to_string(), "가"));
+                before.push(row(head, "이름") + &rows.collect::<String>());
+            }
+        }
+        const NAMED: &[&str] = &[
+            "카드", "card", "주민", "계좌", "휴대", "전화", "연락", "면허",
+        ];
+        let s = Scanner::new(Default::default()).unwrap();
+        let counts = |text: &str| -> std::collections::HashMap<String, usize> {
+            let found = s.scan_text("t", text);
+            found.into_iter().map(|f| (f.detector, f.count)).collect()
+        };
+        let check = |text: &String| -> Vec<String> {
+            let mut failed = Vec::new();
+            for (delim, gap) in [
+                (CELL, TABLE.to_string()),
+                ('\t', String::new()),
+                ('\t', "\n".into()),
+                (',', "\n".into()),
+            ] {
+                // With nothing in between, only a header of other columns or of
+                // personal data starts another table.
+                let head = text.lines().next().unwrap_or("");
+                if gap.is_empty()
+                    && head.split('\t').count() == 3
+                    && !NAMED.iter().any(|w| head.contains(w))
+                {
+                    continue;
+                }
+                let text = text.replace('\t', &delim.to_string());
+                let want = counts(&text);
+                for b in &before {
+                    let got = counts(&(b.replace('\t', &delim.to_string()) + &gap + &text));
+                    for (id, n) in &want {
+                        let found = got.get(id).copied().unwrap_or(0);
+                        if found < *n {
+                            failed.push(format!(
+                                "{b:?}, {gap:?}, before {text:?}: {id} {found}, want {n}"
+                            ));
+                        }
+                    }
+                }
+            }
+            failed
+        };
+        let failed: Vec<String> = std::thread::scope(|sc| {
+            let parts: Vec<_> = texts
+                .chunks(texts.len().div_ceil(4))
+                .map(|part| sc.spawn(|| part.iter().flat_map(check).collect::<Vec<_>>()))
+                .collect();
+            parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+        });
+        let shown = failed[..failed.len().min(25)].join("\n");
         assert!(failed.is_empty(), "{} in all\n{shown}", failed.len());
     }
 }

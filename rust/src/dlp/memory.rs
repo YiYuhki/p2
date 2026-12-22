@@ -1,28 +1,125 @@
 //! A process-wide limit on the decompressed data all scans hold in memory
 //! together (weighted by size). The limits of one message
 //! ([`super::extract::Limits`]) do not add up to one: twenty messages of 1 MB
-//! may each hold hundreds of MB. The same as the Go internal/dlp/membudget.go.
+//! may each hold hundreds of MB.
 //!
-//! A scan takes memory piece by piece as it unpacks (nested archives), so
-//! scans that each hold some and wait for more could wait for each other
-//! forever. One of the waiting scans is therefore let through whatever is in
-//! use (the elder); it finishes, and the next one takes its place. The memory
-//! in use is thus at most the budget and what one message may take.
+//! - What a scan holds up to [`SMALL`] comes from a reserve of its own and is
+//!   there at once: ordinary mail never waits for the large scans.
+//! - The rest waits its turn. The scans of one sender hold at most half of the
+//!   budget while others wait, and of those who wait, the sender holding the
+//!   least goes first; so one sender's scans wait for each other, not the
+//!   others for them.
+//! - A scan takes memory piece by piece as it unpacks (nested archives), so
+//!   scans that each hold some and wait for more could wait for each other
+//!   forever. One of the waiting scans is therefore let through whatever is in
+//!   use (the elder); it finishes, and the next one takes its place.
+//!
+//! The memory in use is thus at most the reserve, the budget and what one
+//! message may take.
 
-use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use super::extract::Deadline;
 
+/// What a scan may hold without waiting.
+pub const SMALL: u64 = 16 << 20;
+/// What all scans together may hold that way: about as many as run at a time.
+const RESERVE: u64 = 64 * SMALL;
+
 #[derive(Debug, Default)]
 struct State {
+    /// Bytes in use of the budget, and of the reserve.
     used: u64,
+    reserve: u64,
     elder: Option<u64>,
-    /// Leases waiting, in order.
-    waiting: VecDeque<u64>,
+    scans: HashMap<u64, Scan>,
+    /// Bytes of the budget each sender holds.
+    senders: HashMap<String, u64>,
+    /// Requests in order.
+    waiting: Vec<Waiting>,
     next_id: u64,
+}
+
+#[derive(Debug)]
+struct Scan {
+    sender: String,
+    held: u64,
+    /// Of the reserve.
+    small: u64,
+}
+
+#[derive(Debug)]
+struct Waiting {
+    request: u64,
+    scan: u64,
+    n: u64,
+}
+
+impl State {
+    fn id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    /// The request that is served next, if there is room for it.
+    fn next(&mut self, size: u64) -> Option<u64> {
+        let of = |w: &Waiting| {
+            let scan = self.scans.get(&w.scan);
+            let sender = scan.map_or("", |s| s.sender.as_str());
+            let held = scan.map_or(0, |s| s.held);
+            (sender, held, self.senders.get(sender).copied().unwrap_or(0))
+        };
+        // (More of a sender only matters when there are others.)
+        let shared = self.waiting.iter().map(|w| of(w).0);
+        let shared = shared.collect::<HashSet<_>>().len() > 1;
+        let fits = |w: &&Waiting| {
+            self.elder == Some(w.scan)
+                || self.used.saturating_add(w.n) <= size
+                    && (!shared || of(w).2.saturating_add(w.n) <= size / 2)
+        };
+        // Of one sender, a scan that holds memory goes before those that hold
+        // none: it has to finish to give it back.
+        let order = |w: &&Waiting| {
+            let (_, held, sender) = of(w);
+            (sender, held == 0, w.request)
+        };
+        if let Some(w) = self.waiting.iter().filter(fits).min_by_key(order) {
+            return Some(w.request);
+        }
+        if self.elder.is_none() {
+            let w = self.waiting.iter().min_by_key(order)?;
+            let (scan, request) = (w.scan, w.request);
+            self.elder = Some(scan);
+            return Some(request);
+        }
+        None
+    }
+
+    fn take(&mut self, id: u64, n: u64) {
+        if let Some(s) = self.scans.get_mut(&id) {
+            s.held += n;
+            self.used += n;
+            *self.senders.entry(s.sender.clone()).or_default() += n;
+        }
+    }
+
+    fn give(&mut self, id: u64, held: u64, small: u64) {
+        let Some(s) = self.scans.get_mut(&id) else {
+            return;
+        };
+        s.held -= held;
+        s.small -= small;
+        self.used -= held;
+        self.reserve -= small;
+        if let Some(n) = self.senders.get_mut(&s.sender) {
+            *n -= held;
+            if *n == 0 {
+                self.senders.remove(&s.sender);
+            }
+        }
+    }
 }
 
 /// See the module documentation.
@@ -46,20 +143,27 @@ impl MemBudget {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// What one scan holds; given back when it is dropped.
-    pub fn lease(self: &Arc<Self>) -> Lease {
+    /// What one scan of a mail from `sender` holds; given back when it is
+    /// dropped.
+    pub fn lease(self: &Arc<Self>, sender: &str) -> Lease {
         let mut s = self.lock();
-        s.next_id += 1;
+        let id = s.id();
+        let scan = Scan {
+            sender: sender.to_string(),
+            held: 0,
+            small: 0,
+        };
+        s.scans.insert(id, scan);
         Lease {
-            id: s.next_id,
+            id,
             budget: self.clone(),
-            held: Cell::new(0),
         }
     }
 
     /// Bytes in use.
     pub fn used(&self) -> u64 {
-        self.lock().used
+        let s = self.lock();
+        s.used + s.reserve
     }
 }
 
@@ -68,72 +172,66 @@ impl MemBudget {
 pub struct Lease {
     budget: Arc<MemBudget>,
     id: u64,
-    held: Cell<u64>,
 }
 
 impl Lease {
     /// Takes `n` bytes, waiting for them until `deadline`; None after that.
     /// They are given back when the [`Hold`] is dropped.
     pub fn hold(&self, n: u64, deadline: &Deadline) -> Option<Hold<'_>> {
-        let mut h = Hold { lease: self, n: 0 };
+        let mut h = Hold {
+            lease: self,
+            held: 0,
+            small: 0,
+        };
         h.grow(n, deadline).then_some(h)
+    }
+
+    /// Takes `n` bytes of the reserve if they are there.
+    fn small(&self, n: u64) -> bool {
+        let s = &mut *self.budget.lock();
+        let Some(scan) = s.scans.get_mut(&self.id) else {
+            return false;
+        };
+        let ok = scan.small.saturating_add(n) <= SMALL && s.reserve + n <= RESERVE;
+        if ok {
+            scan.small += n;
+            s.reserve += n;
+        }
+        ok
     }
 
     fn acquire(&self, n: u64, deadline: &Deadline) -> bool {
         let b = &*self.budget;
         let mut s = b.lock();
-        let mut queued = false;
+        let request = s.id();
+        let scan = self.id;
+        s.waiting.push(Waiting { request, scan, n });
         loop {
-            // A scan that holds memory goes before those that hold none: it
-            // has to finish to give it back.
-            let turn = match s.waiting.front() {
-                None => true,
-                Some(&id) => id == self.id || self.held.get() > 0,
-            };
-            let mut ok = turn && s.used.saturating_add(n) <= b.size;
-            if !ok && s.waiting.front().map_or(true, |&id| id == self.id) {
-                s.elder.get_or_insert(self.id);
-            }
-            ok = ok || s.elder == Some(self.id);
+            let ok = s.next(b.size) == Some(request);
             let left = deadline.left();
-            if !ok && !left.is_some_and(|l| l.is_zero()) {
-                if !queued {
-                    queued = true;
-                    s.waiting.push_back(self.id);
+            if ok || left.is_some_and(|l| l.is_zero()) {
+                s.waiting.retain(|w| w.request != request);
+                if ok {
+                    s.take(scan, n);
                 }
-                // (A deadline of none: woken up by whoever finishes.)
-                let left = left.unwrap_or(Duration::from_secs(3600));
-                s = b
-                    .freed
-                    .wait_timeout(s, left)
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
-                continue;
-            }
-            if queued {
-                s.waiting.retain(|&id| id != self.id);
                 b.freed.notify_all();
+                return ok;
             }
-            if ok {
-                s.used += n;
-                self.held.set(self.held.get() + n);
-            }
-            return ok;
+            // (A deadline of none: woken up by whoever finishes.)
+            let left = left.unwrap_or(Duration::from_secs(3600));
+            let woken = b.freed.wait_timeout(s, left);
+            s = woken.unwrap_or_else(|e| e.into_inner()).0;
         }
-    }
-
-    fn release(&self, n: u64) {
-        let mut s = self.budget.lock();
-        s.used -= n;
-        self.held.set(self.held.get() - n);
-        self.budget.freed.notify_all();
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut s = self.budget.lock();
-        s.used -= self.held.get();
+        if let Some((held, small)) = s.scans.get(&self.id).map(|s| (s.held, s.small)) {
+            s.give(self.id, held, small);
+        }
+        s.scans.remove(&self.id);
         if s.elder == Some(self.id) {
             s.elder = None;
         }
@@ -145,26 +243,36 @@ impl Drop for Lease {
 #[derive(Debug)]
 pub struct Hold<'a> {
     lease: &'a Lease,
-    n: u64,
+    /// Of the budget, and of the reserve.
+    held: u64,
+    small: u64,
 }
 
 impl Hold<'_> {
     /// Takes more, so that `n` bytes are held; false when there was no room
     /// before `deadline`.
     pub fn grow(&mut self, n: u64, deadline: &Deadline) -> bool {
-        if n > self.n {
-            if !self.lease.acquire(n - self.n, deadline) {
-                return false;
-            }
-            self.n = n;
+        let more = n.saturating_sub(self.held + self.small);
+        if more == 0 {
+            return true;
         }
-        true
+        if self.lease.small(more) {
+            self.small += more;
+            return true;
+        }
+        let ok = self.lease.acquire(more, deadline);
+        if ok {
+            self.held += more;
+        }
+        ok
     }
 }
 
 impl Drop for Hold<'_> {
     fn drop(&mut self) {
-        self.lease.release(self.n);
+        let b = &self.lease.budget;
+        b.lock().give(self.lease.id, self.held, self.small);
+        b.freed.notify_all();
     }
 }
 
@@ -227,41 +335,95 @@ mod tests {
         Deadline::after(Duration::from_millis(30))
     }
 
+    const M: u64 = 1 << 20;
+
     #[test]
     fn one_scan_may_exceed_the_budget() {
-        let b = MemBudget::new(100);
-        let (first, second, third) = (b.lease(), b.lease(), b.lease());
-        let _a = first.hold(60, &soon()).unwrap();
-        let _b = second.hold(30, &soon()).unwrap();
-        let _c = first.hold(60, &soon()).expect("the first to wait goes on");
-        assert!(second.hold(60, &soon()).is_none());
-        assert!(third.hold(1, &soon()).is_none());
-        assert_eq!(b.used(), 150);
+        let b = MemBudget::new(100 * M);
+        let (first, second, third) = (b.lease("a"), b.lease("a"), b.lease("a"));
+        let _a = first.hold(60 * M, &soon()).unwrap();
+        let _b = second.hold(30 * M, &soon()).unwrap();
+        let _c = first
+            .hold(60 * M, &soon())
+            .expect("the first to wait goes on");
+        assert!(second.hold(60 * M, &soon()).is_none());
+        assert!(third.hold(20 * M, &soon()).is_none());
+        assert_eq!(b.used(), 150 * M);
         drop((_a, _b, _c));
         assert_eq!(b.used(), 0);
         drop(first);
-        assert!(second.hold(500, &soon()).is_some(), "the next elder");
+        assert!(second.hold(500 * M, &soon()).is_some(), "the next elder");
+    }
+
+    #[test]
+    fn small_scans_do_not_wait() {
+        let b = MemBudget::new(100 * M);
+        let big = b.lease("a");
+        let _all = big.hold(300 * M, &soon()).unwrap();
+        let small = b.lease("b");
+        let _one = small.hold(10 * M, &soon()).expect("from the reserve");
+        let _two = small.hold(6 * M, &soon()).expect("from the reserve");
+        assert!(small.hold(1, &soon()).is_none());
+        assert_eq!(b.used(), 316 * M);
+    }
+
+    /// One sender's scans leave room for another's, which does not wait
+    /// behind them.
+    #[test]
+    fn senders_share() {
+        let b = MemBudget::new(100 * M);
+        let wait = || Deadline::after(Duration::from_secs(20));
+        let greedy: Vec<_> = (0..8).map(|_| b.lease("a")).collect();
+        let _first = greedy[0].hold(40 * M, &soon()).unwrap();
+        let _elder = greedy[1].hold(70 * M, &soon()).unwrap();
+        let other = b.lease("b");
+        std::thread::scope(|s| {
+            let (order, got) = std::sync::mpsc::channel();
+            for l in &greedy[2..] {
+                let order = order.clone();
+                s.spawn(move || {
+                    let h = l.hold(40 * M, &wait());
+                    order.send("a").unwrap();
+                    std::thread::sleep(Duration::from_millis(20));
+                    drop(h.expect("not granted"));
+                });
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let o = &other;
+            s.spawn(move || {
+                let h = o.hold(40 * M, &wait());
+                order.send("b").unwrap();
+                drop(h.expect("not granted"));
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            drop((_first, _elder));
+            let first: Vec<_> = got.iter().take(7).collect();
+            let at = first.iter().position(|&s| s == "b");
+            assert!(at < Some(3), "{first:?}");
+        });
     }
 
     #[test]
     fn scans_do_not_wait_for_each_other() {
-        let b = MemBudget::new(10);
+        let b = MemBudget::new(100 * M);
         std::thread::scope(|s| {
             for i in 0..50u64 {
                 let b = &b;
                 s.spawn(move || {
                     let dl = Deadline::after(Duration::from_secs(20));
-                    let l = b.lease();
+                    let l = b.lease(["a", "b", "c"][i as usize % 3]);
                     let mut held = Vec::new();
                     for n in 0..4 {
-                        held.push(l.hold(1 + (i + n) % 4, &dl).expect("not granted"));
+                        let n = (17 + (i + n) % 4 * 10) * M;
+                        held.push(l.hold(n, &dl).expect("not granted"));
                         std::thread::sleep(Duration::from_micros(200));
                     }
                 });
             }
         });
         let s = b.lock();
-        assert!(s.used == 0 && s.elder.is_none() && s.waiting.is_empty());
+        assert!(s.used == 0 && s.reserve == 0 && s.elder.is_none());
+        assert!(s.waiting.is_empty() && s.senders.is_empty() && s.scans.is_empty());
     }
 
     #[test]

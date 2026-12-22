@@ -16,7 +16,10 @@
 use std::io::{Cursor, Read};
 
 use super::memory::{Hold, Lease, MemBudget};
-use super::scan::{decode_entities, TEXT_EXTS};
+use super::scan::{decode_entities, CELL, TABLE as TABLE_MARK, TEXT_EXTS};
+
+/// Stands where a table or a worksheet starts or ends.
+const TABLE: &str = "\u{1D}";
 
 /// Extraction bounds. Whenever one of them stops extraction the part is
 /// reported as incomplete (and uninspectable), never silently skipped.
@@ -72,7 +75,7 @@ impl Limits {
 #[derive(Debug, Default)]
 pub struct Deadline {
     at: Option<std::time::Instant>,
-    hit: std::cell::Cell<bool>,
+    hit: std::sync::atomic::AtomicBool,
 }
 
 impl Deadline {
@@ -80,6 +83,15 @@ impl Deadline {
     pub fn after(timeout: std::time::Duration) -> Self {
         Deadline {
             at: (!timeout.is_zero()).then(|| std::time::Instant::now() + timeout),
+            hit: Default::default(),
+        }
+    }
+
+    /// The earlier of this and `time` from now.
+    pub(super) fn within(&self, time: std::time::Duration) -> Self {
+        let own = std::time::Instant::now() + time;
+        Deadline {
+            at: Some(self.at.map_or(own, |at| at.min(own))),
             hit: Default::default(),
         }
     }
@@ -92,17 +104,17 @@ impl Deadline {
 
     /// The deadline has passed (remembered, see [`Deadline::hit`]).
     pub fn expired(&self) -> bool {
-        if self.hit.get() {
+        if self.hit() {
             return true;
         }
         let e = self.at.is_some_and(|at| std::time::Instant::now() >= at);
-        self.hit.set(e);
+        self.hit.store(e, std::sync::atomic::Ordering::Relaxed);
         e
     }
 
     /// Some work was skipped because the deadline had passed.
     pub fn hit(&self) -> bool {
-        self.hit.get()
+        self.hit.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -158,7 +170,7 @@ impl TextSink for Collect {
     }
     fn text(&mut self, t: &str) {
         if let Some(o) = self.open.last_mut() {
-            o.1.push_str(t);
+            o.1.push_str(&t.replace(super::scan::TABLE, ""));
         }
     }
     fn end(&mut self) {
@@ -174,7 +186,7 @@ impl TextSink for Collect {
 pub fn extract(loc: &str, data: &[u8], lim: &Limits) -> Extracted {
     let mut budget = lim.message_budget(data.len() as u64);
     let mut c = Collect::default();
-    let mem = MemBudget::new(u64::MAX).lease();
+    let mem = MemBudget::new(u64::MAX).lease("");
     let dl = Deadline::default();
     let mut x = extract_budgeted(loc, data, lim, &mut budget, &dl, &mem, &mut c);
     x.texts = c.done;
@@ -424,10 +436,8 @@ impl<'a> Extractor<'a> {
         let n = read_full(&mut f, &mut head)?;
         head.truncate(n);
         if is_zip(&head)
-            || encoding_rs::Encoding::for_bom(&head).is_some()
             || super::scan::encrypted_payload(&head).is_some()
             || crate::mimeproc::looks_like_message(name, &head)
-            || head.contains(&0)
         {
             return Ok(false);
         }
@@ -435,6 +445,9 @@ impl<'a> Extractor<'a> {
         let mut f = Read::take(head.as_slice().chain(f), allowed + 1);
         let mut utf8 = Decoding::new(encoding_rs::UTF_8);
         let mut euc_kr = Decoding::new(encoding_rs::EUC_KR);
+        // Without its NULs.
+        let mut bare = Decoding::new(encoding_rs::UTF_8);
+        let mut nuls = false;
         let (mut size, mut armor) = (0u64, Vec::new());
         let mut buf = vec![0; PIECE];
         loop {
@@ -446,13 +459,14 @@ impl<'a> Extractor<'a> {
                     d.decode(b, last);
                 }
             }
+            if !bare.errors {
+                bare.decode(&without_nuls(b), last);
+            }
+            nuls |= b.contains(&0);
             // (Only looked for in the first MiB; anywhere will do.)
             armor.extend_from_slice(b);
             let pgp = super::scan::PGP_ARMOR.as_bytes();
-            if b.contains(&0)
-                || utf8.errors && euc_kr.errors
-                || armor.windows(pgp.len()).any(|w| w == pgp)
-            {
+            if armor.windows(pgp.len()).any(|w| w == pgp) {
                 return Ok(false);
             }
             armor.drain(..armor.len().saturating_sub(pgp.len()));
@@ -467,13 +481,36 @@ impl<'a> Extractor<'a> {
         drop(f);
         self.charge(size, allowed)?;
         // The readings of [`crate::mimeproc::decode_text_all`].
-        let readings: &[_] = if !utf8.errors {
-            &[encoding_rs::UTF_8]
-        } else {
-            &[encoding_rs::EUC_KR, encoding_rs::UTF_8]
+        let read = |encoding, skip, nuls| Reading {
+            encoding,
+            skip,
+            nuls,
         };
+        let (plain, korean) = (encoding_rs::UTF_8, encoding_rs::EUC_KR);
+        let mut readings = Vec::new();
+        if let Some((enc, n)) = encoding_rs::Encoding::for_bom(&head) {
+            readings.push(read(enc, n, true));
+        } else if let Some(enc) = crate::mimeproc::utf16_guess(&head) {
+            readings.push(read(enc, 0, true));
+        } else if !utf8.errors {
+            readings.push(read(plain, 0, true));
+        } else if !euc_kr.errors {
+            readings.push(read(korean, 0, true));
+        } else if !TEXT_EXTS.contains(&ext_of(name).as_str()) {
+            self.problem(loc, NO_TEXT);
+            return Ok(true);
+        } else {
+            readings.push(read(plain, 0, false));
+        }
+        if bare.errors && (nuls || euc_kr.errors) {
+            readings.push(read(korean, 0, false));
+        }
+        let first = &readings[0];
+        if first.nuls && (nuls || bare.errors || first.skip > 0) {
+            readings.push(read(plain, 0, false));
+        }
         self.sink.begin(loc);
-        let done = self.stream_readings(za, i, readings, &mut buf);
+        let done = self.stream_readings(za, i, &readings, &mut buf);
         self.sink.end();
         done.map(|()| true)
     }
@@ -482,20 +519,26 @@ impl<'a> Extractor<'a> {
         &mut self,
         za: &mut Archive<'_>,
         i: usize,
-        readings: &[&'static encoding_rs::Encoding],
+        readings: &[Reading],
         buf: &mut [u8],
     ) -> Result<(), ReadErr> {
-        for (k, enc) in readings.iter().enumerate() {
+        for (k, reading) in readings.iter().enumerate() {
             if k > 0 {
                 self.sink.text("\n");
             }
-            let mut d = Decoding::new(enc);
+            let mut d = Decoding::new(reading.encoding);
             let mut f = za
                 .by_index(i)
                 .map_err(|e| ReadErr::Broken(format!("압축 해제 실패 ({e})")))?;
+            read_full(&mut f, &mut buf[..reading.skip])?;
             loop {
                 let n = read_full(&mut f, buf)?;
-                d.decode(&buf[..n], n < buf.len());
+                let b = &buf[..n];
+                if reading.nuls {
+                    d.decode(b, n < buf.len());
+                } else {
+                    d.decode(&without_nuls(b), n < buf.len());
+                }
                 self.sink.text(&super::scan::normalize_text(&d.text, false));
                 if n < buf.len() {
                     break;
@@ -610,7 +653,7 @@ impl<'a> Extractor<'a> {
             other if is_msg || TEXT_EXTS.contains(&ext) => {
                 self.add_as(loc, &other.into_string(), html)
             }
-            _ => self.problem(loc, "텍스트로 해석할 수 없는 파일"),
+            _ => self.problem(loc, NO_TEXT),
         }
     }
 
@@ -784,12 +827,16 @@ impl<'a> Extractor<'a> {
             if xml {
                 let mut expand = Expansion::of(b.len() as u64, self.budget);
                 let sink = &mut *self.sink;
+                let sheet = b.windows(9).any(|w| w == b"sheetData");
+                if sheet {
+                    sink.text(TABLE);
+                }
                 let mut emit = |t: &str| {
                     sink.text(&super::scan::normalize_cells(t));
                     !deadline.expired()
                 };
                 let mut out = XmlOut::new(&mut emit);
-                if b.windows(9).any(|w| w == b"sheetData") {
+                if sheet {
                     xml_text_shared(&mut out, &b, Some(&shared), &mut expand);
                 } else {
                     xml_text_shared(&mut out, &b, None, &mut expand);
@@ -816,6 +863,23 @@ impl<'a> Extractor<'a> {
 
 /// How much of a long text is read at a time.
 const PIECE: usize = 256 << 10;
+
+/// One way to read a long text.
+struct Reading {
+    encoding: &'static encoding_rs::Encoding,
+    /// Bytes of its byte order mark.
+    skip: usize,
+    /// NULs are part of the text.
+    nuls: bool,
+}
+
+fn without_nuls(b: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if b.contains(&0) {
+        b.iter().copied().filter(|&c| c != 0).collect()
+    } else {
+        b.into()
+    }
+}
 
 /// Decodes text piece by piece.
 struct Decoding {
@@ -869,6 +933,8 @@ fn ext_of(name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// A file of an archive in no format that is read.
+const NO_TEXT: &str = "텍스트로 해석할 수 없는 파일";
 /// No memory became free before the deadline.
 const MEMORY_MSG: &str = "검사 메모리 대기 시간 초과 (나머지 미검사)";
 /// Archives nested deeper than [`Limits::max_depth`].
@@ -1413,8 +1479,8 @@ fn xml_text_sheet(out: &mut XmlOut<'_>, s: &str, sheet: &mut Option<Sheet<'_>>) 
             if decode && t.contains('&') {
                 t = decode_entities(&t).into();
             }
-            if t.contains(super::scan::CELL) {
-                t = t.replace(super::scan::CELL, " ").into();
+            if t.contains([CELL, TABLE_MARK]) {
+                t = t.replace([CELL, TABLE_MARK], " ").into();
             }
             if !sheet.as_mut().is_some_and(|s| s.text(out, &t)) {
                 out.push_str(&t);
@@ -1461,6 +1527,9 @@ fn xml_text_sheet(out: &mut XmlOut<'_>, s: &str, sheet: &mut Option<Sheet<'_>>) 
         }
         if !end && local == "noBreakHyphen" {
             out.push_str("-");
+        }
+        if matches!(local, "tbl" | "table") {
+            out.push_str(TABLE);
         }
         if let Some(s) = sheet {
             if s.tag(out, local, body, !end, end || self_closing) {
@@ -1745,7 +1814,7 @@ pub(crate) mod tests {
             deadline: &Deadline::default(),
             budget: 1 << 30,
             archive_left: 1 << 30,
-            mem: &MemBudget::new(1 << 30).lease(),
+            mem: &MemBudget::new(1 << 30).lease(""),
             sink: &mut c,
             out: Extracted::default(),
             unlisted: 0,
@@ -1953,7 +2022,7 @@ pub(crate) mod tests {
         std::thread::sleep(std::time::Duration::from_millis(1));
         let mut budget = 1 << 20;
         let mut c = Collect::default();
-        let mem = MemBudget::new(1 << 30).lease();
+        let mem = MemBudget::new(1 << 30).lease("");
         let x = extract_budgeted("a", &z, &Limits::default(), &mut budget, &dl, &mem, &mut c);
         assert!(c.done.is_empty());
         assert_eq!(x.incomplete.len(), 1, "{x:?}");
@@ -2022,20 +2091,26 @@ pub(crate) mod tests {
         let (euc_kr, _, _) = encoding_rs::EUC_KR.encode(&text);
         let mut broken = text.clone().into_bytes();
         broken.extend(b"\xff\xff\xff 010");
+        let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let marked = [b"\xff\xfe", &utf16[..]].concat();
         let armor = format!("{text}{}\n", super::super::scan::PGP_ARMOR);
         for (what, name, data, streams) in [
             ("utf-8", "a.txt", text.as_bytes(), true),
             ("euc-kr", "a.csv", &*euc_kr, true),
-            ("neither", "a.txt", &broken, false),
+            ("neither", "a.txt", &broken, true),
+            ("no text", "a.bin", &broken, true),
+            ("utf-16", "a.txt", &utf16, true),
+            ("a mark", "a.txt", &marked, true),
             ("a page", "a.html", text.as_bytes(), false),
             ("armor", "a.txt", armor.as_bytes(), false),
-            ("nul", "a.txt", &[text.as_bytes(), b"\0"].concat(), false),
+            ("nul", "a.txt", &[text.as_bytes(), b"\0"].concat(), true),
+            ("nul first", "a.csv", &[b"\0", &*euc_kr].concat(), true),
         ] {
             let z = build_zip(&[(name, data)]);
             let lim = Limits::default();
             let run = |stream: bool| {
                 let (mut c, dl) = (Collect::default(), Deadline::default());
-                let mem = MemBudget::new(1 << 30).lease();
+                let mem = MemBudget::new(1 << 30).lease("");
                 let mut x = Extractor {
                     lim: &lim,
                     deadline: &dl,

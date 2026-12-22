@@ -1144,7 +1144,7 @@ fn heuristic_text(data: &[u8]) -> Decoded {
 
 /// UTF-16 without a BOM, recognized by NULs concentrated on odd (LE) or even
 /// (BE) byte positions of the first 64 KiB.
-fn utf16_guess(data: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+pub(crate) fn utf16_guess(data: &[u8]) -> Option<&'static encoding_rs::Encoding> {
     let s = &data[..data.len().min(64 * 1024)];
     if s.len() < 4 {
         return None;

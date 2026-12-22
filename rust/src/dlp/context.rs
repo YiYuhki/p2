@@ -1,6 +1,7 @@
 //! What surrounds a number decides whether it is a mobile number, an account
 //! or a reference. The Go `internal/dlp/context.go` holds the same rules;
-//! both are tested with `internal/dlp/testdata/detection/cases.json`.
+//! both are tested with `internal/dlp/testdata/detection/cases.json`, and what
+//! differs here with `rust/testdata/detection/cases.json`.
 
 use super::detectors::{digits, is_barcode, valid_biz_reg, valid_card, valid_ean13};
 use super::scan::{has_context, CELL};
@@ -290,7 +291,17 @@ pub(super) fn check_plain_card(text: &str, lower: &str, start: usize, end: usize
         .rsplit(|c: char| !c.is_alphanumeric())
         .next()
         .unwrap_or("");
-    if word.contains("card") || word.contains("카드") || word == "pan" {
+    // "카드지갑" is none.
+    let card = ["카드", "card"].iter().any(|w| {
+        let after = word.rfind(w).map(|i| &word[i + w.len()..]);
+        after.is_some_and(|r| {
+            r.is_empty()
+                || ["번호", "넘버", "num", "no"]
+                    .iter()
+                    .any(|n| r.starts_with(n))
+        })
+    });
+    if card || word == "pan" {
         return Verdict::Confirmed;
     }
     let n = end - start;
@@ -666,7 +677,6 @@ const REF_NUMBER_WORDS: &[&str] = &[
     "일련",
     "제품",
     "상품",
-    "결제",
     "이체",
     "사건",
     "증권",
@@ -692,6 +702,11 @@ const ACCOUNT_LABELS: &[&str] = &[
 ];
 
 pub(super) fn is_ref_label(label: &str, numbered: bool) -> bool {
+    // "수기결제 요청 번호" asks for a card, not for a request.
+    let asked = label.strip_suffix("요청").map(str::trim_end);
+    if asked.is_some_and(|l| l.ends_with("결제")) {
+        return false;
+    }
     ends_with_any(label, REF_WORDS) || (numbered && ends_with_any(label, REF_NUMBER_WORDS))
 }
 
