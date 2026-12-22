@@ -99,7 +99,7 @@ func uuHasExtension(name string) bool {
 var uuRiskyExts = map[string]bool{}
 
 func init() {
-	for _, e := range []string{"exe","scr","com","pif","bat","cmd","js","jse","vbs","vbe","wsf","wsh","hta","lnk","msi","msp","jar","ps1","psm1","reg","cpl","dll","html","htm","xhtml","svg","pdf","doc","docx","docm","xls","xlsx","xlsm","ppt","pptx","pptm","rtf","zip","rar","7z","gz","tar","iso","img","vhd","one","chm","apk","dmg","app","sh"} {
+	for _, e := range []string{"exe", "scr", "com", "pif", "bat", "cmd", "js", "jse", "vbs", "vbe", "wsf", "wsh", "hta", "lnk", "msi", "msp", "jar", "ps1", "psm1", "reg", "cpl", "dll", "html", "htm", "xhtml", "svg", "pdf", "doc", "docx", "docm", "xls", "xlsx", "xlsm", "ppt", "pptx", "pptm", "rtf", "zip", "rar", "7z", "gz", "tar", "iso", "img", "vhd", "one", "chm", "apk", "dmg", "app", "sh"} {
 		uuRiskyExts[e] = true
 	}
 }
