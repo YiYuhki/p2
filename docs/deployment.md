@@ -237,7 +237,7 @@ Internal API 리스너(`internal_api.listen`, 기본 8081)에서 다음을 인�
 |---|---|
 | `secmail_inbound_messages_total{result}` | 수신 릴레이 건수 |
 | `secmail_attachments_total{status}` | 격리 첨부(pending/reused-*) |
-| `secmail_verdicts_total{status}` | 분석 판정 반영(clean/malicious/error) |
+| `secmail_verdicts_total{status}` | 분석 판정 반영(clean/malicious/error). `error`에는 분석기가 응답하지 않아 포기한 첨부도 포함 |
 | `secmail_outbound_messages_total{action}` | 발신 DLP 동작(allow/notify/hold/block/exempt) |
 | `secmail_dlp_findings_total{severity}` | DLP 탐지 건수(high/medium/low) |
 | `secmail_dlp_scan_seconds` | 발신 메일 검사 소요시간 히스토그램 |

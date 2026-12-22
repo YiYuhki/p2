@@ -21,6 +21,8 @@ const (
 	// header does, or once a value of the same shape is confirmed in the
 	// same location.
 	ctxPending
+	// ctxHeaded: it counts only when its column's header says so.
+	ctxHeaded
 	ctxConfirmed
 )
 
@@ -34,7 +36,7 @@ func findMobiles(text string, emit func(start, end int, needContext bool)) {
 	n := len(text)
 	for i := 0; i < n; i++ {
 		c := text[i]
-		if c != '0' && c != '+' || i > 0 && isDigitByte(text[i-1]) {
+		if c != '0' && c != '+' || i > 0 && isDigitByte(text[i-1]) || isDecimalMobile(text, i) {
 			continue
 		}
 		p := i
@@ -62,6 +64,18 @@ func findMobiles(text string, emit func(start, end int, needContext bool)) {
 			i = end - 1
 		}
 	}
+}
+
+// isFraction reports that the digits at text[start:] follow "digit.": they
+// are read as the decimals of a number ("3258.0103155339807").
+func isFraction(text string, start int) bool {
+	return start >= 2 && text[start-1] == '.' && isDigitByte(text[start-2])
+}
+
+// isDecimalMobile reports decimals that hold a whole mobile number: 10
+// digits or more without a separator. "1.010-1234-5678" is none.
+func isDecimalMobile(text string, start int) bool {
+	return isFraction(text, start) && digitRun(text[start:min(len(text), start+10)], false) == 10
 }
 
 // mobileEnd returns the end of a mobile number whose carrier code without

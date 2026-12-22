@@ -56,6 +56,12 @@ const (
 	pdfRowHeight = 12
 )
 
+// cellJoin stands between six and seven digits of a PDF that were joined
+// across the gap between two cells: a resident number typed into two boxes,
+// or a date (YYMMDD) beside an amount. Only kr_rrn reads across it, and only
+// where a label or a column header says so (see checkRRN).
+const cellJoin = "\x1e"
+
 // numberBytes are the characters of a written number, maxNumberLen the
 // length of the longest (a card number with separators).
 const (
@@ -335,6 +341,9 @@ func (p pdfPiece) joins(next pdfPiece, j pdfJoint, holdsValue func(string) bool)
 	if p.pieces > 2 && gap > 1.8*p.maxGap+0.1 {
 		return "", false // clearly wider than inside the run: another field
 	}
+	if j.sep != pdfSpace && digitRun(p.run, true) == 6 && digitRun(next.text, false) == 7 {
+		with = cellJoin
+	}
 	return with, !(p.runes > 1 && holdsValue(p.run)) && !(next.runes > 1 && holdsValue(next.text))
 }
 
@@ -348,17 +357,19 @@ func atHyphen(a, b string) bool {
 		f == '-' && isDigitByte(l) && (len(b) == 1 || isDigitByte(b[1]))
 }
 
+// digitRun counts the digits s starts with, or ends with (back).
+func digitRun(s string, back bool) int {
+	n := 0
+	for n < len(s) && (back && isDigitByte(s[len(s)-1-n]) || !back && isDigitByte(s[n])) {
+		n++
+	}
+	return n
+}
+
 // numberGroups reports digits split where identity numbers, mobile and card
 // numbers are written in groups.
 func numberGroups(a, b string) bool {
-	run := func(s string, back bool) int {
-		n := 0
-		for n < len(s) && (back && isDigitByte(s[len(s)-1-n]) || !back && isDigitByte(s[n])) {
-			n++
-		}
-		return n
-	}
-	switch la, lb := run(a, true), run(b, false); {
+	switch la, lb := digitRun(a, true), digitRun(b, false); {
 	case la == 6 && lb == 7, la == 4 && lb == 4, la == 4 && lb == 6, la == 6 && (lb == 4 || lb == 5):
 		return true
 	case la == 3 && (lb == 3 || lb == 4):

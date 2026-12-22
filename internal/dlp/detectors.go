@@ -168,15 +168,28 @@ func isBarcode(d string) bool {
 		strings.HasPrefix(d, "49") || strings.HasPrefix(d, "69"))
 }
 
-// checkRRN accepts a resident number unless it is written like a barcode and
-// is one; then its label or its column's header must say otherwise.
+// checkRRN decides whether a number that passes validRRN is a resident
+// number. With a hyphen it is. Without one it is not when it is the decimals
+// of a number, and it does not count when it stands in a reference column
+// (ctxPending, see textScan.settle). One that is also a barcode, or that was
+// joined across two cells of a PDF, needs a label or its column's header.
 func checkRRN(d *Detector, text, lower string, start, end int) ctxVerdict {
 	v := text[start:end]
-	if !strings.Contains(v, "-") && isBarcode(digits(v)) && !hasContext(text, lower, start, end, d.Context) {
-		return ctxPending
+	switch joined := strings.Contains(v, cellJoin); {
+	case strings.Contains(v, "-"):
+		return ctxConfirmed
+	case isFraction(text, start):
+		return ctxReject
+	case joined && !hasContext(text, lower, start, end, joinedRRNLabels),
+		!joined && isBarcode(digits(v)) && !hasContext(text, lower, start, end, d.Context):
+		return ctxHeaded
 	}
-	return ctxConfirmed
+	return ctxPending
 }
+
+// joinedRRNLabels are the labels of a number joined across two cells. A date
+// of birth (생년월일) is not one: beside a salary it is a date.
+var joinedRRNLabels = []string{"주민", "외국인등록", "rrn", "jumin", "resident registration", "alien registration"}
 
 func luhn(d string) bool {
 	sum, alt := 0, false
@@ -248,11 +261,11 @@ func validCorpReg(v string) bool {
 	return check == int(d[12]-'0')
 }
 
-// validIBAN checks an International Bank Account Number via the ISO 7064
-// mod-97 rule.
+// validIBAN checks an International Bank Account Number: a country that has
+// them, its length (ibanLengths) and the ISO 7064 mod-97 rule.
 func validIBAN(v string) bool {
 	s := strings.ToUpper(strings.ReplaceAll(v, " ", ""))
-	if len(s) < 15 || len(s) > 34 {
+	if len(s) < 4 || ibanLengths[s[:2]] != len(s) {
 		return false
 	}
 	rearranged := s[4:] + s[:4]
@@ -387,6 +400,9 @@ func cardsInRun(text string, gs [][2]int, emit func(int, int, bool)) {
 			if !validCard(d) {
 				continue
 			}
+			if k == 1 && isFraction(text, start) {
+				continue // the decimals of a number
+			}
 			if k > 1 && i > 0 && printedIBAN(text, gs, i-1) {
 				continue // the account part of a printed IBAN ("DE87 2253 ...")
 			}
@@ -451,8 +467,7 @@ func printedIBAN(text string, gs [][2]int, c int) bool {
 		return false // "XDE87": not a standalone country code
 	}
 	cc := text[a-2 : a]
-	want, ok := ibanLengths[cc]
-	if !ok {
+	if _, ok := ibanLengths[cc]; !ok {
 		return false
 	}
 	var b strings.Builder
@@ -460,8 +475,7 @@ func printedIBAN(text string, gs [][2]int, c int) bool {
 	for _, g := range gs[c:] {
 		b.WriteString(text[g[0]:g[1]])
 	}
-	iban := b.String()
-	return len(iban) == want && validIBAN(iban)
+	return validIBAN(b.String())
 }
 
 func isAlnumByte(c byte) bool {
@@ -591,7 +605,7 @@ func Builtin() []*Detector {
 	return []*Detector{
 		// --- personal information ---
 		{ID: "kr_rrn", Name: "주민등록번호/외국인등록번호", Category: CategoryPII, Severity: SeverityHigh, Digits: true,
-			Re: regexp.MustCompile(nd + `(\d{6}(?: ?| {0,2}- {0,2})[1-8]\d{6})` + ndE), Validate: validRRN, Key: digits, Mask: maskRRN,
+			Re: regexp.MustCompile(nd + `(\d{6}(?: ?| ?` + cellJoin + ` ?| {0,2}- {0,2})[1-8]\d{6})` + ndE), Validate: validRRN, Key: digits, Mask: maskRRN,
 			Context: []string{"주민", "외국인등록", "생년월일", "rrn", "jumin", "resident registration", "alien registration"},
 			Check:   checkRRN},
 		{ID: "credit_card", Name: "신용카드번호", Category: CategoryPII, Severity: SeverityHigh,

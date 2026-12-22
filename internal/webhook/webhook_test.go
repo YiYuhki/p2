@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -206,5 +207,51 @@ func TestRedirectNotFollowed(t *testing.T) {
 	}
 	if dlq.n != 1 {
 		t.Fatalf("a redirected delivery should fail (dead-letter), got %d", dlq.n)
+	}
+}
+
+// Close waits for the queued events, and hands what it gave up on to the
+// dead-letter sink.
+func TestClose(t *testing.T) {
+	release := make(chan struct{})
+	var got atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		<-release
+		got.Add(1)
+	}))
+	defer srv.Close()
+	dlq := &lockedDLQ{}
+	n := NewWithOptions(srv.URL, "", Options{Workers: 1, DeadLetter: dlq, Timeout: 30 * time.Second}, quiet())
+	for range 5 {
+		n.Send(Event{Type: "x"})
+	}
+	time.AfterFunc(100*time.Millisecond, func() { close(release) })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if left := n.Close(ctx); left != 0 || got.Load() != 5 || dlq.count() != 0 {
+		t.Errorf("left=%d delivered=%d dead=%d, want 0 5 0", left, got.Load(), dlq.count())
+	}
+
+	// An endpoint that fails: the one being retried finishes, the rest are
+	// dead-lettered without an attempt.
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }))
+	defer down.Close()
+	dlq = &lockedDLQ{}
+	n = NewWithOptions(down.URL, "", Options{Workers: 1, DeadLetter: dlq, Retries: 1, Backoff: 200 * time.Millisecond}, quiet())
+	for range 5 {
+		n.Send(Event{Type: "x"})
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if left := n.Close(ctx); left != 0 || dlq.count() != 5 {
+		t.Errorf("left=%d dead=%d, want 0 5", left, dlq.count())
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("took %v", d)
+	}
+	var none *Notifier
+	if none.Close(context.Background()) != 0 {
+		t.Error("nil notifier")
 	}
 }

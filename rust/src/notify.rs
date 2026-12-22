@@ -430,7 +430,9 @@ impl Notifier {
             return None;
         }
         let me = self.clone();
+        let inflight = crate::shutdown::notices().enter();
         Some(tokio::spawn(async move {
+            let _inflight = inflight;
             let out = fut.await;
             me.pending.fetch_sub(1, Ordering::AcqRel);
             out

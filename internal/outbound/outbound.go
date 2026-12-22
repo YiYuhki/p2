@@ -102,8 +102,12 @@ type Service struct {
 	opts     Options
 	dyn      atomic.Pointer[dynPolicy]
 	log      *slog.Logger
+	pending  notify.Pending                   // notices being sent
 	clock    atomic.Pointer[func() time.Time] // swapped by tests while notices run
 }
+
+// WaitNotices waits for the notices being sent; false when ctx ends first.
+func (s *Service) WaitNotices(ctx context.Context) bool { return s.pending.Wait(ctx) }
 
 // now is the service clock (time.Now unless a test replaced it).
 func (s *Service) now() time.Time {
@@ -378,7 +382,7 @@ func (s *Service) Process(ctx context.Context, env gateway.Envelope, raw []byte)
 		if hold != nil {
 			n.holdExpires = hold.ExpiresAt
 		}
-		go s.sendNotices(context.WithoutCancel(ctx), n)
+		s.pending.Go(func() { s.sendNotices(context.WithoutCancel(ctx), n) })
 	}
 	switch action {
 	case config.ActionHold:
@@ -532,7 +536,7 @@ func (s *Service) Release(ctx context.Context, id, by string) error {
 	} else {
 		s.storage.Delete(ctx, h.StorageKey) // keep only masked findings after delivery
 	}
-	go s.sendDecisionNotice(context.WithoutCancel(ctx), h, model.HoldReleased, by, reason)
+	s.pending.Go(func() { s.sendDecisionNotice(context.WithoutCancel(ctx), h, model.HoldReleased, by, reason) })
 	return nil
 }
 
@@ -578,7 +582,7 @@ func (s *Service) finish(ctx context.Context, id string, st model.HoldStatus, by
 	s.storage.Delete(ctx, h.StorageKey)
 	metrics.Holds.WithLabelValues(strings.ToLower(string(st))).Inc()
 	s.log.Info("hold closed", "hold", id, "status", st, "by", by)
-	go s.sendDecisionNotice(context.WithoutCancel(ctx), h, st, by, reason)
+	s.pending.Go(func() { s.sendDecisionNotice(context.WithoutCancel(ctx), h, st, by, reason) })
 	return nil
 }
 

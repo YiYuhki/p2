@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -56,22 +59,70 @@ func boundConnections(cfg *pgxpool.Config) {
 // opTimeoutOf is the client's limit for the statement_timeout of a DSN.
 func opTimeoutOf(params map[string]string) time.Duration {
 	v := params["statement_timeout"]
-	if _, o, ok := strings.Cut(params["options"], "statement_timeout="); v == "" && ok {
-		v, _, _ = strings.Cut(o, " ")
+	if v == "" {
+		v = pgOptionOf(params["options"], "statement_timeout")
 	}
-	n := strings.TrimRight(v, "abcdefghijklmnopqrstuvwxyz")
-	ms, _ := strconv.Atoi(n)
-	d := time.Duration(ms) * time.Millisecond
-	switch v[len(n):] {
-	case "s":
-		d *= 1000
-	case "min":
-		d *= 60_000
+	if d := pgDuration(v); d > 0 {
+		return d + pgOpGrace
 	}
-	if d <= 0 {
-		return pgOpTimeout
+	return pgOpTimeout
+}
+
+// pgOptionOf is the value options (as for psql: "-c name=value" or
+// "--name=value", a backslash before a space inside a value) give a setting.
+// The last one counts.
+func pgOptionOf(options, name string) string {
+	var args []string
+	var cur strings.Builder
+	open, escaped := false, false
+	for _, c := range options {
+		switch {
+		case !escaped && c == '\\':
+			escaped, open = true, true
+			continue
+		case !escaped && unicode.IsSpace(c):
+			if open {
+				args = append(args, cur.String())
+				cur.Reset()
+			}
+			open = false
+			continue
+		}
+		cur.WriteRune(c)
+		escaped, open = false, true
 	}
-	return d + pgOpGrace
+	if open {
+		args = append(args, cur.String())
+	}
+	val := ""
+	for _, a := range args {
+		a = strings.TrimPrefix(strings.TrimPrefix(a, "--"), "-c")
+		if k, v, ok := strings.Cut(a, "="); ok && strings.ReplaceAll(k, "-", "_") == name {
+			val = v
+		}
+	}
+	return val
+}
+
+var pgDurationRE = regexp.MustCompile(`^\s*(\d+\.?\d*|\.\d+)\s*(us|ms|s|min|h|d|)\s*$`)
+
+// pgDuration reads a PostgreSQL time setting whose base unit is ms: a number,
+// perhaps with a fraction, and a unit. 0 for none, or one the server refuses.
+func pgDuration(v string) time.Duration {
+	m := pgDurationRE.FindStringSubmatch(v)
+	if m == nil {
+		return 0
+	}
+	n, err := strconv.ParseFloat(m[1], 64)
+	if err != nil {
+		return 0
+	}
+	ms := math.RoundToEven(n * map[string]float64{"us": 0.001, "ms": 1, "": 1, "s": 1000, "min": 60_000,
+		"h": 3_600_000, "d": 86_400_000}[m[2]])
+	if ms > math.MaxInt32 {
+		return 0
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
 // pgOutcome wraps the error of a write (or COMMIT) on c in ErrUnknown when

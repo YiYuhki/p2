@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/yiyuhki/p2/internal/metrics"
@@ -75,6 +76,8 @@ type Notifier struct {
 	sleep   func(time.Duration) // overridable in tests
 	now     func() time.Time
 	queue   chan job
+	pending atomic.Int64 // events queued or being delivered
+	closing atomic.Bool  // no more attempts: dead-letter what is left
 }
 
 // New returns a Notifier, or nil when url is empty (disabled). timeout defaults
@@ -135,7 +138,37 @@ func NewWithOptions(url, secret string, o Options, log *slog.Logger) *Notifier {
 func (n *Notifier) worker() {
 	for j := range n.queue {
 		n.deliver(j.ev, j.body)
+		n.pending.Add(-1)
 	}
+}
+
+// deadLetterGrace is how long Close waits for the events it gave up on to
+// reach the dead-letter sink.
+const deadLetterGrace = 500 * time.Millisecond
+
+// Close waits until every queued event is delivered or ctx ends; then the
+// queued ones go to the dead-letter sink, if any. It returns the number of
+// events still being delivered. Safe on a nil Notifier.
+func (n *Notifier) Close(ctx context.Context) int {
+	if n == nil || n.wait(ctx) {
+		return 0
+	}
+	n.closing.Store(true)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deadLetterGrace)
+	defer cancel()
+	n.wait(ctx)
+	return int(n.pending.Load())
+}
+
+func (n *Notifier) wait(ctx context.Context) bool {
+	for n.pending.Load() > 0 {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	return true
 }
 
 // Send delivers ev asynchronously. It does not use the caller's context so the
@@ -152,9 +185,11 @@ func (n *Notifier) Send(ev Event) {
 	if err != nil {
 		return
 	}
+	n.pending.Add(1)
 	select {
 	case n.queue <- job{ev: ev, body: body}:
 	default:
+		n.pending.Add(-1)
 		metrics.WebhookDropped.Inc()
 		n.log.Warn("webhook: queue full, event dropped", "type", ev.Type)
 		if n.dlq != nil {
@@ -168,11 +203,14 @@ func (n *Notifier) Send(ev Event) {
 // failure it hands the event to the dead-letter sink, if any.
 func (n *Notifier) deliver(ev Event, body []byte) {
 	delay := n.backoff
-	var lastErr string
+	lastErr := "shutting down"
 	for attempt := 0; attempt <= n.retries; attempt++ {
-		if attempt > 0 {
+		if attempt > 0 && !n.closing.Load() {
 			n.sleep(delay)
 			delay *= 2
+		}
+		if n.closing.Load() {
+			break
 		}
 		retryable, err := n.post(body, ev.Type)
 		if err == nil {

@@ -48,6 +48,39 @@ func TestSevenZipExtracted(t *testing.T) {
 	}
 }
 
+// xz stores no file name, and 7-Zip lists it without a "Path = " line.
+func TestXZExtracted(t *testing.T) {
+	need7z(t)
+	SetArchiveTools("", 2)
+	s, _ := NewScanner(Options{ScanAttachments: true})
+	for _, f := range []string{"rrn.txt.xz", "rrn.tar.xz"} {
+		rep := s.ScanMessage(context.Background(), attachMsg(f, "application/x-xz", fixture(t, f)))
+		if !hasRRN(rep) || len(rep.Uninspectable) > 0 {
+			t.Errorf("%s: findings=%v uninspectable=%v", f, rep.Findings, rep.Uninspectable)
+		}
+	}
+}
+
+func TestParseXZListing(t *testing.T) {
+	const entry = "Size = 777\nPacked Size = 72\nMethod = LZMA2:23 CRC64\n\n"
+	ls, err := parseSevenZipListing("--\nPath = a.xz\nType = xz\n\n----------\n" + entry)
+	if err != nil || ls.files != 1 || ls.entries != 1 || ls.totalSize != 777 {
+		t.Errorf("%+v, %v", ls, err)
+	}
+	for name, s := range map[string]string{
+		"two entries":             "Type = xz\n\n----------\n" + entry + entry,
+		"another format":          "Type = 7z\n\n----------\n" + entry,
+		"type line in a comment":  "Type = Rar\nComment = \nType = xz\n\n----------\n" + entry,
+		"size given twice":        "Type = xz\n\n----------\nSize = 1\n" + entry,
+		"first line is no field":  "Type = xz\n\n----------\nx\n" + "Size = -1\n\n",
+		"first size out of range": "Type = xz\n\n----------\nSize = -1\n\n",
+	} {
+		if ls, err := parseSevenZipListing("--\nPath = a\n" + s); err == nil {
+			t.Errorf("%s: accepted: %+v", name, ls)
+		}
+	}
+}
+
 func TestEncryptedArchivesReported(t *testing.T) {
 	need7z(t)
 	SetArchiveTools("", 2)

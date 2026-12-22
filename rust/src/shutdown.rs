@@ -8,6 +8,10 @@ use std::time::Duration;
 /// Default bound on how long shutdown waits for in-flight work.
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Default bound on how long shutdown then waits for notices and webhook
+/// events.
+pub const NOTICE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// A counter of in-flight units of work.
 #[derive(Default)]
 pub struct InFlight {
@@ -59,6 +63,14 @@ static GLOBAL: InFlight = InFlight::new();
 /// The process-wide tracker the SMTP listeners and hold releases use.
 pub fn global() -> &'static InFlight {
     &GLOBAL
+}
+
+static NOTICES: InFlight = InFlight::new();
+
+/// The process-wide tracker of notices sent in the background: hold review
+/// links, decisions and verdict notices.
+pub fn notices() -> &'static InFlight {
+    &NOTICES
 }
 
 #[cfg(test)]

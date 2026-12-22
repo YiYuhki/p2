@@ -34,7 +34,7 @@ func pdfCounts(t *testing.T, data []byte) map[string]int {
 // business figures hold nothing.
 func TestPDFSamples(t *testing.T) {
 	files, _ := filepath.Glob("testdata/pdf/*.pdf")
-	if len(files) < 10 {
+	if len(files) < 12 {
 		t.Fatalf("samples missing: %v", files)
 	}
 	for _, f := range files {
@@ -93,6 +93,9 @@ func TestPDFTextLayouts(t *testing.T) {
 		{"glyphs, zero widths", "/F1 10 Tf " + glyphs(rrn, 50, 5.5), widths(0), "kr_rrn", 1},
 		{"boxes of a form", "/F1 10 Tf " + glyphs(rrn, 50, 20), helvetica, "kr_rrn", 1},
 		{"groups apart", "/F1 10 Tf 50 700 Td (900101) Tj 50 0 Td (-) Tj 20 0 Td (1234567) Tj", helvetica, "kr_rrn", 1},
+		{"two boxes, labelled", "/F1 10 Tf 50 700 Td (RRN) Tj 50 0 Td (900101) Tj 50 0 Td (1234568) Tj", helvetica, "kr_rrn", 1},
+		{"two boxes, no label", "/F1 10 Tf 50 700 Td (No) Tj 50 0 Td (900101) Tj 50 0 Td (1234568) Tj", helvetica, "kr_rrn", 0},
+		{"two boxes, hyphenated", "/F1 10 Tf 50 700 Td (No) Tj 50 0 Td (900101-) Tj 50 0 Td (1234568) Tj", helvetica, "kr_rrn", 1},
 		{"wrapped", "/F1 10 Tf 50 700 Td (900101-) Tj 0 -12 Td (1234567) Tj", helvetica, "kr_rrn", 1},
 		{"card groups", "/F1 10 Tf 50 700 Td (card 4111) Tj 60 0 Td (1111) Tj 26 0 Td (1111) Tj 26 0 Td (1111) Tj", helvetica, "credit_card", 1},
 		{"card by word spaces", "/F1 10 Tf 50 700 Td [(card) -300 (4111) -300 (1111) -300 (1111) -300 (1111)] TJ", helvetica, "credit_card", 1},
@@ -253,10 +256,52 @@ func TestPDFBusinessTables(t *testing.T) {
 			return []string{"0", "10", "20", "30", "40", "50", "60", fmt.Sprint(70 + i)}
 		}, 40),
 	}
+	// A date (YYMMDD) beside a 7-digit amount, at every distance.
+	for _, step := range []float64{33, 36, 40, 50, 57} {
+		cases[fmt.Sprint("date and amount ", step)] = rows(func(i int) []string {
+			return []string{fmt.Sprintf("2605%02d", i%28+1), fmt.Sprint(3250000 + 77*i), "a b"}
+		}, step)
+	}
 	for name, content := range cases {
 		if got := pdfCounts(t, textPDF(content, helvetica)); len(got) > 0 {
 			t.Errorf("%s: %v", name, got)
 		}
+	}
+}
+
+// The halves of a resident number in two columns are joined below a header
+// that says so, however far, and not below one of a birth date.
+func TestPDFSplitColumns(t *testing.T) {
+	table := func(header string, skipName bool) string {
+		var b strings.Builder
+		fmt.Fprintf(&b, "BT /F1 9 Tf\n1 0 0 1 40 810 Tm (Name) Tj 1 0 0 1 90 810 Tm (%s) Tj 1 0 0 1 240 810 Tm (Second) Tj 1 0 0 1 300 810 Tm (Memo) Tj\n", header)
+		for i := range 40 {
+			d := fmt.Sprintf("9001%02d1%05d", i%28+1, 23456+i)
+			for k := range 10 { // the check digit
+				if v := d + fmt.Sprint(k); validRRN(v) {
+					d = v
+					break
+				}
+			}
+			if !skipName {
+				fmt.Fprintf(&b, "1 0 0 1 40 %d Tm (Hong%d) Tj ", 796-14*i, i)
+			}
+			fmt.Fprintf(&b, "1 0 0 1 90 %d Tm (%s) Tj 1 0 0 1 135 %d Tm (%s) Tj 1 0 0 1 300 %d Tm (a b) Tj\n",
+				796-14*i, d[:6], 796-14*i, d[6:], 796-14*i)
+		}
+		return b.String() + "ET"
+	}
+	for _, c := range []struct {
+		header   string
+		skipName bool
+		want     int
+	}{{"Resident Registration No", false, 40}, {"RRN", true, 40}, {"Birth", false, 0}} {
+		if got := pdfCounts(t, textPDF(table(c.header, c.skipName), helvetica)); got["kr_rrn"] != c.want {
+			t.Errorf("%s: %v, want %d", c.header, got, c.want)
+		}
+	}
+	if b := []byte("생년월일"); headerKind(b) != colResident || namesResidents(b) || !namesResidents([]byte("생년월일(주민번호)")) {
+		t.Error("생년월일 is a birth date only")
 	}
 }
 

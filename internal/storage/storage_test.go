@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -48,6 +52,56 @@ func TestFSConformance(t *testing.T) {
 	conformance(t, fs)
 	if err := fs.Put(context.Background(), "../escape", bytes.NewReader(nil), 0); err == nil {
 		t.Fatal("path traversal accepted")
+	}
+}
+
+// Put returns once the file and the directories that lead to it are on disk:
+// the file before it gets its name, the directories after.
+func TestFSPutSyncs(t *testing.T) {
+	root := t.TempDir()
+	fs, err := NewFS(root + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var synced []string
+	var fail string
+	fs.sync = func(f *os.File) error {
+		name, err := filepath.Rel(root, f.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(name, ".upload-") {
+			name = "file"
+		}
+		_, err = os.Stat(filepath.Join(root, "holds/2026/a.eml"))
+		synced = append(synced, fmt.Sprint(name, " ", err == nil))
+		if name == fail {
+			return errors.New("disk error")
+		}
+		return f.Sync()
+	}
+	put := func() error {
+		synced = nil
+		return fs.Put(context.Background(), "holds/2026/a.eml", strings.NewReader("x"), 1)
+	}
+	fail = "file"
+	if err := put(); err == nil {
+		t.Error("a file that is not on disk was reported stored")
+	}
+	if left, _ := os.ReadDir(filepath.Join(root, "holds/2026")); len(left) != 0 {
+		t.Errorf("left behind: %v", left)
+	}
+	fail = ""
+	if err := put(); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"file false", "holds/2026 true", "holds true", ". true"}; !slices.Equal(synced, want) {
+		t.Errorf("synced %q, want %q", synced, want)
+	}
+	// The object is in place by then.
+	fail = "holds"
+	if err := put(); err != nil {
+		t.Error(err)
 	}
 }
 

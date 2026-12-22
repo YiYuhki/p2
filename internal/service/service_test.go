@@ -108,6 +108,7 @@ func TestVerdictReuse(t *testing.T) {
 
 func TestJanitorRequeueThenError(t *testing.T) {
 	s, st, q, _, c := newSvc(t)
+	errorsBefore := metric(t, `secmail_verdicts_total{status="error"} `)
 	l := quarantine(t, s, "slow")
 	ctx := context.Background()
 
@@ -125,6 +126,11 @@ func TestJanitorRequeueThenError(t *testing.T) {
 	a, _ := st.GetAttachment(ctx, l.AttachmentID)
 	if a.Status != model.StatusError {
 		t.Fatalf("want ERROR after max attempts, got %s", a.Status)
+	}
+	// What SecmailAnalysisErrors watches: once per attachment given up on.
+	s.SweepOnce(ctx)
+	if n := metric(t, `secmail_verdicts_total{status="error"} `) - errorsBefore; n != 1 {
+		t.Errorf("counted %v times, want once", n)
 	}
 }
 
@@ -292,21 +298,21 @@ func (c *capSender) Send(_ context.Context, _ string, to []string, msg []byte) e
 	c.sent = append(c.sent, strings.Join(to, ",")+"|"+string(msg))
 	return nil
 }
-func (c *capSender) wait(t *testing.T) []string {
+
+// wait returns what was sent once s has nothing left to send.
+func (c *capSender) wait(t *testing.T, s *Service) []string {
 	t.Helper()
-	for i := 0; i < 100; i++ {
-		c.mu.Lock()
-		n := len(c.sent)
-		c.mu.Unlock()
-		if n > 0 {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			return append([]string(nil), c.sent...)
-		}
-		time.Sleep(5 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if !s.WaitNotices(ctx) {
+		t.Fatal("notices still being sent")
 	}
-	t.Fatal("no notification sent")
-	return nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.sent) == 0 {
+		t.Fatal("no notification sent")
+	}
+	return append([]string(nil), c.sent...)
 }
 
 func TestRecipientVerdictNotification(t *testing.T) {
@@ -324,9 +330,61 @@ func TestRecipientVerdictNotification(t *testing.T) {
 	if err := s.ApplyVerdict(ctx, model.Verdict{AttachmentID: links[0].AttachmentID, Status: model.StatusClean}); err != nil {
 		t.Fatal(err)
 	}
-	got := cs.wait(t)
+	got := cs.wait(t, s)
 	if len(got) != 1 || !strings.Contains(got[0], "user@corp.example") {
 		t.Fatalf("recipient not notified: %v", got)
+	}
+}
+
+// failingSender refuses the first message and holds the others until release
+// is closed.
+type failingSender struct {
+	capSender
+	release chan struct{}
+	calls   int
+}
+
+func (c *failingSender) Send(ctx context.Context, from string, to []string, msg []byte) error {
+	if c.calls++; c.calls == 1 {
+		return errors.New("refused")
+	}
+	<-c.release
+	return c.capSender.Send(ctx, from, to, msg)
+}
+
+// The envelope recipients include the Bcc ones: each gets a notice of its
+// own that names nobody else, also when the one before could not be sent, and
+// shutdown can wait for them.
+func TestVerdictNoticeHidesOtherRecipients(t *testing.T) {
+	s, _, _, _, _ := newSvc(t)
+	cs := &failingSender{release: make(chan struct{})}
+	s.opts.NotifyRecipients = true
+	s.opts.Notifier = cs
+	s.opts.NotifyFrom = "secmail@example.com"
+	ctx := context.Background()
+	links, err := s.Quarantine(ctx, &model.Message{RcptTo: []string{"gone@corp.example", "to@corp.example", "bcc@corp.example", "To@corp.example"}, Subject: "s"},
+		[]*mimeproc.Extracted{{Filename: "invoice.pdf", ContentType: "application/pdf", Data: []byte("%PDF")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyVerdict(ctx, model.Verdict{AttachmentID: links[0].AttachmentID, Status: model.StatusMalicious}); err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if s.WaitNotices(short) {
+		t.Error("did not wait for the notices")
+	}
+	close(cs.release)
+	got := cs.wait(t, s)
+	if len(got) != 2 {
+		t.Fatalf("%d notices, want 2: %v", len(got), got)
+	}
+	for i, r := range []string{"to@corp.example", "bcc@corp.example"} {
+		other := []string{"bcc@corp.example", "to@corp.example"}[i]
+		if !strings.HasPrefix(got[i], r+"|") || !strings.Contains(got[i], "To: <"+r+">\r\n") || strings.Contains(got[i], other) {
+			t.Errorf("notice %d: %s", i, got[i])
+		}
 	}
 }
 
@@ -489,9 +547,14 @@ func (q *flakyQueue) Enqueue(ctx context.Context, job model.Job, p queue.Priorit
 // enqueueFailures reads secmail_enqueue_failures_total{source=...}.
 func enqueueFailures(t *testing.T, source string) float64 {
 	t.Helper()
+	return metric(t, `secmail_enqueue_failures_total{source="`+source+`"} `)
+}
+
+// metric is the value of the sample whose line starts with prefix.
+func metric(t *testing.T, prefix string) float64 {
+	t.Helper()
 	rec := httptest.NewRecorder()
 	metrics.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
-	prefix := `secmail_enqueue_failures_total{source="` + source + `"} `
 	for _, line := range strings.Split(rec.Body.String(), "\n") {
 		if v, ok := strings.CutPrefix(line, prefix); ok {
 			f, err := strconv.ParseFloat(v, 64)
@@ -678,8 +741,8 @@ func TestVerdictNoticeSkipsInvalidRecipients(t *testing.T) {
 	if err := s.ApplyVerdict(ctx, model.Verdict{AttachmentID: links[0].AttachmentID, Status: model.StatusClean}); err != nil {
 		t.Fatal(err)
 	}
-	got := cs.wait(t)
-	if len(got) != 1 || !strings.HasPrefix(got[0], "user@corp.example,two@corp.example|") || strings.Contains(got[0], "odd x") {
+	got := cs.wait(t, s)
+	if len(got) != 2 || !strings.HasPrefix(got[0], "user@corp.example|") || !strings.HasPrefix(got[1], "two@corp.example|") {
 		t.Fatalf("notice: %v", got)
 	}
 }

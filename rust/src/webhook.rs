@@ -14,6 +14,7 @@
 //! [`Notifier::send`] queues them for a few dedicated delivery threads
 //! (bounded queue; never the Tokio blocking pool).
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -123,7 +124,15 @@ struct Delivery {
     transport: Box<dyn Transport>,
     dlq: Option<Box<dyn DeadLetter>>,
     sleep: Box<dyn Fn(Duration) + Send + Sync>,
+    /// Events queued or being delivered.
+    pending: AtomicUsize,
+    /// No more attempts: dead-letter what is left.
+    closing: AtomicBool,
 }
+
+/// How long [`Notifier::close`] waits for the events it gave up on to reach
+/// the dead-letter sink.
+const DEAD_LETTER_GRACE: Duration = Duration::from_millis(500);
 
 /// Tuning options (zero values give fire-and-forget: one attempt, no DLQ).
 pub struct Options {
@@ -175,6 +184,8 @@ impl Notifier {
                 transport,
                 dlq: opts.dlq,
                 sleep: Box::new(std::thread::sleep),
+                pending: AtomicUsize::new(0),
+                closing: AtomicBool::new(false),
             }),
             capacity: nonzero(opts.queue_capacity, QUEUE_CAPACITY),
             workers: nonzero(opts.workers, WORKERS),
@@ -219,10 +230,12 @@ impl Notifier {
             event.at = Some(Utc::now());
         }
         let tx = self.queue.get_or_init(|| self.start());
+        self.d.pending.fetch_add(1, Ordering::AcqRel);
         match tx.try_send(event) {
             Ok(()) => true,
             Err(std::sync::mpsc::TrySendError::Full(ev))
             | Err(std::sync::mpsc::TrySendError::Disconnected(ev)) => {
+                self.d.pending.fetch_sub(1, Ordering::AcqRel);
                 let n = self
                     .dropped
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -242,6 +255,28 @@ impl Notifier {
         }
     }
 
+    /// Waits until every queued event is delivered or `max` elapses; then the
+    /// queued ones go to the dead-letter sink, if any. Returns the number of
+    /// events still being delivered.
+    pub async fn close(&self, max: Duration) -> usize {
+        if !self.wait(max).await {
+            self.d.closing.store(true, Ordering::Release);
+            self.wait(DEAD_LETTER_GRACE).await;
+        }
+        self.d.pending.load(Ordering::Acquire)
+    }
+
+    async fn wait(&self, max: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + max;
+        while self.d.pending.load(Ordering::Acquire) > 0 {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
+    }
+
     /// Starts the delivery threads; they exit once the notifier (the
     /// queue's sender) is dropped and the queue is drained.
     fn start(&self) -> std::sync::mpsc::SyncSender<Event> {
@@ -254,7 +289,10 @@ impl Notifier {
                 .spawn(move || loop {
                     let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
                     match next {
-                        Ok(ev) => d.deliver(ev),
+                        Ok(ev) => {
+                            d.deliver(ev);
+                            d.pending.fetch_sub(1, Ordering::AcqRel);
+                        }
                         Err(_) => return,
                     }
                 });
@@ -277,15 +315,18 @@ impl Delivery {
         };
         let mut delay = self.backoff;
         let mut slept = Duration::ZERO;
-        let mut last_err = String::new();
+        let mut last_err = String::from("shutting down");
         for attempt in 0..=self.retries {
-            if attempt > 0 {
+            if attempt > 0 && !self.closing.load(Ordering::Acquire) {
                 if slept + delay > MAX_TOTAL_BACKOFF {
                     break;
                 }
                 (self.sleep)(delay);
                 slept += delay;
                 delay = (delay * 2).min(MAX_BACKOFF);
+            }
+            if self.closing.load(Ordering::Acquire) {
+                break;
             }
             // Signed per attempt so a retry carries a fresh timestamp.
             let sig = if self.secret.is_empty() {
@@ -706,6 +747,51 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    /// Shutdown waits for the queued events, and hands what it gives up on to
+    /// the dead-letter sink.
+    #[tokio::test]
+    async fn close_drains_the_queue_within_a_bound() {
+        struct Slow(Arc<AtomicU32>, Duration, u16);
+        impl Transport for Slow {
+            fn post(&self, _u: &str, _b: &[u8], _s: Option<&Signature>) -> PostOutcome {
+                std::thread::sleep(self.1);
+                self.0.fetch_add(1, Ordering::SeqCst);
+                classify(self.2)
+            }
+        }
+        let run = |delay: u64, code: u16, max: Duration| async move {
+            let (hits, dead) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+            let n = Arc::new(
+                Notifier::new(
+                    "http://x",
+                    "",
+                    Box::new(Slow(hits.clone(), Duration::from_millis(delay), code)),
+                    Options {
+                        workers: 1,
+                        retries: 1,
+                        backoff: Duration::from_millis(100),
+                        dlq: Some(Box::new(CapDlq { n: dead.clone() })),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            );
+            for _ in 0..5 {
+                assert!(n.send(Event::default()));
+            }
+            let left = n.close(max).await;
+            (
+                left,
+                hits.load(Ordering::SeqCst),
+                dead.load(Ordering::SeqCst),
+            )
+        };
+        assert_eq!(run(50, 200, Duration::from_secs(30)).await, (0, 5, 0));
+        let (left, hits, dead) = run(100, 503, Duration::from_millis(50)).await;
+        assert_eq!((left, dead), (0, 5));
+        assert!(hits < 5, "{hits} attempts after the bound");
     }
 
     #[test]
