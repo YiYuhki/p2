@@ -1378,7 +1378,13 @@ pub(crate) fn decode_entities(s: &str) -> String {
                 rest = after;
                 continue;
             }
-        } else if let Some(semi) = tail.find(';').filter(|&k| k > 0 && k <= 32) {
+        } else if let Some(semi) = tail.as_bytes()[..tail.len().min(33)]
+            .iter()
+            .position(|&b| b == b';')
+            .filter(|&k| k > 0)
+        {
+            // Look for the ';' within the longest entity name only: a search
+            // to the end of the document per '&' would be quadratic.
             let rep = match &tail[..semi] {
                 "amp" | "AMP" => Some("&"),
                 "lt" | "LT" => Some("<"),
@@ -3768,6 +3774,16 @@ Content-Disposition: attachment; filename=a.csv\r\nContent-Transfer-Encoding: ba
         }
         assert_eq!(html_to_text("a<b>c</b>d"), "acd");
         assert_eq!(html_to_text("a</>b"), "ab");
+    }
+
+    #[test]
+    fn many_ampersands_without_semicolons_are_linear() {
+        let html = "R&D ".repeat(250_000); // 1 MB, no ';'
+        let t = std::time::Instant::now();
+        let out = html_to_text(&html);
+        assert!(out.contains("R&D"));
+        let lim = if cfg!(debug_assertions) { 20 } else { 2 };
+        assert!(t.elapsed().as_secs() < lim, "{:?}", t.elapsed());
     }
 
     #[test]

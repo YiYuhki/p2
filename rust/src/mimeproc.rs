@@ -811,6 +811,15 @@ fn decode_text_with(data: &[u8], charset: Option<&str>, bom: bool) -> Decoded {
             "us-ascii" | "ascii" | "us_ascii" | "ansi_x3.4-1968"
         );
         if cs == "utf-16" {
+            // The bare "utf-16" label is defined by its BOM (RFC 2781), so
+            // honour one here even for header values.
+            if let Some((enc, n)) = Encoding::for_bom(data) {
+                if enc == UTF_16BE || enc == UTF_16LE {
+                    return Decoded::Text(
+                        enc.decode_without_bom_handling(&data[n..]).0.into_owned(),
+                    );
+                }
+            }
             if let Some(enc) = utf16_guess(data) {
                 return Decoded::Text(enc.decode_without_bom_handling(data).0.into_owned());
             }
@@ -1309,6 +1318,20 @@ fn path_ext(name: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn utf16_label_with_bom_decodes_in_headers() {
+        let mut be = vec![0xFE, 0xFF];
+        for u in "보고서".encode_utf16() {
+            be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(super::decode_charset("UTF-16", &be), "보고서");
+        // A BOM under another label is still not honoured.
+        assert_eq!(
+            super::decode_charset("iso-8859-1", b"\xFF\xFEab"),
+            "\u{ff}\u{fe}ab"
+        );
+    }
     use super::*;
 
     #[test]
