@@ -176,8 +176,20 @@ func fake7z(t *testing.T, listing string, listExit int, extract string) string {
 
 func scan7z(t *testing.T) *Report {
 	t.Helper()
-	s, _ := NewScanner(Options{ScanAttachments: true})
+	return scan7zWith(t, DefaultLimits())
+}
+
+func scan7zWith(t *testing.T, lim Limits) *Report {
+	t.Helper()
+	s, _ := NewScanner(Options{ScanAttachments: true, Limits: lim})
 	return s.ScanMessage(context.Background(), attachMsg("a.7z", "application/x-7z-compressed", fixture(t, "rrn.7z")))
+}
+
+// fewEntries keeps the entry-count tests fast (the default is 10000).
+func fewEntries() Limits {
+	lim := DefaultLimits()
+	lim.MaxEntries = 300
+	return lim
 }
 
 const rrnText = "사원 주민번호 900101-1234567"
@@ -218,19 +230,19 @@ func TestSevenZipExtractedTreeEnforced(t *testing.T) {
 		}
 	})
 	t.Run("too many files", func(t *testing.T) {
-		n := DefaultLimits().MaxEntries + 1
+		n := fewEntries().MaxEntries + 1
 		fake7z(t, small, 0, "i=0; while [ $i -lt "+strconv.Itoa(n)+" ]; do echo x > \"$out/f$i\"; i=$((i+1)); done; printf '"+rrnText+"' > \"$out/z.txt\"")
-		rep := scan7z(t)
-		if hasRRN(rep) || !strings.Contains(strings.Join(rep.Uninspectable, " "), "파일 수") {
-			t.Fatalf("entry count not enforced: rrn=%v %v", hasRRN(rep), rep.Uninspectable)
+		rep := scan7zWith(t, fewEntries())
+		if hasRRN(rep) || !strings.Contains(strings.Join(rep.Uninspectable, " "), "파일 수") || rep.Escalated {
+			t.Fatalf("entry count not enforced as an ordinary limit: rrn=%v escalated=%v %v", hasRRN(rep), rep.Escalated, rep.Uninspectable)
 		}
 	})
 	t.Run("too many dirs", func(t *testing.T) {
-		n := 2*DefaultLimits().MaxEntries + 1
+		n := 2*fewEntries().MaxEntries + 1
 		fake7z(t, small, 0, "i=0; while [ $i -lt "+strconv.Itoa(n)+" ]; do mkdir \"$out/d$i\"; i=$((i+1)); done; printf '"+rrnText+"' > \"$out/z.txt\"")
-		rep := scan7z(t)
-		if hasRRN(rep) || !strings.Contains(strings.Join(rep.Uninspectable, " "), "파일 수") {
-			t.Fatalf("entry count not enforced: rrn=%v %v", hasRRN(rep), rep.Uninspectable)
+		rep := scan7zWith(t, fewEntries())
+		if hasRRN(rep) || !strings.Contains(strings.Join(rep.Uninspectable, " "), "파일 수") || rep.Escalated {
+			t.Fatalf("entry count not enforced as an ordinary limit: rrn=%v escalated=%v %v", hasRRN(rep), rep.Escalated, rep.Uninspectable)
 		}
 	})
 	t.Run("over budget", func(t *testing.T) {
@@ -238,8 +250,8 @@ func TestSevenZipExtractedTreeEnforced(t *testing.T) {
 		// default inflate budget.
 		fake7z(t, small, 0, "printf '"+rrnText+"' > \"$out/a.txt\"; truncate -s 150M \"$out/big1.bin\" \"$out/big2.bin\"")
 		rep := scan7z(t)
-		if hasRRN(rep) || !strings.Contains(strings.Join(rep.Uninspectable, " "), "한도") {
-			t.Fatalf("budget not enforced: rrn=%v %v", hasRRN(rep), rep.Uninspectable)
+		if hasRRN(rep) || !strings.Contains(strings.Join(rep.Uninspectable, " "), "한도") || !rep.Escalated {
+			t.Fatalf("bomb-like budget not enforced: rrn=%v escalated=%v %v", hasRRN(rep), rep.Escalated, rep.Uninspectable)
 		}
 	})
 }

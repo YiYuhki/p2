@@ -34,3 +34,26 @@ func TestUnparseableMessageEscalated(t *testing.T) {
 		t.Fatalf("unparseable message must escalate: %+v", rep)
 	}
 }
+
+// Regression (M1): with a repeated boundary parameter the parser falls back
+// to the first value when the last does not parse, but the scanner assumed
+// it had used the first value, so the last-value reading was never tried;
+// and in the other order the alternative reading failed to parse and was
+// only text-scanned, without escalation. Every reading is now tried and one
+// that cannot be parsed escalates.
+func TestRepeatedBoundaryEveryReading(t *testing.T) {
+	secret := base64.StdEncoding.EncodeToString([]byte("주민번호 900101-1234567\n"))
+	body := "--A\nContent-Type: text/plain\n\nhello\n" +
+		"--Z\nContent-Type: application/octet-stream; name=x.txt\nContent-Transfer-Encoding: base64\n\n" + secret + "\n" +
+		"--A--\n"
+	for _, params := range []string{`boundary="A"; boundary="Z"`, `boundary="Z"; boundary="A"`} {
+		raw := "From: a@corp.example\nContent-Type: multipart/mixed; " + params + "\n\n" + body
+		rep := scanRaw(t, raw)
+		if _, ok := ids(rep.Findings)["kr_rrn"]; !ok && !rep.Escalated {
+			t.Errorf("%s: Z-only part neither scanned nor escalated: %+v", params, rep)
+		}
+		if !rep.Escalated {
+			t.Errorf("%s: unparseable reading must escalate: %v", params, rep.Uninspectable)
+		}
+	}
+}

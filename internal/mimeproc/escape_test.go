@@ -10,8 +10,8 @@ import (
 // message used to reach the recipient with the dangerous part still inline.
 
 const (
-	exeB64 = "TVqQAAMAAAAEAAAA" // "MZ\x90\x00..." PE header
-	pngB64 = "iVBORw0KGgo="     // PNG signature
+	exeB64 = "TVqQAAMAAAAEAAAA"                                                                                     // "MZ\x90\x00..." PE header
+	pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAAAAABX3VL4AAAAEklEQVR4nGL6z8DAwAAIAAD//wUNAQKfvzY1AAAAAElFTkSuQmCC" // a valid 2x2 PNG
 )
 
 func names(res *Result) []string {

@@ -38,7 +38,8 @@ func attachmentsMail(files map[string][]byte) string {
 // without a record. Long text is now scanned in overlapping chunks.
 func TestLongExtractedTextScannedInChunks(t *testing.T) {
 	lim := smallLimits()
-	pad := strings.Repeat("lorem ipsum dolor sit amet\n", 1000) // ~27 KB
+	size := max(lim.MaxTextPerFile, 2*builtinOverlap) // the chunk size
+	pad := strings.Repeat("lorem ipsum dolor sit amet\n", 2*size/27)
 	texts, _ := ExtractText("x", "a.txt", []byte(pad+testRRN+"\n"), lim)
 	found := false
 	for _, tx := range texts {
@@ -47,12 +48,21 @@ func TestLongExtractedTextScannedInChunks(t *testing.T) {
 	if !found || len(texts) < 2 {
 		t.Fatalf("text past the cap not kept (%d chunks)", len(texts))
 	}
-	// A value spanning a chunk boundary is matched whole.
-	for off := 0; off < 40; off += 7 {
-		data := strings.Repeat("a", lim.MaxTextPerFile-off) + " " + testRRN + "\n"
-		rep := scanWith(t, lim, attachmentsMail(map[string][]byte{"b.txt": []byte(data)}))
-		if _, ok := ids(rep.Findings)["kr_rrn"]; !ok {
-			t.Fatalf("value at offset %d across a chunk boundary missed", off)
+	// A value spanning a chunk end or the ownership boundary in the middle
+	// of the overlap is matched whole, and counted once.
+	for _, edge := range []int{size, size - builtinOverlap/2} {
+		for off := -20; off < 40; off += 7 {
+			data := strings.Repeat("a", edge-off) + " " + testRRN + "\n" + strings.Repeat("b", size)
+			rep := scanWith(t, lim, attachmentsMail(map[string][]byte{"b.txt": []byte(data)}))
+			n := 0
+			for _, f := range rep.Findings {
+				if f.Detector == "kr_rrn" {
+					n += f.Count
+				}
+			}
+			if n != 1 {
+				t.Fatalf("value at offset %d around %d: counted %d times", off, edge, n)
+			}
 		}
 	}
 	// Office documents: the text of later parts is no longer dropped once

@@ -157,7 +157,7 @@ Content-ID: <logo>
 Content-Disposition: inline; filename="logo.png"
 Content-Transfer-Encoding: base64
 
-iVBORw0KGgo=
+iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAAAAABX3VL4AAAAEklEQVR4nGL6z8DAwAAIAAD//wUNAQKfvzY1AAAAAElFTkSuQmCC
 --R
 Content-Type: application/zip; name="a.zip"
 Content-Transfer-Encoding: base64
@@ -169,7 +169,7 @@ UEsDBA==
 	if len(res.Attachments) != 1 || res.Attachments[0].Filename != "a.zip" {
 		t.Fatalf("want only a.zip extracted, got %+v", res.Attachments)
 	}
-	if !strings.Contains(out, "iVBORw0KGgo=") {
+	if !strings.Contains(out, "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAAAAABX3VL4AAAAEklEQVR4nGL6z8DAwAAIAAD//wUNAQKfvzY1AAAAAElFTkSuQmCC") {
 		t.Fatal("inline image should be kept")
 	}
 

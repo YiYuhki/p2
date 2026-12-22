@@ -353,8 +353,14 @@ func Builtin() []*Detector {
 		{ID: "credit_card", Name: "신용카드번호", Category: CategoryPII, Severity: SeverityHigh, Digits: true,
 			Context:      []string{"카드", "card", "신용", "체크", "결제", "visa", "master", "amex", "비자", "마스터", "pan"},
 			NeedsContext: func(v string) bool { return v == digits(v) }, // contiguous digits need context
-			Re:           regexp.MustCompile(nd + `(\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{2,7}|3[47]\d{2}[- ]?\d{6}[- ]?\d{5})` + ndE),
-			Validate:     validCard, Mask: maskCard},
+			// Separated forms need the exact grouping with one separator
+			// throughout (4-4-4-4, Amex 4-6-5), and the number must not be
+			// part of a longer run of separated digit groups (a row of
+			// numeric cells or table columns); tabs and newlines (cell and
+			// row breaks) never join groups.
+			Re: regexp.MustCompile(`(?:^[ -]?|[^0-9 -]|[^0-9][ -])(\d{4} \d{4} \d{4} \d{4}|\d{4}-\d{4}-\d{4}-\d{4}|` +
+				`3[47]\d{2} \d{6} \d{5}|3[47]\d{2}-\d{6}-\d{5}|\d{14,19})(?:[^0-9 -]|[ -][^0-9]|[ -]?$)`),
+			Validate: validCard, Mask: maskCard},
 		{ID: "kr_passport", Name: "여권번호", Category: CategoryPII, Severity: SeverityMedium,
 			HintsFold: []string{"여권", "passport"}, Back: 200, Ahead: 200,
 			Re:      regexp.MustCompile(na + `([MSRGDmsrgd]\d{8}|[MSRGD]\d{3}[A-Z]\d{4})` + naE),

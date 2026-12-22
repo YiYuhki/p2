@@ -1,0 +1,275 @@
+package dlp
+
+import (
+	"archive/zip"
+	"bytes"
+	"compress/zlib"
+	"context"
+	"fmt"
+	"image"
+	"image/png"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+// textBombPDF builds a one-page PDF whose Flate content stream shows about
+// textBytes of text from a small file.
+func textBombPDF(t *testing.T, textBytes int) []byte {
+	t.Helper()
+	var content bytes.Buffer
+	zw, _ := zlib.NewWriterLevel(&content, zlib.BestCompression)
+	line := []byte("(" + strings.Repeat("A", 1000) + ") Tj\n")
+	zw.Write([]byte("BT /F1 12 Tf 72 720 Td\n"))
+	for n := 0; n < textBytes; n += 1000 {
+		zw.Write(line)
+	}
+	zw.Write([]byte("ET\n"))
+	zw.Close()
+	var b bytes.Buffer
+	var offs []int
+	obj := func(s string) {
+		offs = append(offs, b.Len())
+		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", len(offs), s)
+	}
+	b.WriteString("%PDF-1.4\n")
+	obj("<< /Type /Catalog /Pages 2 0 R >>")
+	obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+	obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>")
+	obj(fmt.Sprintf("<< /Length %d /Filter /FlateDecode >>\nstream\n%s\nendstream", content.Len(), content.Bytes()))
+	obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+	xref := b.Len()
+	fmt.Fprintf(&b, "xref\n0 %d\n0000000000 65535 f \n", len(offs)+1)
+	for _, o := range offs {
+		fmt.Fprintf(&b, "%010d 00000 n \n", o)
+	}
+	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(offs)+1, xref)
+	return b.Bytes()
+}
+
+func zipFiles(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	zw := zip.NewWriter(&b)
+	for name, data := range files {
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Deflate})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Write(data)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// Regression (H1): PDF text was read up to MaxInflate per PDF without being
+// charged to the attachment's budget and every chunk was kept until the
+// end, so six ~660 KB PDFs (each ~193 MB of text) in one zip took 2.6 GB
+// and two minutes, and were not escalated.
+func TestPDFTextBombBoundedAndEscalated(t *testing.T) {
+	pdf := textBombPDF(t, 193<<20)
+	files := map[string][]byte{}
+	for i := 0; i < 6; i++ {
+		files[fmt.Sprintf("report%d.pdf", i)] = pdf
+	}
+	raw := []byte(strings.ReplaceAll(attachmentsMail(map[string][]byte{"reports.zip": zipFiles(t, files)}), "\n", "\r\n"))
+	t.Logf("pdf %d KB, mail %d KB", len(pdf)>>10, len(raw)>>10)
+	s, err := NewScanner(Options{ScanAttachments: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	start := time.Now()
+	rep := s.ScanMessage(context.Background(), raw)
+	took := time.Since(start)
+	runtime.ReadMemStats(&after)
+	alloc := after.TotalAlloc - before.TotalAlloc
+	t.Logf("took %v, allocated %d MiB", took, alloc>>20)
+	limit := 15 * time.Second
+	if raceEnabled {
+		limit *= 8
+	}
+	if took > limit {
+		t.Errorf("scan took %v", took)
+	}
+	if alloc > 300<<20 {
+		t.Errorf("scan allocated %d MiB", alloc>>20)
+	}
+	if !rep.Escalated {
+		t.Errorf("text bomb not escalated: %v", rep.Uninspectable)
+	}
+}
+
+type zipEntry struct {
+	name string
+	data []byte
+}
+
+func zipOrdered(t *testing.T, entries []zipEntry) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	zw := zip.NewWriter(&b)
+	for _, e := range entries {
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: e.name, Method: zip.Deflate})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Write(e.data)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// tinyPNG is a valid 2x2 PNG (too small to be OCR'd).
+func tinyPNG() []byte {
+	var b bytes.Buffer
+	png.Encode(&b, image.NewGray(image.Rect(0, 0, 2, 2)))
+	return b.Bytes()
+}
+
+// deck builds a pptx with slides slides, each with notes, relationships and
+// a picture, in the order PowerPoint writes them; the last slide holds
+// last.
+func deck(t *testing.T, slides int, last string) []byte {
+	t.Helper()
+	img := tinyPNG()
+	es := []zipEntry{{"[Content_Types].xml", []byte("<Types/>")}, {"ppt/presentation.xml", []byte("<p:presentation/>")}}
+	for i := 1; i <= slides; i++ {
+		text := fmt.Sprintf("슬라이드 %d 매출 현황", i)
+		if i == slides {
+			text = last
+		}
+		es = append(es,
+			zipEntry{fmt.Sprintf("ppt/slides/slide%d.xml", i), []byte("<p:sld><a:p><a:t>" + text + "</a:t></a:p></p:sld>")},
+			zipEntry{fmt.Sprintf("ppt/slides/_rels/slide%d.xml.rels", i), []byte("<Relationships/>")},
+			zipEntry{fmt.Sprintf("ppt/notesSlides/notesSlide%d.xml", i), []byte(fmt.Sprintf("<p:notes><a:p><a:t>메모 %d</a:t></a:p></p:notes>", i))},
+			zipEntry{fmt.Sprintf("ppt/notesSlides/_rels/notesSlide%d.xml.rels", i), []byte("<Relationships/>")},
+			zipEntry{fmt.Sprintf("ppt/media/image%d.png", i), img})
+	}
+	return zipOrdered(t, es)
+}
+
+// Regression (M2): officeZip counted media against MaxEntries by zip entry
+// index, so a deck with a few hundred slides (notes and relationships
+// included) was escalated and the XML of later slides was never read.
+// Ordinary size and shape limits are not evasion: they are never escalated.
+func TestLargeDeckAndManyFilesNotEscalated(t *testing.T) {
+	for _, slides := range []int{300, 520} {
+		rep := scanRaw(t, attachmentsMail(map[string][]byte{"deck.pptx": deck(t, slides, testRRN)}))
+		if rep.Escalated || len(rep.Uninspectable) != 0 {
+			t.Errorf("%d slides: escalated=%v %v", slides, rep.Escalated, rep.Uninspectable)
+		}
+		if !hasRRN(rep) {
+			t.Errorf("%d slides: text of the last slide not scanned", slides)
+		}
+	}
+	var es []zipEntry
+	for i := 0; i < 1200; i++ {
+		es = append(es, zipEntry{fmt.Sprintf("files/f%04d.txt", i), []byte(fmt.Sprintf("항목 %d\n", i))})
+	}
+	es = append(es, zipEntry{"files/last.txt", []byte(testRRN + "\n")})
+	rep := scanRaw(t, attachmentsMail(map[string][]byte{"many.zip": zipOrdered(t, es)}))
+	if rep.Escalated || len(rep.Uninspectable) != 0 || !hasRRN(rep) {
+		t.Errorf("1200-file zip: escalated=%v rrn=%v %v", rep.Escalated, hasRRN(rep), rep.Uninspectable)
+	}
+	// Past the (configurable) entry limit the rest is uninspectable, not
+	// escalated.
+	lim := smallLimits()
+	lim.MaxEntries = 100
+	rep = scanWith(t, lim, attachmentsMail(map[string][]byte{"many.zip": zipOrdered(t, es)}))
+	if rep.Escalated || !strings.Contains(strings.Join(rep.Uninspectable, " "), "파일 수") {
+		t.Errorf("entry limit: escalated=%v %v", rep.Escalated, rep.Uninspectable)
+	}
+}
+
+// Regression (LOW): office packages nested in each other's media folders
+// were followed without a depth limit. Too deep is an ordinary limit.
+func TestNestedOfficeDepthLimited(t *testing.T) {
+	doc := zipOrdered(t, []zipEntry{{"[Content_Types].xml", []byte("<Types/>")},
+		{"word/document.xml", []byte("<d><p>" + testRRN + "</p></d>")}})
+	for i := 0; i < 8; i++ {
+		doc = zipOrdered(t, []zipEntry{{"[Content_Types].xml", []byte("<Types/>")},
+			{"word/document.xml", []byte(fmt.Sprintf("<d><p>level %d</p></d>", i))},
+			{"word/media/inner.docx", doc}})
+	}
+	rep := scanRaw(t, attachmentsMail(map[string][]byte{"deep.docx": doc}))
+	if hasRRN(rep) || rep.Escalated || !strings.Contains(strings.Join(rep.Uninspectable, " "), "중첩") {
+		t.Fatalf("office nesting not limited: rrn=%v escalated=%v %v", hasRRN(rep), rep.Escalated, rep.Uninspectable)
+	}
+}
+
+// (c) The inflate budget is also bounded per message: many attachments do
+// not multiply it. Running out on ordinary content is uninspectable.
+func TestMessageInflateCap(t *testing.T) {
+	lim := smallLimits()
+	lim.MaxInflate, lim.MaxMessageInflate = 256<<10, 512<<10
+	files := map[string][]byte{}
+	for i := 0; i < 4; i++ {
+		var b strings.Builder
+		for j := 0; b.Len() < 200<<10; j++ {
+			fmt.Fprintf(&b, "%08x %d\n", uint32(j*2654435761)^uint32(i), j)
+		}
+		files[fmt.Sprintf("log%d.zip", i)] = zipFiles(t, map[string][]byte{"log.txt": []byte(b.String())})
+	}
+	rep := scanWith(t, lim, attachmentsMail(files))
+	if rep.Escalated || !strings.Contains(strings.Join(rep.Uninspectable, " "), "압축 해제 한도") {
+		t.Fatalf("message inflate cap: escalated=%v %v", rep.Escalated, rep.Uninspectable)
+	}
+	// Attachments that each stay within their own budget but together
+	// expand the message at a bomb-like ratio escalate.
+	for i := 0; i < 4; i++ {
+		files[fmt.Sprintf("log%d.zip", i)] = zipFiles(t, map[string][]byte{"log.txt": []byte(strings.Repeat("0", 200<<10))})
+	}
+	rep = scanWith(t, lim, attachmentsMail(files))
+	if !rep.Escalated {
+		t.Fatalf("bomb-like message expansion not escalated: %v", rep.Uninspectable)
+	}
+}
+
+// Extraction stops when the context ends, and that is escalated.
+func TestExtractStopsOnContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	data := zipFiles(t, map[string][]byte{"a.txt": []byte(testRRN)})
+	ex := extract(ctx, "첨부 a.zip", "a.zip", data, DefaultLimits(), 1<<20, builtinOverlap,
+		func(string) func(string, int, int, bool) { return func(string, int, int, bool) {} })
+	if !ex.Truncated || len(ex.Problems) == 0 {
+		t.Fatalf("cancelled extraction not truncated: %+v", ex)
+	}
+}
+
+// Regression (LOW): the chunk overlap (1 KiB) was shorter than the JWT
+// detector's 8 KiB window, values in the overlap were counted twice, and
+// bulk thresholds applied per chunk.
+func TestChunkOverlapAndAdditiveCounts(t *testing.T) {
+	lim := smallLimits()
+	size := max(lim.MaxTextPerFile, 2*builtinOverlap)
+	jwt := "eyJ" + strings.Repeat("a", 3000) + ".eyJ" + strings.Repeat("b", 3000) + ".sig" + strings.Repeat("c", 20)
+	for _, at := range []int{size - 2000, size - builtinOverlap/2 - 100, size - builtinOverlap + 50} {
+		data := strings.Repeat("x ", at/2) + jwt + "\n" + strings.Repeat("y ", size)
+		rep := scanWith(t, lim, attachmentsMail(map[string][]byte{"t.txt": []byte(data)}))
+		if f, ok := ids(rep.Findings)["jwt"]; !ok || f.Count != 1 {
+			t.Errorf("jwt at %d across a chunk boundary: %+v", at, rep.Findings)
+		}
+	}
+	// Four phone numbers in each of three chunks: one bulk finding of 12
+	// (the threshold is 5), the overlap not counted twice.
+	var b strings.Builder
+	for c := 0; c < 3; c++ {
+		for i := 0; i < 4; i++ {
+			fmt.Fprintf(&b, "연락처 010-%04d-%04d\n", c, 1000+i)
+		}
+		b.WriteString(strings.Repeat("z", size-builtinOverlap/2))
+	}
+	rep := scanWith(t, lim, attachmentsMail(map[string][]byte{"p.txt": []byte(b.String())}))
+	if f, ok := ids(rep.Findings)["kr_mobile"]; !ok || f.Count != 12 {
+		t.Fatalf("bulk count across chunks: %+v", rep.Findings)
+	}
+}

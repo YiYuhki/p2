@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"html"
 	"mime"
 	"regexp"
@@ -53,6 +54,9 @@ type Options struct {
 type Scanner struct {
 	detectors []*Detector
 	opts      Options
+	// overlap is the overlap between chunks of long extracted texts (see
+	// chunkOverlapFor).
+	overlap int
 }
 
 func NewScanner(opts Options) (*Scanner, error) {
@@ -100,9 +104,48 @@ func NewScanner(opts Options) (*Scanner, error) {
 	if opts.Limits.MaxDepth == 0 {
 		opts.Limits = DefaultLimits()
 	}
+	if opts.Limits.MaxMessageInflate <= 0 {
+		opts.Limits.MaxMessageInflate = DefaultMaxMessageInflate
+	}
 	opts.OCR.defaults()
-	return &Scanner{detectors: ds, opts: opts}, nil
+	return &Scanner{detectors: ds, opts: opts, overlap: chunkOverlapFor(ds)}, nil
 }
+
+// detectorWindow is the window ScanText searches around a hint of d.
+func detectorWindow(d *Detector) (back, ahead int) {
+	back, ahead = d.Back, d.Ahead
+	if ahead == 0 {
+		ahead = 512
+		if back == 0 {
+			back = 32
+		}
+	}
+	return back, ahead
+}
+
+// maxNumberSpan bounds a value found in a number token (19 digits with
+// separators, plus the guard bytes).
+const maxNumberSpan = 64
+
+// chunkOverlapFor is the overlap between chunks of a long text: twice the
+// longest span a detector looks at (hint window plus keyword context on
+// both sides), and at least minChunkOverlap. A chunk owns the matches that
+// start before the middle of its trailing overlap, so each match is seen
+// with half the overlap of context on either side. (Custom rules without
+// hints match over the whole chunk; their values are assumed shorter.)
+func chunkOverlapFor(ds []*Detector) int {
+	span := maxNumberSpan
+	for _, d := range ds {
+		if len(d.Hints) > 0 || len(d.HintsFold) > 0 {
+			back, ahead := detectorWindow(d)
+			span = max(span, back+ahead)
+		}
+	}
+	return max(minChunkOverlap, 2*(span+2*contextWindow))
+}
+
+// builtinOverlap is chunkOverlapFor(Builtin()), used by Extract.
+var builtinOverlap = chunkOverlapFor(Builtin())
 
 // Finding aggregates matches of one detector in one location.
 type Finding struct {
@@ -184,11 +227,43 @@ func (r *Report) Summary() string {
 
 // ScanText runs every detector over one piece of text.
 func (s *Scanner) ScanText(loc, text string) []Finding {
-	var out []Finding
+	ts := s.newTextScan(loc)
+	ts.feed(text, 0, len(text))
+	return ts.findings()
+}
+
+// maxTrackedValues bounds the distinct values remembered per detector and
+// location; past it further values are counted without deduplication.
+const maxTrackedValues = 1 << 16
+
+// textScan accumulates the findings of one location whose text arrives in
+// overlapping chunks: distinct values are counted across chunks (bulk
+// thresholds apply to the whole text), and a match is only counted by the
+// chunk that owns its start offset, so the overlap does not count twice.
+type textScan struct {
+	s    *Scanner
+	loc  string
+	seed maphash.Seed
+	dets []detectorScan // parallel to s.detectors
+}
+
+type detectorScan struct {
+	seen    map[uint64]struct{}
+	extra   int
+	samples []string
+}
+
+func (s *Scanner) newTextScan(loc string) *textScan {
+	return &textScan{s: s, loc: loc, seed: maphash.MakeSeed(), dets: make([]detectorScan, len(s.detectors))}
+}
+
+// feed scans one chunk; only matches whose value starts in text[lo:hi]
+// are counted.
+func (ts *textScan) feed(text string, lo, hi int) {
 	lower := asciiLower(text) // same byte offsets as text
 	var numTokens [][2]int
 	numDone := false
-	for _, d := range s.detectors {
+	for di, d := range ts.s.detectors {
 		var windows [][2]int
 		switch {
 		case d.Digits:
@@ -197,22 +272,12 @@ func (s *Scanner) ScanText(loc, text string) []Finding {
 			}
 			windows = numTokens
 		case len(d.Hints) > 0 || len(d.HintsFold) > 0:
-			back, ahead := d.Back, d.Ahead
-			if ahead == 0 {
-				ahead = 512
-				if back == 0 {
-					back = 32
-				}
-			}
+			back, ahead := detectorWindow(d)
 			windows = hintWindows(text, lower, d.Hints, d.HintsFold, back, ahead)
 		default:
 			windows = [][2]int{{0, len(text)}}
 		}
-		if len(windows) == 0 {
-			continue
-		}
-		seen := map[string]bool{}
-		var samples []string
+		ds := &ts.dets[di]
 		for _, w := range windows {
 			seg := text[w[0]:w[1]]
 			for _, m := range d.Re.FindAllStringSubmatchIndex(seg, -1) {
@@ -222,23 +287,43 @@ func (s *Scanner) ScanText(loc, text string) []Finding {
 				}
 				v := seg[start:end]
 				start, end = start+w[0], end+w[0]
-				if seen[v] || (d.Validate != nil && !d.Validate(v)) {
+				if start < lo || start >= hi {
+					continue // owned by the neighbouring chunk
+				}
+				h := maphash.String(ts.seed, v)
+				if _, dup := ds.seen[h]; dup || (d.Validate != nil && !d.Validate(v)) {
 					continue
 				}
 				if len(d.Context) > 0 && (d.NeedsContext == nil || d.NeedsContext(v)) &&
 					!hasContext(lower, start, end, d.Context) {
 					continue
 				}
-				seen[v] = true
-				if len(samples) < 3 {
-					samples = append(samples, d.Mask(v))
+				if ds.seen == nil {
+					ds.seen = map[uint64]struct{}{}
+				}
+				if len(ds.seen) < maxTrackedValues {
+					ds.seen[h] = struct{}{}
+				} else {
+					ds.extra++
+				}
+				if len(ds.samples) < 3 {
+					ds.samples = append(ds.samples, d.Mask(v))
 				}
 			}
 		}
-		n := len(seen)
-		if n >= max(d.MinCount, 1) {
+	}
+}
+
+// findings reports the detectors whose distinct values reached their
+// threshold over everything fed.
+func (ts *textScan) findings() []Finding {
+	var out []Finding
+	for di, d := range ts.s.detectors {
+		ds := &ts.dets[di]
+		n := len(ds.seen) + ds.extra
+		if n > 0 && n >= max(d.MinCount, 1) {
 			out = append(out, Finding{Detector: d.ID, Name: d.Name, Category: d.Category,
-				Severity: d.Severity.String(), sev: d.Severity, Location: loc, Count: n, Samples: samples})
+				Severity: d.Severity.String(), sev: d.Severity, Location: ts.loc, Count: n, Samples: ds.samples})
 		}
 	}
 	return out
@@ -358,13 +443,18 @@ func (s *Scanner) ScanMessage(ctx context.Context, raw []byte) *Report {
 		return rep
 	}
 	st := newScanState(ctx, len(raw))
+	st.inflateLeft = s.opts.Limits.MaxMessageInflate
 	s.scanEntity(rep, root, "", 0, st)
 	if st.truncated {
 		rep.Uninspectable = append(rep.Uninspectable, "모호한 MIME 헤더 해석 한도 초과: 일부 해석 미검사 (엄격한 조치 적용)")
 		rep.Escalated = true
 	}
+	if st.malformed {
+		rep.Uninspectable = append(rep.Uninspectable, "모호한 MIME 헤더의 다른 해석을 구조 해석할 수 없음: 원문 텍스트로만 검사 (엄격한 조치 적용)")
+		rep.Escalated = true
+	}
 	if st.limited {
-		rep.Uninspectable = append(rep.Uninspectable, "첨부 압축·문서 한도 초과: 일부 내용 미검사 (엄격한 조치 적용)")
+		rep.Uninspectable = append(rep.Uninspectable, "첨부 압축 해제 한도 초과 (압축폭탄 의심): 일부 내용 미검사 (엄격한 조치 적용)")
 		rep.Escalated = true
 	}
 	if st.stopped {
@@ -499,9 +589,14 @@ type scanState struct {
 	interp map[ambiguousKey]interpretations
 	// truncated is set when an interpretation was skipped for lack of
 	// budget, stopped when ctx ended the scan early, limited when an
-	// attachment limit (inflate budget, entries, nesting) left content
-	// unread.
-	truncated, stopped, limited bool
+	// attachment was left partly unread in a way that suggests evasion (a
+	// bomb-like inflate ratio), malformed when an interpretation of an
+	// ambiguous part could not be parsed.
+	truncated, stopped, limited, malformed bool
+	// inflateLeft is what remains of Limits.MaxMessageInflate; size is the
+	// size of the message.
+	inflateLeft int64
+	size        int
 }
 
 type ambiguousKey struct {
@@ -524,7 +619,7 @@ const (
 
 func newScanState(ctx context.Context, size int) *scanState {
 	budget := 2*size + ambiguousFloorBytes
-	return &scanState{ctx: ctx,
+	return &scanState{ctx: ctx, size: size,
 		altLeft: maxAmbiguousInterpretations, altBytes: budget,
 		lastLeft: maxAmbiguousInterpretations, lastBytes: budget,
 		noted: map[ambiguousKey]bool{}, interp: map[ambiguousKey]interpretations{}}
@@ -598,6 +693,10 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 				}
 				ap, err := mimeproc.ParseEntity(h, p.Raw)
 				if err != nil {
+					// Another client may read the part this way, but it
+					// cannot be parsed here: what it would show (e.g.
+					// encoded subparts) is not inspected.
+					st.malformed = true
 					rep.Findings = append(rep.Findings, s.ScanText(prefix+"모호한 파트", decodeText(p.Raw))...)
 					continue
 				}
@@ -694,12 +793,33 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 			case mimeproc.PGPOther:
 				rep.Uninspectable = append(rep.Uninspectable, loc+": 해석할 수 없는 PGP 메시지")
 			}
-			ex := Extract(loc, name, data, s.opts.Limits)
-			for _, t := range ex.Texts {
-				rep.Findings = append(rep.Findings, s.ScanText(t.Location, t.Content)...)
+			// Text is scanned chunk by chunk as it is extracted (only the
+			// findings are kept), within the message's inflate allowance.
+			sink := func(tloc string) func(string, int, int, bool) {
+				ts := s.newTextScan(tloc)
+				return func(text string, lo, hi int, last bool) {
+					if !st.done() {
+						ts.feed(text, lo, hi)
+					}
+					if last {
+						rep.Findings = append(rep.Findings, ts.findings()...)
+					}
+				}
 			}
+			budget := min(s.opts.Limits.MaxInflate, st.inflateLeft)
+			ex := extract(st.ctx, loc, name, data, s.opts.Limits, budget, s.overlap, sink)
+			st.inflateLeft -= ex.Inflated
 			rep.Uninspectable = append(rep.Uninspectable, ex.Problems...)
-			st.limited = st.limited || ex.Truncated
+			// A cancelled extraction is reported as stopped by done().
+			st.limited = st.limited || (ex.Truncated && !st.done())
+			// Cut short by the per-message allowance: escalate when the
+			// message as a whole expanded at a bomb-like ratio (e.g. one
+			// archive re-read under many ambiguous interpretations), so
+			// spending the allowance cannot hide a later attachment.
+			if ex.OverBudget && budget < s.opts.Limits.MaxInflate &&
+				s.opts.Limits.MaxMessageInflate-st.inflateLeft >= bombRatio*int64(max(st.size, 1)) {
+				st.limited = true
+			}
 			rep.Encrypted = append(rep.Encrypted, ex.Encrypted...)
 			st.images = append(st.images, ex.Images...)
 			if ex.Unknown && len(data) > 0 {
@@ -821,13 +941,15 @@ func contentInterpretations(p *mimeproc.Part, st *scanState) interpretations {
 			vals[i] = []fieldValue{effectiveValue(i, "")}
 		}
 	}
-	comboKey := func(idx [3]int) string {
-		ct, cte, cd := vals[0][idx[0]], vals[1][idx[1]], vals[2][idx[2]]
+	keyOf := func(ct, cte, cd fieldValue) string {
 		name := cd.name
 		if name == "" {
 			name = ct.name
 		}
 		return ct.key + "\x00" + cte.key + "\x00" + cd.key + "\x00" + name
+	}
+	comboKey := func(idx [3]int) string {
+		return keyOf(vals[0][idx[0]], vals[1][idx[1]], vals[2][idx[2]])
 	}
 	build := func(idx [3]int) textproto.Header {
 		var h textproto.Header
@@ -839,9 +961,19 @@ func contentInterpretations(p *mimeproc.Part, st *scanState) interpretations {
 		return h
 	}
 	// The interpretation the parser used is the first value of each field
-	// (its effective key is that of index 0, before any repeated-parameter
-	// variant).
-	seen := map[string]bool{comboKey([3]int{}): true}
+	// (index 0, before any repeated-parameter variant), except that it
+	// reports the boundary it actually split the body on: with a repeated
+	// boundary parameter it falls back to the first value when the last
+	// one does not parse, and then the last-value reading is the one that
+	// still has to be scanned (and reported if it cannot be parsed).
+	ct := vals[0][0]
+	if b := p.Boundary; b != "" {
+		if k := strings.SplitN(ct.key, "\x00", 3); len(k) == 3 && k[1] != b {
+			k[1] = b
+			ct.key = strings.Join(k, "\x00")
+		}
+	}
+	seen := map[string]bool{keyOf(ct, vals[1][0], vals[2][0]): true}
 	add := func(idx [3]int) bool {
 		k := comboKey(idx)
 		if seen[k] {
@@ -889,7 +1021,7 @@ func firstParamValue(v string) (string, bool) {
 	if !differs {
 		return "", false
 	}
-	mt := strings.TrimSpace(strings.SplitN(v, ";", 2)[0])
+	mt := strings.TrimSpace(mimeproc.SplitParams(v)[0])
 	out := mime.FormatMediaType(mt, first)
 	if out == "" {
 		// Not representable canonically: write it out loosely.
@@ -908,19 +1040,14 @@ func firstParamValue(v string) (string, bool) {
 	return out, true
 }
 
-// looseParamsFirst splits "type; k=v; k=v" like mimeproc's lenient parser,
-// keeping the first (or the last) value of a repeated parameter.
+// looseParamsFirst splits "type; k=v; k=v" like mimeproc's lenient parser
+// (quote-aware), keeping the first (or the last) value of a repeated
+// parameter.
 func looseParamsFirst(v string, first bool) map[string]string {
 	out := map[string]string{}
-	segs := strings.Split(v, ";")
-	for _, s := range segs[1:] {
-		k, val, ok := strings.Cut(s, "=")
+	for _, s := range mimeproc.SplitParams(v)[1:] {
+		k, val, ok := mimeproc.ParamPair(s)
 		if !ok {
-			continue
-		}
-		k = strings.ToLower(strings.TrimSpace(k))
-		val = strings.Trim(strings.TrimSpace(val), `"`)
-		if k == "" {
 			continue
 		}
 		if _, dup := out[k]; dup && first {

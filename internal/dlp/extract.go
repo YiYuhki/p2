@@ -4,8 +4,10 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/flate"
+	"context"
 	"encoding/binary"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"path"
@@ -28,29 +30,61 @@ type Text struct {
 
 // Limits bound the work done on hostile input (zip bombs, huge files).
 type Limits struct {
-	MaxDepth       int   // nested archives / attached messages
-	MaxEntries     int   // files inside one archive
-	MaxInflate     int64 // total decompressed bytes per top-level attachment
-	MaxTextPerFile int   // extracted text is scanned in chunks of this size
+	MaxDepth   int // nested archives / documents / attached messages
+	MaxEntries int // entries examined inside one archive or office package
+	// MaxInflate bounds the decompressed bytes (and, for PDFs, the
+	// extracted text) of one top-level attachment.
+	MaxInflate int64
+	// MaxMessageInflate bounds the same over every attachment of a message
+	// (0: DefaultMaxMessageInflate), so many attachments cannot multiply
+	// MaxInflate.
+	MaxMessageInflate int64
+	MaxTextPerFile    int // extracted text is scanned in chunks of this size
 }
+
+// DefaultMaxMessageInflate is the default Limits.MaxMessageInflate.
+const DefaultMaxMessageInflate = 512 << 20
 
 func DefaultLimits() Limits {
-	return Limits{MaxDepth: 3, MaxEntries: 500, MaxInflate: 200 << 20, MaxTextPerFile: 10 << 20}
+	return Limits{MaxDepth: 5, MaxEntries: 10000, MaxInflate: 200 << 20,
+		MaxMessageInflate: DefaultMaxMessageInflate, MaxTextPerFile: 10 << 20}
 }
 
+// bombRatio is the decompressed-to-compressed ratio past which running out
+// of the inflate budget is treated as a decompression bomb (escalated)
+// rather than as an ordinary size limit (uninspectable).
+const bombRatio = 100
+
+// textSink opens a consumer for the text of one location. The consumer is
+// called with overlapping chunks of the text in order: a match that starts
+// in text[lo:hi] belongs to that chunk (each byte of the text is owned by
+// exactly one chunk), and last marks the final chunk.
+type textSink func(loc string) func(text string, lo, hi int, last bool)
+
 type extractor struct {
-	lim       Limits
-	budget    int64
-	texts     []Text
-	images    []Image
+	ctx     context.Context
+	lim     Limits
+	sink    textSink
+	overlap int
+	budget  int64
+	start   int64 // the initial budget
+	size    int   // bytes of the top-level attachment
+	over    bool  // the budget ran out (reported once)
+	stopped bool  // ctx ended the extraction
+	images  []Image
+	// problems are parts left unread for ordinary reasons (formats, size
+	// and shape limits); truncated is set on top of that for signs of
+	// evasion (a bomb-like inflate ratio, cancellation).
 	problems  []string
 	encrypted []string
 	unknown   bool // the top-level file matched no readable format
-	truncated bool // a limit left part of the attachment unread
+	truncated bool
 }
 
 // Extracted is everything pulled out of one attachment.
 type Extracted struct {
+	// Texts holds the extracted text, in overlapping chunks for long texts
+	// (Extract only: the scanner consumes text as it is produced).
 	Texts []Text
 	// Images are pictures to OCR (attachments, pictures pasted into
 	// documents, scanned PDF pages).
@@ -64,18 +98,39 @@ type Extracted struct {
 	// extractor can read (media, executables, unknown binaries): nothing in
 	// it was inspected, so the caller reports it as uninspectable.
 	Unknown bool
-	// Truncated is set when a limit (inflate budget, entry count, nesting)
-	// left part of the attachment unread. Problems says where; the caller
-	// escalates, since hiding data past a limit must not pay.
+	// Truncated is set when part of the attachment was left unread in a
+	// way that suggests evasion: the inflate budget ran out at a bomb-like
+	// ratio, or the context ended the extraction. Problems says where; the
+	// caller escalates. Ordinary limits (entry count, nesting, a budget
+	// exhausted by ordinary content) are only Problems.
 	Truncated bool
+	// Inflated is the part of the inflate budget that was used.
+	Inflated int64
+	// OverBudget is set when the inflate budget ran out.
+	OverBudget bool
 }
 
 // Extract walks an attachment (recursively for archives and documents).
 func Extract(location, filename string, data []byte, lim Limits) Extracted {
-	x := &extractor{lim: lim, budget: lim.MaxInflate}
+	var texts []Text
+	sink := func(loc string) func(string, int, int, bool) {
+		return func(text string, _, _ int, _ bool) { texts = append(texts, Text{Location: loc, Content: text}) }
+	}
+	ex := extract(context.Background(), location, filename, data, lim, lim.MaxInflate, builtinOverlap, sink)
+	ex.Texts = texts
+	return ex
+}
+
+// extract walks an attachment within budget inflated bytes, handing its text
+// to sink as it is produced, and stops when ctx ends.
+func extract(ctx context.Context, location, filename string, data []byte, lim Limits, budget int64,
+	overlap int, sink textSink) Extracted {
+	x := &extractor{ctx: ctx, lim: lim, sink: sink, overlap: max(overlap, minChunkOverlap),
+		budget: budget, start: budget, size: len(data)}
 	x.file(location, filename, data, 0)
-	return Extracted{Texts: x.texts, Images: x.images, Problems: x.problems, Encrypted: x.encrypted,
-		Unknown: x.unknown, Truncated: x.truncated}
+	used := min(max(x.start-x.budget, 0), x.start)
+	return Extracted{Images: x.images, Problems: x.problems, Encrypted: x.encrypted,
+		Unknown: x.unknown, Truncated: x.truncated, Inflated: used, OverBudget: x.over}
 }
 
 // ExtractText returns the text found in an attachment and a list of parts
@@ -102,56 +157,183 @@ func isHEIF(b []byte) bool {
 	return false
 }
 
-// chunkOverlap is repeated at the start of the next chunk of a long text, so
-// a value spanning a chunk boundary is still matched whole.
-const chunkOverlap = 1 << 10
+// minChunkOverlap is the least overlap between consecutive chunks of a
+// long text; the scanner raises it to twice the longest detector span (see
+// chunkOverlapFor), so a value near a chunk boundary is matched whole, with
+// its context, in the chunk that owns its start.
+const minChunkOverlap = 16 << 10
 
-// add records extracted text. Text longer than MaxTextPerFile is split into
-// overlapping chunks (cut at UTF-8 boundaries) rather than cut off: nothing
-// after a cap may go unscanned. The total is bounded by the inflate budget
-// and the attachment size.
+// textWriter streams the text of one location to the sink in overlapping
+// chunks of at most chunkSize bytes, so a long text is never held whole.
+type textWriter struct {
+	x      *extractor
+	loc    string
+	charge bool // charge the text to the inflate budget (see newText)
+	buf    []byte
+	lo     int // matches starting before buf[lo] belong to the previous chunk
+	out    func(string, int, int, bool)
+	dead   bool
+}
+
+// newText opens the text of loc. charge is set where the text is not
+// bounded by bytes already charged to the budget (PDF text: fonts can map
+// one code to a long string).
+func (x *extractor) newText(loc string, charge bool) *textWriter {
+	return &textWriter{x: x, loc: loc, charge: charge}
+}
+
+func (x *extractor) chunkSize() int {
+	return max(x.lim.MaxTextPerFile, 2*x.overlap)
+}
+
+// write appends s; false once the budget or ctx stopped this text.
+func (w *textWriter) write(s string) bool {
+	if w.dead {
+		return false
+	}
+	if w.charge && !w.x.charge(w.loc, int64(len(s))) {
+		w.dead = true
+		return false
+	}
+	size := w.x.chunkSize()
+	for len(s) > 0 {
+		n := min(len(s), size-len(w.buf))
+		w.buf = append(w.buf, s[:n]...)
+		s = s[n:]
+		if len(w.buf) >= size {
+			if w.x.cancelled(w.loc) {
+				w.dead = true
+				return false
+			}
+			w.flush()
+		}
+	}
+	return true
+}
+
+// flush hands a full buffer to the sink and keeps the overlap. The chunk
+// owns matches starting up to half the overlap before its end; the next
+// chunk (which starts a whole overlap earlier) owns the rest, so every match
+// has at least half the overlap of context on both sides.
+func (w *textWriter) flush() {
+	if w.out == nil {
+		w.out = w.x.sink(w.loc)
+	}
+	end := len(w.buf)
+	hi := end - w.x.overlap/2
+	w.out(string(w.buf[:end]), w.lo, hi, false)
+	next := end - w.x.overlap
+	for next > 0 && !utf8.RuneStart(w.buf[next]) {
+		next--
+	}
+	w.lo = hi - next
+	w.buf = append(w.buf[:0], w.buf[next:]...)
+}
+
+// close hands the rest of the text to the sink.
+func (w *textWriter) close() {
+	if w.out == nil {
+		if strings.TrimSpace(string(w.buf)) == "" {
+			return
+		}
+		w.out = w.x.sink(w.loc)
+	}
+	w.out(string(w.buf), w.lo, len(w.buf), true)
+	w.buf = nil
+}
+
+// add records one complete text.
 func (x *extractor) add(loc, s string) {
-	if strings.TrimSpace(s) == "" {
-		return
-	}
-	size := max(x.lim.MaxTextPerFile, 2*chunkOverlap)
-	for len(s) > size {
-		end := size
-		for end > 0 && !utf8.RuneStart(s[end]) {
-			end--
-		}
-		x.texts = append(x.texts, Text{Location: loc, Content: s[:end]})
-		next := end - chunkOverlap
-		for next > 0 && !utf8.RuneStart(s[next]) {
-			next--
-		}
-		s = s[next:]
-	}
-	x.texts = append(x.texts, Text{Location: loc, Content: s})
+	w := x.newText(loc, false)
+	w.write(s)
+	w.close()
 }
 
 func (x *extractor) problem(loc, why string) {
 	x.problems = append(x.problems, loc+": "+why)
 }
 
-// limit records that a limit left part of loc unread (see
-// Extracted.Truncated).
+// limit records that part of loc was left unread in a way that suggests
+// evasion (see Extracted.Truncated).
 func (x *extractor) limit(loc, why string) {
 	x.truncated = true
 	x.problem(loc, why)
 }
 
-// inflate reads a decompressed stream within the inflate budget. ok is false
-// (and the extraction marked truncated) when the budget ran out.
-func (x *extractor) inflate(loc string, r io.Reader) (b []byte, ok bool, err error) {
+// cancelled reports (once) that ctx ended the extraction.
+func (x *extractor) cancelled(loc string) bool {
+	if x.stopped {
+		return true
+	}
+	if x.ctx.Err() == nil {
+		return false
+	}
+	x.stopped = true
+	x.limit(loc, "검사 시간 초과 또는 취소 (일부 미검사)")
+	return true
+}
+
+// exhausted reports whether the budget or ctx forbids further work.
+func (x *extractor) exhausted(loc string) bool {
+	if x.cancelled(loc) {
+		return true
+	}
 	if x.budget <= 0 {
-		x.limit(loc, "압축 해제 한도 초과")
+		x.overBudget(loc, 1)
+		return true
+	}
+	return false
+}
+
+// charge takes n bytes from the inflate budget; false (recorded by
+// overBudget) when it ran out.
+func (x *extractor) charge(loc string, n int64) bool {
+	x.budget -= n
+	if x.budget < 0 {
+		x.overBudget(loc, 0)
+		return false
+	}
+	return true
+}
+
+// overBudget records that the budget ran out at loc (want more bytes were
+// asked for on top of what was used). At a bomb-like ratio to the size of
+// the attachment it escalates; otherwise it is an ordinary size limit.
+func (x *extractor) overBudget(loc string, want int64) {
+	if x.over {
+		return
+	}
+	x.over = true
+	used := x.start - x.budget + want
+	if used >= bombRatio*int64(max(x.size, 1)) {
+		x.limit(loc, "압축 해제 한도 초과 (압축폭탄 의심)")
+		return
+	}
+	x.problem(loc, "압축 해제 한도 초과 (일부 미검사)")
+}
+
+// ctxReader fails reads once ctx has ended, so long decompression stops at
+// the scan deadline.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+// read reads a decompressed stream within the inflate budget. ok is false
+// when the budget or ctx stopped it (already recorded).
+func (x *extractor) read(loc string, r io.Reader) (b []byte, ok bool, err error) {
+	if x.exhausted(loc) {
 		return nil, false, nil
 	}
-	b, err = io.ReadAll(io.LimitReader(r, x.budget+1))
-	x.budget -= int64(len(b))
-	if x.budget < 0 {
-		x.limit(loc, "압축 해제 한도 초과 (압축폭탄 의심)")
+	b, err = io.ReadAll(io.LimitReader(ctxReader{x.ctx, r}, x.budget+1))
+	if x.cancelled(loc) || !x.charge(loc, int64(len(b))) {
 		return nil, false, err
 	}
 	return b, true, err
@@ -269,23 +451,28 @@ func utf16le(b []byte) string {
 
 // ---- ZIP: plain archives and OOXML / HWPX / ODF documents ----
 
-func (x *extractor) readZipEntry(f *zip.File) ([]byte, error) {
-	if x.budget <= 0 {
-		x.truncated = true
-		return nil, fmt.Errorf("압축 해제 한도 초과")
+// readZip reads one zip entry within the budget. stop is set when the
+// budget or ctx ended the walk; b is nil (and the problem recorded) when
+// only this entry could not be read.
+func (x *extractor) readZip(loc string, f *zip.File) (b []byte, stop bool) {
+	if x.exhausted(loc) {
+		return nil, true
 	}
 	rc, err := f.Open()
 	if err != nil {
-		return nil, err
+		x.problem(loc, "압축 해제 실패")
+		return nil, false
 	}
 	defer rc.Close()
-	b, err := io.ReadAll(io.LimitReader(rc, x.budget+1))
-	x.budget -= int64(len(b))
-	if x.budget < 0 {
-		x.truncated = true
-		return nil, fmt.Errorf("압축 해제 한도 초과 (zip bomb 의심)")
+	b, ok, err := x.read(loc, rc)
+	if !ok {
+		return nil, true
 	}
-	return b, err
+	if err != nil {
+		x.problem(loc, "압축 해제 실패")
+		return nil, false
+	}
+	return b, false
 }
 
 func (x *extractor) zip(loc string, data []byte, depth int) {
@@ -294,36 +481,40 @@ func (x *extractor) zip(loc string, data []byte, depth int) {
 		x.problem(loc, "손상된 압축파일")
 		return
 	}
+	// Office packages count as a nesting level too: their media folders
+	// may hold further packages.
+	if depth >= x.lim.MaxDepth {
+		x.problem(loc, "압축·문서 중첩 한도 초과 (검사 생략)")
+		return
+	}
 	if isOfficeZip(zr) {
 		x.officeZip(loc, zr, depth)
 		return
 	}
-	if depth >= x.lim.MaxDepth {
-		x.limit(loc, "압축 중첩 한도 초과")
-		return
-	}
-	for i, f := range zr.File {
-		if i >= x.lim.MaxEntries {
-			x.limit(loc, "압축파일 내 파일 수 한도 초과")
+	examined := 0
+	for _, f := range zr.File {
+		if x.cancelled(loc) {
 			return
 		}
 		if f.FileInfo().IsDir() {
 			continue
+		}
+		if examined++; examined > x.lim.MaxEntries {
+			x.problem(loc, "압축파일 내 파일 수 한도 초과 (일부 미검사)")
+			return
 		}
 		sub := loc + " > " + f.Name
 		if f.Flags&0x1 != 0 {
 			x.locked(sub, "암호가 설정된 압축파일")
 			continue
 		}
-		b, err := x.readZipEntry(f)
-		if err != nil {
-			x.problem(sub, err.Error())
-			if x.budget <= 0 {
-				return
-			}
-			continue
+		b, stop := x.readZip(sub, f)
+		if stop {
+			return
 		}
-		x.file(sub, f.Name, b, depth+1)
+		if b != nil {
+			x.file(sub, f.Name, b, depth+1)
+		}
 	}
 }
 
@@ -338,41 +529,49 @@ func isOfficeZip(zr *zip.Reader) bool {
 }
 
 // officeZip extracts text from the XML parts of docx/xlsx/pptx, HWPX and
-// ODF documents.
+// ODF documents. The text of each part is streamed to the scanner as it is
+// read. The entry limit counts the entries actually read (XML parts and
+// media alike), so a large deck with many slides, notes and pictures is
+// read whole; the inflate budget bounds the bytes.
 func (x *extractor) officeZip(loc string, zr *zip.Reader, depth int) {
-	var sb strings.Builder
-	for i, f := range zr.File {
-		n := strings.ToLower(f.Name)
-		if isMediaPath(n) && !f.FileInfo().IsDir() {
-			if i >= x.lim.MaxEntries {
-				x.limit(loc, "문서 내 파일 수 한도 초과")
-				break
-			}
-			b, err := x.readZipEntry(f)
-			if err != nil {
-				x.problem(loc+" > "+f.Name, err.Error())
-				continue
-			}
-			// Pictures go to OCR; anything else in a media folder (a text
-			// file, an archive) is classified like any other file.
-			x.file(loc+" > "+f.Name, f.Name, b, depth+1)
-			continue
-		}
-		if !strings.HasSuffix(n, ".xml") || strings.Contains(n, "_rels/") ||
-			strings.Contains(n, "theme") || strings.Contains(n, "styles") ||
-			strings.HasPrefix(n, "[content_types]") || strings.Contains(n, "settings") ||
-			strings.Contains(n, "fonttable") || strings.Contains(n, "manifest") {
-			continue
-		}
-		b, err := x.readZipEntry(f)
-		if err != nil {
-			x.problem(loc, err.Error())
+	w := x.newText(loc, false)
+	defer w.close()
+	examined := 0
+	for _, f := range zr.File {
+		if x.cancelled(loc) {
 			return
 		}
+		n := strings.ToLower(f.Name)
+		media := isMediaPath(n) && !f.FileInfo().IsDir()
+		if !media && (!strings.HasSuffix(n, ".xml") || strings.Contains(n, "_rels/") ||
+			strings.Contains(n, "theme") || strings.Contains(n, "styles") ||
+			strings.HasPrefix(n, "[content_types]") || strings.Contains(n, "settings") ||
+			strings.Contains(n, "fonttable") || strings.Contains(n, "manifest")) {
+			continue
+		}
+		if examined++; examined > x.lim.MaxEntries {
+			x.problem(loc, "문서 내 파일 수 한도 초과 (일부 미검사)")
+			return
+		}
+		sub := loc + " > " + f.Name
+		b, stop := x.readZip(sub, f)
+		if stop {
+			return
+		}
+		if b == nil {
+			continue
+		}
+		if media {
+			// Pictures go to OCR; anything else in a media folder (a text
+			// file, an archive) is classified like any other file.
+			x.file(sub, f.Name, b, depth+1)
+			continue
+		}
+		var sb strings.Builder
 		xmlText(&sb, b)
 		sb.WriteByte('\n')
+		w.write(sb.String())
 	}
-	x.add(loc, sb.String())
 }
 
 // isMediaPath matches picture folders of OOXML, HWPX and ODF packages.
@@ -425,10 +624,15 @@ func (x *extractor) ole(loc string, data []byte) {
 			continue
 		}
 		if f.Size > 100<<20 {
-			x.limit(loc, "문서 스트림이 너무 큼")
+			x.problem(loc, "문서 스트림이 너무 큼 (일부 미검사)")
 			continue
 		}
-		b, err := io.ReadAll(io.LimitReader(f, f.Size))
+		// Charged to the budget: a sector chain can repeat sectors, so the
+		// streams are not bounded by the file size.
+		b, ok, err := x.read(loc, io.LimitReader(f, f.Size))
+		if !ok {
+			return
+		}
 		if err != nil {
 			continue
 		}
@@ -445,12 +649,14 @@ func (x *extractor) ole(loc string, data []byte) {
 		return
 	}
 	// Legacy .doc/.xls/.ppt: pull UTF-16 and ASCII runs out of every stream.
-	var sb strings.Builder
+	w := x.newText(loc, false)
+	defer w.close()
 	for _, k := range order {
-		sb.WriteString(printableRuns(streams[k]))
-		sb.WriteByte('\n')
+		if x.cancelled(loc) {
+			return
+		}
+		w.write(printableRuns(streams[k]) + "\n")
 	}
-	x.add(loc, sb.String())
 }
 
 // hwp decodes HWP 5.x body text (BodyText/SectionN, raw-deflate records).
@@ -471,7 +677,7 @@ func (x *extractor) hwp(loc string, fh []byte, streams map[string][]byte, order 
 		x.problem(loc, "배포용(보호) HWP 문서 (검사 불가)")
 		return
 	}
-	var sb strings.Builder
+	w := x.newText(loc, false)
 	for _, k := range order {
 		if !strings.HasPrefix(k, "BodyText/Section") {
 			continue
@@ -479,7 +685,7 @@ func (x *extractor) hwp(loc string, fh []byte, streams map[string][]byte, order 
 		b := streams[k]
 		if compressed {
 			r := flate.NewReader(bytes.NewReader(b))
-			d, ok, err := x.inflate(loc, r)
+			d, ok, err := x.read(loc, r)
 			r.Close()
 			if !ok {
 				break
@@ -490,9 +696,11 @@ func (x *extractor) hwp(loc string, fh []byte, streams map[string][]byte, order 
 			}
 			b = d
 		}
+		var sb strings.Builder
 		hwpRecords(&sb, b)
+		w.write(sb.String())
 	}
-	x.add(loc, sb.String())
+	w.close()
 
 	// Embedded pictures (BinData/BINxxxx.png|jpg|bmp...), deflated when the
 	// document is compressed.
@@ -503,7 +711,7 @@ func (x *extractor) hwp(loc string, fh []byte, streams map[string][]byte, order 
 		b := streams[k]
 		if compressed {
 			r := flate.NewReader(bytes.NewReader(b))
-			d, ok, err := x.inflate(loc, r)
+			d, ok, err := x.read(loc, r)
 			r.Close()
 			if !ok {
 				break
@@ -637,14 +845,150 @@ func (x *extractor) pdf(loc string, data []byte) bool {
 		}
 		return fallback("PDF 해석 실패")
 	}
-	tr, err := r.GetPlainText()
-	if err != nil {
+	w := x.newText(loc, true)
+	defer w.close()
+	switch err := x.pdfText(loc, r, w); {
+	case err == errPDFStop:
+		return true // the budget or ctx stopped it (recorded)
+	case err != nil:
 		return fallback("PDF 텍스트 추출 실패")
 	}
-	b, _ := io.ReadAll(io.LimitReader(tr, x.lim.MaxInflate))
-	if int64(len(b)) >= x.lim.MaxInflate {
-		x.limit(loc, "PDF 텍스트가 너무 김 (일부 미검사)")
-	}
-	x.add(loc, string(b))
 	return true
 }
+
+// errPDFStop aborts PDF text extraction when the budget or ctx ran out.
+var errPDFStop = errors.New("pdf: stopped")
+
+// pdfText streams the text of every page to w. It follows the parser's own
+// Page.GetPlainText, but the inflated content streams (and font ToUnicode
+// maps) are measured against the inflate budget before they are
+// interpreted, the text is charged as it is produced, and ctx is checked
+// while interpreting: one small PDF cannot expand into gigabytes of text.
+func (x *extractor) pdfText(loc string, r *pdf.Reader, w *textWriter) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			if e, ok := p.(error); ok && e == errPDFStop {
+				err = errPDFStop
+				return
+			}
+			err = fmt.Errorf("pdf: %v", p)
+		}
+	}()
+	stop := func() {
+		panic(errPDFStop)
+	}
+	fonts := map[string]*pdf.Font{}
+	for i := 1; i <= r.NumPage(); i++ {
+		if x.cancelled(loc) {
+			stop()
+		}
+		p := r.Page(i)
+		if p.V.IsNull() {
+			break // past the last page (Count may lie)
+		}
+		strm := p.V.Key("Contents")
+		if strm.Kind() == pdf.Null {
+			continue
+		}
+		for _, name := range p.Fonts() {
+			if _, ok := fonts[name]; !ok {
+				f := p.Font(name)
+				if !x.pdfMeasure(loc, f.V.Key("ToUnicode")) {
+					stop()
+				}
+				fonts[name] = &f
+			}
+		}
+		if !x.pdfMeasure(loc, strm) {
+			stop()
+		}
+		var enc pdf.TextEncoding = pdfNop{}
+		show := func(s string) {
+			if !w.write(s) {
+				stop()
+			}
+		}
+		showEnc := func(raw string) {
+			t := enc.Decode(raw)
+			if !utf8.ValidString(t) {
+				t = strings.ToValidUTF8(t, "\uFFFD")
+			}
+			show(t)
+		}
+		ops := 0
+		pdf.Interpret(strm, func(stk *pdf.Stack, op string) {
+			if ops++; ops%4096 == 0 && x.cancelled(loc) {
+				stop()
+			}
+			n := stk.Len()
+			args := make([]pdf.Value, n)
+			for i := n - 1; i >= 0; i-- {
+				args[i] = stk.Pop()
+			}
+			switch op {
+			case "BT":
+				show("\n")
+			case "T*":
+				show("\n")
+			case "Tf":
+				if len(args) != 2 {
+					panic("bad Tf")
+				}
+				if f, ok := fonts[args[0].Name()]; ok {
+					enc = f.Encoder()
+				} else {
+					enc = pdfNop{}
+				}
+			case "\"":
+				if len(args) != 3 {
+					panic("bad \" operator")
+				}
+				showEnc(args[2].RawString())
+			case "'", "Tj":
+				if len(args) != 1 {
+					panic("bad " + op + " operator")
+				}
+				showEnc(args[0].RawString())
+			case "TJ":
+				if len(args) != 1 {
+					panic("bad TJ operator")
+				}
+				v := args[0]
+				for i := 0; i < v.Len(); i++ {
+					if e := v.Index(i); e.Kind() == pdf.String {
+						showEnc(e.RawString())
+					}
+				}
+			}
+		})
+	}
+	return nil
+}
+
+// pdfMeasure charges the decompressed size of a content stream (or array
+// of streams) to the budget without keeping it; false when it ran out.
+func (x *extractor) pdfMeasure(loc string, v pdf.Value) bool {
+	if v.Kind() == pdf.Array {
+		for i := 0; i < v.Len(); i++ {
+			if !x.pdfMeasure(loc, v.Index(i)) {
+				return false
+			}
+		}
+		return true
+	}
+	if v.Kind() != pdf.Stream {
+		return true
+	}
+	if x.exhausted(loc) {
+		return false
+	}
+	rc := v.Reader()
+	defer rc.Close()
+	n, _ := io.Copy(io.Discard, io.LimitReader(ctxReader{x.ctx, rc}, x.budget+1))
+	return !x.cancelled(loc) && x.charge(loc, n)
+}
+
+// pdfNop passes raw string bytes through (fonts without an encoding).
+type pdfNop struct{}
+
+func (pdfNop) Decode(raw string) string { return raw }

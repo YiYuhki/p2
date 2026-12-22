@@ -3,10 +3,17 @@ package mimeproc
 import (
 	"bytes"
 	"errors"
+	"image"
+	_ "image/gif" // decoders for keepInlineImage
+	_ "image/jpeg"
+	_ "image/png"
 	"mime"
 	"mime/quotedprintable"
 	"path"
 	"strings"
+
+	_ "golang.org/x/image/bmp"
+	_ "golang.org/x/image/webp"
 )
 
 // Options mirrors config.Rewrite*.
@@ -403,7 +410,11 @@ var reportMessageType = map[string]bool{
 
 // keepInlineImage reports a genuine inline raster image: referenced by
 // Content-ID, a raster type (never SVG, which is active content), no name or
-// an image extension, and a body whose magic bytes match the declared type.
+// an image extension, Content-Type / Content-Disposition values that parse
+// strictly (a lenient reading of a malformed one may differ from the
+// recipient's, e.g. on a quoted ';' in the name), and a body whose magic
+// bytes match the declared type and that decodes as that image (a GIF
+// header in front of a script is not a picture).
 func keepInlineImage(p *Part, mt, name string) bool {
 	if p.Header.Get("Content-Id") == "" {
 		return false
@@ -412,19 +423,41 @@ func keepInlineImage(p *Part, mt, name string) bool {
 	if !ok {
 		return false
 	}
+	if _, _, err := mime.ParseMediaType(p.Header.Get("Content-Type")); err != nil {
+		return false
+	}
+	if cd := p.Header.Get("Content-Disposition"); cd != "" {
+		if _, _, err := mime.ParseMediaType(cd); err != nil {
+			return false
+		}
+	}
 	if name != "" && !rasterExt[strings.ToLower(path.Ext(name))] {
 		return false
 	}
 	b := p.DecodeBody()
 	for _, m := range magic {
 		if bytes.HasPrefix(b, m) {
-			if mt == "image/webp" {
-				return len(b) >= 12 && string(b[8:12]) == "WEBP"
+			if mt == "image/webp" && (len(b) < 12 || string(b[8:12]) != "WEBP") {
+				return false
 			}
-			return true
+			return decodesAs(b, rasterFormat[mt])
 		}
 	}
 	return false
+}
+
+// maxInlinePixels bounds the pictures keepInlineImage decodes; larger ones
+// are extracted like any attachment.
+const maxInlinePixels = 40 << 20
+
+// decodesAs reports whether b is a complete image of the given format.
+func decodesAs(b []byte, format string) bool {
+	cfg, f, err := image.DecodeConfig(bytes.NewReader(b))
+	if err != nil || f != format || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width*cfg.Height > maxInlinePixels {
+		return false
+	}
+	_, f, err = image.Decode(bytes.NewReader(b))
+	return err == nil && f == format
 }
 
 var (
@@ -439,6 +472,11 @@ var (
 		"image/bmp":      {[]byte("BM")},
 		"image/x-ms-bmp": {[]byte("BM")},
 		"image/webp":     {[]byte("RIFF")},
+	}
+	rasterFormat = map[string]string{
+		"image/png": "png", "image/x-png": "png", "image/jpeg": "jpeg", "image/jpg": "jpeg",
+		"image/pjpeg": "jpeg", "image/gif": "gif", "image/bmp": "bmp", "image/x-ms-bmp": "bmp",
+		"image/webp": "webp",
 	}
 	rasterExt = map[string]bool{
 		".png": true, ".jpg": true, ".jpeg": true, ".jpe": true, ".jfif": true,

@@ -48,6 +48,11 @@ type Part struct {
 	// headers (see ParseEntity). It is not updated when the tree is
 	// modified and is not used for serialisation.
 	Raw []byte
+	// Boundary is the boundary a multipart body was split on when parsed.
+	// With a repeated boundary parameter it is the last value, or the
+	// first when the body does not parse with the last (see parseEntity),
+	// so callers can tell which reading the tree is.
+	Boundary string
 }
 
 // MediaType returns the lower-cased media type and params. Missing or broken
@@ -60,7 +65,7 @@ func (p *Part) MediaType() (string, map[string]string) {
 	mt, params, err := mime.ParseMediaType(ct)
 	if err != nil {
 		// Salvage the type even if params are malformed.
-		mt = strings.ToLower(strings.TrimSpace(strings.SplitN(ct, ";", 2)[0]))
+		mt = strings.ToLower(strings.TrimSpace(SplitParams(ct)[0]))
 		if mt == "" || !strings.Contains(mt, "/") {
 			mt = "application/octet-stream"
 		}
@@ -135,7 +140,7 @@ func (ps *parser) parseEntity(h textproto.Header, body []byte, depth int, count 
 		return nil, fmt.Errorf("mimeproc: %s without boundary", mt)
 	}
 	split := func(boundary string) error {
-		p.Children, p.Preamble = nil, nil
+		p.Children, p.Preamble, p.Boundary = nil, nil, boundary
 		if i := bytes.Index(body, []byte("--"+boundary)); i > 0 {
 			pre := bytes.TrimRight(body[:i], "\r\n")
 			p.Preamble = pre[:len(pre):len(pre)]
@@ -439,15 +444,68 @@ func NewBoundary() string {
 	return "secmail-" + hex.EncodeToString(b[:])
 }
 
-// looseParams extracts key=value pairs from a header that
-// mime.ParseMediaType rejected (unquoted spaces, raw 8-bit bytes, ...).
+// SplitParams splits a header value at the ';' separators that are not
+// inside a quoted string, so `name="logo.gif;.js"` stays one parameter.
+// The first element is the value before the first parameter.
+func SplitParams(v string) []string {
+	var out []string
+	quoted, esc, start := false, false, 0
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		switch {
+		case esc:
+			esc = false
+		case quoted && c == '\\':
+			esc = true
+		case c == '"':
+			quoted = !quoted
+		case c == ';' && !quoted:
+			out = append(out, v[start:i])
+			start = i + 1
+		}
+	}
+	return append(out, v[start:])
+}
+
+// ParamPair splits one "key=value" segment of SplitParams: the key is
+// lower-cased and a quoted value is unquoted (backslash escapes removed).
+func ParamPair(seg string) (key, val string, ok bool) {
+	k, val, ok := strings.Cut(seg, "=")
+	if !ok {
+		return "", "", false
+	}
+	k = strings.ToLower(strings.TrimSpace(k))
+	val = strings.TrimSpace(val)
+	if len(val) >= 1 && val[0] == '"' {
+		var b strings.Builder
+		esc := false
+		for i := 1; i < len(val); i++ {
+			c := val[i]
+			if esc {
+				b.WriteByte(c)
+				esc = false
+				continue
+			}
+			if c == '\\' {
+				esc = true
+				continue
+			}
+			if c == '"' {
+				break
+			}
+			b.WriteByte(c)
+		}
+		val = b.String()
+	}
+	return k, val, k != ""
+}
+
 // firstParam returns the first value of parameter key in a header value, or
 // "" (see repeatedParams).
 func firstParam(v, key string) string {
-	for _, s := range strings.Split(v, ";")[1:] {
-		k, val, ok := strings.Cut(s, "=")
-		if ok && strings.ToLower(strings.TrimSpace(k)) == key {
-			return strings.Trim(strings.TrimSpace(val), `"`)
+	for _, s := range SplitParams(v)[1:] {
+		if k, val, ok := ParamPair(s); ok && k == key {
+			return val
 		}
 	}
 	return ""
@@ -464,13 +522,11 @@ func repeatedParams(v string) bool {
 		return false
 	}
 	seen := map[string]string{}
-	for _, s := range strings.Split(v, ";")[1:] {
-		k, val, ok := strings.Cut(s, "=")
+	for _, s := range SplitParams(v)[1:] {
+		k, val, ok := ParamPair(s)
 		if !ok {
 			continue
 		}
-		k = strings.ToLower(strings.TrimSpace(k))
-		val = strings.Trim(strings.TrimSpace(val), `"`)
 		if prev, dup := seen[k]; dup && prev != val {
 			return true
 		}
@@ -479,18 +535,14 @@ func repeatedParams(v string) bool {
 	return false
 }
 
+// looseParams extracts key=value pairs from a header that
+// mime.ParseMediaType rejected (unquoted spaces, raw 8-bit bytes, ...),
+// keeping the last value of a repeated parameter. Quoted values may contain
+// ';'.
 func looseParams(v string) map[string]string {
 	out := map[string]string{}
-	segs := strings.Split(v, ";")
-	for _, s := range segs[1:] {
-		k, val, ok := strings.Cut(s, "=")
-		if !ok {
-			continue
-		}
-		k = strings.ToLower(strings.TrimSpace(k))
-		val = strings.TrimSpace(val)
-		val = strings.Trim(val, `"`)
-		if k != "" {
+	for _, s := range SplitParams(v)[1:] {
+		if k, val, ok := ParamPair(s); ok {
 			out[k] = val
 		}
 	}

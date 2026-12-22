@@ -27,6 +27,9 @@ import (
 func (x *extractor) pdfImages(loc string, data []byte) {
 	n, unsupported := 0, 0
 	for i := 0; ; {
+		if x.exhausted(loc) {
+			break
+		}
 		k := bytes.Index(data[i:], []byte("stream"))
 		if k < 0 {
 			break
@@ -66,7 +69,10 @@ func (x *extractor) pdfImages(loc string, data []byte) {
 		i = end
 		n++
 		label := fmt.Sprintf("%s > 이미지 %d", loc, n)
-		img, err := decodePDFImage(dict, raw)
+		img, inflated, err := decodePDFImage(dict, raw, x.budget)
+		if !x.charge(label, inflated) {
+			break
+		}
 		if err != nil {
 			unsupported++
 			continue
@@ -108,8 +114,14 @@ func pdfInt(dict []byte, re *regexp.Regexp, def int) int {
 var reFilterName = regexp.MustCompile(`/(\w+)`)
 
 // decodePDFImage applies the stream's filter chain and returns an image
-// file (JPEG as stored, or PNG built from raw pixels).
-func decodePDFImage(dict, raw []byte) ([]byte, error) {
+// file (JPEG as stored, or PNG built from raw pixels), and how many bytes
+// Flate produced: at most budget+1, the caller charges them.
+func decodePDFImage(dict, raw []byte, budget int64) (img []byte, inflated int64, err error) {
+	img, err = decodePDFFilters(dict, raw, budget, &inflated)
+	return img, inflated, err
+}
+
+func decodePDFFilters(dict, raw []byte, budget int64, inflated *int64) ([]byte, error) {
 	var filters []string
 	if m := reFilter.FindSubmatch(dict); m != nil {
 		for _, f := range reFilterName.FindAllSubmatch(m[1], -1) {
@@ -128,7 +140,11 @@ func decodePDFImage(dict, raw []byte) ([]byte, error) {
 		case "FlateDecode", "Fl":
 			var zr io.ReadCloser
 			if zr, err = zlib.NewReader(bytes.NewReader(data)); err == nil {
-				data, err = io.ReadAll(io.LimitReader(zr, 200<<20))
+				data, err = io.ReadAll(io.LimitReader(zr, max(budget-*inflated, 0)+1))
+				*inflated += int64(len(data))
+				if *inflated > budget {
+					return nil, errPDFStop
+				}
 				if err != nil && len(data) > 0 {
 					err = nil
 				}
