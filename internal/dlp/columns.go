@@ -10,7 +10,11 @@ import (
 // column's header says about the values far below it: mobile numbers that a
 // spreadsheet stripped of their leading 0 ("1020003000"), accounts (also
 // written without hyphens) and licence numbers, resident numbers that could
-// be barcodes, and reference numbers that only look like accounts. It is fed the text in order, each byte once, and keeps one line.
+// be barcodes, and reference numbers that only look like accounts. It is fed
+// the text in order, each byte once, and keeps one line.
+//
+// A line with a single cell is a header only for the bare values right below
+// it (see endSingle): it may as well be a sentence or a title.
 // rust/src/dlp/columns.rs is the same.
 type columnScan struct {
 	phone   func(cell string) // called for each mobile number found
@@ -55,6 +59,9 @@ type tableHead struct {
 	delim        byte // 0: a single column
 	cols         [colKinds]uint64
 	n            int // cells of the header
+	// single: the header line had one cell with text, and only bare values
+	// have followed it.
+	single bool
 }
 
 type colKind int
@@ -66,6 +73,7 @@ const (
 	colResident // a resident number or birth date
 	colAccount  // colNumber too: its values may lack hyphens
 	colBirth    // colResident too: names only a birth date
+	colWeakRef  // colRef too: a word like 계약서 or 참조 without "number"
 	colKinds
 	colOther // a header that rules the others out
 	colNone
@@ -127,6 +135,9 @@ func (c *columnScan) endLine() {
 	line, long := bytes.TrimRight(c.line, "\r"), c.long
 	c.line, c.long = c.line[:0], false
 	if long {
+		if c.head.single {
+			c.head = tableHead{}
+		}
 		c.runN, c.run = 0, c.run[:0]
 		return
 	}
@@ -135,9 +146,18 @@ func (c *columnScan) endLine() {
 	}
 	delim := c.delimiter(line)
 	c.split(line, delim)
-	data := false
+	data, filled, bareLine := false, 0, true
 	for _, r := range c.cells {
-		data = data || digitCount(line[r[0]:r[1]]) >= longNumber
+		cell := line[r[0]:r[1]]
+		data = data || digitCount(cell) >= longNumber
+		if len(cell) > 0 {
+			filled++
+			bareLine = bareLine && isBareValue(cell)
+		}
+	}
+	bareLine = bareLine && filled == 1
+	if filled > 0 {
+		c.endSingle(delim, filled, bareLine)
 	}
 	if c.head.active && delim != c.head.delim {
 		if c.misses++; c.misses > 3 {
@@ -145,10 +165,18 @@ func (c *columnScan) endLine() {
 		}
 	}
 	if !data {
-		c.header(line, delim)
+		if bareLine && delim == 0 {
+			c.label, c.labelDelim = append(c.label[:0], line...), delim
+		} else {
+			c.header(line, delim, filled)
+		}
 		c.runN, c.run = 0, c.run[:0]
 		return
 	}
+	if delim == 0 && !bareLine {
+		c.label = c.label[:0] // prose: the next lines have another heading
+	}
+	c.labelledResidents(line)
 	bare, bareN, used := -1, 0, false
 	inTable := c.head.active && delim == c.head.delim
 	if inTable {
@@ -158,7 +186,12 @@ func (c *columnScan) endLine() {
 		cell := line[r[0]:r[1]]
 		in := func(k colKind) bool { return inTable && c.head.cols[k]&(1<<i) != 0 }
 		joined := bytes.IndexByte(cell, cellJoin[0]) >= 0
-		if in(colRef) {
+		ref := in(colRef)
+		if in(colWeakRef) {
+			c.endWeakRef(i, cell)
+			ref = isBareValue(cell) && !c.labelledCell(line, i)
+		}
+		if ref {
 			c.refNumbers(cell)
 		}
 		switch {
@@ -171,17 +204,17 @@ func (c *columnScan) endLine() {
 			case in(colPhone):
 				c.mobile(string(cell))
 				used = true
-			case !in(colRef) && !in(colNumber) && cell[2] >= '2':
+			case !ref && !in(colNumber) && cell[2] >= '2':
 				// 010-0... and 010-1... are not assigned; ids are
 				// often 1000000001.
 				bare, bareN = i, bareN+1
 			}
-		case in(colRef) && isMobileDigits(cell):
+		case ref && isMobileDigits(cell):
 			addTracked(c.refMobiles, mobileKey(string(cell)))
 		case in(colPhone) && isMobileDigits(cell):
 			c.mobile(string(cell)) // also when a reference column has it
 		case isDashedNumber(cell):
-			if in(colRef) {
+			if ref {
 				addTracked(c.refs, string(cell))
 			} else if in(colNumber) {
 				addTracked(c.headed, string(cell))
@@ -212,6 +245,92 @@ func (c *columnScan) endLine() {
 		}
 		c.run = c.run[:0]
 	}
+}
+
+// endSingle ends what a header of a single cell says once a line follows that
+// is no bare value: the header was a sentence or a title ("붙임: 근로계약서"),
+// or its values are over. filled is the number of cells with text. A row of
+// several cells below a single header cell of a real table keeps what the
+// header finds, not what it excludes.
+func (c *columnScan) endSingle(delim byte, filled int, bare bool) {
+	switch h := &c.head; {
+	case !h.active || !h.single || bare && delim == h.delim:
+	case filled == 1 || h.delim == 0 || delim != h.delim:
+		*h = tableHead{}
+	default:
+		h.cols[colRef], h.cols[colWeakRef], h.single = 0, 0, false
+	}
+}
+
+// endWeakRef ends the reference column i at a cell of words: the columns of a
+// form ("제출서류 | 근로계약서", "부서 | 영업팀") hold no references.
+func (c *columnScan) endWeakRef(i int, cell []byte) {
+	if c.head.cols[colWeakRef]&(1<<i) != 0 && isWords(cell) {
+		c.head.cols[colRef] &^= 1 << i
+		c.head.cols[colWeakRef] &^= 1 << i
+	}
+}
+
+// labelledCell reports that the cell before cell i says what it is: a phone,
+// an account, a licence or a resident number.
+func (c *columnScan) labelledCell(line []byte, i int) bool {
+	for i--; i >= 0; i-- {
+		if r := c.cells[i]; r[0] < r[1] {
+			k := headerKind(line[r[0]:r[1]], true)
+			return k == colPhone || k == colNumber || k == colResident
+		}
+	}
+	return false
+}
+
+// labelledResidents records the resident numbers without a hyphen of a line
+// that names them ("주민등록번호: 9001011234568"): the label wins over any
+// reference column.
+func (c *columnScan) labelledResidents(line []byte) {
+	labelled := false
+	for i := 0; i < len(line); i++ {
+		if !isDigitByte(line[i]) {
+			continue
+		}
+		a := i
+		for i < len(line) && isDigitByte(line[i]) {
+			i++
+		}
+		n := i - a
+		if n == 6 {
+			b := i
+			for b < len(line) && b-i < 2 && line[b] == ' ' {
+				b++
+			}
+			e := b
+			for e < len(line) && isDigitByte(line[e]) {
+				e++
+			}
+			if b > i && e-b == 7 {
+				n, i = 13, e
+			}
+		}
+		if n != 13 {
+			continue
+		}
+		if !labelled && !namesResidentNumber(line) {
+			return
+		}
+		labelled = true
+		addTracked(c.residents, digits(string(line[a:i])))
+	}
+}
+
+// residentLabels name a resident number, unlike 주민세 or 주민센터.
+var residentLabels = []string{"주민등록번호", "주민등록 번호", "주민번호", "주민 번호", "주민no", "외국인등록번호",
+	"외국인 등록번호", "외국인등록 번호", "resident registration n", "alien registration n", "jumin"}
+
+func namesResidentNumber(line []byte) bool {
+	s := asciiLower(string(line))
+	if slices.ContainsFunc(residentLabels, func(w string) bool { return strings.Contains(s, w) }) {
+		return true
+	}
+	return slices.Contains(strings.FieldsFunc(s, func(r rune) bool { return r < 'a' || r > 'z' }), "rrn")
 }
 
 // joinedResident reports whether cell i, a number joined across two cells of
@@ -253,17 +372,27 @@ func (c *columnScan) mobile(v string) {
 }
 
 // header records the columns a line without long numbers names.
-func (c *columnScan) header(line []byte, delim byte) {
+func (c *columnScan) header(line []byte, delim byte, filled int) {
 	c.label, c.labelDelim = append(c.label[:0], line...), delim
-	next := tableHead{active: true, delim: delim, n: len(c.cells)}
+	if delim == c.head.delim {
+		for i, r := range c.cells {
+			c.endWeakRef(i, line[r[0]:r[1]])
+		}
+	}
+	next := tableHead{active: true, delim: delim, n: len(c.cells), single: filled == 1}
 	if c.head.active && c.head.rows && delim == c.head.delim {
 		next = c.head // a row without numbers, or a header further down
 	}
 	named := false
+	strict := strictHeader(delim, filled)
 	for i, r := range c.cells {
-		k := headerKind(line[r[0]:r[1]])
+		cell := line[r[0]:r[1]]
+		k := headerKind(cell, strict)
 		if k == colNone {
 			continue
+		}
+		if filled == 1 && next.rows && !next.single && (k == colRef || k == colOther) {
+			continue // a title or sentence within a table
 		}
 		for j := range next.cols {
 			next.cols[j] &^= 1 << i
@@ -271,10 +400,13 @@ func (c *columnScan) header(line []byte, delim byte) {
 		if k < colKinds {
 			next.cols[k] |= 1 << i
 			named = true
-			if k == colNumber && namesAccounts(line[r[0]:r[1]], delim) {
+			if k == colRef && headerKind(cell, true) != colRef {
+				next.cols[colWeakRef] |= 1 << i
+			}
+			if k == colNumber && namesAccounts(cell, delim) {
 				next.cols[colAccount] |= 1 << i
 			}
-			if k == colResident && !namesResidents(line[r[0]:r[1]]) {
+			if k == colResident && !namesResidents(cell) {
 				next.cols[colBirth] |= 1 << i
 			}
 		}
@@ -297,9 +429,40 @@ func (c *columnScan) labelRejects(col int, delim byte) bool {
 	if col >= len(c.cells) {
 		return false
 	}
+	filled := 0
+	for _, r := range c.cells {
+		if r[0] < r[1] {
+			filled++
+		}
+	}
 	r := c.cells[col]
-	k := headerKind(c.label[r[0]:r[1]])
-	return k != colNone && k != colPhone && k != colResident
+	cell := c.label[r[0]:r[1]]
+	switch headerKind(cell, strictHeader(delim, filled)) {
+	case colNone, colPhone, colResident:
+		return false
+	case colOther:
+		return filled > 1 || !isSentence(string(cell))
+	}
+	return true
+}
+
+// strictHeader reports a header line that may as well be a sentence or a
+// title: one cell, or cells that only punctuation separates ("붙임: 이력서,
+// 근로계약서"). There a reference column needs a word for "number".
+func strictHeader(delim byte, filled int) bool {
+	return filled <= 1 || delim != cellSep[0] && delim != '\t'
+}
+
+// isSentence reports a line that is no header of a column of amounts or ids:
+// over 3 words, words after a colon ("RE: Order"), the end of a sentence or
+// a word for a document ("송장").
+func isSentence(s string) bool {
+	if label, numbered := splitRefLabel(asciiLower(s)); !numbered && isRefLabel(label, false) {
+		return true
+	}
+	s = strings.TrimRight(s, " :：")
+	return len(strings.Fields(s)) > 3 || strings.Contains(s, ": ") || strings.Contains(s, "：") ||
+		slices.ContainsFunc([]string{".", "!", "?", "니다", "세요"}, func(e string) bool { return strings.HasSuffix(s, e) })
 }
 
 func (c *columnScan) delimiter(line []byte) byte {
@@ -308,7 +471,7 @@ func (c *columnScan) delimiter(line []byte) byte {
 			return d
 		}
 	}
-	if h := c.head; h.active && (h.delim == 0 || bytes.IndexByte(line, h.delim) >= 0) {
+	if h := c.head; h.active && h.delim != 0 && bytes.IndexByte(line, h.delim) >= 0 {
 		return h.delim
 	}
 	best, bestN := byte(0), 0
@@ -383,6 +546,22 @@ func isPlainAccount(b []byte) bool {
 	return n >= 10 && n <= 16 && n+bytes.Count(b, []byte(" ")) == len(b) && !bytes.Contains(b, []byte("  "))
 }
 
+// isBareValue reports a cell of digits, spaces and hyphens only (and
+// cellJoin, a space between two cells of a PDF).
+func isBareValue(b []byte) bool {
+	for _, c := range b {
+		if !isDigitByte(c) && c != ' ' && c != '-' && c != cellJoin[0] {
+			return false
+		}
+	}
+	return digitCount(b) > 0
+}
+
+// isWords reports a cell with text but no digit.
+func isWords(b []byte) bool {
+	return digitCount(b) == 0 && len(bytes.Trim(b, "- ")) > 0
+}
+
 func isDashedNumber(b []byte) bool {
 	n := digitCount(b)
 	return n >= 10 && len(b) <= 24 && n < len(b) && n+bytes.Count(b, []byte("-")) == len(b)
@@ -426,7 +605,7 @@ func namesAccounts(cell []byte, delim byte) bool {
 	has := func(words []string) bool {
 		return slices.ContainsFunc(words, func(w string) bool { return strings.Contains(s, w) })
 	}
-	label, numbered := splitLabel(s)
+	label, numbered := splitRefLabel(s)
 	return has(accountHeaders) && !has(accountAmounts) && !has(accountProse) &&
 		!isRefLabel(label, numbered) && (delim != 0 || endsWithAny(label, accountHeaders))
 }
@@ -435,11 +614,15 @@ func namesAccounts(cell []byte, delim byte) bool {
 // birth date.
 func namesResidents(cell []byte) bool {
 	s := strings.ReplaceAll(asciiLower(string(cell)), "생년월일", "")
-	return headerKind([]byte(s)) == colResident
+	return headerKind([]byte(s), false) == colResident
 }
 
-// headerKind says what a header cell announces.
-func headerKind(cell []byte) colKind {
+// strongRefWords name a reference number without a word for "number".
+var strongRefWords = []string{"refno", "orderno", "invoiceno", "isbn"}
+
+// headerKind says what a header cell announces. With strict, words that only
+// name a document ("계약서", "참조") announce no reference numbers.
+func headerKind(cell []byte, strict bool) colKind {
 	if len(cell) == 0 || len(cell) > maxHeaderCell || digitCount(cell) > 2 || bytes.IndexByte(cell, '@') >= 0 {
 		return colNone
 	}
@@ -463,10 +646,11 @@ func headerKind(cell []byte) colKind {
 		}
 		return false
 	}
+	label, numbered := splitRefLabel(s)
 	switch {
 	case has(numberHeaders, nil):
 		return colNumber
-	case isRefLabel(splitLabel(s)):
+	case isRefLabel(label, numbered) && (!strict || numbered || endsWithAny(label, strongRefWords)):
 		return colRef
 	case has(otherHeaders, otherWords):
 		return colOther

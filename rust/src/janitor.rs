@@ -453,6 +453,35 @@ pub struct Janitor {
     pub metrics: Option<Arc<Metrics>>,
 }
 
+/// The admin action for an ERROR attachment: back to PENDING with a fresh
+/// attempt budget, and queued again.
+pub struct Reanalyzer {
+    pub store: Arc<dyn Store>,
+    pub storage: Arc<dyn Storage>,
+    pub queue: Arc<dyn Queue>,
+    pub metrics: Arc<Metrics>,
+    pub advertise_url: String,
+}
+
+impl Reanalyzer {
+    /// `Conflict` if the attachment is not ERROR.
+    pub async fn reanalyze(&self, id: &str) -> Result<(), StoreError> {
+        self.store.reanalyze(id, Utc::now()).await?;
+        let a = self.store.get_attachment(id).await?;
+        eprintln!("attachment {id}: re-analysis requested");
+        let job = job_for(&a, self.storage.as_ref(), &self.advertise_url);
+        if let Err(e) = self.queue.enqueue(job, Priority::High).await {
+            // It stays PENDING: the janitor queues it once it is stale.
+            eprintln!("enqueue analysis {id}: {e}");
+            self.metrics
+                .enqueue_failures
+                .with_label_values(&["reanalyze"])
+                .inc();
+        }
+        Ok(())
+    }
+}
+
 /// Builds the analysis job for an attachment (analyzer contract). With an
 /// `advertise_url` (the internal API base the analyzer reaches) the job
 /// carries `content_url`/`verdict_url`; the bundled analyzer needs both.

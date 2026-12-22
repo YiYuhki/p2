@@ -4,7 +4,7 @@
 //! holding for review, or blocking. Admin review links and sender notices go
 //! through an optional [`Notifier`], always off the SMTP transaction.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -30,6 +30,58 @@ pub struct Policy {
     pub exempt_senders: Vec<String>,
     pub exempt_recipient_domains: Vec<String>,
     pub dry_run: bool,
+    /// Scan mail whose recipients are all in our own domains.
+    pub scan_internal: bool,
+}
+
+impl Policy {
+    /// The policy of a configuration.
+    pub fn from_config(d: &crate::config::Dlp) -> Self {
+        Policy {
+            high: d.actions.high.clone(),
+            medium: d.actions.medium.clone(),
+            low: d.actions.low.clone(),
+            uninspectable: d.actions.uninspectable.clone(),
+            encrypted: d.actions.encrypted.clone(),
+            exempt_senders: d.exempt_senders.clone(),
+            exempt_recipient_domains: d.exempt_recipient_domains.clone(),
+            dry_run: d.dry_run,
+            scan_internal: d.scan_internal,
+        }
+    }
+
+    fn is_exempt_sender(&self, addr: &str) -> bool {
+        !addr.is_empty()
+            && self
+                .exempt_senders
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(addr))
+    }
+
+    fn exempt(&self, env: &Envelope, hdr: &Headers) -> bool {
+        // The envelope sender is unauthenticated: the visible From must be
+        // an exempt sender too.
+        if self.is_exempt_sender(&env.mail_from)
+            && hdr
+                .from_addr
+                .as_deref()
+                .is_some_and(|a| self.is_exempt_sender(a))
+        {
+            return true;
+        }
+        // Exempt only when *every* recipient is in an exempt domain.
+        if self.exempt_recipient_domains.is_empty() {
+            return false;
+        }
+        !env.rcpt_to.is_empty()
+            && env.rcpt_to.iter().all(|r| {
+                let dom = r.rsplit('@').next().unwrap_or("").to_lowercase();
+                self.exempt_recipient_domains.iter().any(|d| {
+                    let d = d.to_lowercase();
+                    dom == d || (d.starts_with('.') && dom.ends_with(&d))
+                })
+            })
+    }
 }
 
 fn action_rank(a: &str) -> u8 {
@@ -93,14 +145,15 @@ pub struct Service {
     scanner: Arc<Scanner>,
     store: Arc<dyn Store>,
     storage: Arc<dyn Storage>,
-    policy: Policy,
+    /// Swapped as a whole by [`Service::reload_policy`]; a message is
+    /// decided under the one in effect when it arrived.
+    policy: RwLock<Arc<Policy>>,
     hold_ttl: chrono::Duration,
     notifier: Option<Arc<Notifier>>,
     webhook: Option<Arc<crate::webhook::Notifier>>,
-    /// Our own domains, and whether mail addressed only to them is scanned
-    /// (`dlp.scan_internal`). Empty domains: everything is scanned.
+    /// Our own domains: mail addressed only to them is scanned with
+    /// [`Policy::scan_internal`]. Empty: everything is scanned.
     own_domains: Vec<String>,
-    scan_internal: bool,
     metrics: Option<Arc<crate::metrics::Metrics>>,
 }
 
@@ -121,13 +174,12 @@ impl Service {
             scanner,
             store,
             storage,
-            policy,
+            policy: RwLock::new(Arc::new(policy)),
             hold_ttl: chrono::Duration::from_std(hold_ttl)
                 .unwrap_or_else(|_| chrono::Duration::hours(72)),
             notifier: None,
             webhook: None,
             own_domains: Vec::new(),
-            scan_internal: true,
             metrics: None,
         }
     }
@@ -144,16 +196,28 @@ impl Service {
         self
     }
 
-    /// Without `scan_internal`, mail whose recipients are all in
+    /// Without [`Policy::scan_internal`], mail whose recipients are all in
     /// `own_domains` (".sub" suffix entries allowed) is relayed unscanned.
-    pub fn with_internal_domains(mut self, own_domains: &[String], scan_internal: bool) -> Self {
+    pub fn with_internal_domains(mut self, own_domains: &[String]) -> Self {
         self.own_domains = own_domains.iter().map(|d| d.to_lowercase()).collect();
-        self.scan_internal = scan_internal;
         self
     }
 
-    fn all_internal(&self, env: &Envelope) -> bool {
-        !self.scan_internal
+    /// Swaps the tunable policy (SIGHUP) for the messages that arrive next.
+    pub fn reload_policy(&self, policy: Policy) {
+        *self.policy.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(policy);
+    }
+
+    /// The policy in effect.
+    pub fn policy(&self) -> Arc<Policy> {
+        self.policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn all_internal(&self, policy: &Policy, env: &Envelope) -> bool {
+        !policy.scan_internal
             && !self.own_domains.is_empty()
             && !env.rcpt_to.is_empty()
             && env.rcpt_to.iter().all(|r| {
@@ -179,85 +243,15 @@ impl Service {
         }
     }
 
-    fn is_exempt_sender(&self, addr: &str) -> bool {
-        !addr.is_empty()
-            && self
-                .policy
-                .exempt_senders
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(addr))
-    }
-
-    fn exempt(&self, env: &Envelope, hdr: &Headers) -> bool {
-        // The envelope sender is unauthenticated: the visible From must be
-        // an exempt sender too.
-        if self.is_exempt_sender(&env.mail_from)
-            && hdr
-                .from_addr
-                .as_deref()
-                .is_some_and(|a| self.is_exempt_sender(a))
-        {
-            return true;
-        }
-        // Exempt only when *every* recipient is in an exempt domain.
-        if self.policy.exempt_recipient_domains.is_empty() {
-            return false;
-        }
-        !env.rcpt_to.is_empty()
-            && env.rcpt_to.iter().all(|r| {
-                let dom = r.rsplit('@').next().unwrap_or("").to_lowercase();
-                self.policy.exempt_recipient_domains.iter().any(|d| {
-                    let d = d.to_lowercase();
-                    dom == d || (d.starts_with('.') && dom.ends_with(&d))
-                })
-            })
-    }
-
     /// Where a decision is recorded and announced (cheap to clone into a
     /// detached task).
-    fn effects(&self) -> Effects {
+    fn effects(&self, policy: &Policy) -> Effects {
         Effects {
             store: self.store.clone(),
             notifier: self.notifier.clone(),
             webhook: self.webhook.clone(),
-            dry_run: self.policy.dry_run,
+            dry_run: policy.dry_run,
         }
-    }
-
-    async fn record_event(
-        &self,
-        env: &Envelope,
-        subject: &str,
-        action: &str,
-        report: &Report,
-        hold_id: &str,
-    ) {
-        self.effects()
-            .record_event(env, subject, action, report, hold_id)
-            .await
-    }
-
-    fn post_webhook(
-        &self,
-        env: &Envelope,
-        subject: &str,
-        action: &str,
-        report: &Report,
-        hold_id: &str,
-    ) {
-        self.effects()
-            .post_webhook(env, subject, action, report, hold_id)
-    }
-
-    fn notify(
-        &self,
-        env: &Envelope,
-        subject: &str,
-        report: Report,
-        action: &str,
-        hold: Option<(&Hold, &str)>,
-    ) {
-        self.effects().notify(env, subject, report, action, hold)
     }
 }
 
@@ -576,14 +570,16 @@ impl MessageProcessor for Service {
     /// The DATA buffer is shared with the scanner (MIME parse + extracted
     /// text are its only copies) and relayed as is: no per-message copy.
     async fn process_shared(&self, env: &Envelope, raw: Bytes) -> Result<Bytes, ProcessError> {
+        let policy = self.policy();
+        let fx = self.effects(&policy);
         let hdr = top_headers(&raw);
-        if self.exempt(env, &hdr) {
+        if policy.exempt(env, &hdr) {
             let empty = Report::default();
-            self.record_event(env, &hdr.subject, "exempt", &empty, "")
+            fx.record_event(env, &hdr.subject, "exempt", &empty, "")
                 .await;
             return Ok(raw);
         }
-        if self.all_internal(env) {
+        if self.all_internal(&policy, env) {
             return Ok(raw);
         }
         // A retry of a message already held (the client timed out waiting
@@ -630,22 +626,22 @@ impl MessageProcessor for Service {
         // (A message already held stays so, whatever the policy is now.)
         let action = match &held {
             Some(_) => ACTION_HOLD.to_string(),
-            None => decide(&report, &self.policy),
+            None => decide(&report, &policy),
         };
         let subject = hdr.subject;
 
-        if self.policy.dry_run && held.is_none() {
+        if policy.dry_run && held.is_none() {
             // Would have acted, but dry-run relays regardless (no notices,
             // no hold).
-            self.record_event(env, &subject, &action, &report, "").await;
-            self.post_webhook(env, &subject, &action, &report, "");
+            fx.record_event(env, &subject, &action, &report, "").await;
+            fx.post_webhook(env, &subject, &action, &report, "");
             return Ok(raw);
         }
         match action.as_str() {
             ACTION_BLOCK => {
-                self.record_event(env, &subject, &action, &report, "").await;
-                self.post_webhook(env, &subject, &action, &report, "");
-                self.notify(env, &subject, report, &action, None);
+                fx.record_event(env, &subject, &action, &report, "").await;
+                fx.post_webhook(env, &subject, &action, &report, "");
+                fx.notify(env, &subject, report, &action, None);
                 Err(ProcessError::Reject(SmtpError::new(
                     550,
                     "Message blocked by data-loss-prevention policy",
@@ -659,7 +655,6 @@ impl MessageProcessor for Service {
                 // temporary failure while it finishes, and the retry finds
                 // the hold (idempotency key) with its event and notices
                 // already sent.
-                let fx = self.effects();
                 let (store, storage, ttl) =
                     (self.store.clone(), self.storage.clone(), self.hold_ttl);
                 let metrics = self.metrics.clone();
@@ -712,13 +707,13 @@ impl MessageProcessor for Service {
                 Err(ProcessError::Held)
             }
             ACTION_NOTIFY => {
-                self.record_event(env, &subject, &action, &report, "").await;
-                self.post_webhook(env, &subject, &action, &report, "");
-                self.notify(env, &subject, report, &action, None);
+                fx.record_event(env, &subject, &action, &report, "").await;
+                fx.post_webhook(env, &subject, &action, &report, "");
+                fx.notify(env, &subject, report, &action, None);
                 Ok(raw)
             }
             _ => {
-                self.record_event(env, &subject, &action, &report, "").await;
+                fx.record_event(env, &subject, &action, &report, "").await;
                 Ok(raw)
             }
         }
@@ -742,6 +737,7 @@ mod tests {
             exempt_senders: vec![],
             exempt_recipient_domains: vec![],
             dry_run: false,
+            scan_internal: true,
         }
     }
 
@@ -1208,6 +1204,117 @@ mod tests {
         );
     }
 
+    /// Out-of-office replies, read receipts and NDRs have the null sender:
+    /// held once, decided and relayed like any mail, and no notice goes to an
+    /// empty address.
+    #[tokio::test]
+    async fn null_sender_hold_is_decided_without_a_sender_notice() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        // A next hop that records its commands.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let next = l.local_addr().unwrap().to_string();
+        let cmds = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = cmds.clone();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut lines = BufReader::new(r).lines();
+            w.write_all(b"220 next\r\n").await.unwrap();
+            let mut data = false;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let reply: &[u8] = match line.as_str() {
+                    "." if data => {
+                        data = false;
+                        b"250 ok\r\n"
+                    }
+                    _ if data => continue,
+                    "DATA" => {
+                        data = true;
+                        b"354 go\r\n"
+                    }
+                    _ => b"250 ok\r\n",
+                };
+                log.lock().unwrap().push(line);
+                w.write_all(reply).await.unwrap();
+            }
+        });
+
+        let rec = Arc::new(RecordingSender::new());
+        let n = notifier(&rec, true);
+        let (svc, store, storage) = notifying_service(policy(ACTION_HOLD), n.clone()).await;
+        let null = Envelope {
+            mail_from: String::new(),
+            ..env()
+        };
+        let clean = b"Subject: out of office\r\n\r\nback on monday\r\n";
+        assert!(svc.process(&null, clean).await.is_ok());
+        let msg = |s: &str| format!("Subject: {s}\r\n\r\nrrn 900101-1234567\r\n").into_bytes();
+        // Each is delivered twice: the retry finds the hold.
+        for s in ["a", "b", "c", "a", "b", "c"] {
+            let r = svc.process(&null, &msg(s)).await;
+            assert!(matches!(r, Err(ProcessError::Held)), "{s}");
+        }
+        let holds = store
+            .list_holds(Some(HoldStatus::Held), 10, Page::default())
+            .await
+            .unwrap();
+        assert_eq!(holds.len(), 3);
+        assert_eq!(holds[0].mail_from, "");
+        // The same message from a real sender is another one.
+        assert_ne!(
+            idempotency_key(&null, &msg("a")),
+            idempotency_key(&env(), &msg("a"))
+        );
+
+        let rv = NotifyingHoldReviewer::new(
+            Arc::new(crate::janitor::RelayHoldReviewer::new(
+                store.clone(),
+                storage.clone(),
+                crate::smtpclient::Options {
+                    addr: next,
+                    helo_name: "gw".into(),
+                    timeout: std::time::Duration::from_secs(5),
+                    ..Default::default()
+                },
+            )),
+            store.clone(),
+            n.clone(),
+        );
+        rv.release(&holds[0].id, "sec").await.unwrap();
+        assert!(cmds.lock().unwrap().iter().any(|c| c == "MAIL FROM:<>"));
+        assert!(!rv.notifies_sender(""));
+        assert!(!rv
+            .reject_and_notify(&holds[1].id, "sec", "x")
+            .await
+            .unwrap());
+        let janitor = crate::janitor::Janitor {
+            store: store.clone(),
+            storage,
+            queue: Arc::new(crate::queue::Memory::new()),
+            analysis_timeout: std::time::Duration::from_secs(60),
+            max_attempts: 3,
+            audit_retention: None,
+            advertise_url: String::new(),
+            hold_notifier: Some(n),
+            metrics: None,
+        };
+        let later = Utc::now() + chrono::Duration::hours(2);
+        assert_eq!(janitor.sweep_once(later).await.holds_expired, 1);
+        for (h, want) in holds.iter().zip([
+            HoldStatus::Released,
+            HoldStatus::Rejected,
+            HoldStatus::Expired,
+        ]) {
+            assert_eq!(store.get_hold(&h.id).await.unwrap().status, want);
+        }
+        let sent = wait_sent(&rec, 3).await;
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        for m in &sent {
+            assert_eq!(m.to, ["sec@corp.com"]);
+            assert!(m.body.contains("발신: <>"), "{}", m.body);
+        }
+    }
+
     #[tokio::test]
     async fn reject_without_sender_notice_does_not_claim_one() {
         let rec = Arc::new(RecordingSender::new());
@@ -1540,7 +1647,11 @@ mod tests {
             let svc = Arc::try_unwrap(svc)
                 .ok()
                 .unwrap()
-                .with_internal_domains(&["corp.com".into(), ".corp.net".into()], scan);
+                .with_internal_domains(&["corp.com".into(), ".corp.net".into()]);
+            svc.reload_policy(Policy {
+                scan_internal: scan,
+                ..policy(ACTION_HOLD)
+            });
             (svc, store)
         };
         let internal = Envelope {
@@ -1688,6 +1799,7 @@ mod tests {
             exempt_senders: vec![],
             exempt_recipient_domains: vec![],
             dry_run: false,
+            scan_internal: true,
         };
         let act = decide(&rep, &p);
         (rep, act)
@@ -1936,6 +2048,14 @@ mod tests {
                     }
                     mail("text/html", &(b + "</table></body></html>"))
                 }
+                "p" => {
+                    let b = esc(&lines.join("\n")).replace('\n', "</p>\n<p>");
+                    mail(
+                        "text/html",
+                        &format!("<html><body>\n<p>{b}</p>\n</body></html>"),
+                    )
+                }
+                "txt" => attach("t.txt", text.as_bytes()),
                 "csv" => attach("t.csv", text.replace('\t', ",").as_bytes()),
                 "tsv" => attach("t.tsv", text.as_bytes()),
                 "xlsx" => attach("t.xlsx", &Self::xlsx(&lines)),
@@ -1984,5 +2104,66 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// A line that ends in a reference word, written before personal data as
+    /// a heading or a sentence, hides none of it (every case that finds
+    /// something, as plain text, with commas and as the cells of a table).
+    #[test]
+    fn reference_words_hide_nothing() {
+        use crate::dlp::{heads_bare_values, reference_lines, CELL};
+        let read = |name| std::fs::read(format!("{DETECTION_DIR}{name}")).unwrap();
+        let cases: Vec<DetectionCase> = serde_json::from_slice(&read("cases.json")).unwrap();
+        let mut lines: Vec<String> = serde_json::from_slice(&read("triggers.json")).unwrap();
+        lines.extend(reference_lines());
+        let mut texts = std::collections::BTreeSet::new();
+        for mut c in cases {
+            if c.kind != "file" && !c.counts.is_empty() {
+                c.n = c.n.min(12); // enough for every threshold but the bulk ones
+                let text = c.text();
+                texts.insert(text.replace('\t', ","));
+                texts.insert(
+                    text.replace('\t', &CELL.to_string())
+                        .replace('\n', &format!("{CELL}\n")),
+                );
+                texts.insert(text);
+            }
+        }
+        let texts: Vec<String> = texts.into_iter().collect();
+        let s = Scanner::new(Default::default()).unwrap();
+        let counts = |text: &str| -> std::collections::HashMap<String, usize> {
+            let found = s.scan_text("t", text);
+            found.into_iter().map(|f| (f.detector, f.count)).collect()
+        };
+        let check = |text: &String| -> Vec<String> {
+            let end = if text.contains(CELL) {
+                format!("{CELL}\n")
+            } else {
+                "\n".into()
+            };
+            let want = counts(text);
+            let mut failed = Vec::new();
+            // "고객번호" right above bare numbers is their header.
+            for line in lines.iter().filter(|l| !heads_bare_values(l, text)) {
+                let got = counts(&format!("{line}{end}{text}"));
+                for (id, n) in &want {
+                    let found = got.get(id).copied().unwrap_or(0);
+                    if found < *n {
+                        failed.push(format!("{line:?} before {text:?}: {id} {found}, want {n}"));
+                    }
+                }
+            }
+            failed
+        };
+        // Debug builds are slow: a few threads.
+        let failed: Vec<String> = std::thread::scope(|sc| {
+            let parts: Vec<_> = texts
+                .chunks(texts.len().div_ceil(4))
+                .map(|part| sc.spawn(|| part.iter().flat_map(check).collect::<Vec<_>>()))
+                .collect();
+            parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+        });
+        let shown = failed[..failed.len().min(40)].join("\n");
+        assert!(failed.is_empty(), "{} in all\n{shown}", failed.len());
     }
 }

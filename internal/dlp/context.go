@@ -383,7 +383,7 @@ func labelBefore(lower string, start int) (label string, numbered bool) {
 	if p < start {
 		p = len(strings.TrimRight(lower[:p], " \t\r\n"))
 	}
-	return splitLabel(lower[max(0, p-labelWindow):p])
+	return splitRefLabel(lower[max(0, p-labelWindow):p])
 }
 
 func splitLabel(s string) (label string, numbered bool) {
@@ -394,6 +394,13 @@ func splitLabel(s string) (label string, numbered bool) {
 		}
 	}
 	return s, false
+}
+
+// splitRefLabel is splitLabel for reference numbers, where a "#" is a word for
+// "number" too ("S/O# 1234").
+func splitRefLabel(s string) (label string, numbered bool) {
+	label, numbered = splitLabel(s)
+	return label, numbered || strings.IndexByte(s[len(label):], '#') >= 0
 }
 
 // endsWithWord reports that s ends with w; an ASCII w must be a whole word.
@@ -415,14 +422,15 @@ func endsWithAny(s string, words []string) bool {
 }
 
 // refWords name a reference number by themselves, refNumberWords only
-// together with a word for "number" ("거래번호" is one, "거래" is not).
+// together with a word for "number" or a "#" ("거래번호" and "S/O#" are,
+// "거래" and "납품" are not).
 var (
 	refWords = []string{"전표", "송장", "운송장", "등기", "인보이스", "청구서", "견적서", "발주서", "계약서", "영수증",
 		"세금계산서", "참조", "ref", "refno", "reference", "order", "orderno", "invoice", "invoiceno", "inv", "receipt",
 		"tracking", "transaction", "txn", "voucher", "shipment", "waybill", "awb", "ticket", "quote", "quotation",
 		"contract", "document", "doc", "po", "serial", "isbn"}
 	refNumberWords = []string{"거래", "주문", "접수", "문서", "관리", "승인", "예약", "계약", "견적", "발주", "청구",
-		"품의", "배송", "고객", "회원", "신청", "요청", "처리", "일련", "제품", "상품", "결제", "이체", "사건", "증권"}
+		"품의", "수주", "납품", "출고", "입고", "선적", "생산", "작업지시", "로트", "s/o", "so", "배송", "고객", "회원", "신청", "요청", "처리", "일련", "제품", "상품", "결제", "이체", "사건", "증권"}
 	accountLabels = []string{"계좌", "은행", "뱅크", "농협", "신한", "수협", "신협", "우체국", "새마을", "새마을금고",
 		"토스", "kb", "ibk", "account", "acct", "a/c"}
 )

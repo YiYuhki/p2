@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub mod dur {
     //! Go-style duration (`"60s"`, `"5m"`, `"72h"`, `"1h30m"`, `"0s"`) <-> Duration.
@@ -93,7 +93,7 @@ pub const AUTH_NONE: &str = "none";
 pub const AUTH_OTP: &str = "otp";
 pub const AUTH_HEADER: &str = "header";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Config {
     pub timezone: String,
@@ -122,7 +122,7 @@ pub struct Config {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Smtp {
     pub listen: String,
@@ -157,7 +157,7 @@ pub struct Smtp {
     pub max_inflight_bytes: i64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Upstream {
     pub addr: String,
@@ -169,7 +169,7 @@ pub struct Upstream {
     pub require_tls: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Rewrite {
     pub keep_inline_images: bool,
@@ -179,7 +179,7 @@ pub struct Rewrite {
     pub blocked_extensions: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Dkim {
     pub verify_inbound: bool,
@@ -197,7 +197,7 @@ pub struct Dkim {
     pub private_key_file: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Arc {
     pub sign: bool,
@@ -207,7 +207,7 @@ pub struct Arc {
     pub authserv_id: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Spf {
     pub verify_inbound: bool,
@@ -215,7 +215,7 @@ pub struct Spf {
     pub timeout: Duration,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Dmarc {
     pub verify_inbound: bool,
@@ -224,7 +224,7 @@ pub struct Dmarc {
     pub enforce: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Portal {
     pub listen: String,
@@ -254,7 +254,7 @@ pub struct Portal {
     pub max_connections_per_ip: usize,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct PortalAuth {
     pub mode: String,
@@ -277,7 +277,7 @@ pub struct PortalAuth {
     pub otp_lockout_window: Duration,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct InternalApi {
     pub listen: String,
@@ -292,7 +292,7 @@ pub struct InternalApi {
 
 /// Object storage. The Rust build implements only `type: fs` (S3/MinIO is
 /// Go-only); `storage.fs.dir` is the directory, `storage.dir` a legacy alias.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Storage {
     #[serde(rename = "type")]
@@ -303,7 +303,7 @@ pub struct Storage {
     pub dir: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct FsStorage {
     pub dir: String,
@@ -325,7 +325,7 @@ impl Storage {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Database {
     #[serde(rename = "type")]
@@ -337,7 +337,7 @@ pub struct Database {
     pub conn_max_lifetime: Duration,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Redis {
     pub addr: String,
@@ -347,7 +347,7 @@ pub struct Redis {
 }
 
 /// Analysis queue backend.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Queue {
     /// "memory" (in-process; verdicts via the internal API) or "redis".
@@ -365,7 +365,7 @@ impl Default for Queue {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Outbound {
     pub enabled: bool,
@@ -376,7 +376,7 @@ pub struct Outbound {
     pub next_hop: Upstream,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Dlp {
     pub scan_attachments: bool,
@@ -412,7 +412,7 @@ pub struct Dlp {
 }
 
 /// A custom DLP detector (same keys as the Go `dlp.rules` entries).
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct DlpRule {
     pub id: String,
@@ -458,7 +458,7 @@ impl Dlp {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct DlpActions {
     pub high: String,
@@ -468,7 +468,7 @@ pub struct DlpActions {
     pub encrypted: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Digest {
     pub enabled: bool,
@@ -477,7 +477,7 @@ pub struct Digest {
     pub recipients: Vec<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Webhook {
     pub url: String,
@@ -490,7 +490,7 @@ pub struct Webhook {
     pub dead_letter_file: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Dnsbl {
     pub zones: Vec<String>,
@@ -498,7 +498,7 @@ pub struct Dnsbl {
     pub timeout: Duration,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Greylist {
     pub enabled: bool,
@@ -508,7 +508,7 @@ pub struct Greylist {
     pub expiry: Duration,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Analysis {
     #[serde(deserialize_with = "dur::de_opt")]
@@ -804,6 +804,44 @@ pub fn load(path: &str) -> Result<Config, String> {
 }
 
 /// Like [`load`] but from an in-memory YAML string (for tests).
+/// Settings applied by a reload (SIGHUP); every other one needs a restart.
+const RELOADABLE: &[&str] = &[
+    "dlp.actions",
+    "dlp.exempt_senders",
+    "dlp.exempt_recipient_domains",
+    "dlp.dry_run",
+    "dlp.scan_internal",
+    "rewrite.blocked_extensions",
+];
+
+/// The settings (names only: values may be secrets) that differ between the
+/// `running` configuration and `new` and take effect only with a restart.
+pub fn restart_needed(running: &Config, new: &Config) -> Vec<String> {
+    fn walk(path: &str, a: &serde_json::Value, b: &serde_json::Value, out: &mut Vec<String>) {
+        if a == b || RELOADABLE.contains(&path) {
+            return;
+        }
+        match (a.as_object(), b.as_object()) {
+            // (A duration is an object of seconds and nanoseconds.)
+            (Some(x), Some(y)) if !x.contains_key("nanos") && x.keys().eq(y.keys()) => {
+                for (k, v) in x {
+                    let sub = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    walk(&sub, v, &y[k], out);
+                }
+            }
+            _ => out.push(path.to_string()),
+        }
+    }
+    let value = |c: &Config| serde_json::to_value(c).unwrap_or_default();
+    let mut out = Vec::new();
+    walk("", &value(running), &value(new), &mut out);
+    out
+}
+
 pub fn load_str(raw: &str) -> Result<Config, String> {
     let expanded = expand_env(raw)?;
     let mut unknown: Vec<String> = Vec::new();
@@ -1444,6 +1482,27 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_needed_names_what_a_reload_does_not_apply() {
+        let load = |s: &str| {
+            load_str(&format!(
+                "upstream: {{addr: 'mail:25'}}\ninternal_api: {{token: analyzer-token-0123456789}}\nsmtp:\n  accepted_domains: [example.com]\n{s}"
+            ))
+            .unwrap()
+        };
+        let old = load("");
+        assert!(restart_needed(&old, &load("")).is_empty());
+        let new = load(
+            "  listen: ':2526'\n  read_timeout: 7s\nrewrite: {blocked_extensions: [exe]}\n\
+             dlp: {dry_run: true, actions: {high: block}, exempt_senders: [a@example.com], \
+             scan_internal: true, exempt_recipient_domains: [b.example], min_counts: {kr_mobile: 9}}\n",
+        );
+        assert_eq!(
+            restart_needed(&old, &new),
+            ["dlp.min_counts", "smtp.listen", "smtp.read_timeout"]
+        );
+    }
 
     #[test]
     fn timezone_parsing() {

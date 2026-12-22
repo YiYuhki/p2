@@ -1499,6 +1499,7 @@ pub(crate) mod tests {
             exempt_senders: vec![],
             exempt_recipient_domains: vec![],
             dry_run: false,
+            scan_internal: true,
         }
     }
 

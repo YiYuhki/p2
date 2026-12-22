@@ -89,6 +89,9 @@ pub trait Store: Send + Sync {
     /// Bumps attempts/queued_at of a still-PENDING attachment. `Conflict` when
     /// a verdict landed meanwhile (the caller must not enqueue it again).
     async fn mark_requeued(&self, id: &str, at: DateTime<Utc>) -> Result<()>;
+    /// Returns an ERROR attachment to PENDING with a fresh attempt budget
+    /// (admin action). `Conflict` if it is not ERROR.
+    async fn reanalyze(&self, id: &str, at: DateTime<Utc>) -> Result<()>;
     /// Records that the analyzer fetched a PENDING attachment's content
     /// (sets `picked_at`, increments `picked_count`; no-op otherwise).
     /// `NotFound` for an unknown id.
@@ -265,6 +268,62 @@ pub(crate) mod conformance {
 
     fn id() -> String {
         uuid::Uuid::new_v4().to_string()
+    }
+
+    /// Only an ERROR attachment is analyzed again, with nothing left of its
+    /// earlier attempts and verdict.
+    pub(crate) async fn reanalyze(s: std::sync::Arc<dyn Store>) {
+        let now = Utc::now();
+        let m = Message {
+            id: id(),
+            received_at: Some(now),
+            attachment_count: 1,
+            ..Default::default()
+        };
+        let aid = id();
+        let queued = now - Duration::hours(1);
+        let att = Attachment {
+            id: aid.clone(),
+            message_id: m.id.clone(),
+            filename: "a.pdf".into(),
+            content_type: "application/pdf".into(),
+            size: 1,
+            sha256: "s".into(),
+            storage_key: format!("k/{aid}"),
+            token_hash: format!("th-{aid}"),
+            status: Status::Pending,
+            threat_name: String::new(),
+            verdict_detail: None,
+            attempts: 1,
+            created_at: queued,
+            updated_at: queued,
+            queued_at: queued,
+            picked_at: None,
+            picked_count: 0,
+            analyzed_at: None,
+            expires_at: now + Duration::days(1),
+            download_count: 0,
+            last_downloaded_at: None,
+        };
+        s.create_message(&m, &[att]).await.unwrap();
+        assert_eq!(s.reanalyze(&id(), now).await, Err(StoreError::NotFound));
+        assert_eq!(s.reanalyze(&aid, now).await, Err(StoreError::Conflict));
+        s.mark_picked(&aid, now).await.unwrap();
+        s.mark_requeued(&aid, now).await.unwrap();
+        let detail = serde_json::json!({TIMED_OUT: true});
+        s.set_verdict(&aid, Status::Error, "x", Some(detail), now)
+            .await
+            .unwrap();
+        s.reanalyze(&aid, now).await.unwrap();
+        let a = s.get_attachment(&aid).await.unwrap();
+        assert_eq!((a.status, a.attempts), (Status::Pending, 1));
+        assert_eq!((a.threat_name.as_str(), a.picked_count), ("", 0));
+        assert!(a.verdict_detail.is_none() && a.picked_at.is_none() && a.analyzed_at.is_none());
+        assert!(a.queued_at > queued);
+        s.set_verdict(&aid, Status::Clean, "", None, now)
+            .await
+            .unwrap();
+        assert_eq!(s.reanalyze(&aid, now).await, Err(StoreError::Conflict));
     }
 
     /// Picks delay staleness; a timeout ERROR yields to a late CLEAN /

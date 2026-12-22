@@ -10,8 +10,21 @@
 //! POST /internal/v1/verdicts                  same, with "attachment_id" in the body
 //! ```
 //!
-//! and the DLP admin endpoints — holds list/release/reject, events, audit
-//! log, rule test — guarded by the admin token.
+//! and, guarded by the admin token:
+//!
+//! ```text
+//! POST /internal/v1/attachments/{id}/reanalyze  ERROR -> PENDING, re-queued
+//! GET  /internal/v1/dlp/holds?status=HELD&limit=50&cursor=...
+//! GET  /internal/v1/dlp/holds/{id}
+//! POST /internal/v1/dlp/holds/{id}/release      {"by":"sec@example.com"}
+//! POST /internal/v1/dlp/holds/{id}/reject       {"by":"...","reason":"..."}
+//! GET  /internal/v1/dlp/events?action=&severity=&limit=100&cursor=...
+//! GET  /internal/v1/dlp/audit?limit=100&cursor=...
+//! GET  /internal/v1/dlp/policy                  the policy in effect
+//! POST /internal/v1/dlp/rules/test
+//! ```
+//!
+//! A full page of a list has the position of the next one in `X-Next-Cursor`.
 //!
 //! Analyzer contract for the content endpoint: 200 while the attachment is
 //! PENDING (or a janitor timeout ERROR, which a late CLEAN/MALICIOUS still
@@ -31,16 +44,16 @@ use std::sync::Arc;
 
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::janitor::VerdictHandler;
+use crate::janitor::{Reanalyzer, VerdictHandler};
 use crate::model::{HoldStatus, Status, Verdict};
 use crate::portal::HoldReviewer;
 use crate::queue::HandlerError;
@@ -91,6 +104,11 @@ pub struct Api {
     /// Object store the content endpoint reads (decrypting when encryption
     /// at rest is on). `None`: the content endpoint answers 503.
     pub storage: Option<Arc<dyn Storage>>,
+    /// Re-queues ERROR attachments. `None`: that endpoint answers 404.
+    pub reanalyzer: Option<Arc<Reanalyzer>>,
+    /// Has the DLP policy in effect. `None` (no outbound listener): that
+    /// endpoint answers 404.
+    pub outbound: Option<Arc<crate::outbound::Service>>,
 }
 
 impl From<ApiState> for Api {
@@ -108,6 +126,8 @@ impl From<ApiState> for Api {
             holds: None,
             verdicts,
             storage: None,
+            reanalyzer: None,
+            outbound: None,
         }
     }
 }
@@ -122,6 +142,18 @@ impl Api {
     /// Sets the verdict handler (shared with the queue consumer).
     pub fn with_verdicts(mut self, verdicts: Arc<VerdictHandler>) -> Self {
         self.verdicts = verdicts;
+        self
+    }
+
+    /// Enables re-analysis of ERROR attachments.
+    pub fn with_reanalyzer(mut self, r: Arc<Reanalyzer>) -> Self {
+        self.reanalyzer = Some(r);
+        self
+    }
+
+    /// Sets the service whose DLP policy is shown.
+    pub fn with_outbound(mut self, s: Arc<crate::outbound::Service>) -> Self {
+        self.outbound = Some(s);
         self
     }
 
@@ -146,7 +178,13 @@ pub fn router(state: impl Into<Api>) -> Router {
             "/internal/v1/attachments/{id}/verdict",
             post(attachment_verdict),
         )
+        .route(
+            "/internal/v1/attachments/{id}/reanalyze",
+            post(reanalyze_attachment),
+        )
+        .route("/internal/v1/dlp/policy", get(dlp_policy))
         .route("/internal/v1/dlp/holds", get(list_holds))
+        .route("/internal/v1/dlp/holds/{id}", get(get_hold))
         .route("/internal/v1/dlp/holds/{id}/release", post(release_hold))
         .route("/internal/v1/dlp/holds/{id}/reject", post(reject_hold))
         .route("/internal/v1/dlp/events", get(list_events))
@@ -416,39 +454,191 @@ async fn attachment_content(
 
 // ---- DLP admin (admin token) ----
 
-#[derive(Deserialize)]
-struct ListQuery {
-    status: Option<String>,
-    action: Option<String>,
-    severity: Option<String>,
+/// The parameters of a list request (the first of each name counts).
+struct ListQuery(Vec<(String, String)>);
+
+impl ListQuery {
+    fn get(&self, name: &str) -> &str {
+        let found = self.0.iter().find(|(k, _)| k == name);
+        found.map_or("", |(_, v)| v.as_str())
+    }
+
+    /// `limit`, 1 to 500; `def` for anything else.
+    fn limit(&self, def: usize) -> usize {
+        match self.get("limit").parse::<usize>() {
+            Ok(n) if (1..=500).contains(&n) => n,
+            _ => def,
+        }
+    }
+}
+
+/// A list position (time and id of the last row) and, for the events, the
+/// active filter as an opaque token: a client pages a filtered list with
+/// `cursor` alone. The Go build's tokens are the same.
+fn encode_cursor(at: DateTime<Utc>, id: &str, f: &EventFilter) -> String {
+    use base64::Engine;
+    let nanos = at.timestamp_nanos_opt().unwrap_or(0);
+    let raw = format!("{nanos}\0{id}\0{}\0{}", f.action, f.severity);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+}
+
+/// An invalid token is the first page.
+fn decode_cursor(s: &str) -> (Page, EventFilter) {
+    use base64::Engine;
+    let first = || (Page::default(), EventFilter::default());
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s);
+    let Some(raw) = raw.ok().and_then(|b| String::from_utf8(b).ok()) else {
+        return first();
+    };
+    let parts: Vec<&str> = raw.split('\0').collect();
+    let (Some(Ok(nanos)), Some(id)) = (parts.first().map(|n| n.parse()), parts.get(1)) else {
+        return first();
+    };
+    let page = Page {
+        before: Some(DateTime::from_timestamp_nanos(nanos)),
+        before_id: id.to_string(),
+    };
+    let mut filter = EventFilter::default();
+    if let [_, _, action, severity, ..] = parts[..] {
+        (filter.action, filter.severity) = (action.into(), severity.into());
+    }
+    (page, filter)
+}
+
+/// A page of a list; `next` is the position after a full one.
+fn page_response(rows: Vec<serde_json::Value>, next: Option<String>) -> axum::response::Response {
+    let mut resp = Json(rows).into_response();
+    if let Some(v) = next.and_then(|c| HeaderValue::from_str(&c).ok()) {
+        resp.headers_mut().insert("x-next-cursor", v);
+    }
+    resp
+}
+
+fn hold_json(h: &crate::model::Hold) -> serde_json::Value {
+    let mut v = json!({
+        "id": h.id, "mail_from": h.mail_from, "rcpt_to": h.rcpt_to,
+        "subject": h.subject, "size": h.size, "status": h.status.as_str(),
+        "findings": h.findings, "created_at": h.created_at, "expires_at": h.expires_at,
+    });
+    if let Some(t) = h.decided_at {
+        v["decided_at"] = json!(t);
+    }
+    if !h.decided_by.is_empty() {
+        v["decided_by"] = json!(h.decided_by);
+    }
+    if !h.reason.is_empty() {
+        v["reason"] = json!(h.reason);
+    }
+    v
 }
 
 async fn list_holds(
     State(st): State<Api>,
     headers: HeaderMap,
-    Query(q): Query<ListQuery>,
-) -> impl IntoResponse {
+    Query(q): Query<Vec<(String, String)>>,
+) -> axum::response::Response {
     if !bearer(&headers, &st.admin_token) {
         return err(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
-    let status = q.status.as_deref().and_then(parse_hold_status);
-    match st.store.list_holds(status, 50, Page::default()).await {
+    let q = ListQuery(q);
+    let status = parse_hold_status(q.get("status"));
+    if status.is_none() && !q.get("status").is_empty() {
+        return page_response(Vec::new(), None); // no hold has that status
+    }
+    let limit = q.limit(50);
+    let (page, _) = decode_cursor(q.get("cursor"));
+    match st.store.list_holds(status, limit, page).await {
         Ok(hs) => {
-            let out: Vec<_> = hs
-                .iter()
-                .map(|h| {
-                    json!({
-                        "id": h.id, "mail_from": h.mail_from, "rcpt_to": h.rcpt_to,
-                        "subject": h.subject, "status": h.status.as_str(), "size": h.size,
-                        "created_at": h.created_at, "expires_at": h.expires_at,
-                        "decided_by": h.decided_by, "reason": h.reason,
-                    })
-                })
-                .collect();
-            (StatusCode::OK, Json(json!(out))).into_response()
+            let next = (hs.len() == limit).then(|| hs.last()).flatten();
+            let next = next.map(|h| encode_cursor(h.created_at, &h.id, &EventFilter::default()));
+            page_response(hs.iter().map(hold_json).collect(), next)
         }
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response(),
     }
+}
+
+async fn get_hold(
+    State(st): State<Api>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    if !bearer(&headers, &st.admin_token) {
+        return err(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    match st.store.get_hold(&id).await {
+        Ok(h) => Json(hold_json(&h)).into_response(),
+        Err(StoreError::NotFound) => err(StatusCode::NOT_FOUND, "not found").into_response(),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response(),
+    }
+}
+
+/// The DLP policy in effect. Changes are made in the config file and applied
+/// with SIGHUP.
+async fn dlp_policy(State(st): State<Api>, headers: HeaderMap) -> axum::response::Response {
+    if !bearer(&headers, &st.admin_token) {
+        return err(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let Some(out) = &st.outbound else {
+        return err(StatusCode::NOT_FOUND, "not available").into_response();
+    };
+    let p = out.policy();
+    // (The names of the actions are the Go build's.)
+    Json(json!({
+        "actions": {
+            "High": p.high, "Medium": p.medium, "Low": p.low,
+            "Uninspectable": p.uninspectable, "Encrypted": p.encrypted,
+        },
+        "exempt_senders": p.exempt_senders,
+        "exempt_recipient_domains": p.exempt_recipient_domains,
+        "dry_run": p.dry_run, "scan_internal": p.scan_internal,
+    }))
+    .into_response()
+}
+
+/// `POST /internal/v1/attachments/{id}/reanalyze`, with an optional body
+/// `{"by":"sec@example.com"}`.
+async fn reanalyze_attachment(
+    State(st): State<Api>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    if !bearer(&headers, &st.admin_token) {
+        return err(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let Some(r) = &st.reanalyzer else {
+        return err(StatusCode::NOT_FOUND, "not available").into_response();
+    };
+    let body: DecideBody = serde_json::from_slice(&body).unwrap_or_default();
+    let by = admin_actor(&body.by);
+    let res = if uuid::Uuid::parse_str(&id).is_err() {
+        Err(StoreError::NotFound)
+    } else {
+        // In its own task: a client that disconnects does not leave the
+        // attachment PENDING but not queued.
+        let (r, id) = (r.clone(), id.clone());
+        let task = tokio::spawn(async move { r.reanalyze(&id).await });
+        task.await
+            .unwrap_or_else(|e| Err(StoreError::Other(e.to_string())))
+    };
+    let (result, resp) = match res {
+        Ok(()) => ("ok", (StatusCode::OK, Json(json!({ "result": "queued" })))),
+        Err(StoreError::NotFound) => ("notfound", err(StatusCode::NOT_FOUND, "not found")),
+        Err(StoreError::Conflict) => (
+            "conflict",
+            err(
+                StatusCode::CONFLICT,
+                "only ERROR attachments can be re-analyzed",
+            ),
+        ),
+        Err(e) => {
+            eprintln!("internalapi: reanalyze {id}: {e}");
+            let e = err(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+            ("error", e)
+        }
+    };
+    record_admin(&st, &by, "reanalyze", &id, "", result).await;
+    resp.into_response()
 }
 
 fn parse_hold_status(s: &str) -> Option<HoldStatus> {
@@ -469,6 +659,14 @@ struct DecideBody {
     reason: String,
 }
 
+/// Who an admin action is recorded for.
+fn admin_actor(by: &str) -> String {
+    match crate::portal::truncate(by.trim(), 254) {
+        by if by.is_empty() => "admin-api".to_string(),
+        by => by,
+    }
+}
+
 async fn decide(
     st: &Api,
     id: &str,
@@ -478,12 +676,7 @@ async fn decide(
 ) -> (StatusCode, Json<serde_json::Value>) {
     // Validate and normalize everything before any state change, so nothing
     // after the decision can fail on the input.
-    let by = crate::portal::truncate(body.by.trim(), 254);
-    let by = if by.is_empty() {
-        "admin-api".to_string()
-    } else {
-        by
-    };
+    let by = admin_actor(&body.by);
     let reason = crate::portal::truncate_reason(body.reason.trim());
     if status == HoldStatus::Released && st.holds.is_none() {
         record_admin(st, &by, action, id, &reason, "unavailable").await;
@@ -576,48 +769,64 @@ async fn reject_hold(
 async fn list_events(
     State(st): State<Api>,
     headers: HeaderMap,
-    Query(q): Query<ListQuery>,
-) -> impl IntoResponse {
+    Query(q): Query<Vec<(String, String)>>,
+) -> axum::response::Response {
     if !bearer(&headers, &st.admin_token) {
         return err(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
-    let filter = EventFilter {
-        action: q.action.unwrap_or_default().to_lowercase(),
-        severity: q.severity.unwrap_or_default().to_lowercase(),
-    };
-    match st.store.list_dlp_events(filter, 100, Page::default()).await {
+    let q = ListQuery(q);
+    let limit = q.limit(100);
+    // The first page's filter comes from the query, later ones' from the
+    // cursor, so that paging cannot drop it.
+    let (page, mut filter) = decode_cursor(q.get("cursor"));
+    if !page.set() {
+        filter = EventFilter {
+            action: q.get("action").trim().to_lowercase(),
+            severity: q.get("severity").trim().to_lowercase(),
+        };
+    }
+    match st.store.list_dlp_events(filter.clone(), limit, page).await {
         Ok(evs) => {
-            let out: Vec<_> = evs
-                .iter()
-                .map(|e| {
-                    json!({
-                        "id": e.id, "mail_from": e.mail_from, "rcpt_to": e.rcpt_to, "subject": e.subject,
-                        "action": e.action, "severity": e.severity, "hold_id": e.hold_id, "at": e.at,
-                    })
-                })
-                .collect();
-            (StatusCode::OK, Json(json!(out))).into_response()
+            let next = (evs.len() == limit).then(|| evs.last()).flatten();
+            let next = next.map(|e| encode_cursor(e.at, &e.id, &filter));
+            let row = |e: &crate::model::DlpEvent| {
+                let mut v = json!({
+                    "id": e.id, "mail_from": e.mail_from, "rcpt_to": e.rcpt_to, "subject": e.subject,
+                    "action": e.action, "severity": e.severity, "findings": e.findings, "at": e.at,
+                });
+                if !e.hold_id.is_empty() {
+                    v["hold_id"] = json!(e.hold_id);
+                }
+                v
+            };
+            page_response(evs.iter().map(row).collect(), next)
         }
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response(),
     }
 }
 
-async fn list_audit(State(st): State<Api>, headers: HeaderMap) -> impl IntoResponse {
+async fn list_audit(
+    State(st): State<Api>,
+    headers: HeaderMap,
+    Query(q): Query<Vec<(String, String)>>,
+) -> axum::response::Response {
     if !bearer(&headers, &st.admin_token) {
         return err(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
-    match st.store.list_admin_actions(100, Page::default()).await {
+    let q = ListQuery(q);
+    let limit = q.limit(100);
+    let (page, _) = decode_cursor(q.get("cursor"));
+    match st.store.list_admin_actions(limit, page).await {
         Ok(acts) => {
-            let out: Vec<_> = acts
-                .iter()
-                .map(|a| {
-                    json!({
-                        "id": a.id, "at": a.at, "actor": a.actor, "action": a.action,
-                        "target": a.target, "detail": a.detail, "source": a.source, "result": a.result,
-                    })
+            let next = (acts.len() == limit).then(|| acts.last()).flatten();
+            let next = next.map(|a| encode_cursor(a.at, &a.id, &EventFilter::default()));
+            let row = |a: &crate::model::AdminAction| {
+                json!({
+                    "id": a.id, "at": a.at, "actor": a.actor, "action": a.action,
+                    "target": a.target, "detail": a.detail, "source": a.source, "result": a.result,
                 })
-                .collect();
-            (StatusCode::OK, Json(json!(out))).into_response()
+            };
+            page_response(acts.iter().map(row).collect(), next)
         }
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response(),
     }
@@ -987,6 +1196,210 @@ mod tests {
         )
         .await;
         assert_eq!(code, 413);
+    }
+
+    /// Like [`request`], with the X-Next-Cursor header instead of the code.
+    async fn list(addr: &str, path: &str) -> (Vec<serde_json::Value>, Option<String>) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer {ADMIN}\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).await.unwrap();
+        let (head, body) = buf.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let next = head.lines().find_map(|l| l.strip_prefix("x-next-cursor: "));
+        (
+            serde_json::from_str(body).unwrap(),
+            next.map(str::to_string),
+        )
+    }
+
+    /// Follows the cursors of a list; the ids in order and the page sizes.
+    async fn all_pages(addr: &str, path: &str) -> (Vec<String>, Vec<usize>) {
+        let (mut ids, mut sizes) = (Vec::new(), Vec::new());
+        let (mut rows, mut next) = list(addr, path).await;
+        let bare = path.split('?').next().unwrap();
+        loop {
+            sizes.push(rows.len());
+            ids.extend(rows.iter().map(|r| r["id"].as_str().unwrap().to_string()));
+            let Some(c) = next else {
+                return (ids, sizes);
+            };
+            (rows, next) = list(addr, &format!("{bare}?limit=50&cursor={c}")).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn lists_are_paged() {
+        let (addr, store) = serve().await;
+        let t0 = Utc::now();
+        let mut want = Vec::new();
+        for i in 0..120 {
+            // Several with the same time: the id decides.
+            let at = t0 - chrono::Duration::seconds(i / 7);
+            let mut h = hold(&uuid::Uuid::new_v4().to_string());
+            h.created_at = at;
+            store.create_hold(&h).await.unwrap();
+            want.push((at, h.id.clone()));
+            let ev = crate::model::DlpEvent {
+                id: h.id.clone(),
+                mail_from: String::new(),
+                rcpt_to: vec!["b@y".into()],
+                subject: "s".into(),
+                action: if i % 2 == 0 { "hold" } else { "notify" }.into(),
+                severity: "high".into(),
+                findings: Some(json!({"findings": []})),
+                hold_id: String::new(),
+                at,
+            };
+            store.record_dlp_event(&ev).await.unwrap();
+        }
+        want.sort_by(|a, b| b.cmp(a));
+        let want: Vec<String> = want.into_iter().map(|(_, id)| id).collect();
+        let (ids, sizes) = all_pages(&addr, "/internal/v1/dlp/holds").await;
+        assert_eq!(sizes, [50, 50, 20]);
+        assert_eq!(ids, want);
+        // The filter of the first page is in the cursor.
+        let (ids, sizes) = all_pages(&addr, "/internal/v1/dlp/events?action=HOLD&limit=50").await;
+        assert_eq!((ids.len(), sizes), (60, vec![50, 10]));
+        assert_eq!(list(&addr, "/internal/v1/dlp/events").await.0.len(), 100);
+        // Limits out of range, and cursors that are none.
+        for (q, n) in [
+            ("limit=500", 120),
+            ("limit=501", 50),
+            ("limit=0", 50),
+            ("limit=-1", 50),
+            ("limit=x", 50),
+            ("limit=3&limit=4", 3),
+            ("cursor=%25%25", 50),
+            ("cursor=AAAA", 50),
+            ("status=held&limit=7", 7),
+            ("status=RELEASED", 0),
+            ("status=nonsense", 0),
+        ] {
+            let (rows, next) = list(&addr, &format!("/internal/v1/dlp/holds?{q}")).await;
+            assert_eq!(rows.len(), n, "{q}");
+            assert_eq!(next.is_some(), n == 50 || n == 3 || n == 7, "{q}");
+        }
+        for path in ["holds", "events", "audit", "policy"] {
+            let path = format!("/internal/v1/dlp/{path}");
+            for token in [None, Some(ANALYZER)] {
+                assert_eq!(request(&addr, "GET", &path, token, "").await.0, 401);
+            }
+        }
+        // One hold.
+        let path = format!("/internal/v1/dlp/holds/{}", want[0]);
+        let (code, body) = request(&addr, "GET", &path, Some(ADMIN), "").await;
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["id"], want[0].as_str());
+        assert!(v.get("findings").is_some() && v.get("decided_by").is_none());
+        assert_eq!(request(&addr, "GET", &path, None, "").await.0, 401);
+        let path = format!("/internal/v1/dlp/holds/{}", uuid::Uuid::new_v4());
+        assert_eq!(request(&addr, "GET", &path, Some(ADMIN), "").await.0, 404);
+    }
+
+    /// Tokens are those of the Go build (encodeCursor in dlp.go).
+    #[test]
+    fn cursor_format() {
+        let at = DateTime::from_timestamp_nanos(1_700_000_000_123_456_789);
+        let f = EventFilter {
+            action: "hold".into(),
+            severity: "high".into(),
+        };
+        let c = encode_cursor(at, "id1", &f);
+        assert_eq!(c, "MTcwMDAwMDAwMDEyMzQ1Njc4OQBpZDEAaG9sZABoaWdo");
+        let (p, g) = decode_cursor(&c);
+        assert_eq!((p.before, p.before_id.as_str()), (Some(at), "id1"));
+        assert_eq!((g.action, g.severity), (f.action, f.severity));
+        assert!(!decode_cursor("").0.set());
+    }
+
+    #[tokio::test]
+    async fn policy_shows_what_is_in_effect() {
+        let (addr, store) = serve().await;
+        let path = "/internal/v1/dlp/policy";
+        assert_eq!(request(&addr, "GET", path, Some(ADMIN), "").await.0, 404);
+        let dir = std::env::temp_dir().join(format!("secmail-pol-{}", uuid::Uuid::new_v4()));
+        let storage = Arc::new(
+            crate::storage::Fs::new(dir.to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        let mut cfg = crate::config::Dlp::default();
+        let svc = Arc::new(crate::outbound::Service::new(
+            Arc::new(crate::dlp::Scanner::new(cfg.scanner_options()).unwrap()),
+            store.clone(),
+            storage,
+            crate::outbound::Policy::from_config(&cfg),
+            std::time::Duration::from_secs(3600),
+        ));
+        let addr = serve_api(Api::from(base(&store)).with_outbound(svc.clone())).await;
+        cfg.exempt_senders = vec!["bot@example.com".into()];
+        cfg.dry_run = true;
+        svc.reload_policy(crate::outbound::Policy::from_config(&cfg));
+        let (code, body) = request(&addr, "GET", path, Some(ADMIN), "").await;
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["exempt_senders"], json!(["bot@example.com"]));
+        assert_eq!(v["exempt_recipient_domains"], json!([]));
+        assert_eq!(v["dry_run"], true);
+        assert_eq!(v["actions"]["High"], cfg.actions.high.as_str());
+        assert_eq!(request(&addr, "GET", path, Some(ANALYZER), "").await.0, 401);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn error_attachments_are_analyzed_again() {
+        let store: Arc<Memory> = Arc::new(Memory::new());
+        let dir = std::env::temp_dir().join(format!("secmail-re-{}", uuid::Uuid::new_v4()));
+        let queue = Arc::new(crate::queue::Memory::new());
+        let api = Api::from(base(&store)).with_reanalyzer(Arc::new(Reanalyzer {
+            store: store.clone(),
+            storage: Arc::new(
+                crate::storage::Fs::new(dir.to_str().unwrap())
+                    .await
+                    .unwrap(),
+            ),
+            queue: queue.clone(),
+            metrics: Arc::new(crate::metrics::Metrics::new()),
+            advertise_url: "http://gw:8081".into(),
+        }));
+        let addr = serve_api(api).await;
+        let id = uuid::Uuid::new_v4().to_string();
+        seed_pending(&store, &[&id]).await;
+        let path = format!("/internal/v1/attachments/{id}/reanalyze");
+        let post = |path: String, token, body: &'static str| {
+            let addr = addr.clone();
+            async move { request(&addr, "POST", &path, token, body).await }
+        };
+        assert_eq!(post(path.clone(), Some(ANALYZER), "").await.0, 401);
+        assert_eq!(post(path.clone(), Some(ADMIN), "").await.0, 409);
+        store
+            .set_verdict(&id, Status::Error, "", None, Utc::now())
+            .await
+            .unwrap();
+        let (code, body) = post(path.clone(), Some(ADMIN), r#"{"by":"sec@example.com"}"#).await;
+        assert_eq!((code, body.as_str()), (200, r#"{"result":"queued"}"#));
+        let a = store.get_attachment(&id).await.unwrap();
+        assert_eq!((a.status, a.attempts), (Status::Pending, 1));
+        let jobs = queue.snapshot();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].attachment_id, id);
+        assert!(jobs[0].content_url.starts_with("http://gw:8081/internal/"));
+        for other in [uuid::Uuid::new_v4().to_string(), "x".into()] {
+            let p = format!("/internal/v1/attachments/{other}/reanalyze");
+            assert_eq!(post(p, Some(ADMIN), "").await.0, 404);
+        }
+        let acts = store.list_admin_actions(10, Page::default()).await.unwrap();
+        let got: Vec<_> = acts
+            .iter()
+            .map(|a| (a.actor.as_str(), a.action.as_str(), a.result.as_str()))
+            .collect();
+        assert_eq!(got.len(), 4);
+        assert!(got.contains(&("sec@example.com", "reanalyze", "ok")));
+        assert!(got.contains(&("admin-api", "reanalyze", "conflict")));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

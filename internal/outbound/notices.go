@@ -58,7 +58,7 @@ func hasSecrets(rep *dlp.Report) bool {
 
 func (s *Service) header(n notice) string {
 	return fmt.Sprintf("제목: %s\n발신: %s\n수신: %s\n시각: %s\n",
-		n.subject, n.env.MailFrom, strings.Join(n.env.RcptTo, ", "), s.fmtTime(s.now()))
+		n.subject, notify.ShownSender(n.env.MailFrom), strings.Join(n.env.RcptTo, ", "), s.fmtTime(s.now()))
 }
 
 func (s *Service) sendNotices(ctx context.Context, n notice) {
@@ -102,12 +102,12 @@ func (s *Service) sendNotices(ctx context.Context, n notice) {
 			body += fmt.Sprintf("\n검토(승인/반려): %s\n기한: %s (기한이 지나면 발송되지 않습니다)\n",
 				n.reviewURL, s.fmtTime(n.holdExpires))
 		}
-		s.send(ctx, s.opts.Admins, fmt.Sprintf("[DLP %s] %s → %s", strings.ToUpper(n.action), n.env.MailFrom, n.subject), body)
+		s.send(ctx, s.opts.Admins, fmt.Sprintf("[DLP %s] %s → %s", strings.ToUpper(n.action), notify.ShownSender(n.env.MailFrom), n.subject), body)
 	}
 }
 
 func (s *Service) sendDecisionNotice(ctx context.Context, h *model.Hold, st model.HoldStatus, by, reason string) {
-	if !s.opts.NotifySender || !domainMatch(h.MailFrom, s.opts.OwnDomains) {
+	if !s.opts.NotifySender || h.MailFrom == "" || !domainMatch(h.MailFrom, s.opts.OwnDomains) {
 		return
 	}
 	var what string

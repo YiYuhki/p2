@@ -59,6 +59,12 @@ A ground-up Rust reimplementation of the Go `secmail` secure mail gateway
 - The portal streams CLEAN files directly from `GET /dl/{token}`; Go's
   one-time download-ticket step is not ported, so `portal.ticket_ttl` is
   rejected unless it is the Go default (`60s`, accepted with a warning).
+- A resident number split by a space (`900101 1234568`) counts only with a
+  resident number label nearby; Go counts it when its checksum is valid.
+- The DLP admin endpoints are always mounted: without `outbound.enabled` they
+  answer 401/404/503 where Go has no such route.
+- An analysis job the queue refuses is retried once it is stale
+  (`analysis.timeout`), by Go on the next janitor sweep.
 - OTP codes are kept in memory (no Redis code store).
 - Redis uses one multiplexed command connection: `redis.pool_size` must be 0.
 - `smtp.max_inflight_bytes` (default 512 MiB, Rust only) caps the message

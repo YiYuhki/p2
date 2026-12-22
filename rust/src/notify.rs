@@ -241,6 +241,15 @@ fn top_severity(rep: &StoredReport) -> &'static str {
     }
 }
 
+/// The envelope sender as shown to people: "<>" for the null sender.
+fn shown_sender(mail_from: &str) -> &str {
+    if mail_from.is_empty() {
+        "<>"
+    } else {
+        mail_from
+    }
+}
+
 fn has_secrets(rep: &Report) -> bool {
     rep.findings.iter().any(|f| f.category == "secret")
 }
@@ -320,7 +329,7 @@ impl Notifier {
         let header = format!(
             "제목: {}\n발신: {}\n수신: {}\n시각: {}\n",
             n.subject,
-            n.mail_from,
+            shown_sender(&n.mail_from),
             n.rcpt_to.join(", "),
             self.fmt_time(Utc::now())
         );
@@ -374,7 +383,7 @@ impl Notifier {
                     &format!(
                         "[DLP {}] {} → {}",
                         n.action.to_uppercase(),
-                        n.mail_from,
+                        shown_sender(&n.mail_from),
                         n.subject
                     ),
                     &body,
@@ -647,7 +656,7 @@ impl Digest {
             b.push_str(&format!(
                 "- {}\n  발신: {}\n  수신: {}\n  제목: {}\n  접수: {}  만료: {}  탐지: {sev} ({}건)\n\n",
                 &h.id[..h.id.len().min(8)],
-                h.mail_from,
+                shown_sender(&h.mail_from),
                 h.rcpt_to.join(", "),
                 h.subject,
                 fmt(h.created_at),

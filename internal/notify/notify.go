@@ -30,6 +30,15 @@ func (s *SMTPSender) Send(_ context.Context, from string, to []string, msg []byt
 	return smtpclient.Send(s.opts, from, to, msg)
 }
 
+// ShownSender is an envelope sender as shown to people: "<>" for the null
+// sender (out-of-office replies, read receipts, non-delivery reports).
+func ShownSender(mailFrom string) string {
+	if mailFrom == "" {
+		return "<>"
+	}
+	return mailFrom
+}
+
 // FilterRecipients splits to into the plain mailboxes smtpclient.Send accepts
 // and the rest. Send refuses the whole message if any recipient is invalid,
 // so callers sending one notice to a list (envelope recipients, admins) must

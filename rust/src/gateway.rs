@@ -881,15 +881,14 @@ impl Backend {
                             .await?;
                         continue;
                     }
-                    if !self.opts.sender_domains.is_empty() {
-                        if addr.is_empty() {
-                            conn.reply(550, "5.7.1 Null sender not allowed").await?;
-                            continue;
-                        }
-                        if !domain_in(&addr, &self.opts.sender_domains) {
-                            conn.reply(550, "5.7.1 Sender domain not allowed").await?;
-                            continue;
-                        }
+                    // The null sender is allowed: out-of-office replies, read
+                    // receipts and non-delivery reports have it.
+                    if !addr.is_empty()
+                        && !self.opts.sender_domains.is_empty()
+                        && !domain_in(&addr, &self.opts.sender_domains)
+                    {
+                        conn.reply(550, "5.7.1 Sender domain not allowed").await?;
+                        continue;
                     }
                     // A connection kept from an earlier transaction may have
                     // been closed by the upstream's idle timeout meanwhile:
@@ -2245,7 +2244,7 @@ mod tests {
 
     #[tokio::test]
     async fn outbound_allowed_client_and_null_sender() {
-        let (up, _rec) = fake_upstream().await;
+        let (up, rec) = fake_upstream().await;
         let addr = start(BackendOptions {
             sender_domains: vec!["example.com".into()],
             allowed_clients: vec!["127.0.0.0/8".into()],
@@ -2255,7 +2254,10 @@ mod tests {
         })
         .await;
         let (mut r, mut w) = session(&addr).await;
-        assert_eq!(cmd(&mut r, &mut w, "MAIL FROM:<>").await, 550);
+        // Out-of-office replies, read receipts and NDRs.
+        assert_eq!(cmd(&mut r, &mut w, "MAIL FROM:<>").await, 250);
+        assert_eq!(cmd(&mut r, &mut w, "RCPT TO:<x@anywhere.net>").await, 250);
+        assert!(rec.cmds.lock().unwrap().iter().any(|c| c == "MAIL FROM:<>"));
         assert_eq!(cmd(&mut r, &mut w, "MAIL FROM:<a@evil.org>").await, 550);
         assert_eq!(cmd(&mut r, &mut w, "MAIL FROM:<a@example.com>").await, 250);
         assert_eq!(cmd(&mut r, &mut w, "RCPT TO:<x@anywhere.net>").await, 250);

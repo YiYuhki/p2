@@ -334,6 +334,9 @@ func run(cfgPath, components string, log *slog.Logger) error {
 						ScanInternal:           newCfg.DLP.ScanInternal,
 					})
 				}
+				if changed := config.RestartNeeded(&cfg, &newCfg); len(changed) > 0 {
+					log.Warn("changed settings need a restart to take effect", "settings", changed)
+				}
 				log.Info("config reloaded (dynamic DLP policy)", "path", cfgPath)
 			}
 		}

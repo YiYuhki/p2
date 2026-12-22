@@ -169,7 +169,49 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
+/// Applies the reloadable settings of the config file on every SIGHUP (the
+/// DLP policy and the blocked extensions; see config.example.yaml). A file
+/// that is invalid changes nothing.
+#[cfg(unix)]
+async fn reload_on_hangup(
+    mut hup: tokio::signal::unix::Signal,
+    cfg_path: String,
+    running: Config,
+    service: Arc<secmail::service::Service>,
+    outbound: Option<Arc<secmail::outbound::Service>>,
+) {
+    while hup.recv().await.is_some() {
+        let new = match config::load(&cfg_path) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: config reload failed; keeping current policy: {e}");
+                continue;
+            }
+        };
+        for w in &new.warnings {
+            eprintln!("config warning: {w}");
+        }
+        service.set_blocked_extensions(&new.rewrite.blocked_extensions);
+        if let Some(o) = &outbound {
+            o.reload_policy(secmail::outbound::Policy::from_config(&new.dlp));
+        }
+        let changed = config::restart_needed(&running, &new);
+        if !changed.is_empty() {
+            eprintln!(
+                "config warning: changed settings need a restart to take effect: {}",
+                changed.join(", ")
+            );
+        }
+        eprintln!("config reloaded (dynamic DLP policy) from {cfg_path}");
+    }
+}
+
 async fn run(cfg_path: &str) -> Result<(), String> {
+    // From here on a SIGHUP does not end the process; one that arrives while
+    // it starts is handled once it runs.
+    #[cfg(unix)]
+    let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .map_err(|e| format!("signal handler: {e}"))?;
     let cfg: Config = config::load(cfg_path)?;
     for w in &cfg.warnings {
         eprintln!("config warning: {w}");
@@ -363,7 +405,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         None
     };
     let processor = Arc::new(InboundProcessor::with_options(
-        Some(service),
+        Some(service.clone()),
         arc,
         ProcOptions {
             hostname: cfg.smtp.hostname.clone(),
@@ -450,34 +492,26 @@ async fn run(cfg_path: &str) -> Result<(), String> {
     // ---- optional outbound DLP listener ----
     let next_hop = smtp_opts(&cfg.outbound.next_hop, &cfg.smtp.hostname);
     let mut outbound_task: Option<tokio::task::JoinHandle<std::io::Result<()>>> = None;
+    let mut outbound_svc: Option<Arc<secmail::outbound::Service>> = None;
     if cfg.outbound.enabled {
         let scanner = Arc::new(
             secmail::dlp::Scanner::new(cfg.dlp.scanner_options())
                 .map_err(|e| format!("dlp: {e}"))?,
         );
-        let policy = secmail::outbound::Policy {
-            high: cfg.dlp.actions.high.clone(),
-            medium: cfg.dlp.actions.medium.clone(),
-            low: cfg.dlp.actions.low.clone(),
-            uninspectable: cfg.dlp.actions.uninspectable.clone(),
-            encrypted: cfg.dlp.actions.encrypted.clone(),
-            exempt_senders: cfg.dlp.exempt_senders.clone(),
-            exempt_recipient_domains: cfg.dlp.exempt_recipient_domains.clone(),
-            dry_run: cfg.dlp.dry_run,
-        };
         let out_svc = Arc::new(
             secmail::outbound::Service::new(
                 scanner,
                 store.clone(),
                 storage.clone(),
-                policy,
+                secmail::outbound::Policy::from_config(&cfg.dlp),
                 cfg.dlp.hold_ttl,
             )
             .with_notifier_opt(notifier.clone())
             .with_webhook(webhook.clone())
             .with_metrics(metrics.clone())
-            .with_internal_domains(&cfg.outbound.sender_domains, cfg.dlp.scan_internal),
+            .with_internal_domains(&cfg.outbound.sender_domains),
         );
+        outbound_svc = Some(out_svc.clone());
         let obe = Arc::new(Backend::new(
             out_svc,
             BackendOptions {
@@ -638,7 +672,17 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             admin_token: cfg.internal_api.admin_token.clone(),
         }
         .with_verdicts(verdicts.clone())
-        .with_storage(storage.clone());
+        .with_storage(storage.clone())
+        .with_reanalyzer(Arc::new(secmail::janitor::Reanalyzer {
+            store: store.clone(),
+            storage: storage.clone(),
+            queue: queue.clone(),
+            metrics: metrics.clone(),
+            advertise_url: cfg.internal_api.advertise_url.clone(),
+        }));
+        if let Some(s) = &outbound_svc {
+            api = api.with_outbound(s.clone());
+        }
         if cfg.outbound.enabled {
             api = api.with_holds(hold_reviewer(
                 &store, &storage, &next_hop, &notifier, &metrics,
@@ -658,6 +702,15 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         per_ip_exempt: Vec::new(),
     };
     let http_task = tokio::spawn(secmail::http::serve_with(ops_l, app, None, ops_conn));
+
+    #[cfg(unix)]
+    tokio::spawn(reload_on_hangup(
+        hup,
+        cfg_path.to_string(),
+        cfg,
+        service,
+        outbound_svc,
+    ));
 
     // Run until Ctrl-C / SIGTERM or a listener fails.
     let term = async {

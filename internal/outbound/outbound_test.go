@@ -45,6 +45,7 @@ type sink struct {
 	mu     sync.Mutex
 	msgs   []string
 	rcpt   [][]string
+	from   []string
 }
 
 type sinkSession struct {
@@ -55,7 +56,12 @@ type sinkSession struct {
 func (k *sink) NewSession(*smtp.Conn) (smtp.Session, error) { return &sinkSession{s: k}, nil }
 func (x *sinkSession) Reset()                               { x.to = nil }
 func (x *sinkSession) Logout() error                        { return nil }
-func (x *sinkSession) Mail(string, *smtp.MailOptions) error { return nil }
+func (x *sinkSession) Mail(from string, _ *smtp.MailOptions) error {
+	x.s.mu.Lock()
+	defer x.s.mu.Unlock()
+	x.s.from = append(x.s.from, from)
+	return nil
+}
 func (x *sinkSession) Rcpt(to string, _ *smtp.RcptOptions) error {
 	if x.s.refuse.Load() && strings.HasPrefix(to, "nouser@") {
 		return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 1, 1}, Message: "no such user"}
@@ -422,6 +428,62 @@ func TestRejectAndExpiry(t *testing.T) {
 	e.box.waitFor(t, "kim@example.com", "검토 기한 내에 승인되지 않아")
 	if e.next.count() != 0 {
 		t.Fatal("rejected/expired mail was sent")
+	}
+}
+
+// Out-of-office replies, read receipts and NDRs have the null sender: they
+// are scanned, held, decided and relayed like any mail, and no notice goes to
+// an empty address.
+func TestNullSenderHold(t *testing.T) {
+	e := setup(t, nil)
+	ctx := context.Background()
+	if err := e.send("", []string{"partner@ext.org"}, mail("부재중", "회신은 다음 주에 드리겠습니다.")); err != nil || e.next.count() != 1 {
+		t.Fatalf("clean null sender mail: %v, relayed %d", err, e.next.count())
+	}
+	for _, s := range []string{"a", "b", "c"} {
+		if err := e.send("", []string{"partner@ext.org"}, mail(s, "주민번호 900101-1234567")); err != nil {
+			t.Fatal(err)
+		}
+		e.box.waitFor(t, "sec@example.com", "제목: "+s)
+	}
+	if e.next.count() != 1 {
+		t.Fatal("held mail was relayed")
+	}
+	if b := e.box.waitFor(t, "sec@example.com", "/dlp/"); !strings.Contains(b, "발신: <>") {
+		t.Errorf("admin notice does not show the null sender: %s", b)
+	}
+	holds, _ := e.store.ListHolds(ctx, model.HoldHeld, 10, store.Page{})
+	if len(holds) != 3 {
+		t.Fatalf("holds %d", len(holds))
+	}
+	if err := e.svc.Release(ctx, holds[0].ID, "sec@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.next.from); e.next.count() != 2 || e.next.from[n-1] != "" {
+		t.Fatalf("released with sender %q", e.next.from)
+	}
+	if err := e.svc.Reject(ctx, holds[1].ID, "sec@example.com", "x"); err != nil {
+		t.Fatal(err)
+	}
+	e.svc.setClock(func() time.Time { return time.Now().Add(2 * time.Hour) })
+	e.svc.SweepOnce(ctx)
+	for i, want := range []model.HoldStatus{model.HoldReleased, model.HoldRejected, model.HoldExpired} {
+		if h, _ := e.store.GetHold(ctx, holds[i].ID); h.Status != want {
+			t.Errorf("hold %d: %s, want %s", i, h.Status, want)
+		}
+	}
+	wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	e.svc.pending.Wait(wctx)
+	e.box.mu.Lock()
+	defer e.box.mu.Unlock()
+	for _, m := range e.box.mail {
+		if len(m.to) != 1 || m.to[0] != "sec@example.com" {
+			t.Errorf("notice to %q", m.to)
+		}
+	}
+	if len(e.box.mail) != 3 {
+		t.Errorf("%d notices, want 3", len(e.box.mail))
 	}
 }
 

@@ -3,10 +3,14 @@
 //! spreadsheet stripped of their leading 0 ("1020003000"), accounts (also
 //! written without hyphens) and licence numbers, resident numbers that could
 //! be barcodes, and reference numbers that only look like accounts. The Go `internal/dlp/columns.go` is the same.
+//!
+//! A line with a single cell is a header only for the bare values right below
+//! it (see [`ColumnScan::end_single`]): it may as well be a sentence or a
+//! title.
 
 use std::collections::HashSet;
 
-use super::context::{ends_with_any, is_ref_label, mobile_key, split_label};
+use super::context::{ends_with_any, is_ref_label, mobile_key, split_ref_label};
 use super::detectors::digits;
 use super::scan::CELL;
 
@@ -47,6 +51,12 @@ struct TableHead {
     resident: u64,
     /// The `number` columns whose values may lack hyphens.
     account: u64,
+    /// The `refs` columns named by a word like 계약서 or 참조 without
+    /// "number".
+    weak_refs: u64,
+    /// The header line had one cell with text, and only bare values have
+    /// followed it.
+    single: bool,
 }
 
 /// Fed the text in order, each byte once; keeps one line.
@@ -135,6 +145,9 @@ impl ColumnScan {
 
     fn table_line(&mut self, line: &[u8], cells: &mut Vec<(usize, usize)>) {
         if self.long {
+            if self.head.single {
+                self.head = TableHead::default();
+            }
             return self.reset_run();
         }
         let end = line.iter().rposition(|&c| c != b'\r').map_or(0, |i| i + 1);
@@ -144,6 +157,14 @@ impl ColumnScan {
         }
         let delim = self.delimiter(line);
         split(line, delim, cells);
+        let filled = filled(cells);
+        let bare_line = filled == 1
+            && cells
+                .iter()
+                .all(|&(a, b)| a == b || is_bare_value(&line[a..b]));
+        if filled > 0 {
+            self.end_single(delim, filled, bare_line);
+        }
         if self.head.active && delim != self.head.delim {
             self.misses += 1;
             if self.misses > 3 {
@@ -154,9 +175,17 @@ impl ColumnScan {
             .iter()
             .any(|&(a, b)| digit_count(&line[a..b]) >= LONG_NUMBER)
         {
-            self.header(line, cells, delim);
+            if bare_line && delim == 0 {
+                self.set_label(line, delim);
+            } else {
+                self.header(line, cells, delim, filled);
+            }
             return self.reset_run();
         }
+        if delim == 0 && !bare_line {
+            self.label.clear(); // prose: the next lines have another heading
+        }
+        self.labelled_residents(line);
         let head = if self.head.active && delim == self.head.delim {
             self.misses = 0;
             self.head.rows = true;
@@ -169,7 +198,12 @@ impl ColumnScan {
         for (i, &(a, b)) in cells.iter().enumerate() {
             let cell = &line[a..b];
             let bit = 1u64 << i;
-            if head.refs & bit != 0 {
+            let mut is_ref = head.refs & bit != 0;
+            if head.weak_refs & bit != 0 {
+                self.end_weak_ref(bit, cell);
+                is_ref = is_bare_value(cell) && !labelled_cell(line, &cells[..i]);
+            }
+            if is_ref {
                 self.ref_numbers(cell);
             }
             if head.account & bit != 0 && is_plain_account(cell) {
@@ -180,18 +214,18 @@ impl ColumnScan {
                 if head.phone & bit != 0 {
                     self.phone(&text(cell));
                     used = true;
-                } else if (head.refs | head.number) & bit == 0 && cell[2] >= b'2' {
+                } else if !is_ref && head.number & bit == 0 && cell[2] >= b'2' {
                     // 010-0... and 010-1... are not assigned; ids are often
                     // 1000000001.
                     bare = Some(i);
                     bare_n += 1;
                 }
-            } else if head.refs & bit != 0 && is_mobile_digits(cell) {
+            } else if is_ref && is_mobile_digits(cell) {
                 add(&mut self.ref_mobiles, mobile_key(&text(cell)));
             } else if head.phone & bit != 0 && is_mobile_digits(cell) {
                 self.phone(&text(cell)); // also when a reference column has it
             } else if is_dashed_number(cell) {
-                if head.refs & bit != 0 {
+                if is_ref {
                     add(&mut self.refs, text(cell));
                 } else if head.number & bit != 0 {
                     add(&mut self.headed, text(cell));
@@ -221,6 +255,70 @@ impl ColumnScan {
         }
     }
 
+    /// Ends what a header of a single cell says once a line follows that is no
+    /// bare value: the header was a sentence or a title ("붙임: 근로계약서"),
+    /// or its values are over. `filled` is the number of cells with text. A
+    /// row of several cells below a single header cell of a real table keeps
+    /// what the header finds, not what it excludes.
+    fn end_single(&mut self, delim: u8, filled: usize, bare: bool) {
+        let h = &mut self.head;
+        if !h.active || !h.single || bare && delim == h.delim {
+            return;
+        }
+        if filled == 1 || h.delim == 0 || delim != h.delim {
+            *h = TableHead::default();
+        } else {
+            (h.refs, h.weak_refs, h.single) = (0, 0, false);
+        }
+    }
+
+    /// Ends a reference column at a cell of words: the columns of a form
+    /// ("제출서류 | 근로계약서", "부서 | 영업팀") hold no references.
+    fn end_weak_ref(&mut self, bit: u64, cell: &[u8]) {
+        if self.head.weak_refs & bit != 0 && is_words(cell) {
+            self.head.refs &= !bit;
+            self.head.weak_refs &= !bit;
+        }
+    }
+
+    /// Records the resident numbers without a hyphen of a line that names
+    /// them ("주민등록번호: 9001011234568"): the label wins over any
+    /// reference column.
+    fn labelled_residents(&mut self, line: &[u8]) {
+        let run = |mut i: usize| {
+            while line.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            i
+        };
+        let mut labelled = false;
+        let mut i = 0;
+        while i < line.len() {
+            let a = i;
+            i = run(a);
+            if i == a {
+                i += 1;
+                continue;
+            }
+            let mut n = i - a;
+            if n == 6 {
+                let spaces = line[i..].iter().take(2).take_while(|&&c| c == b' ').count();
+                let e = run(i + spaces);
+                if spaces > 0 && e - i - spaces == 7 {
+                    (n, i) = (13, e);
+                }
+            }
+            if n != 13 {
+                continue;
+            }
+            if !labelled && !names_resident_number(line) {
+                return;
+            }
+            labelled = true;
+            add(&mut self.residents, digits(&text(&line[a..i])));
+        }
+    }
+
     /// Records the 13-digit numbers of a reference cell ("2605123250001",
     /// "260512 3250001", "2605123250001-01").
     fn ref_numbers(&mut self, cell: &[u8]) {
@@ -238,24 +336,39 @@ impl ColumnScan {
         add(&mut self.phones, v.to_string());
     }
 
-    /// Records the columns a line without long numbers names.
-    fn header(&mut self, line: &[u8], cells: &[(usize, usize)], delim: u8) {
+    fn set_label(&mut self, line: &[u8], delim: u8) {
         self.label.clear();
         self.label.extend_from_slice(line);
         self.label_delim = delim;
+    }
+
+    /// Records the columns a line without long numbers names.
+    fn header(&mut self, line: &[u8], cells: &[(usize, usize)], delim: u8, filled: usize) {
+        self.set_label(line, delim);
+        if delim == self.head.delim {
+            for (i, &(a, b)) in cells.iter().enumerate() {
+                self.end_weak_ref(1 << i, &line[a..b]);
+            }
+        }
         let mut next = TableHead {
             active: true,
             delim,
+            single: filled == 1,
             ..Default::default()
         };
         if self.head.active && self.head.rows && delim == self.head.delim {
             next = self.head; // a row without numbers, or a header further down
         }
         let mut named = false;
+        let strict = strict_header(delim, filled);
         for (i, &(a, b)) in cells.iter().enumerate() {
-            let k = header_kind(&line[a..b]);
+            let k = header_kind(&line[a..b], strict);
             if k == Header::None {
                 continue;
+            }
+            if filled == 1 && next.rows && !next.single && matches!(k, Header::Ref | Header::Other)
+            {
+                continue; // a title or sentence within a table
             }
             let bit = 1u64 << i;
             next.phone &= !bit;
@@ -263,6 +376,7 @@ impl ColumnScan {
             next.refs &= !bit;
             next.resident &= !bit;
             next.account &= !bit;
+            next.weak_refs &= !bit;
             named |= k != Header::Other;
             match k {
                 Header::Phone => next.phone |= bit,
@@ -272,7 +386,12 @@ impl ColumnScan {
                         next.account |= bit;
                     }
                 }
-                Header::Ref => next.refs |= bit,
+                Header::Ref => {
+                    next.refs |= bit;
+                    if header_kind(&line[a..b], true) != Header::Ref {
+                        next.weak_refs |= bit;
+                    }
+                }
                 Header::Resident => next.resident |= bit,
                 Header::Other | Header::None => {}
             }
@@ -293,11 +412,14 @@ impl ColumnScan {
         }
         let mut cells = Vec::new();
         split(&self.label, delim, &mut cells);
+        let filled = filled(&cells);
         cells.get(col).is_some_and(|&(a, b)| {
-            !matches!(
-                header_kind(&self.label[a..b]),
-                Header::None | Header::Phone | Header::Resident
-            )
+            let cell = &self.label[a..b];
+            match header_kind(cell, strict_header(delim, filled)) {
+                Header::None | Header::Phone | Header::Resident => false,
+                Header::Other => filled > 1 || !is_sentence(&text(cell)),
+                Header::Number | Header::Ref => true,
+            }
         })
     }
 
@@ -308,7 +430,7 @@ impl ColumnScan {
             }
         }
         let h = &self.head;
-        if h.active && (h.delim == 0 || line.contains(&h.delim)) {
+        if h.active && h.delim != 0 && line.contains(&h.delim) {
             return h.delim;
         }
         let (mut best, mut best_n) = (0, 0);
@@ -368,6 +490,82 @@ fn split(line: &[u8], delim: u8, cells: &mut Vec<(usize, usize)>) {
         }
     }
     add(start, line.len());
+}
+
+/// The number of cells with text.
+fn filled(cells: &[(usize, usize)]) -> usize {
+    cells.iter().filter(|(a, b)| a < b).count()
+}
+
+/// Whether the last of these cells with text says what the cell after them
+/// is: a phone, an account, a licence or a resident number.
+fn labelled_cell(line: &[u8], before: &[(usize, usize)]) -> bool {
+    before.iter().rfind(|(a, b)| a < b).is_some_and(|&(a, b)| {
+        matches!(
+            header_kind(&line[a..b], true),
+            Header::Phone | Header::Number | Header::Resident
+        )
+    })
+}
+
+/// Labels of a resident number, unlike 주민세 or 주민센터.
+const RESIDENT_LABELS: &[&str] = &[
+    "주민등록번호",
+    "주민등록 번호",
+    "주민번호",
+    "주민 번호",
+    "주민no",
+    "외국인등록번호",
+    "외국인 등록번호",
+    "외국인등록 번호",
+    "resident registration n",
+    "alien registration n",
+    "jumin",
+];
+
+fn names_resident_number(line: &[u8]) -> bool {
+    let mut s = text(line);
+    s.make_ascii_lowercase();
+    RESIDENT_LABELS.iter().any(|w| s.contains(w))
+        || s.split(|c: char| !c.is_ascii_lowercase())
+            .any(|w| w == "rrn")
+}
+
+/// A header line that may as well be a sentence or a title: one cell, or
+/// cells that only punctuation separates ("붙임: 이력서, 근로계약서"). There a
+/// reference column needs a word for "number".
+fn strict_header(delim: u8, filled: usize) -> bool {
+    filled <= 1 || delim != SEP && delim != b'\t'
+}
+
+/// A line that is no header of a column of amounts or ids: over 3 words,
+/// words after a colon ("RE: Order"), the end of a sentence or a word for a
+/// document ("송장").
+fn is_sentence(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    let (label, numbered) = split_ref_label(&lower);
+    if !numbered && is_ref_label(label, false) {
+        return true;
+    }
+    let s = s.trim_end_matches([' ', ':', '：']);
+    s.split_whitespace().count() > 3
+        || s.contains(": ")
+        || s.contains('：')
+        || [".", "!", "?", "니다", "세요"]
+            .iter()
+            .any(|e| s.ends_with(e))
+}
+
+/// A cell of digits, spaces and hyphens only.
+fn is_bare_value(b: &[u8]) -> bool {
+    digit_count(b) > 0
+        && b.iter()
+            .all(|c| c.is_ascii_digit() || *c == b' ' || *c == b'-')
+}
+
+/// A cell with text but no digit.
+fn is_words(b: &[u8]) -> bool {
+    digit_count(b) == 0 && b.iter().any(|c| !b"- ".contains(c))
 }
 
 fn digit_count(b: &[u8]) -> usize {
@@ -560,7 +758,7 @@ fn names_accounts(cell: &[u8], delim: u8) -> bool {
     let mut s = text(cell);
     s.make_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| s.contains(w));
-    let (label, numbered) = split_label(&s);
+    let (label, numbered) = split_ref_label(&s);
     has(ACCOUNT_HEADERS)
         && !has(ACCOUNT_AMOUNTS)
         && !has(ACCOUNT_PROSE)
@@ -568,8 +766,12 @@ fn names_accounts(cell: &[u8], delim: u8) -> bool {
         && (delim != 0 || ends_with_any(label, ACCOUNT_HEADERS))
 }
 
-/// What a header cell announces.
-fn header_kind(cell: &[u8]) -> Header {
+/// Words that name a reference number without a word for "number".
+const STRONG_REF_WORDS: &[&str] = &["refno", "orderno", "invoiceno", "isbn"];
+
+/// What a header cell announces. With `strict`, words that only name a
+/// document ("계약서", "참조") announce no reference numbers.
+fn header_kind(cell: &[u8], strict: bool) -> Header {
     if cell.is_empty()
         || cell.len() > MAX_HEADER_CELL
         || digit_count(cell) > 2
@@ -587,10 +789,12 @@ fn header_kind(cell: &[u8]) -> Header {
                     .split(|c: char| !c.is_ascii_lowercase())
                     .any(|f| words.contains(&f)))
     };
-    let (label, numbered) = split_label(&s);
+    let (label, numbered) = split_ref_label(&s);
     if has(NUMBER_HEADERS, &[]) {
         Header::Number
-    } else if is_ref_label(label, numbered) {
+    } else if is_ref_label(label, numbered)
+        && (!strict || numbered || ends_with_any(label, STRONG_REF_WORDS))
+    {
         Header::Ref
     } else if has(OTHER_HEADERS, OTHER_WORDS) {
         Header::Other
@@ -603,6 +807,18 @@ fn header_kind(cell: &[u8]) -> Header {
     } else {
         Header::None
     }
+}
+
+/// The first line of `text` is a bare value that a heading `line` would be
+/// the header of.
+#[cfg(test)]
+pub(crate) fn heads_bare_values(line: &str, text: &str) -> bool {
+    let first = text.lines().next().unwrap_or("").trim_end_matches(CELL);
+    is_bare_value(first.as_bytes())
+        && matches!(
+            header_kind(line.as_bytes(), true),
+            Header::Ref | Header::Number
+        )
 }
 
 #[cfg(test)]

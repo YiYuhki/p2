@@ -37,7 +37,8 @@ pub struct Service {
     public_base_url: String,
     link_ttl: chrono::Duration,
     gateway_id: String,
-    blocked_extensions: std::collections::HashSet<String>,
+    /// Swapped as a whole by [`Service::set_blocked_extensions`].
+    blocked_extensions: std::sync::RwLock<Arc<std::collections::HashSet<String>>>,
     rewrite: crate::mimetree::Options,
     advertise_url: String,
     /// Reuse a CLEAN/MALICIOUS verdict for identical content analyzed within
@@ -83,16 +84,22 @@ impl Service {
             } else {
                 gateway_id
             },
-            blocked_extensions: blocked_extensions
-                .iter()
-                .map(|e| e.trim_start_matches('.').to_lowercase())
-                .collect(),
+            blocked_extensions: std::sync::RwLock::new(extension_set(blocked_extensions)),
             rewrite: crate::mimetree::Options::default(),
             advertise_url: String::new(),
             verdict_reuse_window: None,
             verdicts: None,
             reuse_announced: Default::default(),
         }
+    }
+
+    /// Swaps the blocked extensions (SIGHUP) for the messages that arrive
+    /// next.
+    pub fn set_blocked_extensions(&self, exts: &[String]) {
+        *self
+            .blocked_extensions
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = extension_set(exts);
     }
 
     /// Reuses verdicts of identical attachments (same SHA-256) analyzed
@@ -146,7 +153,12 @@ impl Service {
     ) -> Result<Option<Vec<u8>>, ProcessError> {
         // MIME parsing / extraction (and below, banner insertion) is CPU-bound
         // and proportional to the message: it runs on the blocking pool.
-        let set = self.blocked_extensions.clone();
+        let set = self
+            .blocked_extensions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let blocked_exts = set.clone();
         let opts = self.rewrite.clone();
         let owned = raw;
         let (mut root, res) = tokio::task::spawn_blocking(move || {
@@ -205,7 +217,7 @@ impl Service {
             let id = uuid::Uuid::new_v4().to_string();
             let key = format!("attachments/{}/{}", now.format("%Y/%m/%d"), id);
             let token = random_token();
-            let blocked = is_blocked(&self.blocked_extensions, &a.filename);
+            let blocked = is_blocked(&blocked_exts, &a.filename);
             let sha256 = sha256_hex(&a.data);
             let mut detail = None;
             let (status, threat, analyzed) = if blocked {
@@ -420,6 +432,11 @@ impl Service {
             }
         }
     }
+}
+
+fn extension_set(exts: &[String]) -> Arc<std::collections::HashSet<String>> {
+    let norm = |e: &String| e.trim_start_matches('.').to_lowercase();
+    Arc::new(exts.iter().map(norm).collect())
 }
 
 /// The name's final extension is blocked.

@@ -382,10 +382,10 @@ fn label_before(lower: &str, start: usize) -> (&str, bool) {
     while !lower.is_char_boundary(lo) {
         lo += 1;
     }
-    split_label(&lower[lo..p])
+    split_ref_label(&lower[lo..p])
 }
 
-pub(super) fn split_label(s: &str) -> (&str, bool) {
+fn split_label(s: &str) -> (&str, bool) {
     let s = s.trim_end_matches(LABEL_SEPS);
     for w in ["번호는", "번호", "코드", "number", "num", "no", "id"] {
         if ends_with_word(s, w) {
@@ -393,6 +393,13 @@ pub(super) fn split_label(s: &str) -> (&str, bool) {
         }
     }
     (s, false)
+}
+
+/// [`split_label`] for reference numbers, where a "#" is a word for "number"
+/// too ("S/O# 1234").
+pub(super) fn split_ref_label(s: &str) -> (&str, bool) {
+    let (label, numbered) = split_label(s);
+    (label, numbered || s[label.len()..].contains('#'))
 }
 
 /// `s` ends with `w`; an ASCII `w` must be a whole word.
@@ -446,11 +453,43 @@ const REF_WORDS: &[&str] = &[
     "isbn",
 ];
 
-/// Words that do only together with a word for "number" ("거래번호" names a
-/// reference, "거래" does not).
+/// Words that do only together with a word for "number" or a "#" ("거래번호"
+/// and "S/O#" name a reference, "거래" and "납품" do not).
 const REF_NUMBER_WORDS: &[&str] = &[
-    "거래", "주문", "접수", "문서", "관리", "승인", "예약", "계약", "견적", "발주", "청구", "품의",
-    "배송", "고객", "회원", "신청", "요청", "처리", "일련", "제품", "상품", "결제", "이체", "사건",
+    "거래",
+    "주문",
+    "접수",
+    "문서",
+    "관리",
+    "승인",
+    "예약",
+    "계약",
+    "견적",
+    "발주",
+    "청구",
+    "품의",
+    "수주",
+    "납품",
+    "출고",
+    "입고",
+    "선적",
+    "생산",
+    "작업지시",
+    "로트",
+    "s/o",
+    "so",
+    "배송",
+    "고객",
+    "회원",
+    "신청",
+    "요청",
+    "처리",
+    "일련",
+    "제품",
+    "상품",
+    "결제",
+    "이체",
+    "사건",
     "증권",
 ];
 
@@ -475,6 +514,16 @@ const ACCOUNT_LABELS: &[&str] = &[
 
 pub(super) fn is_ref_label(label: &str, numbered: bool) -> bool {
     ends_with_any(label, REF_WORDS) || (numbered && ends_with_any(label, REF_NUMBER_WORDS))
+}
+
+/// Every reference word as a heading, and in a sentence.
+#[cfg(test)]
+pub(crate) fn reference_lines() -> Vec<String> {
+    let words = REF_WORDS
+        .iter()
+        .flat_map(|w| [w.to_string(), format!("아래는 {w}")]);
+    let numbers = REF_NUMBER_WORDS.iter().map(|w| format!("{w}번호"));
+    words.chain(numbers).collect()
 }
 
 /// Bank names that are also ordinary words (우리 "we", 하나 "one", 기업

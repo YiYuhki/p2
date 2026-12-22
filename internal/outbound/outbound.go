@@ -171,7 +171,10 @@ func stricter(a, b string) string {
 
 // Decide maps a report to the configured action.
 func (s *Service) Decide(rep *dlp.Report) string {
-	actions := s.dyn.Load().Actions
+	return decide(s.dyn.Load().Actions, rep)
+}
+
+func decide(actions config.DLPActions, rep *dlp.Report) string {
 	act := config.ActionAllow
 	for _, f := range rep.Findings {
 		switch f.Sev() {
@@ -319,7 +322,7 @@ func (s *Service) Process(ctx context.Context, env gateway.Envelope, raw []byte)
 		}
 		metrics.DLPFindings.WithLabelValues(f.Sev().String()).Add(float64(f.Count))
 	}
-	action := s.Decide(rep)
+	action := decide(pol.Actions, rep) // one policy for the whole message
 	exempt := len(pol.ExemptRecipientDomains) > 0
 	for _, r := range env.RcptTo {
 		exempt = exempt && domainMatch(r, pol.ExemptRecipientDomains)

@@ -300,7 +300,7 @@ func TestPDFSplitColumns(t *testing.T) {
 			t.Errorf("%s: %v, want %d", c.header, got, c.want)
 		}
 	}
-	if b := []byte("생년월일"); headerKind(b) != colResident || namesResidents(b) || !namesResidents([]byte("생년월일(주민번호)")) {
+	if b := []byte("생년월일"); headerKind(b, false) != colResident || namesResidents(b) || !namesResidents([]byte("생년월일(주민번호)")) {
 		t.Error("생년월일 is a birth date only")
 	}
 }

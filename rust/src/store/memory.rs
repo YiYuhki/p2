@@ -195,6 +195,20 @@ impl Store for Memory {
         Ok(())
     }
 
+    async fn reanalyze(&self, id: &str, at: DateTime<Utc>) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        let a = g.atts.get_mut(id).ok_or(StoreError::NotFound)?;
+        if a.status != Status::Error {
+            return Err(StoreError::Conflict);
+        }
+        a.status = Status::Pending;
+        a.threat_name.clear();
+        (a.verdict_detail, a.analyzed_at, a.picked_at) = (None, None, None);
+        (a.attempts, a.picked_count) = (1, 0);
+        (a.queued_at, a.updated_at) = (at, at);
+        Ok(())
+    }
+
     async fn mark_picked(&self, id: &str, at: DateTime<Utc>) -> Result<()> {
         let mut g = self.inner.lock().unwrap();
         let a = g.atts.get_mut(id).ok_or(StoreError::NotFound)?;
@@ -622,6 +636,11 @@ mod tests {
             exp.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
             ["x", "y"]
         );
+    }
+
+    #[tokio::test]
+    async fn reanalyze_conformance() {
+        crate::store::conformance::reanalyze(std::sync::Arc::new(Memory::new())).await;
     }
 
     #[tokio::test]

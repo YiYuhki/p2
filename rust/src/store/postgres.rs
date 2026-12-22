@@ -1099,6 +1099,28 @@ impl Store for Postgres {
         Ok(())
     }
 
+    async fn reanalyze(&self, id: &str, at: DateTime<Utc>) -> Result<()> {
+        if !valid_uuid(id) {
+            return Err(StoreError::NotFound);
+        }
+        let n = self
+            .execute(
+                "UPDATE attachments SET status = 'PENDING', threat_name = '',
+                 verdict_detail = NULL, analyzed_at = NULL, attempts = 1, queued_at = $2,
+                 picked_at = NULL, picked_count = 0, updated_at = $2
+                 WHERE id = $1::text::uuid AND status = 'ERROR'",
+                &[&id, &at],
+            )
+            .await?;
+        if n == 0 {
+            if !self.exists("attachments", id).await? {
+                return Err(StoreError::NotFound);
+            }
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
+    }
+
     async fn mark_picked(&self, id: &str, at: DateTime<Utc>) -> Result<()> {
         if !valid_uuid(id) {
             return Err(StoreError::NotFound);
@@ -2116,6 +2138,20 @@ mod tests {
             .unwrap();
         assert_eq!(n, 2);
         db.drop().await;
+    }
+
+    #[tokio::test]
+    async fn reanalyze_conformance() {
+        let Some(db) = TestDb::new().await else {
+            return;
+        };
+        let TestDb { store, dsn, schema } = db;
+        let shared: std::sync::Arc<dyn Store> = std::sync::Arc::new(Postgres {
+            pool: store.pool.clone(),
+            op_timeout: store.op_timeout,
+        });
+        crate::store::conformance::reanalyze(shared).await;
+        TestDb { store, dsn, schema }.drop().await;
     }
 
     #[tokio::test]

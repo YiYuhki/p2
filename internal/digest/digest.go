@@ -87,7 +87,7 @@ func (m *Mailer) render(held []*model.Hold) (subject, body string) {
 	for _, h := range held {
 		sev, cnt := summarize(h.Findings)
 		fmt.Fprintf(&b, "- %s\n  발신: %s\n  수신: %s\n  제목: %s\n  접수: %s  만료: %s  탐지: %s (%d건)\n\n",
-			shortID(h.ID), h.MailFrom, strings.Join(h.RcptTo, ", "), h.Subject,
+			shortID(h.ID), notify.ShownSender(h.MailFrom), strings.Join(h.RcptTo, ", "), h.Subject,
 			h.CreatedAt.In(m.loc).Format("2006-01-02 15:04"),
 			h.ExpiresAt.In(m.loc).Format("2006-01-02 15:04"), sev, cnt)
 	}
