@@ -76,11 +76,26 @@ pub struct RedisQueue {
     last_beat: Mutex<Option<tokio::time::Instant>>,
 }
 
+/// `url` with any `user:password@` userinfo replaced by `***@`, for logs and
+/// errors. Strings without a userinfo part are returned unchanged.
+pub fn redact_url(url: &str) -> String {
+    let (scheme, rest) = match url.find("://") {
+        Some(i) => (&url[..i + 3], &url[i + 3..]),
+        None => ("", url),
+    };
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..auth_end].rfind('@') {
+        Some(at) => format!("{scheme}***@{}", &rest[at + 1..]),
+        None => url.to_string(),
+    }
+}
+
 impl RedisQueue {
     /// Opens `url` and establishes the shared command connection. An empty
     /// `prefix` falls back to "secmail".
     pub async fn connect(url: &str, prefix: &str) -> Result<Self, String> {
-        let client = redis::Client::open(url).map_err(|e| format!("redis: open {url}: {e}"))?;
+        let client = redis::Client::open(url)
+            .map_err(|e| format!("redis: open {}: {e}", redact_url(url)))?;
         let conn = client
             .get_multiplexed_async_connection_with_config(&cmd_conn_config())
             .await
@@ -547,6 +562,28 @@ mod tests {
     use crate::model::{JobObject, Status};
     use crate::queue::HandlerError;
     use std::sync::Arc;
+
+    #[test]
+    fn redact_url_strips_credentials() {
+        assert_eq!(
+            redact_url("redis://user:s3cret@redis:6379/2"),
+            "redis://***@redis:6379/2"
+        );
+        assert_eq!(redact_url("rediss://:p%40ss@h/0"), "rediss://***@h/0");
+        assert_eq!(redact_url("redis://redis:6379/0"), "redis://redis:6379/0");
+        assert_eq!(redact_url("redis:6379"), "redis:6379");
+        assert_eq!(redact_url("u:pw@redis:6379"), "***@redis:6379");
+        assert_eq!(redact_url("redis://h/0?x=a@b"), "redis://h/0?x=a@b");
+    }
+
+    #[tokio::test]
+    async fn connect_error_does_not_leak_password() {
+        let e = RedisQueue::connect("redis://user:s3cret@redis:notaport/0", "x")
+            .await
+            .err()
+            .expect("bad url refused");
+        assert!(!e.contains("s3cret"), "{e}");
+    }
 
     async fn setup() -> Option<RedisQueue> {
         let url = std::env::var("SECMAIL_TEST_REDIS").ok()?;

@@ -95,8 +95,9 @@ impl SmtpMailer {
         if self.from.is_empty() {
             return Err("mailer: no sender address configured".into());
         }
-        let msg = self.build(to, subject, body, Utc::now());
-        crate::smtpclient::send(&self.opts, &self.from, to, &msg)
+        let to = valid_recipients(to)?;
+        let msg = self.build(&to, subject, body, Utc::now());
+        crate::smtpclient::send(&self.opts, &self.from, &to, &msg)
             .await
             .map_err(|e| e.to_string())
     }
@@ -113,11 +114,28 @@ impl SmtpMailer {
         if self.from.is_empty() {
             return Err("mailer: no sender address configured".into());
         }
+        let to = valid_recipients(to)?;
         let msg = self.build_with_to("undisclosed-recipients:;", subject, body, Utc::now());
-        crate::smtpclient::send(&self.opts, &self.from, to, &msg)
+        crate::smtpclient::send(&self.opts, &self.from, &to, &msg)
             .await
             .map_err(|e| e.to_string())
     }
+}
+
+/// Drops (and logs) recipients that are not valid mailboxes, so one bad
+/// address does not sink a whole notice; errors when none remain.
+fn valid_recipients(to: &[String]) -> Result<Vec<String>, String> {
+    let (ok, bad): (Vec<String>, Vec<String>) = to
+        .iter()
+        .cloned()
+        .partition(|t| crate::mailbox::valid_mailbox(t));
+    for b in &bad {
+        eprintln!("mailer: skipping invalid recipient address {b:?}");
+    }
+    if ok.is_empty() {
+        return Err("mailer: no valid recipient address".into());
+    }
+    Ok(ok)
 }
 
 #[async_trait]
@@ -710,11 +728,15 @@ pub async fn relay(opts: &SmtpOptions, from: &str, to: &[String], msg: &[u8]) ->
 /// recipients the next hop refused.
 pub const RELAY_PARTIAL: &str = "relayed; refused recipients";
 
+/// Default bound on one release relay (connect through the final reply).
+pub const RELEASE_RELAY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
 /// DLP review decisions that relay a released hold to the outbound next hop.
 pub struct RelayHoldReviewer {
     store: Arc<dyn Store>,
     storage: Arc<dyn Storage>,
     next_hop: SmtpOptions,
+    relay_timeout: Duration,
 }
 
 impl RelayHoldReviewer {
@@ -723,6 +745,52 @@ impl RelayHoldReviewer {
             store,
             storage,
             next_hop,
+            relay_timeout: RELEASE_RELAY_TIMEOUT,
+        }
+    }
+
+    /// Overrides [`RELEASE_RELAY_TIMEOUT`].
+    pub fn with_relay_timeout(mut self, d: Duration) -> Self {
+        self.relay_timeout = d;
+        self
+    }
+}
+
+/// Records the outcome of a claimed (RELEASED) hold's relay.
+async fn finish_release(
+    store: &dyn Store,
+    storage: &dyn Storage,
+    id: &str,
+    storage_key: &str,
+    outcome: RelayOutcome,
+) -> Result<(), StoreError> {
+    match outcome {
+        RelayOutcome::Delivered { refused } => {
+            let reason = if refused.is_empty() {
+                String::new()
+            } else {
+                eprintln!(
+                    "janitor: hold {id} relayed; {} recipient(s) refused",
+                    refused.len()
+                );
+                crate::portal::truncate(&format!("{RELAY_PARTIAL}: {}", refused.join("; ")), 300)
+            };
+            let _ = store.set_hold_reason(id, &reason).await;
+            let _ = storage.delete(storage_key).await;
+            Ok(())
+        }
+        RelayOutcome::NotSent(e) => {
+            let _ = store.reopen_hold(id).await;
+            Err(StoreError::Other(format!("relay released message: {e}")))
+        }
+        RelayOutcome::Unknown(e) => {
+            // The message may already have been accepted: never reopen (a
+            // second release would duplicate it). Keep RELEASED, flagged
+            // (the claim already set RELAY_UNKNOWN), and keep the stored
+            // copy for manual follow-up.
+            eprintln!("janitor: relay result unknown for hold {id}: {e}");
+            let _ = store.set_hold_reason(id, RELAY_UNKNOWN).await;
+            Err(StoreError::Other(format!("{RELAY_UNKNOWN}: {e}")))
         }
     }
 }
@@ -740,38 +808,37 @@ impl crate::portal::HoldReviewer for RelayHoldReviewer {
             .await
             .map_err(|e| StoreError::Other(format!("load held message: {e}")))?;
         // Claim first so two reviewers cannot both relay; undo on failure.
+        // The claim carries RELAY_UNKNOWN until the relay's outcome is
+        // known, so a process that dies mid-relay leaves the hold flagged
+        // for follow-up rather than silently RELEASED.
         self.store
-            .decide_hold(id, HoldStatus::Released, by, "", Utc::now())
+            .decide_hold(id, HoldStatus::Released, by, RELAY_UNKNOWN, Utc::now())
             .await?;
-        match relay(&self.next_hop, &h.mail_from, &h.rcpt_to, &raw).await {
-            RelayOutcome::Delivered { refused } => {
-                if !refused.is_empty() {
-                    eprintln!(
-                        "janitor: hold {id} relayed; {} recipient(s) refused",
-                        refused.len()
-                    );
-                    let reason = crate::portal::truncate(
-                        &format!("{RELAY_PARTIAL}: {}", refused.join("; ")),
-                        300,
-                    );
-                    let _ = self.store.set_hold_reason(id, &reason).await;
-                }
-                let _ = self.storage.delete(&h.storage_key).await;
-                Ok(())
-            }
-            RelayOutcome::NotSent(e) => {
-                let _ = self.store.reopen_hold(id).await;
-                Err(StoreError::Other(format!("relay released message: {e}")))
-            }
-            RelayOutcome::Unknown(e) => {
-                // The message may already have been accepted: never reopen
-                // (a second release would duplicate it). Keep RELEASED, flag
-                // it, and keep the stored copy for manual follow-up.
-                eprintln!("janitor: relay result unknown for hold {id}: {e}");
-                let _ = self.store.set_hold_reason(id, RELAY_UNKNOWN).await;
-                Err(StoreError::Other(format!("{RELAY_UNKNOWN}: {e}")))
-            }
-        }
+        // From here the release runs detached, under its own time limit and
+        // a graceful-shutdown guard: a dropped HTTP request (client
+        // disconnect, handler timeout) cannot leave it half done.
+        let (store, storage, next_hop) = (
+            self.store.clone(),
+            self.storage.clone(),
+            self.next_hop.clone(),
+        );
+        let (id, timeout) = (id.to_string(), self.relay_timeout);
+        let task = tokio::spawn(async move {
+            let _inflight = crate::shutdown::global().enter();
+            let outcome = match tokio::time::timeout(
+                timeout,
+                relay(&next_hop, &h.mail_from, &h.rcpt_to, &raw),
+            )
+            .await
+            {
+                Ok(o) => o,
+                // Where it stopped is unknown: never reopen.
+                Err(_) => RelayOutcome::Unknown(format!("relay timed out after {timeout:?}")),
+            };
+            finish_release(&*store, &*storage, &id, &h.storage_key, outcome).await
+        });
+        task.await
+            .map_err(|e| StoreError::Other(format!("release task: {e}")))?
     }
 
     async fn reject(&self, id: &str, by: &str, reason: &str) -> Result<(), StoreError> {
@@ -1074,6 +1141,16 @@ mod tests {
     /// `after_data` is the reply to the end of DATA (None: drop the
     /// connection without replying); QUIT is never answered.
     async fn scripted_sink(after_data: Option<&'static str>) -> String {
+        scripted_sink_delayed(after_data, Duration::ZERO, None).await
+    }
+
+    /// [`scripted_sink`] that waits `delay` before the reply to the end of
+    /// DATA and counts received messages in `got`.
+    async fn scripted_sink_delayed(
+        after_data: Option<&'static str>,
+        delay: Duration,
+        got: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> String {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap().to_string();
         tokio::spawn(async move {
@@ -1089,6 +1166,10 @@ mod tests {
                 if up.starts_with("DATA") {
                     c.write_all(b"354 go\r\n").await.unwrap();
                     crate::smtpclient::read_data(&mut c, 0).await.unwrap();
+                    if let Some(g) = &got {
+                        g.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    tokio::time::sleep(delay).await;
                     match after_data {
                         Some(r) => c.write_all(r.as_bytes()).await.unwrap(),
                         None => return, // accepted? nobody knows
@@ -1150,6 +1231,81 @@ mod tests {
         assert_eq!(h.status, HoldStatus::Released);
         assert_eq!(h.reason, RELAY_UNKNOWN);
         assert!(storage.get("holds/q3").await.is_ok(), "copy kept");
+    }
+
+    /// A claimed release finishes on its own even when the caller (the HTTP
+    /// request) is dropped mid-relay; while in flight — and if the process
+    /// died then — the hold carries RELAY_UNKNOWN, never a bare RELEASED.
+    #[tokio::test]
+    async fn release_survives_dropped_caller_and_is_flagged_in_flight() {
+        let (store, storage, _q) = deps().await;
+        store.create_hold(&hold("d1")).await.unwrap();
+        storage.put("holds/d1", b"x\r\n").await.unwrap();
+        let got = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let addr = scripted_sink_delayed(
+            Some("250 queued\r\n"),
+            Duration::from_millis(500),
+            Some(got.clone()),
+        )
+        .await;
+        let r = RelayHoldReviewer::new(
+            store.clone(),
+            storage.clone(),
+            SmtpOptions {
+                addr,
+                timeout: Duration::from_secs(5),
+                ..Default::default()
+            },
+        );
+        // The caller gives up (request dropped) while the relay waits.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), r.release("d1", "admin"))
+                .await
+                .is_err()
+        );
+        let h = store.get_hold("d1").await.unwrap();
+        assert_eq!(h.status, HoldStatus::Released);
+        assert_eq!(h.reason, RELAY_UNKNOWN, "flagged while in flight");
+        // ...and the relay still completes and records its outcome.
+        let mut done = false;
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if storage.get("holds/d1").await.is_err() {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "release finished after the caller was dropped");
+        let h = store.get_hold("d1").await.unwrap();
+        assert_eq!(h.status, HoldStatus::Released);
+        assert_eq!(h.reason, "", "outcome recorded");
+        assert_eq!(got.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A relay that never finishes is cut off by the release's own time
+    /// limit and flagged RELAY_UNKNOWN (never reopened: it may have landed).
+    #[tokio::test]
+    async fn release_relay_timeout_is_flagged_unknown() {
+        let (store, storage, _q) = deps().await;
+        store.create_hold(&hold("t1")).await.unwrap();
+        storage.put("holds/t1", b"x\r\n").await.unwrap();
+        let addr = scripted_sink_delayed(Some("250 ok\r\n"), Duration::from_secs(30), None).await;
+        let r = RelayHoldReviewer::new(
+            store.clone(),
+            storage.clone(),
+            SmtpOptions {
+                addr,
+                timeout: Duration::from_secs(30),
+                ..Default::default()
+            },
+        )
+        .with_relay_timeout(Duration::from_millis(300));
+        let e = r.release("t1", "admin").await.unwrap_err();
+        assert!(e.to_string().contains("timed out"), "{e}");
+        let h = store.get_hold("t1").await.unwrap();
+        assert_eq!(h.status, HoldStatus::Released);
+        assert_eq!(h.reason, RELAY_UNKNOWN);
+        assert!(storage.get("holds/t1").await.is_ok(), "copy kept");
     }
 
     /// A backlogged analyzer: staleness runs from the last pick, a job never
@@ -1533,6 +1689,49 @@ mod tests {
         assert_eq!(p.headers.get_first_value("Subject").unwrap(), "인증 코드");
         assert!(p.get_body().unwrap().contains("123456"));
         assert_eq!(sanitize_threat_name(&"가".repeat(200)).len(), 255);
+    }
+
+    #[tokio::test]
+    async fn mailer_refuses_routing_hack_recipients() {
+        // Nothing listens here: invalid addresses must be refused before any
+        // connection is attempted.
+        let opts = SmtpOptions {
+            addr: "127.0.0.1:1".into(),
+            ..Default::default()
+        };
+        for bad in [
+            "attacker@evil.org@corp.test",
+            "attacker%evil.org@corp.test",
+            "evil.org!attacker@corp.test",
+        ] {
+            let r =
+                crate::smtpclient::send(&opts, "noreply@corp.test", &[bad.into()], b"x\r\n").await;
+            assert!(
+                matches!(r, Err(crate::smtpclient::Error::Smtp { code: 553, .. })),
+                "{bad}: {r:?}"
+            );
+            let m = SmtpMailer::new(opts.clone(), "noreply@corp.test", "x");
+            let e = m.send_to(&[bad.into()], "s", "b").await.unwrap_err();
+            assert!(e.contains("no valid recipient"), "{e}");
+        }
+        // Valid recipients in a mixed list are still sent; invalid ones dropped.
+        let (addr, rx) = sink().await;
+        let m = SmtpMailer::new(
+            SmtpOptions {
+                addr,
+                ..Default::default()
+            },
+            "noreply@corp.test",
+            "x",
+        );
+        m.send_undisclosed(
+            &["a%evil.org@corp.test".into(), "u@corp.test".into()],
+            "s",
+            "b",
+        )
+        .await
+        .unwrap();
+        assert!(!rx.await.unwrap().is_empty());
     }
 
     /// Multi-connection SMTP sink: refuses RCPT for addresses starting with

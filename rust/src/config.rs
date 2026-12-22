@@ -829,10 +829,61 @@ fn expand_env(s: &str) -> String {
     out
 }
 
+/// Display offset (minutes east of UTC) and label for a configured time
+/// zone: "UTC" (or empty), a supported zone name, or a fixed offset written
+/// `±HH:MM`, `±HHMM` or `±HH` (labelled by the offset actually applied,
+/// e.g. "UTC+09:00"). Anything else is an error, never a silent UTC.
+pub fn parse_timezone(tz: &str) -> Result<(i32, String), String> {
+    let t = tz.trim();
+    match t {
+        "" | "UTC" | "Etc/UTC" | "Z" => return Ok((0, "UTC".into())),
+        "Asia/Seoul" => return Ok((540, "KST".into())),
+        "Asia/Tokyo" => return Ok((540, "JST".into())),
+        "Asia/Shanghai" | "Asia/Singapore" | "Asia/Taipei" | "Asia/Hong_Kong" => {
+            return Ok((480, t.into()))
+        }
+        _ => {}
+    }
+    let bad = || {
+        format!(
+            "timezone {t:?}: unsupported (use UTC, +HH:MM, +HHMM, +HH or one of \
+             Asia/Seoul, Asia/Tokyo, Asia/Shanghai, Asia/Singapore, Asia/Taipei, Asia/Hong_Kong)"
+        )
+    };
+    let (sign, rest) = match t.as_bytes().first() {
+        Some(b'+') => (1, &t[1..]),
+        Some(b'-') => (-1, &t[1..]),
+        _ => return Err(bad()),
+    };
+    if !rest.bytes().all(|b| b.is_ascii_digit() || b == b':') {
+        return Err(bad());
+    }
+    let (h, m) = match (rest.len(), rest.split_once(':')) {
+        (5, Some((h, m))) if h.len() == 2 => (h, m),
+        (4, None) => (&rest[..2], &rest[2..]),
+        (2, None) => (rest, "00"),
+        _ => return Err(bad()),
+    };
+    let (h, m): (i32, i32) = (h.parse().map_err(|_| bad())?, m.parse().map_err(|_| bad())?);
+    if h > 14 || m > 59 {
+        return Err(bad());
+    }
+    let mins = sign * (h * 60 + m);
+    if mins == 0 {
+        return Ok((0, "UTC".into()));
+    }
+    let s = if sign < 0 { '-' } else { '+' };
+    Ok((mins, format!("UTC{s}{h:02}:{m:02}")))
+}
+
 impl Config {
     /// Validates and normalizes the config in place. Port of Go `Validate`.
     pub fn validate(&mut self) -> Result<(), String> {
         let mut errs: Vec<String> = Vec::new();
+
+        if let Err(e) = parse_timezone(&self.timezone) {
+            errs.push(e);
+        }
 
         if self.upstream.addr.is_empty() {
             errs.push("upstream.addr is required".into());
@@ -1184,6 +1235,46 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timezone_parsing() {
+        for (tz, mins, label) in [
+            ("", 0, "UTC"),
+            ("UTC", 0, "UTC"),
+            ("Asia/Seoul", 540, "KST"),
+            ("+09:00", 540, "UTC+09:00"),
+            ("+0900", 540, "UTC+09:00"),
+            ("+09", 540, "UTC+09:00"),
+            ("-0530", -330, "UTC-05:30"),
+            ("-03:30", -210, "UTC-03:30"),
+            ("+00:00", 0, "UTC"),
+        ] {
+            assert_eq!(parse_timezone(tz).unwrap(), (mins, label.into()), "{tz}");
+        }
+        for bad in [
+            "KST",
+            "Europe/Berlin",
+            "+9",
+            "+090",
+            "+09:0",
+            "+25:00",
+            "+09:60",
+            "0900",
+            "+0x:00",
+            "+09:00:00",
+        ] {
+            assert!(parse_timezone(bad).is_err(), "{bad}");
+        }
+        let mut cfg = load_str(
+            "upstream: {addr: 'mx:25'}\nsmtp: {accepted_domains: [a.com]}\ninternal_api: {listen: ''}\n",
+        )
+        .unwrap();
+        cfg.timezone = "+0900".into();
+        assert!(cfg.validate().is_ok());
+        cfg.timezone = "Mars/Olympus".into();
+        let e = cfg.validate().unwrap_err();
+        assert!(e.contains("timezone"), "{e}");
+    }
 
     #[test]
     fn partial_sections_keep_field_defaults() {

@@ -130,30 +130,13 @@ fn hold_reviewer(
     }
 }
 
-/// Display offset (minutes east of UTC) and label for the configured time
-/// zone. Fixed offsets ("+09:00") and a few common zone names are supported.
-fn tz_offset(tz: &str) -> (i32, String) {
-    let t = tz.trim();
-    match t {
-        "" | "UTC" | "Etc/UTC" => return (0, "UTC".into()),
-        "Asia/Seoul" => return (540, "KST".into()),
-        "Asia/Tokyo" => return (540, "JST".into()),
-        "Asia/Shanghai" | "Asia/Singapore" | "Asia/Taipei" | "Asia/Hong_Kong" => {
-            return (480, t.into())
-        }
-        _ => {}
-    }
-    let (sign, rest) = match t.as_bytes().first() {
-        Some(b'+') => (1, &t[1..]),
-        Some(b'-') => (-1, &t[1..]),
-        _ => {
-            eprintln!("timezone {t:?} not supported; using UTC (use +HH:MM)");
-            return (0, "UTC".into());
-        }
-    };
-    let (h, m) = rest.split_once(':').unwrap_or((rest, "0"));
-    let mins = h.parse::<i32>().unwrap_or(0) * 60 + m.parse::<i32>().unwrap_or(0);
-    (sign * mins, format!("UTC{t}"))
+/// Exports the NotAfter of the certificate `component` currently serves.
+fn cert_expiry_hook(metrics: &Arc<Metrics>, component: &'static str) -> secmail::tls::OnCertLoad {
+    let m = metrics.clone();
+    Arc::new(move |not_after| match not_after {
+        Some(t) => m.set_cert_expiry(component, t),
+        None => eprintln!("tls: {component}: could not read the certificate's expiry"),
+    })
 }
 
 /// Builds the Redis URL from host:port (or a full redis:// URL) plus auth/db.
@@ -258,7 +241,10 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         );
         let (c, h, sd) = (rq.clone(), verdicts.clone(), shutdown_rx.clone());
         tokio::spawn(async move { c.consume_results(h.as_ref(), sd).await });
-        eprintln!("queue: redis {} (verdict consumer started)", cfg.redis.addr);
+        eprintln!(
+            "queue: redis {} (verdict consumer started)",
+            secmail::redisq::redact_url(&cfg.redis.addr)
+        );
         rq
     } else {
         eprintln!("queue: in-memory (verdicts arrive via the internal API)");
@@ -272,7 +258,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         }
         _ => None,
     };
-    let (tz_minutes, tz_label) = tz_offset(&cfg.timezone);
+    let (tz_minutes, tz_label) = config::parse_timezone(&cfg.timezone)?;
     // DLP notices (detections, hold review links, expiries) only exist with
     // the outbound listener.
     let notifier: Option<Arc<secmail::notify::Notifier>> = if cfg.outbound.enabled {
@@ -433,9 +419,10 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         None
     } else {
         eprintln!("inbound STARTTLS enabled");
-        Some(secmail::tls::server_config(
+        Some(secmail::tls::reloading_server_config(
             &cfg.smtp.tls_cert_file,
             &cfg.smtp.tls_key_file,
+            Some(cert_expiry_hook(&metrics, "smtp")),
         )?)
     };
 
@@ -458,6 +445,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
 
     // ---- optional outbound DLP listener ----
     let next_hop = smtp_opts(&cfg.outbound.next_hop, &cfg.smtp.hostname);
+    let mut outbound_task: Option<tokio::task::JoinHandle<std::io::Result<()>>> = None;
     if cfg.outbound.enabled {
         let scanner = Arc::new(
             secmail::dlp::Scanner::new(cfg.dlp.scanner_options())
@@ -515,7 +503,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             "outbound DLP proxy listening on {out_listen} -> next-hop {}",
             next_hop.addr
         );
-        tokio::spawn(obe.serve(out_l));
+        outbound_task = Some(tokio::spawn(obe.serve(out_l)));
         if cfg.dlp.digest.enabled {
             match secmail::notify::Digest::smtp(
                 store.clone(),
@@ -543,7 +531,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         "inbound SMTP proxy listening on {smtp_listen} -> upstream {}",
         cfg.upstream.addr
     );
-    let smtp_task = tokio::spawn(backend.serve(smtp_l));
+    let mut smtp_task = tokio::spawn(backend.serve(smtp_l));
 
     // ---- recipient portal (downloads, OTP login, DLP review + dashboard) ----
     let mut portal =
@@ -592,11 +580,15 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         .await
         .map_err(|e| format!("bind portal {portal_listen}: {e}"))?;
     let portal_app = secmail::portal::router(portal);
-    let portal_task = if cfg.portal.tls_cert_file.is_empty() {
+    let mut portal_task = if cfg.portal.tls_cert_file.is_empty() {
         eprintln!("portal listening on http://{portal_listen}");
         tokio::spawn(secmail::http::serve(portal_l, portal_app))
     } else {
-        let tls = secmail::tls::server_config(&cfg.portal.tls_cert_file, &cfg.portal.tls_key_file)?;
+        let tls = secmail::tls::reloading_server_config(
+            &cfg.portal.tls_cert_file,
+            &cfg.portal.tls_key_file,
+            Some(cert_expiry_hook(&metrics, "portal")),
+        )?;
         eprintln!("portal listening on https://{portal_listen}");
         tokio::spawn(secmail::http::serve_tls(portal_l, portal_app, tls))
     };
@@ -657,10 +649,32 @@ async fn run(cfg_path: &str) -> Result<(), String> {
     let res = tokio::select! {
         _ = tokio::signal::ctrl_c() => { eprintln!("shutting down"); Ok(()) }
         _ = term => { eprintln!("shutting down (SIGTERM)"); Ok(()) }
-        r = smtp_task => flatten("smtp", r),
+        r = &mut smtp_task => flatten("smtp", r),
         r = http_task => flatten("ops http", r),
-        r = portal_task => flatten("portal", r),
+        r = &mut portal_task => flatten("portal", r),
     };
+    // Stop accepting new SMTP and portal connections; sessions already
+    // running keep going while open SMTP transactions and hold releases
+    // drain (bounded), then the background workers are told to stop.
+    smtp_task.abort();
+    portal_task.abort();
+    if let Some(t) = &outbound_task {
+        t.abort();
+    }
+    let inflight = secmail::shutdown::global();
+    if inflight.count() > 0 {
+        eprintln!(
+            "waiting up to {:?} for {} in-flight transaction(s)",
+            secmail::shutdown::DRAIN_TIMEOUT,
+            inflight.count()
+        );
+        if !inflight.wait_idle(secmail::shutdown::DRAIN_TIMEOUT).await {
+            eprintln!(
+                "shutdown: {} transaction(s) still in flight; exiting",
+                inflight.count()
+            );
+        }
+    }
     let _ = shutdown_tx.send(true);
     // Give the queue consumer a moment to finish an in-flight verdict.
     tokio::time::sleep(Duration::from_millis(200)).await;

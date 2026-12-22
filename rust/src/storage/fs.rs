@@ -46,16 +46,21 @@ impl Storage for Fs {
                 .await
                 .map_err(|e| StorageError::Io(e.to_string()))?;
         }
-        // Atomic write: temp file + rename.
+        // Atomic, durable write: temp file, fsync, rename, fsync the
+        // directory — success is only reported once the object (and its
+        // directory entry) survive a crash.
         let tmp = p.with_extension(format!("upload-{}", uuid::Uuid::new_v4()));
-        tokio::fs::write(&tmp, data)
-            .await
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        tokio::fs::rename(&tmp, &p).await.map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            StorageError::Io(e.to_string())
-        })?;
-        Ok(())
+        let data = data.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let r = write_durable(&tmp, &p, &data);
+            if r.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            r
+        })
+        .await
+        .map_err(|e| StorageError::Io(e.to_string()))?
+        .map_err(|e| StorageError::Io(e.to_string()))
     }
 
     async fn get(&self, key: &str) -> Result<Vec<u8>> {
@@ -121,6 +126,22 @@ impl Storage for Fs {
     }
 }
 
+/// Writes `data` to `tmp`, fsyncs it, renames it over `dst` and fsyncs the
+/// parent directory so the rename itself is durable.
+fn write_durable(tmp: &std::path::Path, dst: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(tmp, dst)?;
+    #[cfg(unix)]
+    if let Some(dir) = dst.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,6 +160,31 @@ mod tests {
             fs.put("../escape", b"x").await,
             Err(StorageError::Invalid(_))
         ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn put_overwrites_and_failed_put_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("secmail-fs-{}", uuid::Uuid::new_v4()));
+        let fs = Fs::new(dir.to_str().unwrap()).await.unwrap();
+        fs.put("a/obj", b"one").await.unwrap();
+        fs.put("a/obj", b"two").await.unwrap();
+        assert_eq!(fs.get("a/obj").await.unwrap(), b"two");
+        // Renaming over a non-empty directory fails: an error is reported
+        // and the temp file is removed.
+        std::fs::create_dir_all(dir.join("a/dir/sub")).unwrap();
+        assert!(matches!(
+            fs.put("a/dir", b"x").await,
+            Err(StorageError::Io(_))
+        ));
+        let names: Vec<String> = std::fs::read_dir(dir.join("a"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.contains("upload-")),
+            "temp file left: {names:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

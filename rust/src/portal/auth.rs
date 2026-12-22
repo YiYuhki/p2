@@ -38,16 +38,13 @@ pub fn normalize_email(s: &str) -> String {
     s.trim().to_lowercase()
 }
 
-/// A cheap plausibility check on a (normalized) address.
+/// A strict check on a (normalized) login address: a plain
+/// `dot-atom@domain` mailbox (see [`crate::mailbox::valid_plain_mailbox`]),
+/// so login codes are never mailed to `a@evil.org@example.com`,
+/// `a%evil.org@example.com` or bang paths that an internal MTA could
+/// reroute off-site.
 pub fn valid_email(s: &str) -> bool {
-    if s.len() < 3 || s.len() > 254 || s.contains([' ', '\t', '\r', '\n', '<', '>', ',', ';', '"'])
-    {
-        return false;
-    }
-    match s.rfind('@') {
-        Some(at) => at > 0 && at < s.len() - 1 && s[at + 1..].contains('.'),
-        None => false,
-    }
+    crate::mailbox::valid_plain_mailbox(s)
 }
 
 // ---- session cookie: base64(email) "." expiry "." base64(hmac) ----
@@ -199,7 +196,7 @@ pub(crate) async fn eligible(
         Who::Viewers => Ok(is_viewer(st, user)),
         Who::Recipients(message_id) => {
             let o = st.options();
-            if o.allow_domain_users {
+            if o.allow_domain_users && valid_email(user) {
                 let domain = &user[user.rfind('@').map(|i| i + 1).unwrap_or(0)..];
                 for d in &o.accepted_domains {
                     let d = d.to_lowercase();
@@ -696,6 +693,9 @@ mod tests {
         assert!(!valid_email("@b.c"));
         assert!(!valid_email("a b@c.d"));
         assert!(!valid_email("a@b.c>"));
+        assert!(!valid_email("attacker@evil.org@example.com"));
+        assert!(!valid_email("attacker%evil.org@example.com"));
+        assert!(!valid_email("evil.org!attacker@example.com"));
     }
 
     #[test]

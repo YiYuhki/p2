@@ -21,6 +21,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::time::{timeout, Instant};
 
+use crate::mailbox::valid_mailbox;
+
 use crate::tls::BoxIo;
 
 use crate::smtpclient::{self, Client, DataError, LineRead, Options as UpstreamOptions};
@@ -576,6 +578,47 @@ impl Backend {
 
     /// Applies the connection-level policy (allow-list, caps) and runs the
     /// session under the overall deadline.
+    /// Sends DATA upstream and waits for 354. The upstream session has sat
+    /// idle while the client sent the message and it was processed, so the
+    /// upstream may have closed it (idle timeout). In that case — and only
+    /// then: nothing of the message was sent, so it cannot be delivered
+    /// twice — redial and replay MAIL FROM and the accepted RCPTs. A failed
+    /// replay is reported as a transport error (451, client retries).
+    async fn start_upstream_data<'a>(
+        &self,
+        txn: &'a mut Txn,
+    ) -> Result<&'a mut Client, smtpclient::Error> {
+        let first = match txn.up.as_mut() {
+            Some(c) => c.data_start().await,
+            None => Err(smtpclient::Error::Transport("no upstream".into())),
+        };
+        match first {
+            Err(e) if e.connection_lost() => {}
+            Err(e) => return Err(e),
+            Ok(()) => return Ok(txn.up.as_mut().expect("upstream present")),
+        }
+        txn.up = None;
+        let replay = async {
+            let mut c = Client::dial(&self.opts.upstream).await?;
+            c.mail(&txn.from).await?;
+            for r in &txn.rcpt {
+                c.rcpt(r).await?;
+            }
+            c.data_start().await?;
+            Ok::<Client, smtpclient::Error>(c)
+        };
+        match replay.await {
+            Ok(c) => Ok(txn.up.insert(c)),
+            Err(e) => {
+                eprintln!(
+                    "smtp {}: upstream replay after lost connection failed: {e}",
+                    self.opts.name
+                );
+                Err(smtpclient::Error::Transport(e.to_string()))
+            }
+        }
+    }
+
     async fn handle_conn(&self, stream: TcpStream, peer: SocketAddr) {
         let ip = peer.ip().to_canonical();
         if !self.client_allowed(ip) {
@@ -821,9 +864,20 @@ impl Backend {
                             continue;
                         }
                     }
-                    if txn.up.is_none() {
+                    // A connection kept from an earlier transaction may have
+                    // been closed by the upstream's idle timeout meanwhile:
+                    // redial once if it turns out to be gone.
+                    let mut res = match txn.up.as_mut() {
+                        Some(c) => c.mail(&addr).await,
+                        None => Err(smtpclient::Error::Transport("no upstream".into())),
+                    };
+                    if matches!(&res, Err(e) if e.connection_lost()) {
+                        txn.up = None;
                         match Client::dial(&self.opts.upstream).await {
-                            Ok(c) => txn.up = Some(c),
+                            Ok(mut c) => {
+                                res = c.mail(&addr).await;
+                                txn.up = Some(c);
+                            }
                             Err(_) => {
                                 conn.reply(
                                     451,
@@ -834,15 +888,12 @@ impl Backend {
                             }
                         }
                     }
-                    let res = match txn.up.as_mut() {
-                        Some(c) => c.mail(&addr).await,
-                        None => continue,
-                    };
                     match res {
                         Ok(()) => {
                             txn.from = addr;
                             txn.size = declared;
                             txn.mail_ok = true;
+                            txn.inflight = Some(crate::shutdown::global().enter());
                             txn.open = true;
                             conn.reply(250, "2.1.0 OK").await?;
                         }
@@ -1063,7 +1114,12 @@ impl Backend {
                     // outlives the wait it still counts against capacity.
                     // They come back with the result and are held until the
                     // processed message has been relayed upstream.
-                    let guards = (_data_slot, _data_permit, _budget);
+                    let guards = (
+                        _data_slot,
+                        _data_permit,
+                        _budget,
+                        crate::shutdown::global().enter(),
+                    );
                     let task = tokio::spawn(async move {
                         let r = proc.process_shared(&env2, raw).await;
                         (r, guards)
@@ -1085,9 +1141,9 @@ impl Backend {
                     };
                     match outcome {
                         Ok(out) => {
-                            let res = match txn.up.as_mut() {
-                                Some(c) => c.data(&out).await,
-                                None => Err(smtpclient::Error::Transport("no upstream".into())),
+                            let res = match self.start_upstream_data(&mut txn).await {
+                                Ok(c) => c.data_body(&out).await,
+                                Err(e) => Err(e),
                             };
                             match res {
                                 Ok(()) => {
@@ -1157,6 +1213,8 @@ struct Txn {
     open: bool,
     /// The SIZE= the client declared on MAIL, if any.
     size: Option<usize>,
+    /// Keeps graceful shutdown waiting while a transaction is open.
+    inflight: Option<crate::shutdown::Guard<'static>>,
 }
 
 impl Txn {
@@ -1165,6 +1223,7 @@ impl Txn {
         self.rcpt.clear();
         self.mail_ok = false;
         self.size = None;
+        self.inflight = None;
     }
 
     /// Clears local state and RSETs the upstream if a transaction is open there.
@@ -1322,40 +1381,6 @@ fn parse_path(arg: &str, kw: &str) -> Result<(String, Params), &'static str> {
     Ok((addr.to_string(), params))
 }
 
-/// `local@domain` (or the bare `postmaster` recipient).
-fn valid_mailbox(addr: &str) -> bool {
-    if addr.eq_ignore_ascii_case("postmaster") {
-        return true;
-    }
-    // SMTPUTF8 is not offered, so addresses must be ASCII; '%' and '!' are
-    // source-routing hacks some upstreams still honour (relay bypass).
-    if !addr.is_ascii() {
-        return false;
-    }
-    let Some((local, domain)) = addr.rsplit_once('@') else {
-        return false;
-    };
-    if local.contains(['%', '!']) {
-        return false;
-    }
-    if local.is_empty() || local.len() > 64 || domain.is_empty() || domain.len() > 255 {
-        return false;
-    }
-    let quoted = local.len() >= 2 && local.starts_with('"') && local.ends_with('"');
-    if !quoted && (local.contains('@') || local.contains('"')) {
-        return false;
-    }
-    if let Some(lit) = domain.strip_prefix('[') {
-        return lit.ends_with(']') && lit.len() > 1;
-    }
-    !domain.starts_with('.')
-        && !domain.ends_with('.')
-        && !domain.contains("..")
-        && domain
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-}
-
 fn domain_in(addr: &str, domains: &[String]) -> bool {
     let at = match addr.rfind('@') {
         Some(i) => i,
@@ -1477,6 +1502,13 @@ mod tests {
     /// A fake upstream SMTP sink (accepts any number of connections) that
     /// records commands and relayed messages.
     async fn fake_upstream() -> (String, Arc<Upstream>) {
+        fake_upstream_idle(None).await
+    }
+
+    /// Like [`fake_upstream`], but closes a connection idle for `idle.0`
+    /// (after sending "421" first when `idle.1`), like Postfix's
+    /// smtpd_timeout.
+    async fn fake_upstream_idle(idle: Option<(Duration, bool)>) -> (String, Arc<Upstream>) {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap().to_string();
         let rec = Arc::new(Upstream::default());
@@ -1490,7 +1522,21 @@ mod tests {
                     let _ = w.write_all(b"220 fake ESMTP\r\n").await;
                     loop {
                         let mut line = String::new();
-                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        let n = match idle {
+                            Some((d, say)) => match timeout(d, reader.read_line(&mut line)).await {
+                                Ok(n) => n.unwrap_or(0),
+                                Err(_) => {
+                                    if say {
+                                        let _ =
+                                            w.write_all(b"421 4.4.2 timeout exceeded\r\n").await;
+                                    }
+                                    let _ = w.shutdown().await;
+                                    break;
+                                }
+                            },
+                            None => reader.read_line(&mut line).await.unwrap_or(0),
+                        };
+                        if n == 0 {
                             break;
                         }
                         let up = line.trim_end().to_uppercase();
@@ -1792,6 +1838,43 @@ mod tests {
         let got = String::from_utf8_lossy(&got);
         assert!(got.contains("Subject: hi"), "upstream got:\n{got}");
         assert!(got.contains("body line"));
+    }
+
+    /// The upstream drops sessions idle for 1s while the client takes 1.5s
+    /// to send the body: the gateway redials and replays MAIL/RCPT before
+    /// DATA, so the message is delivered exactly once.
+    #[tokio::test]
+    async fn upstream_idle_close_during_data_replays_transaction() {
+        for say_421 in [true, false] {
+            let (up, rec) = fake_upstream_idle(Some((Duration::from_secs(1), say_421))).await;
+            let addr = start(inbound(up)).await;
+            let (mut r, mut w) = session(&addr).await;
+            assert_eq!(cmd(&mut r, &mut w, "MAIL FROM:<a@ext.org>").await, 250);
+            assert_eq!(cmd(&mut r, &mut w, "RCPT TO:<user@example.com>").await, 250);
+            assert_eq!(
+                cmd(&mut r, &mut w, "RCPT TO:<other@example.com>").await,
+                250
+            );
+            assert_eq!(cmd(&mut r, &mut w, "DATA").await, 354);
+            w.write_all(b"Subject: slow\r\n\r\n").await.unwrap();
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                w.write_all(b"chunk\r\n").await.unwrap();
+            }
+            w.write_all(b".\r\n").await.unwrap();
+            assert_eq!(read_reply(&mut r).await.0, 250, "421={say_421}");
+            // The kept connection idles out again: the next MAIL redials.
+            tokio::time::sleep(Duration::from_millis(1300)).await;
+            assert_eq!(cmd(&mut r, &mut w, "MAIL FROM:<a@ext.org>").await, 250);
+            assert_eq!(cmd(&mut r, &mut w, "QUIT").await, 221);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let data = rec.data.lock().unwrap().clone();
+            assert_eq!(data.len(), 1, "delivered exactly once");
+            assert!(String::from_utf8_lossy(&data[0]).contains("Subject: slow"));
+            let cmds = rec.cmds.lock().unwrap().clone();
+            let rcpts = cmds.iter().filter(|c| c.starts_with("RCPT")).count();
+            assert_eq!(rcpts, 4, "both RCPTs replayed: {cmds:?}");
+        }
     }
 
     #[tokio::test]

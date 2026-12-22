@@ -693,6 +693,35 @@ async fn domain_users_allowed() {
     assert_eq!(r.code, 403);
 }
 
+/// Routing-hack addresses inside an accepted domain are refused at the OTP
+/// request (no code mailed), even with allow_domain_users; plain addresses
+/// still get one.
+#[tokio::test]
+async fn otp_rejects_routing_hack_addresses() {
+    let mut o = test_options(AuthMode::Otp);
+    o.allow_domain_users = true;
+    let f = auth_fixture(o).await;
+    let mut c = Browser::new(&f.addr);
+    for bad in [
+        "attacker@evil.org@example.com",
+        "attacker%evil.org@example.com",
+        "evil.org!attacker@example.com",
+        "\"attacker@evil.org\"@example.com",
+        "@evil.org:attacker@example.com",
+    ] {
+        let r = c
+            .post(&format!("{}/auth", f.base), &format!("email={}", enc(bad)))
+            .await;
+        assert!(r.body.contains("올바른 이메일 주소"), "{bad}: {}", r.body);
+        assert!(f.mailer.sent().is_empty(), "code sent to {bad}");
+    }
+    let r = c
+        .post(&format!("{}/auth", f.base), "email=carol%40example.com")
+        .await;
+    assert!(r.body.contains("인증 코드를 입력"), "{}", r.body);
+    assert!(f.mailer.last_code("carol@example.com").is_some());
+}
+
 #[tokio::test]
 async fn cross_origin_post_rejected() {
     let mut o = test_options(AuthMode::Otp);

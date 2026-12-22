@@ -508,9 +508,21 @@ impl NotifyingHoldReviewer {
 #[async_trait]
 impl HoldReviewer for NotifyingHoldReviewer {
     async fn release(&self, id: &str, by: &str) -> Result<(), StoreError> {
-        self.inner.release(id, by).await?;
-        let _ = self.after(id, HoldStatus::Released, "").await;
-        Ok(())
+        // Detached, so a dropped request cannot skip the sender notice of a
+        // release that went through.
+        let this = NotifyingHoldReviewer {
+            inner: self.inner.clone(),
+            store: self.store.clone(),
+            notifier: self.notifier.clone(),
+        };
+        let (id, by) = (id.to_string(), by.to_string());
+        tokio::spawn(async move {
+            this.inner.release(&id, &by).await?;
+            let _ = this.after(&id, HoldStatus::Released, "").await;
+            Ok(())
+        })
+        .await
+        .map_err(|e| StoreError::Other(format!("release task: {e}")))?
     }
 
     async fn reject(&self, id: &str, by: &str, reason: &str) -> Result<(), StoreError> {

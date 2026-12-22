@@ -45,6 +45,14 @@ pub enum Error {
     Smtp { code: u16, message: String },
 }
 
+impl Error {
+    /// The connection is gone: a transport failure, or the 421 a server
+    /// sends as it closes the session (e.g. Postfix's idle timeout).
+    pub fn connection_lost(&self) -> bool {
+        matches!(self, Error::Transport(_) | Error::Smtp { code: 421, .. })
+    }
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -170,11 +178,25 @@ impl Client {
 
     /// Sends DATA, the dot-stuffed message, and the terminating "." line.
     pub async fn data(&mut self, msg: &[u8]) -> Result<()> {
+        self.data_start().await?;
+        self.data_body(msg).await
+    }
+
+    /// Sends the DATA command and waits for 354. Nothing of the message has
+    /// been sent when this fails, so the transaction can safely be replayed
+    /// on a new connection.
+    pub async fn data_start(&mut self) -> Result<()> {
         self.write_line("DATA").await?;
         let (code, m) = self.read_reply().await?;
         if code != 354 {
             return Err(Error::Smtp { code, message: m });
         }
+        Ok(())
+    }
+
+    /// After [`Client::data_start`]: sends the dot-stuffed message and the
+    /// terminating "." line and waits for the final reply.
+    pub async fn data_body(&mut self, msg: &[u8]) -> Result<()> {
         // Dot-stuff in bounded chunks instead of copying the whole message.
         const CHUNK: usize = 64 * 1024;
         let mut st = StuffState::default();
@@ -448,8 +470,29 @@ fn host_of(addr: &str) -> &str {
     }
 }
 
-/// Connects, sends one message and quits.
+/// Connects, sends one message and quits. Refuses (553, before
+/// connecting) an invalid sender or any recipient that is not a strict
+/// mailbox — no `%`/`!` routing hacks, stray `@`s or control characters —
+/// so mail we originate cannot be rerouted off-site by the upstream.
 pub async fn send(opts: &Options, from: &str, to: &[String], msg: &[u8]) -> Result<()> {
+    if to.is_empty() {
+        return Err(Error::Smtp {
+            code: 554,
+            message: "no recipients".into(),
+        });
+    }
+    if !from.is_empty() && !crate::mailbox::valid_mailbox(from) {
+        return Err(Error::Smtp {
+            code: 553,
+            message: format!("invalid sender address {from:?}"),
+        });
+    }
+    if let Some(bad) = to.iter().find(|t| !crate::mailbox::valid_mailbox(t)) {
+        return Err(Error::Smtp {
+            code: 553,
+            message: format!("invalid recipient address {bad:?}"),
+        });
+    }
     let mut c = Client::dial(opts).await?;
     c.mail(from).await?;
     for t in to {
