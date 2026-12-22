@@ -1,0 +1,30 @@
+From: Alice <alice@example.org>
+To: bob@example.com
+Subject: =?UTF-8?B?7JWI64WV7ZWY7IS47JqU?=
+Date: Mon, 21 Dec 2026 10:00:00 +0900
+Message-ID: <s1@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/signed; micalg=pgp-sha256;
+ protocol="application/pgp-signature";
+ boundary="------------sig0aB"
+
+--------------sig0aB
+Content-Type: text/plain; charset="UTF-8"
+Content-Transfer-Encoding: base64
+
+7JWI64WV7ZWY7IS47JqUIOuzuOusuAo=
+
+--------------sig0aB
+Content-Type: application/pgp-signature; name="signature.asc"
+Content-Description: This is a digitally signed message part.
+Content-Disposition: attachment; filename="signature.asc"
+
+-----BEGIN PGP SIGNATURE-----
+
+iHUEABYIAB0WIQQyvA+VZeym1nFuh40y6cGP7p69vwUCayrHOwAKCRAy6cGP7p69
+v97tAP457V+fISx0XXlsUUPJT6IYJMhXd1Mut9TlgKDQjC1u4QEAuoTEqeJXNF58
+jJrQMIJlq7kfVpYjB1K8STwNHSjwNAo=
+=J9WZ
+-----END PGP SIGNATURE-----
+
+--------------sig0aB--

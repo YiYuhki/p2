@@ -117,6 +117,12 @@ pub trait Store: Send + Sync {
     /// inserts of the same key, unless a hold with that key is live at
     /// `h.created_at`: that hold is returned and nothing is inserted.
     async fn create_hold_once(&self, h: &Hold, key: &str) -> Result<Option<Hold>>;
+    /// The hold has its event ([`Store::announce_hold`]).
+    async fn hold_announced(&self, id: &str) -> Result<bool>;
+    /// Gives a HELD hold its review token and its event `ev`, atomically,
+    /// unless it already has an event or was decided. True: done, and the
+    /// caller sends the notices with that token (one caller per hold).
+    async fn announce_hold(&self, id: &str, token_hash: &str, ev: &DlpEvent) -> Result<bool>;
     async fn get_hold(&self, id: &str) -> Result<Hold>;
     async fn get_hold_by_token_hash(&self, th: &str) -> Result<Hold>;
     async fn list_holds(
@@ -425,6 +431,66 @@ pub(crate) mod conformance {
         let cid = clean.id.clone();
         s.create_message(&m2, &[clean]).await.unwrap();
         assert_eq!(s.find_reusable_verdict(&sha, since).await.unwrap().id, cid);
+    }
+
+    pub(crate) async fn hold_announcement(s: std::sync::Arc<dyn Store>) {
+        let event = |hold: &str| crate::model::DlpEvent {
+            id: id(),
+            mail_from: "a@x".into(),
+            rcpt_to: vec!["b@y".into()],
+            subject: "s".into(),
+            action: "hold".into(),
+            severity: "high".into(),
+            findings: None,
+            hold_id: hold.into(),
+            at: Utc::now(),
+        };
+        let h = hold(&id(), Utc::now(), Duration::hours(3));
+        s.create_hold(&h).await.unwrap();
+        assert!(!s.hold_announced(&h.id).await.unwrap());
+        // Concurrent callers: one wins, and its token is the hold's.
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let (s, ev, token) = (s.clone(), event(&h.id), format!("t-{}", id()));
+                tokio::spawn(async move {
+                    let won = s.announce_hold(&ev.hold_id, &token, &ev).await.unwrap();
+                    won.then_some((token, ev.id))
+                })
+            })
+            .collect();
+        let mut won = Vec::new();
+        for t in tasks {
+            won.extend(t.await.unwrap());
+        }
+        assert_eq!(won.len(), 1);
+        assert_eq!(s.get_hold(&h.id).await.unwrap().token_hash.trim(), won[0].0);
+        assert!(s.hold_announced(&h.id).await.unwrap());
+        let evs = s
+            .list_dlp_events(EventFilter::default(), 1000, Page::default())
+            .await
+            .unwrap();
+        let evs: Vec<_> = evs.iter().filter(|e| e.hold_id == h.id).collect();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].id, won[0].1);
+        // A decided hold is not announced, and an unknown one is an error.
+        let done = hold(&id(), Utc::now(), Duration::hours(3));
+        s.create_hold(&done).await.unwrap();
+        for hid in [&h.id, &done.id] {
+            s.decide_hold(hid, HoldStatus::Rejected, "test", "", Utc::now())
+                .await
+                .unwrap();
+        }
+        assert!(!s
+            .announce_hold(&done.id, "t", &event(&done.id))
+            .await
+            .unwrap());
+        assert!(!s.hold_announced(&done.id).await.unwrap());
+        assert_ne!(s.get_hold(&done.id).await.unwrap().token_hash.trim(), "t");
+        let missing = id();
+        assert_eq!(
+            s.announce_hold(&missing, "t", &event(&missing)).await,
+            Err(StoreError::NotFound)
+        );
     }
 
     pub(crate) async fn hold_idempotency(s: std::sync::Arc<dyn Store>) {

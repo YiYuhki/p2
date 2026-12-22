@@ -71,7 +71,8 @@ var (
 type Extracted struct {
 	Filename string
 	// Names holds every name the part carries (see Part.Filenames),
-	// Filename's source first; file-type policy checks all of them.
+	// Filename's source first, then the sections of cut ones (see
+	// nameReadings); file-type policy checks all of them.
 	Names       []string
 	ContentType string
 	Data        []byte
@@ -121,7 +122,7 @@ func Extract(root *Part, opts Options) (*Result, error) {
 		}
 		// (A new boundary inside the signed content breaks the signature; one
 		// for the wrapper itself does not.)
-		if mt == "multipart/signed" && opts.SignedPassthrough && validSigned(root) && !root.Children[0].hasStrayDelimiter() {
+		if mt == "multipart/signed" && opts.SignedPassthrough && validSigned(root, opts) && !root.Children[0].hasStrayDelimiter() {
 			res.Skipped = "signed"
 			return res, nil
 		}
@@ -454,11 +455,11 @@ func blockedOrConflicting(p *Part, opts Options, msgDepth int) bool {
 	if conflictingContentHeaders(p) {
 		return true
 	}
-	if opts.Blocked != nil && slices.ContainsFunc(p.Filenames(), opts.Blocked) {
+	if opts.Blocked != nil && slices.ContainsFunc(p.blockedNames(), opts.Blocked) {
 		return true
 	}
 	if !p.IsMultipart() {
-		if p.hasInvalidType() || p.hidesParts() {
+		if _, ok := p.nameParts(); !ok || p.hasInvalidType() || p.hidesParts() {
 			return true // whoever reads it as a multipart sees other parts
 		}
 		if r, ok := p.headerlessReading(); !ok || r != nil && suspiciousReading(r, opts, msgDepth) {
@@ -523,7 +524,7 @@ func conflictingContentHeaders(p *Part) bool {
 	for _, k := range []string{"Content-Type", "Content-Transfer-Encoding", "Content-Disposition"} {
 		vals := p.Header.Values(k)
 		for _, v := range vals[min(1, len(vals)):] {
-			if strings.TrimSpace(v) != strings.TrimSpace(vals[0]) {
+			if !sameFieldValue(k, strings.TrimSpace(v), strings.TrimSpace(vals[0])) {
 				return true
 			}
 		}
@@ -536,13 +537,50 @@ func conflictingContentHeaders(p *Part) bool {
 	return boundaryConflict(p)
 }
 
+// sameFieldValue reports values a and b of field k that differ in nothing but
+// the case of what is not case-sensitive ("8BIT", charset=UTF-8).
+func sameFieldValue(k, a, b string) bool {
+	if a == b {
+		return true
+	}
+	if asciiLower(a) != asciiLower(b) {
+		return false
+	}
+	if k == "Content-Transfer-Encoding" {
+		return true
+	}
+	pa, pb := SplitParams(a)[1:], SplitParams(b)[1:]
+	return slices.EqualFunc(pa, pb, func(a, b string) bool {
+		ka, va, _ := ParamPair(a)
+		kb, vb, _ := ParamPair(b)
+		switch ka {
+		case "charset", "format", "delsp":
+			return ka == kb
+		}
+		return ka == kb && va == vb
+	})
+}
+
+// asciiLower is s with its ASCII letters in lower case.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
 // validSigned reports whether p is a well-formed multipart/signed: exactly a
-// content part and one genuine detached signature (see IsDetachedSignature).
-func validSigned(p *Part) bool {
+// content part and one genuine detached signature (see IsDetachedSignature)
+// without a blocked name.
+func validSigned(p *Part, opts Options) bool {
 	if mt, _ := p.MediaType(); mt != "multipart/signed" || len(p.Children) != 2 {
 		return false
 	}
-	return IsDetachedSignature(p.Children[1])
+	sig := p.Children[1]
+	return IsDetachedSignature(sig) && (opts.Blocked == nil || !slices.ContainsFunc(sig.blockedNames(), opts.Blocked))
 }
 
 // validEncrypted reports a structurally valid encrypted entity that may be
@@ -618,8 +656,8 @@ func defangFrames(p *Part, opts Options, res *Result) bool {
 		out, n := DefangEncodedLines(b, DefangPrefix)
 		if part || HasEncodedLine(out) {
 			names := []string{fr.name}
-			raw, _ := nameReadings(b)
-			for _, r := range raw {
+			raw, parts, _ := nameReadings(b)
+			for _, r := range append(raw, parts...) {
 				if r := cleanFilename(r); r != "" {
 					names = append(names, r)
 				}
@@ -640,7 +678,7 @@ func walkFrom(p *Part, opts Options, res *Result) bool {
 	mt, params := p.MediaType()
 
 	if mt == "multipart/signed" {
-		if validSigned(p) {
+		if validSigned(p, opts) {
 			return walkSigned(p, opts, res)
 		}
 		// Malformed: the "signature" cannot be relied on to cover anything,
@@ -749,7 +787,7 @@ func extractRaw(p *Part) *Extracted {
 	if err != nil {
 		b = p.Body
 	}
-	return &Extracted{Filename: "ambiguous-part.eml", Names: p.Filenames(), ContentType: "message/rfc822", Data: b}
+	return &Extracted{Filename: "ambiguous-part.eml", Names: p.blockedNames(), ContentType: "message/rfc822", Data: b}
 }
 
 // replaceContent makes dst carry src's content while keeping dst's
@@ -802,7 +840,7 @@ func isAttachment(p *Part, opts Options) bool {
 	if r, ok := p.headerlessReading(); !ok || r != nil && (conflictingContentHeaders(r) || isAttachment(r, opts)) {
 		return true
 	}
-	if opts.KeepInlineImages && keepInlineImage(p, mt, names, opts.inline) {
+	if opts.KeepInlineImages && keepInlineImage(p, mt, names, opts) {
 		return false
 	}
 	// Any name, in either header, makes the part an attachment: a client
@@ -842,7 +880,7 @@ var reportMessageType = map[string]bool{
 // validImage), and at most maxInlineBytes are validated per message (budget;
 // nil: no message context, one allowance for this part); anything else is
 // extracted like any attachment.
-func keepInlineImage(p *Part, mt string, names []string, budget *inlineBudget) bool {
+func keepInlineImage(p *Part, mt string, names []string, opts Options) bool {
 	if p.Header.Get("Content-Id") == "" {
 		return false
 	}
@@ -859,9 +897,17 @@ func keepInlineImage(p *Part, mt string, names []string, budget *inlineBudget) b
 		}
 	}
 	for _, name := range names {
-		if !rasterExt[strings.ToLower(path.Ext(name))] {
+		if !rasterExt[strings.ToLower(path.Ext(name))] || opts.Blocked != nil && opts.Blocked(name) {
 			return false
 		}
+	}
+	// A section of a cut name says nothing by itself, unless it reads as the
+	// name of a program (filename*0="evil.exe"; filename*1=".png").
+	parts, ok := p.nameParts()
+	if !ok || slices.ContainsFunc(parts, func(n string) bool {
+		return programExt[strings.ToLower(path.Ext(n))] || opts.Blocked != nil && opts.Blocked(n)
+	}) {
+		return false
 	}
 	// A uuencode transfer encoding decodes to the first file of the body
 	// only; any other file in it would pass unvalidated.
@@ -869,6 +915,7 @@ func keepInlineImage(p *Part, mt string, names []string, budget *inlineBudget) b
 		return false
 	}
 	b := p.DecodeBody()
+	budget := opts.inline
 	if budget == nil {
 		budget = &inlineBudget{left: maxInlineBytes}
 	}
@@ -883,6 +930,12 @@ func keepInlineImage(p *Part, mt string, names []string, budget *inlineBudget) b
 	}
 	return false
 }
+
+// programExt lists the extensions no section of an inline image's name may
+// end in, whatever the configured list of blocked ones.
+var programExt = map[string]bool{".exe": true, ".scr": true, ".com": true, ".pif": true, ".bat": true, ".cmd": true, ".ps1": true,
+	".js": true, ".jse": true, ".vbs": true, ".vbe": true, ".wsf": true, ".wsh": true, ".hta": true, ".msi": true, ".lnk": true,
+	".cpl": true, ".jar": true}
 
 const (
 	// maxInlinePixels bounds the pictures keepInlineImage keeps; larger
@@ -1241,7 +1294,7 @@ func extractLeaf(p *Part) *Extracted {
 			}
 		}
 	}
-	return &Extracted{Filename: name, Names: names, ContentType: mt, Data: p.DecodeBody()}
+	return &Extracted{Filename: name, Names: p.blockedNames(), ContentType: mt, Data: p.DecodeBody()}
 }
 
 // ---- banner ----
@@ -1576,8 +1629,13 @@ func metaCharsetUTF8(html []byte) []byte {
 }
 
 func insertBeforeBodyEnd(html, banner []byte) []byte {
-	lower := bytes.ToLower(html)
-	if i := bytes.LastIndex(lower, []byte("</body>")); i >= 0 {
+	// ASCII case only: ToLower changes the length of some letters.
+	const tag = "</body>"
+	i := len(html) - len(tag)
+	for i >= 0 && !(html[i] == '<' && strings.EqualFold(string(html[i:i+len(tag)]), tag)) {
+		i = bytes.LastIndexByte(html[:i], '<')
+	}
+	if i >= 0 {
 		out := make([]byte, 0, len(html)+len(banner))
 		out = append(out, html[:i]...)
 		out = append(out, banner...)

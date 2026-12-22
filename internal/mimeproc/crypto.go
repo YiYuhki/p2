@@ -384,10 +384,14 @@ func IsDetachedSignature(sig *Part) bool {
 		return false
 	}
 	for _, n := range sig.Filenames() { // every name a client may use
-		switch strings.ToLower(n) {
-		case "smime.p7s", "signature.asc", "openpgp_signature.asc", "openpgp_signature":
+		switch n = strings.ToLower(n); n {
+		case "smime.p7s", "signature.asc",
+			"openpgp_signature.asc", "openpgp_signature", // Thunderbird
+			"openpgp-digital-signature.asc": // GpgOL
 		default:
-			return false
+			if !strings.HasSuffix(n, ".sig") {
+				return false
+			}
 		}
 	}
 	b := sig.DecodeBody()

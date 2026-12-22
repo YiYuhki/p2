@@ -621,13 +621,13 @@ struct CollisionSink {
     /// The current line is a delimiter line of the multipart at this depth.
     real: Option<usize>,
     open: Vec<OpenMultipart>,
+    /// What a line must start with to be taken for a delimiter of each.
+    needles: paramread::NeedleSet,
     count: usize,
     hits: std::collections::BTreeSet<usize>,
 }
 
 struct OpenMultipart {
-    /// What a line must start with to be taken for a delimiter.
-    needles: Vec<Vec<u8>>,
     /// Length of "--" and its own boundary, as far as it is compared.
     own: usize,
     ambiguous: bool,
@@ -642,15 +642,14 @@ impl CollisionSink {
         self.skip = true;
         let real = self.real.take();
         let longest = real.map_or(0, |d| self.open[d].own);
-        for (i, m) in self.open.iter().enumerate() {
-            if real != Some(i)
-                && m.needles
-                    .iter()
-                    .any(|n| n.len() >= longest && self.line.starts_with(n))
-            {
-                self.hits.insert(m.id);
+        let (open, hits) = (&self.open, &mut self.hits);
+        self.needles.matches(&self.line, |i, len| {
+            let keep = real == Some(i) || len < longest;
+            if !keep {
+                hits.insert(open[i].id);
             }
-        }
+            keep // a hit is one, however many lines there are
+        });
         self.line.clear();
     }
 }
@@ -706,8 +705,8 @@ impl Sink for CollisionSink {
             self.hits
                 .extend(self.open.iter().filter(|m| m.ambiguous).map(|m| m.id));
         }
+        self.needles.open(&needles);
         self.open.push(OpenMultipart {
-            needles,
             own: 2 + boundary.len().min(paramread::MAX_BOUNDARY_LEN),
             ambiguous,
             digest,
@@ -720,6 +719,7 @@ impl Sink for CollisionSink {
         if !self.skip {
             self.check(); // before the boundary is gone
         }
+        self.needles.close();
         self.open.pop();
     }
 
@@ -910,7 +910,8 @@ impl Part {
     }
 
     /// Conflicting duplicate Content-Type / Content-Disposition /
-    /// Content-Transfer-Encoding fields, or a duplicated parameter in one:
+    /// Content-Transfer-Encoding fields, or a parameter repeated in one with
+    /// another value (the boundary: with any):
     /// the first instance (what this parser uses) may not be what a
     /// recipient's client uses.
     fn ambiguous_content_headers(&self) -> bool {
@@ -929,30 +930,33 @@ impl Part {
                 .filter(|f| f.name == name)
                 .map(Field::value)
                 .collect();
-            if vals.windows(2).any(|w| w[0] != w[1]) {
+            // Except the case of what is not case-sensitive ("8BIT").
+            let mechanism = name == "content-transfer-encoding";
+            let same = |a: &str, b: &str| {
+                a == b
+                    || a.eq_ignore_ascii_case(b)
+                        && (mechanism || case_folded_params(a) == case_folded_params(b))
+            };
+            if vals.windows(2).any(|w| !same(&w[0], &w[1])) {
                 return true;
             }
             if let Some(v) = vals.first() {
-                // Parameter names are case-insensitive (and may be quoted
-                // or padded): compare them normalized.
-                let v: String = v
-                    .chars()
-                    .filter(|c| !c.is_whitespace() && *c != '"')
-                    .collect::<String>()
-                    .to_ascii_lowercase();
-                // Parameters are split exactly as mailparse splits them.
                 // Absurdly many parameters: refuse rather than parse them.
                 if v.matches(';').count() > MAX_PARAMS {
                     return true;
                 }
-                let mut seen: Vec<&str> = Vec::new();
-                for kv in v.split(';').skip(1) {
-                    if let Some((k, _)) = kv.split_once('=') {
-                        if seen.contains(&k) {
-                            return true;
-                        }
-                        seen.push(k);
-                    }
+                // A parameter repeated with another value (or the boundary,
+                // with any), split exactly as mailparse splits them and
+                // quote-aware. Names are case-insensitive (and may be quoted
+                // or padded): compared normalized.
+                let naive = v.split(';').skip(1).filter_map(|kv| {
+                    let (k, v) = kv.split_once('=')?;
+                    let k = k.chars().filter(|c| !c.is_whitespace() && *c != '"');
+                    let k = k.collect::<String>().to_ascii_lowercase();
+                    Some((k, unquote(v.trim())))
+                });
+                if has_conflicting_repeat(naive) || has_conflicting_repeat(split_params(v).1) {
+                    return true;
                 }
                 // RFC 2231: `name` together with `name*` / `name*N[*]` is
                 // ambiguous when the two decode to different extensions
@@ -988,7 +992,8 @@ impl Part {
     /// Content-Type defaults to text/plain; charset=us-ascii (message/rfc822
     /// in a multipart/digest), RFC 2045 §5.2 / RFC 2046 §5.1.5. A present but
     /// syntactically invalid one is treated as application/octet-stream, so
-    /// it is never trusted as displayable text.
+    /// it is never trusted as displayable text, unless it is a text type
+    /// whatever one makes of it ([`salvaged_text_type`]).
     pub fn media_type(&self) -> (String, BTreeMap<String, String>) {
         let raw = self.header("content-type").unwrap_or_default();
         if raw.trim().is_empty() {
@@ -1000,9 +1005,13 @@ impl Part {
             return ("text/plain".into(), params);
         }
         let (mt, mut params) = parse_params(&raw);
-        let mt = mt.to_ascii_lowercase();
+        let mut mt = mt.to_ascii_lowercase();
         if !valid_media_type(&mt) {
-            return ("application/octet-stream".into(), params);
+            let Some(v) = salvaged_text_type(&raw) else {
+                return ("application/octet-stream".into(), params);
+            };
+            (mt, params) = parse_params(&v);
+            mt.make_ascii_lowercase();
         }
         params
             .entry("charset".into())
@@ -1038,9 +1047,9 @@ impl Part {
     /// Some software may read a file name from the headers, whether or not
     /// one that means anything here.
     fn may_have_name(&self) -> bool {
-        ["content-disposition", "content-type"]
-            .iter()
-            .any(|n| paramread::name_readings(self.raw_value(n)).map_or(true, |v| !v.is_empty()))
+        ["content-disposition", "content-type"].iter().any(|n| {
+            paramread::name_readings(self.raw_value(n)).map_or(true, |v| !v.names.is_empty())
+        })
     }
 
     /// Some software may see parts in this leaf: see
@@ -1135,7 +1144,8 @@ impl Part {
         // Every other reading of the parameters (comments, quoted pairs,
         // odd RFC 2231 forms, unquoted special characters).
         for name in ["content-disposition", "content-type"] {
-            for n in paramread::name_readings(self.raw_value(name)).unwrap_or_default() {
+            let r = paramread::name_readings(self.raw_value(name)).unwrap_or_default();
+            for n in r.names {
                 let n = crate::mimeproc::decode_header(tail_str(&n, MAX_RAW_NAME));
                 if !out.contains(&n) {
                     out.push(n);
@@ -1182,19 +1192,24 @@ impl Part {
 
     /// The quote-aware reading of the entity's names differs from the naive
     /// one ([`Part::naive_names`]): what a recipient sees depends on its
-    /// parser.
+    /// parser. (Not of a value cut into RFC 2231 sections, which mailparse
+    /// decodes one by one: a character may be cut in two.)
     fn names_disagree(&self) -> bool {
-        let ours = [
-            self.disposition().1.remove("filename"),
-            self.media_type().1.remove("name"),
-        ];
-        let naive = [
-            self.header("content-disposition")
-                .and_then(|v| parse_content_disposition(&v).params.remove("filename")),
-            self.header("content-type")
-                .and_then(|v| parse_content_type(&v).params.remove("name")),
-        ];
-        ours != naive
+        let cut = |v: &str, base: &str| {
+            let is_section = |k: &str| k.strip_prefix(base).is_some_and(|n| !n.is_empty());
+            split_params(v).1.iter().any(|(k, _)| is_section(k))
+        };
+        let cd = self.header("content-disposition").is_some_and(|v| {
+            !cut(&v, "filename*")
+                && self.disposition().1.remove("filename")
+                    != parse_content_disposition(&v).params.remove("filename")
+        });
+        let ct = self.header("content-type").is_some_and(|v| {
+            !cut(&v, "name*")
+                && self.media_type().1.remove("name")
+                    != parse_content_type(&v).params.remove("name")
+        });
+        cd || ct
     }
 
     /// Sanitized [`Part::names`] (non-empty only).
@@ -1204,6 +1219,31 @@ impl Part {
             .map(|n| crate::mimeproc::sanitize_filename(n))
             .filter(|n| !n.is_empty())
             .collect()
+    }
+
+    /// The sections of cut names by themselves (sanitized, see
+    /// [`paramread::NameReadings::parts`]): only for the blocked-extension
+    /// check. None: a field has too many places to read.
+    fn name_parts(&self) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        for name in ["content-disposition", "content-type"] {
+            for n in paramread::name_readings(self.raw_value(name))?.parts {
+                let n = crate::mimeproc::decode_header(tail_str(&n, MAX_RAW_NAME));
+                let n = crate::mimeproc::sanitize_filename(&n);
+                if !n.is_empty() && !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// The first name (see [`Part::safe_names`], [`Part::name_parts`]) that
+    /// is blocked.
+    fn blocked_name(&self, blocked: &dyn Fn(&str) -> bool) -> Option<String> {
+        let mut names = self.safe_names();
+        names.extend(self.name_parts().unwrap_or_default());
+        names.into_iter().find(|n| blocked(n))
     }
 
     /// The Content-Transfer-Encoding mechanism ("" when absent): its first
@@ -1316,6 +1356,24 @@ impl Part {
             }
         }
         out
+    }
+
+    /// Gives a multipart that ended without its close delimiter one: it is
+    /// written anew.
+    fn close_end(&mut self) {
+        if std::mem::take(&mut self.open_ended) && self.epilogue.is_empty() {
+            self.epilogue = b"\r\n".to_vec();
+        }
+    }
+
+    /// [`Part::close_end`] for every multipart around the node at `path`.
+    fn close_ends(&mut self, path: &[usize]) {
+        if self.is_multipart() {
+            self.close_end();
+        }
+        if let Some((&i, rest)) = path.split_first() {
+            self.children[i].close_ends(rest);
+        }
     }
 
     fn make_multipart_mixed(&mut self) {
@@ -1442,6 +1500,44 @@ fn split_params(raw: &str) -> (String, Vec<(String, String)>) {
         })
         .collect();
     (head, params)
+}
+
+/// The parameters of a header value, the values of those that are not
+/// case-sensitive in lowercase.
+fn case_folded_params(v: &str) -> Vec<(String, String)> {
+    let mut params = split_params(v).1;
+    for (k, v) in &mut params {
+        if matches!(k.as_str(), "charset" | "format" | "delsp") {
+            v.make_ascii_lowercase();
+        }
+    }
+    params
+}
+
+/// A text type followed by something else than ";" ("text/html,
+/// charset=utf-8", "text/plain charset=utf-8"), as the value every reader of
+/// it makes of it. None when some software may read another type.
+fn salvaged_text_type(raw: &str) -> Option<String> {
+    let (head, rest) = match raw.split_once(';') {
+        Some((h, r)) => (h, format!(";{r}")),
+        None => (raw, String::new()),
+    };
+    let head = paramread::strip_comments(head);
+    let head = head.trim();
+    let (mt, junk) = head.split_at(head.find([',', ' ', '\t'])?);
+    let text = mt.get(..5).is_some_and(|t| t.eq_ignore_ascii_case("text/"));
+    let junk = junk.trim_start_matches([',', ' ', '\t']);
+    (text && valid_media_type(mt) && !junk.contains('/')).then(|| format!("{mt}; {junk}{rest}"))
+}
+
+/// A parameter is given twice with different values, or the boundary twice.
+fn has_conflicting_repeat(params: impl IntoIterator<Item = (String, String)>) -> bool {
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    params.into_iter().any(|(k, v)| {
+        let conflict = seen.get(&k).is_some_and(|s| *s != v || k == "boundary");
+        seen.insert(k, v);
+        conflict
+    })
 }
 
 /// Removes quoted-string quoting (RFC 822 §3.4.1): quotes dropped,
@@ -2172,9 +2268,19 @@ fn is_signature_type(mt: &str) -> bool {
 /// Largest detached signature kept in a multipart/signed.
 const MAX_SIGNATURE: usize = 64 * 1024;
 
+/// The names mail software gives a detached signature (lowercase).
+const SIGNATURE_NAMES: [&str; 5] = [
+    "smime.p7s",
+    "signature.asc",
+    // Thunderbird
+    "openpgp_signature.asc",
+    "openpgp_signature",
+    // GpgOL
+    "openpgp-digital-signature.asc",
+];
+
 /// A detached signature part that may stay in place: a signature media type,
-/// nameless or conventionally named (smime.p7s, signature.asc, *.sig — both
-/// the Content-Type name and the Content-Disposition filename), not blocked,
+/// nameless or conventionally named ([`SIGNATURE_NAMES`], *.sig — both the Content-Type name and the Content-Disposition filename), not blocked,
 /// small, and actually shaped like a signature (an ASCII-armored PGP
 /// signature, or a CMS signedData that is detached: no eContent). Anything
 /// else in the signature slot is extracted. DLP still text-scans a kept
@@ -2186,13 +2292,10 @@ fn signature_ok(p: &Part, blocked: &dyn Fn(&str) -> bool) -> bool {
     }
     let names_ok = p.safe_names().iter().all(|n| {
         let name = n.to_ascii_lowercase();
-        (name == "smime.p7s"
-            || name == "signature.asc"
-            || (name.ends_with(".sig") && name.len() > 4))
-            && !blocked(n)
-            && !blocked(&name)
+        SIGNATURE_NAMES.contains(&name.as_str()) || (name.ends_with(".sig") && name.len() > 4)
     });
-    if !names_ok {
+    let blocked = |n: &str| blocked(n) || blocked(&n.to_ascii_lowercase());
+    if !names_ok || p.blocked_name(&blocked).is_some() {
         return false;
     }
     let body = p.decode_body();
@@ -2682,10 +2785,11 @@ fn any_blocked_name(p: &Part, blocked: &dyn Fn(&str) -> bool) -> bool {
 const MAX_BLOCKED_SEARCH_DEPTH: usize = 3;
 
 fn any_blocked_name_in(p: &Part, blocked: &dyn Fn(&str) -> bool, msg_depth: usize) -> bool {
-    if p.safe_names().iter().any(|n| blocked(n)) {
+    if p.blocked_name(blocked).is_some() {
         return true;
     }
-    if p.hides_parts()
+    if p.name_parts().is_none()
+        || p.hides_parts()
         || p.headerless_reading().is_some_and(|r| {
             !find_collisions(&r).is_empty() || any_blocked_name_in(&r, blocked, msg_depth)
         })
@@ -2918,7 +3022,9 @@ fn defang_frames(p: &mut Part, ctx: &mut Ctx) -> bool {
         };
         let names = paramread::name_readings(b).unwrap_or_default();
         let blocked = names
+            .names
             .iter()
+            .chain(&names.parts)
             .map(|n| {
                 let n = crate::mimeproc::decode_header(tail_str(n, MAX_RAW_NAME));
                 crate::mimeproc::sanitize_filename(&n)
@@ -2992,7 +3098,7 @@ fn walk_children(p: &mut Part, ctx: &mut Ctx) -> Result<bool, ExtractError> {
             Some(c) if !(c.is_multipart() && c.children.is_empty()) => p.replace_content(c),
             _ => p.children.clear(),
         }
-        p.open_ended = false;
+        p.close_end();
         return Ok(true);
     }
 
@@ -3021,7 +3127,7 @@ fn walk_children(p: &mut Part, ctx: &mut Ctx) -> Result<bool, ExtractError> {
         }
     }
     if changed {
-        p.open_ended = false;
+        p.close_end();
     }
     Ok(changed)
 }
@@ -3434,6 +3540,13 @@ fn has_raster_ext(name: &str) -> bool {
         .any(|e| n.ends_with(e))
 }
 
+/// Extensions no section of an inline image's name may end in, whatever the
+/// configured list of blocked ones.
+const PROGRAM_EXTS: [&str; 18] = [
+    "exe", "scr", "com", "pif", "bat", "cmd", "ps1", "js", "jse", "vbs", "vbe", "wsf", "wsh",
+    "hta", "msi", "lnk", "cpl", "jar",
+];
+
 /// message/* types that are reports or headers only (no attachments of their
 /// own) and stay inline.
 fn is_report_message(mt: &str) -> bool {
@@ -3496,6 +3609,13 @@ fn is_attachment(p: &Part, ctx: &Ctx) -> bool {
             && p.safe_names()
                 .iter()
                 .all(|n| has_raster_ext(n) && !(ctx.blocked)(n))
+            // A section of a cut name says nothing by itself, unless it reads
+            // as the name of a program (filename*0="evil.exe"; filename*1=".png").
+            && p.name_parts().is_some_and(|parts| {
+                !parts
+                    .iter()
+                    .any(|n| PROGRAM_EXTS.contains(&name_ext(n).as_str()) || (ctx.blocked)(n))
+            })
             && raster_image_ok(&mt, &p.decode_body())
         {
             return false;
@@ -3516,15 +3636,14 @@ fn is_attachment(p: &Part, ctx: &Ctx) -> bool {
 /// its names is (so the blocked-extension gate sees it whichever name a
 /// client uses), else its filename, else any other name it carries.
 fn extracted_name(p: &Part, blocked: &dyn Fn(&str) -> bool) -> String {
-    let names = p.safe_names();
-    if let Some(n) = names.iter().find(|n| blocked(n)) {
-        return n.clone();
+    if let Some(n) = p.blocked_name(blocked) {
+        return n;
     }
     let f = p.filename();
     if !crate::mimeproc::sanitize_filename(&f).is_empty() {
         return f;
     }
-    names.into_iter().next().unwrap_or_default()
+    p.safe_names().into_iter().next().unwrap_or_default()
 }
 
 fn extract_leaf(p: &Part, blocked: &dyn Fn(&str) -> bool) -> Extracted {
@@ -3619,6 +3738,11 @@ pub fn insert_banner(root: &mut Part, b: &Banner) {
     if !(ok_plain || ok_html) {
         add_banner_part(root, b);
     } else {
+        for path in [&plain, &html].into_iter().flatten() {
+            if signed_ancestor(root, path).is_none() {
+                root.close_ends(path);
+            }
+        }
         // At most one of the two is refused here, and its wrap target
         // holds no other body, so the paths stay valid.
         if let (Some(path), false) = (&plain, ok_plain) {
@@ -3746,7 +3870,7 @@ pub(crate) fn fix_boundary_collisions(root: &mut Part) -> Option<bool> {
                 }
                 let c = n.children.remove(0);
                 n.replace_content(c);
-                n.open_ended = false;
+                n.close_end();
             }
             removed = true;
             continue; // the paths changed: look again
@@ -3768,6 +3892,7 @@ pub(crate) fn fix_boundary_collisions(root: &mut Part) -> Option<bool> {
             }
             n.set_header("Content-Type", &ct);
             n.boundary = Some(b);
+            n.close_end();
         }
     }
     changed.then_some(removed)
@@ -5513,12 +5638,7 @@ mod r3_tests {
         // Identical duplicates (modulo surrounding whitespace) stay parsed.
         let same = b"From: a@x\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Type:  text/plain; charset=utf-8 \r\n\r\nhi\r\n";
         assert!(parse(same).opaque().is_none());
-        for v in [
-            "text/plain; charset=UTF-8",
-            "text/plain; charset=\"utf-8\"",
-            "text/plain;charset=utf-8",
-            "TEXT/plain; charset=utf-8",
-        ] {
+        for v in ["text/plain; charset=\"utf-8\"", "text/plain;charset=utf-8"] {
             let raw = format!("From: a@x\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Type: {v}\r\n\r\nhi\r\n");
             assert_eq!(
                 parse(raw.as_bytes()).opaque(),
@@ -5671,6 +5791,7 @@ begin 644 evil.exe\r\n#35H*\r\n`\r\nend\r\n";
 /// extracted.
 #[cfg(test)]
 mod defang_tests {
+    use super::tests::PNG_1X1;
     use super::*;
 
     const EXE: &[u8] =
@@ -6385,6 +6506,352 @@ Content-Type: multipart/alternative; boundary=\"{i}\"\r\n\r\n--{i}\r\nContent-Ty
             let mut again = parse(&out);
             let r = extract(&mut again, &Options::default()).unwrap();
             assert!(!r.boundary_changed, "{name}: still collides");
+        }
+    }
+
+    fn blocked_default(n: &str) -> bool {
+        let e = name_ext(n);
+        [
+            "exe", "scr", "bat", "cmd", "com", "pif", "js", "jse", "vbs", "wsf", "hta",
+        ]
+        .contains(&e.as_str())
+    }
+
+    /// Mail as ordinary software writes it (testdata/ordinary, see its
+    /// gen/generate.py; the same as the Go `TestOrdinaryMail`): without an
+    /// attachment it is relayed byte for byte, and with one exactly that is
+    /// extracted, while the body and the inline images stay.
+    #[test]
+    fn ordinary_mail_survives() {
+        let dir = format!(
+            "{}/../internal/mimeproc/testdata/ordinary",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let expect = std::fs::read(format!("{dir}/expect.json")).unwrap();
+        let expect: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&expect).unwrap();
+        assert!(expect.len() >= 90);
+        let mut failed = Vec::new();
+        for (name, e) in &expect {
+            let raw = std::fs::read(format!("{dir}/{name}.mime")).unwrap();
+            let list = |k: &str| -> Vec<String> { serde_json::from_value(e[k].clone()).unwrap() };
+            let signed = e["signed"].as_bool().unwrap();
+            for pass in [false, true] {
+                let mut fail = |what: String| failed.push(format!("{name} ({pass}): {what}"));
+                let o = Options {
+                    keep_inline_images: true,
+                    signed_passthrough: pass,
+                    ..Default::default()
+                };
+                let mut p = parse(&raw);
+                let r = extract_with(&mut p, &o, &blocked_default).unwrap();
+                let through = pass && signed;
+                if (r.skipped == "signed") != through {
+                    fail(format!("skipped {:?}", r.skipped));
+                }
+                let want = if through { vec![] } else { list("attachments") };
+                let got: Vec<&str> = r.attachments.iter().map(|a| a.filename.as_str()).collect();
+                if got != want {
+                    fail(format!("extracted {got:?}, want {want:?}"));
+                    continue;
+                }
+                if r.signature_removed != (signed && !want.is_empty()) || r.defanged > 0 {
+                    fail(format!("signature removed {}", r.signature_removed));
+                }
+                if want.is_empty() {
+                    if r.boundary_changed || p.to_bytes() != raw {
+                        fail("changed".into());
+                    }
+                    continue;
+                }
+                insert_banner(&mut p, &banner_for_test());
+                let (before, out) = (parse(&raw), parse(&p.to_bytes()));
+                let (mut was, mut now) = (Vec::new(), Vec::new());
+                leaves(&before, &mut was);
+                leaves(&out, &mut now);
+                for s in list("body") {
+                    if !now.iter().any(|l| l.text().is_some_and(|t| t.contains(&s))) {
+                        fail(format!("body lost: {s}"));
+                    }
+                }
+                for cid in list("inline") {
+                    let image = |ls: &[Part]| {
+                        let id = format!("<{cid}>");
+                        let is = |l: &&Part| l.header("content-id").as_deref() == Some(&id);
+                        ls.iter().find(is).map(|l| l.raw_body().to_vec())
+                    };
+                    if image(&now).is_none() || image(&now) != image(&was) {
+                        fail(format!("inline image lost: {cid}"));
+                    }
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// The sections of a cut name are read by themselves only to find a
+    /// program's extension; parameters that merely end in "name" are none.
+    /// The same table as in the Go `TestCutNames`.
+    #[test]
+    fn cut_names() {
+        let many = format!("x{}", "; filename*9=\"a.png\"".repeat(70));
+        let long = format!(
+            "filename*0=\"{}.exe\"; filename*1=\"_logo.png\"",
+            "x".repeat(40)
+        );
+        for (cd, want) in [
+            (r#"filename*0="a.v1"; filename*1=".2.png""#, None),
+            (r#"filename*00="lo"; filename*01="go.png""#, None),
+            (r#"filename*x="logo.png""#, None),
+            (
+                r#"filename="logo.png"; x-name=foo; X-FileName="a.dat""#,
+                None,
+            ),
+            (r#"filename*1="go.png"; filename*0="lo""#, Some("logo.png")),
+            (
+                r#"filename*0="evil.exe"; filename*1=".png""#,
+                Some("evil.exe.png"),
+            ),
+            (
+                r#"filename*0*=utf-8''evil%2Eexe; filename*1=".png""#,
+                Some("evil.exe.png"),
+            ),
+            (
+                r#"filename*0="evil.odd"; filename*1=".png""#,
+                Some("evil.odd"),
+            ),
+            (
+                r#"filename*0="logo.png"; filename*1=".odt""#,
+                Some("logo.png.odt"),
+            ),
+            (
+                r#"filename*0="logo.odt"; filename*2=".png""#,
+                Some("logo.odt.png"),
+            ),
+            (
+                r#"filename*0="logo.odt"; filename*0*=".png""#,
+                Some("logo.odt"),
+            ),
+            (
+                r#"filename*00="logo"; filename*01=".odt""#,
+                Some("logo.odt"),
+            ),
+            (r#"filename*x="logo.odt""#, Some("logo.odt")),
+            (r#"(c)filename="logo.odt""#, Some("logo.odt")),
+            (r#"x="; filename=logo.odt""#, Some("logo.odt")),
+            (
+                r#"filename="logo.png" name=logo.odt"#,
+                Some("logo.png name=logo.odt"),
+            ),
+            (&many, Some("a.png")),
+            (&long, Some("")),
+        ] {
+            let raw = format!(
+                "Content-Type: multipart/related; boundary=B\r\n\r\n--B\r\nContent-Type: text/html\r\n\r\nhi\r\n--B\r\n\
+Content-Type: image/png\r\nContent-ID: <x>\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: inline; {cd}\r\n\r\n{PNG_1X1}\r\n--B--\r\n"
+            );
+            let keep = Options {
+                keep_inline_images: true,
+                ..Default::default()
+            };
+            let mut p = parse(raw.as_bytes());
+            let r = extract_with(&mut p, &keep, &|n: &str| n.ends_with(".odd")).unwrap();
+            let got = r.attachments.first().map(|a| a.filename.as_str());
+            assert_eq!(got.is_some(), want.is_some(), "{cd}: {got:?}");
+            assert_eq!(p.to_bytes() == raw.as_bytes(), want.is_none(), "{cd}");
+            if want != Some("") {
+                assert_eq!(got, want, "{cd}");
+            }
+        }
+    }
+
+    /// Detached signatures under the names mail software gives them stay, in
+    /// any case, unless the operator blocks the name; so do no other names,
+    /// and no other content. The same table as in the Go `TestSignatureNames`.
+    #[test]
+    fn signature_names() {
+        let sig = include_str!("../../internal/mimeproc/testdata/pgp-detached.asc");
+        let sig = sig.trim().replace('\n', "\r\n");
+        let big = format!("{sig}{}", "\r\n".repeat(MAX_SIGNATURE));
+        let asc = |n: &str| n.to_ascii_lowercase().ends_with(".asc");
+        let none: &dyn Fn(&str) -> bool = &blocked_default;
+        for pass in [false, true] {
+            for (name, sig, blocked, keep) in [
+                ("signature.asc", &sig[..], none, true),
+                ("OpenPGP_signature.asc", &sig, none, true),
+                ("OpenPGP_signature", &sig, none, true),
+                ("openpgp-digital-signature.asc", &sig, none, true),
+                ("OpenPGP-Digital-Signature.ASC", &sig, none, true),
+                ("mail.sig", &sig, none, true),
+                ("notes.asc", &sig, none, false),
+                ("OpenPGP_signature.asc", &sig, &asc, false),
+                ("OpenPGP_signature.asc", "hello", none, false),
+                ("OpenPGP_signature.asc", &big, none, false),
+            ] {
+                let raw = format!(
+                    "From: a@x.org\r\nMIME-Version: 1.0\r\nContent-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=S\r\n\r\n\
+--S\r\nContent-Type: text/plain\r\n\r\nhello\r\n--S\r\nContent-Type: application/pgp-signature; name=\"{name}\"\r\n\
+Content-Disposition: attachment; filename=\"{name}\"\r\n\r\n{sig}\r\n--S--\r\n"
+                );
+                let o = Options {
+                    signed_passthrough: pass,
+                    ..Default::default()
+                };
+                let mut p = parse(raw.as_bytes());
+                let r = extract_with(&mut p, &o, blocked).unwrap();
+                let kept = !r.signature_removed && p.to_bytes() == raw.as_bytes();
+                assert_eq!(kept, keep, "{name} ({pass})");
+                assert_eq!(r.skipped == "signed", keep && pass, "{name} ({pass})");
+            }
+        }
+    }
+
+    /// Something else than ";" after a text type: still a body, unless some
+    /// software may read another type or a name.
+    #[test]
+    fn text_types_with_junk() {
+        for (ct, keep) in [
+            ("text/html, charset=utf-8", true),
+            ("text/html,charset=utf-8", true),
+            ("text/plain charset=utf-8", true),
+            ("text/plain, charset=utf-8; format=flowed", true),
+            ("text/html, application/x-msdownload", false),
+            ("text/html, name=evil.hta", false),
+            ("text/html, charset=utf-8; name=evil.hta", false),
+            ("text, html", false),
+            ("application/pdf, charset=utf-8", false),
+        ] {
+            let raw = format!("Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: {ct}\r\n\r\nhi\r\n--B--\r\n");
+            let mut p = parse(raw.as_bytes());
+            if ct.starts_with("text/") && ct.contains("charset") {
+                assert_eq!(p.children[0].media_type().1["charset"], "utf-8", "{ct}");
+            }
+            let r = extract(&mut p, &Options::default()).unwrap();
+            assert_eq!(r.attachments.is_empty(), keep, "{ct}");
+            assert_eq!(p.to_bytes() == raw.as_bytes(), keep, "{ct}");
+        }
+    }
+
+    /// A multipart without its close delimiter ends with what is around it
+    /// (RFC 2046 5.1.2): its parts are inspected like any others, it is
+    /// relayed byte for byte when nothing is wrong, and it is closed when
+    /// written anew. The same table as in the Go `TestUnclosedMultipart`.
+    #[test]
+    fn unclosed_multipart() {
+        let alt = "Content-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\nContent-Type: text/plain\r\n\r\nhi\r\n--A\r\nContent-Type: text/html\r\n\r\n<p>hi</p>\r\n";
+        let exe = "Content-Disposition: attachment; filename=evil.exe\r\n\r\nMZEVIL\r\n";
+        for (raw, attachments, same) in [
+            (alt.to_string(), 0, true),
+            (format!("Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n{alt}--B--\r\n"), 0, true),
+            (format!("Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n{alt}"), 0, true),
+            (format!("Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n{alt}--B\r\n{exe}--B--\r\n"), 1, false),
+            (format!("Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n{alt}--B\r\n{exe}"), 1, false),
+            (format!("Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n{alt}--A\r\n{exe}--B--\r\n"), 1, false),
+            // Delimiters only some software sees.
+            (format!("{alt}--A x\r\n{exe}"), 0, false),
+            (format!("{alt}\n--A\n{}", exe.replace("\r\n", "\n")), 1, false),
+        ] {
+            let mut p = parse(raw.as_bytes());
+            let r = extract(&mut p, &Options::default()).unwrap();
+            assert_eq!(r.attachments.len(), attachments, "{raw}");
+            if attachments > 0 {
+                insert_banner(&mut p, &banner_for_test());
+            }
+            let out = String::from_utf8(p.to_bytes()).unwrap();
+            assert_eq!(out == raw, same, "{raw}\n->\n{out}");
+            if !same {
+                assert!(!evil_visible(&out), "{out}");
+                fn closed(p: &Part) -> bool {
+                    !p.open_ended && p.children.iter().all(closed)
+                }
+                assert!(closed(&parse(out.as_bytes())), "{out}");
+            }
+        }
+    }
+
+    /// Many boundary parameters at every depth cost no more than none.
+    #[test]
+    fn delimiter_checks_are_linear() {
+        let msg = |extra: usize, line: &str, n: usize| {
+            let mut m = String::from("From: a@x\r\n");
+            for d in 0..30 {
+                let more: String = (0..extra)
+                    .map(|i| format!("; x{i}-boundary=\"--------{d}q{i}\""))
+                    .collect();
+                m += &format!(
+                    "Content-Type: multipart/mixed; boundary=\"L{d}q\"{more}\r\n\r\n--L{d}q\r\n"
+                );
+            }
+            m += "Content-Type: text/plain\r\n\r\n";
+            m += &line.repeat(n / line.len());
+            m += "\r\n";
+            for d in (0..30).rev() {
+                m += &format!("--L{d}q--\r\n");
+            }
+            m
+        };
+        for (line, attach) in [
+            ("-", false),
+            ("--\r\n", false),
+            ("--\r\n", true),
+            ("--------1\r\n", false),
+        ] {
+            let mut took = Vec::new();
+            for extra in [0, 15] {
+                let mut raw = msg(extra, line, 2_000_000);
+                if attach {
+                    let at = "Content-Disposition: attachment; filename=a.pdf\r\n\r\nx\r\n--L29q\r\nContent-Type: text/plain";
+                    raw = raw.replace("Content-Type: text/plain", at);
+                }
+                let t = std::time::Instant::now();
+                let mut p = parse(raw.as_bytes());
+                extract(&mut p, &Options::default()).unwrap();
+                p.to_bytes();
+                took.push(t.elapsed().as_secs_f64());
+            }
+            assert!(took[1] < 5.0 * took[0] + 0.5, "{line:?} {attach}: {took:?}");
+        }
+    }
+
+    /// Only a repeat with another value (the boundary: any) is ambiguous.
+    #[test]
+    fn repeated_parameters() {
+        for (ct, want) in [
+            ("text/plain; charset=utf-8; charset=utf-8", None),
+            ("text/plain; charset=utf-8; Charset=\"utf-8\"", None),
+            (
+                "text/plain; charset=utf-8; charset=euc-kr",
+                Some(Opaque::Ambiguous),
+            ),
+            ("text/plain; x=a; (c)x=b", Some(Opaque::Ambiguous)),
+            (
+                "multipart/mixed; boundary=B; boundary=B",
+                Some(Opaque::Ambiguous),
+            ),
+            ("multipart/mixed; boundary=B; charset=x; charset=x", None),
+            // Repeated fields: the case of what has none does not matter.
+            (
+                "text/plain; charset=utf-8\r\nContent-Type: TEXT/plain; Charset=UTF-8",
+                None,
+            ),
+            (
+                "text/plain\r\nContent-Transfer-Encoding: 8bit\r\nContent-Transfer-Encoding: 8BIT",
+                None,
+            ),
+            (
+                "text/plain\r\nContent-Transfer-Encoding: 8bit\r\nContent-Transfer-Encoding: 7bit",
+                Some(Opaque::Ambiguous),
+            ),
+            (
+                "text/plain; name=a\r\nContent-Type: text/plain; name=A",
+                Some(Opaque::Ambiguous),
+            ),
+            (
+                "multipart/mixed; boundary=B\r\nContent-Type: multipart/mixed; boundary=b",
+                Some(Opaque::Ambiguous),
+            ),
+        ] {
+            let raw = format!("Content-Type: {ct}\r\n\r\n--B\r\n\r\nhi\r\n--B--\r\n");
+            assert_eq!(parse(raw.as_bytes()).opaque(), want, "{ct}");
         }
     }
 

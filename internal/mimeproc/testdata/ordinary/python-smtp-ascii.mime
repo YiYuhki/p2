@@ -1,0 +1,39 @@
+From: alice@example.org
+To: bob@example.com
+Subject: =?utf-8?b?7YyM7J207I2sIOuplOydvA==?=
+Date: Mon, 21 Dec 2026 10:00:00 +0900
+Message-ID: <py1@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/alternative;
+ boundary="===============4308921620748478228=="
+
+--===============4308921620748478228==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 8bit
+
+안녕하세요 본문
+
+--===============4308921620748478228==
+MIME-Version: 1.0
+Content-Type: multipart/related;
+ boundary="===============6942810423606453052=="
+
+--===============6942810423606453052==
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: 8bit
+
+<html><body><p>안녕하세요 본문</p><img src="cid:logo1"></body></html>
+
+--===============6942810423606453052==
+Content-Type: image/png
+Content-Transfer-Encoding: base64
+Content-Disposition: inline; filename="logo.png"
+Content-ID: <logo1>
+MIME-Version: 1.0
+
+iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGP4z8AARGDiPwMAHfAD
+/aAzCYkAAAAASUVORK5CYII=
+
+--===============6942810423606453052==--
+
+--===============4308921620748478228==--

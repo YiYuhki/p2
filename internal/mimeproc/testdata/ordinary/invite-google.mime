@@ -1,0 +1,46 @@
+From: Alice <alice@example.org>
+To: bob@example.com
+Subject: =?UTF-8?B?7JWI64WV7ZWY7IS47JqU?=
+Date: Mon, 21 Dec 2026 10:00:00 +0900
+Message-ID: <i2@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="000000000000c1a2b5"
+
+--000000000000c1a2b5
+Content-Type: multipart/alternative; boundary="000000000000c1a2b2"
+
+--000000000000c1a2b2
+Content-Type: text/plain; charset="UTF-8"
+Content-Transfer-Encoding: base64
+
+7JWI64WV7ZWY7IS47JqUIOuzuOusuAo=
+
+--000000000000c1a2b2
+Content-Type: text/html; charset="UTF-8"
+Content-Transfer-Encoding: base64
+
+PGh0bWw+PGJvZHk+PHA+7JWI64WV7ZWY7IS47JqUIOuzuOusuDwvcD48aW1nIHNyYz0iY2lkOmxv
+Z28xIj48L2JvZHk+PC9odG1sPg==
+
+--000000000000c1a2b2
+Content-Type: text/calendar; charset="UTF-8"; method=REQUEST
+Content-Transfer-Encoding: base64
+
+QkVHSU46VkNBTEVOREFSClBST0RJRDotLy9FeGFtcGxlLy9FTgpWRVJTSU9OOjIuMApNRVRIT0Q6
+UkVRVUVTVApCRUdJTjpWRVZFTlQKVUlEOjFAZXhhbXBsZS5vcmcKRFRTVEFSVDoyMDI2MTIyMlQw
+MTAwMDBaCkRURU5EOjIwMjYxMjIyVDAyMDAwMFoKU1VNTUFSWTrso7zqsIQg7ZqM7J2YCkVORDpW
+RVZFTlQKRU5EOlZDQUxFTkRBUgo=
+
+--000000000000c1a2b2--
+
+--000000000000c1a2b5
+Content-Type: application/ics; name="invite.ics"
+Content-Disposition: attachment; filename="invite.ics"
+Content-Transfer-Encoding: base64
+
+QkVHSU46VkNBTEVOREFSClBST0RJRDotLy9FeGFtcGxlLy9FTgpWRVJTSU9OOjIuMApNRVRIT0Q6
+UkVRVUVTVApCRUdJTjpWRVZFTlQKVUlEOjFAZXhhbXBsZS5vcmcKRFRTVEFSVDoyMDI2MTIyMlQw
+MTAwMDBaCkRURU5EOjIwMjYxMjIyVDAyMDAwMFoKU1VNTUFSWTrso7zqsIQg7ZqM7J2YCkVORDpW
+RVZFTlQKRU5EOlZDQUxFTkRBUgo=
+
+--000000000000c1a2b5--

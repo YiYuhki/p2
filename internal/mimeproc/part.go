@@ -129,12 +129,12 @@ type Part struct {
 	// orig is the state of the part as parsed (nil for a part built by
 	// hand), against which prepareBoundaries tells whether it was modified.
 	orig *origState
-	// wire is the boundary a multipart is written with ("" for any other
-	// part): as parsed, then as prepareBoundaries leaves it.
-	wire string
 	// Set by prepareBoundaries for write: the header, and the body, are
 	// as parsed (written from orig.rawHeader, and Raw).
 	hdrClean, bodyClean bool
+	// collides: a line of the part as it is to be written may pass for one of
+	// its delimiters (set by write to a collisionSink).
+	collides bool
 }
 
 // origState records a parsed part: the slices it was parsed into (compared
@@ -151,17 +151,39 @@ type origState struct {
 	boundary  string // Boundary
 	param     string // the boundary parameter in effect when parsed
 	multipart bool
-	// stray is the answer of strayDelimiter, once checked.
-	checked, stray bool
+	ctype     []byte // the raw Content-Type value
+	// For a multipart: whether it is in a multipart/digest or holds one, the
+	// state of its children, and where in raw their delimiter lines, their
+	// bodies and the close delimiter line (-1: there is none) start.
+	digest  bool
+	kids    []*origState
+	kidAt   [][2]int
+	closeAt int
+	// tree is what p was parsed with; stray is the answer of strayDelimiter
+	// once that is checked.
+	tree  *parsedTree
+	stray bool
+}
+
+// parsedTree is one parsed entity with all below it: its boundary collisions
+// are looked for in one pass.
+type parsedTree struct {
+	root    *origState
+	checked bool
 }
 
 // snapshot records p as just parsed; rawHeader is its header block as in
 // the input (nil when not known).
-func (p *Part) snapshot(rawHeader []byte, param string) {
+func (ps *parser) snapshot(p *Part, rawHeader []byte, param string, sp splitResult) {
 	o := &origState{rawHeader: rawHeader, raw: p.Raw, preamble: p.Preamble, epilogue: p.Epilogue,
 		closeTail: p.closeTail, boundary: p.Boundary, param: param, multipart: p.Children != nil}
+	o.tree = ps.tree
 	if o.multipart {
-		p.wire = p.Boundary
+		o.ctype, o.kidAt, o.closeAt = p.rawValue("Content-Type"), sp.kidAt, sp.closeAt
+		o.digest = p.inDigest || p.hasDigest()
+		for _, c := range p.Children {
+			o.kids = append(o.kids, c.orig)
+		}
 	}
 	if len(p.Children) > 0 {
 		o.children = append(make([]*Part, 0, len(p.Children)), p.Children...)
@@ -266,6 +288,11 @@ func (p *Part) frameCollides(d delimiters) bool {
 	return d.ambiguous && (!isBlank(p.Preamble) || !isBlank(p.Epilogue) || p.inDigest || p.hasDigest())
 }
 
+// frameCollides is the same for a multipart as parsed.
+func (o *origState) frameCollides(d delimiters) bool {
+	return d.ambiguous && (!isBlank(o.preamble) || !isBlank(o.epilogue) || o.digest)
+}
+
 // hasDigest reports a multipart/digest in p's subtree.
 func (p *Part) hasDigest() bool {
 	if len(p.Children) == 0 {
@@ -277,52 +304,54 @@ func (p *Part) hasDigest() bool {
 	return slices.ContainsFunc(p.Children, (*Part).hasDigest)
 }
 
-// delimiterLines counts the lines of p that rightly start with needle: its
-// own delimiter lines (one per child and the close delimiter), split at
-// boundary, and those of longer boundaries nested in it.
-func (p *Part) delimiterLines(needle []byte, boundary string) int {
-	n := p.nestedDelimiters(needle)
-	if bytes.HasPrefix(dashBoundary(boundary), needle) {
-		n += len(p.Children) + 1
-	}
-	return n
-}
-
-// nestedDelimiters counts the delimiter lines of the multiparts below p that
-// start with needle and belong to a longer boundary.
-func (p *Part) nestedDelimiters(needle []byte) int {
-	n := 0
-	for _, c := range p.Children {
-		if c.wire == "" {
-			continue // not a multipart
-		}
-		if d := dashBoundary(c.wire); len(d) > len(needle) && bytes.HasPrefix(d, needle) {
-			n += len(c.Children) + 1
-		}
-		n += c.nestedDelimiters(needle)
-	}
-	return n
-}
-
 // strayDelimiter reports a boundary collision in the body of a multipart as
-// parsed (Raw); p must be unmodified. Such a body must not be written
-// verbatim: it gets a fresh boundary, see prepareBoundaries. The answer is
-// kept, so asking at every level of a deep tree stays cheap.
+// parsed (Raw). Such a body must not be written verbatim: it gets a fresh
+// boundary, see prepareBoundaries. The answers for everything it was parsed
+// with are found at once and kept.
 func (p *Part) strayDelimiter() bool {
-	if o := p.orig; !o.checked {
-		d := readDelimiters(p.rawValue("Content-Type"), p.Boundary)
-		o.stray = p.frameCollides(d) || slices.ContainsFunc(d.needles, func(needle []byte) bool {
-			return countLines(p.Raw, needle) != p.delimiterLines(needle, p.Boundary)
-		})
-		o.checked = true
+	if t := p.orig.tree; !t.checked {
+		t.root.emit(&collisionSink{}, true)
+		t.checked = true
 	}
 	return p.orig.stray
+}
+
+// emit writes a body as parsed to s, delimiter lines marked; with mark, the
+// multiparts that collide are recorded in their stray.
+func (o *origState) emit(s *collisionSink, mark bool) {
+	if !o.multipart {
+		s.Write(o.raw)
+		return
+	}
+	hit := new(bool)
+	if mark {
+		hit = &o.stray
+	}
+	d := readDelimiters(o.ctype, o.boundary)
+	*hit = o.frameCollides(d)
+	s.open(d, o.boundary, hit)
+	pos := 0
+	for i, k := range o.kids {
+		at := o.kidAt[i]
+		s.Write(o.raw[pos:at[0]])
+		s.delimiter()
+		s.Write(o.raw[at[0]:at[1]])
+		k.emit(s, mark)
+		pos = at[1] + len(k.raw)
+	}
+	if o.closeAt >= 0 {
+		s.Write(o.raw[pos:o.closeAt])
+		s.delimiter()
+		pos = o.closeAt
+	}
+	s.Write(o.raw[pos:])
+	s.close()
 }
 
 // hasStrayDelimiter reports a multipart in p's subtree, as parsed, with a
 // boundary collision.
 func (p *Part) hasStrayDelimiter() bool {
-	if p.wire == "" {
+	if !p.orig.multipart {
 		return false
 	}
 	if p.strayDelimiter() {
@@ -334,28 +363,6 @@ func (p *Part) hasStrayDelimiter() bool {
 		}
 	}
 	return false
-}
-
-// countLines counts the lines of b (which starts at the start of a line; CR,
-// LF and CRLF end one) that start with needle. Linear.
-func countLines(b, needle []byte) int {
-	n := 0
-	for pos := 0; ; {
-		i := bytes.Index(b[pos:], needle)
-		if i < 0 {
-			return n
-		}
-		at := pos + i
-		if at == 0 || b[at-1] == '\n' || b[at-1] == '\r' {
-			n++
-		}
-		// The next match worth looking at starts a later line.
-		j := bytes.IndexAny(b[at:], "\r\n")
-		if j < 0 {
-			return n
-		}
-		pos = at + j + 1
-	}
 }
 
 // BodyUnmodified reports whether p's entity body is still exactly as
@@ -398,10 +405,10 @@ func (p *Part) MediaType() (string, map[string]string) {
 		if !isMediaType(mt) {
 			// Text is still displayed with something after the type (the
 			// ";" before charset= forgotten); anything else is a file.
-			if t, _, _ := strings.Cut(mt, " "); strings.HasPrefix(t, "text/") && isMediaType(t) {
-				mt = t
-			} else {
-				mt = "application/octet-stream"
+			mt = "application/octet-stream"
+			if t, ok := salvagedTextType(ct); ok {
+				ct = t
+				mt, _, _ = strings.Cut(strings.ToLower(t), ";")
 			}
 		}
 		params = looseParams(ct)
@@ -426,16 +433,14 @@ func Parse(raw []byte) (*Part, error) {
 	if err != nil {
 		return nil, fmt.Errorf("mimeproc: read header: %w", err)
 	}
-	count := 1 // the root entity itself
-	return ps.parseEntity(h, raw[:n:n], raw[n:], 0, &count, "")
+	return ps.parseRoot(h, raw[:n:n], raw[n:], "")
 }
 
 // ParseEntity parses one entity from an already separated header and body
 // (e.g. Part.Raw under a different header interpretation).
 func ParseEntity(h textproto.Header, body []byte) (*Part, error) {
 	ps := &parser{}
-	count := 1
-	return ps.parseEntity(h, nil, body, 0, &count, "")
+	return ps.parseRoot(h, nil, body, "")
 }
 
 // Reparse parses p's entity body (Raw) again under header h, in p's
@@ -443,8 +448,7 @@ func ParseEntity(h textproto.Header, body []byte) (*Part, error) {
 // Content-Type.
 func (p *Part) Reparse(h textproto.Header) (*Part, error) {
 	ps := &parser{}
-	count := 1
-	return ps.parseEntity(h, nil, p.Raw, 0, &count, p.defaultType)
+	return ps.parseRoot(h, nil, p.Raw, p.defaultType)
 }
 
 // parser carries a reusable bufio.Reader for header parsing.
@@ -453,6 +457,19 @@ type parser struct {
 	br *bufio.Reader
 	// digests is the number of multipart/digest entities being parsed.
 	digests int
+	tree    *parsedTree
+}
+
+// parseRoot is parseEntity for the outermost entity.
+func (ps *parser) parseRoot(h textproto.Header, rawHeader, body []byte, defaultType string) (*Part, error) {
+	ps.tree = &parsedTree{}
+	count := 1 // the root entity itself
+	p, err := ps.parseEntity(h, rawHeader, body, 0, &count, defaultType)
+	if err != nil {
+		return nil, err
+	}
+	ps.tree.root = p.orig
+	return p, nil
 }
 
 // readHeader parses the header block at the start of b and returns it with
@@ -491,16 +508,17 @@ func (ps *parser) parseEntity(h textproto.Header, rawHeader, body []byte, depth 
 	}
 	if !strings.HasPrefix(mt, "multipart/") {
 		p.Body = body[:len(body):len(body)]
-		p.snapshot(rawHeader, "")
+		ps.snapshot(p, rawHeader, "", splitResult{})
 		return p, nil
 	}
 	boundary := params["boundary"]
 	if boundary == "" {
 		return nil, fmt.Errorf("mimeproc: %s without boundary", mt)
 	}
-	split := func(boundary string) error {
+	var sp splitResult
+	split := func(boundary string) (err error) {
 		p.Children, p.Preamble, p.Epilogue, p.closeTail, p.nl, p.Boundary = nil, nil, nil, nil, "", boundary
-		sp, err := ps.splitMultipart(body, boundary, func(ch textproto.Header, chRaw, pb []byte) error {
+		sp, err = ps.splitMultipart(body, boundary, func(ch textproto.Header, chRaw, pb []byte) error {
 			if *count++; *count > maxParts {
 				return ErrTooManyParts
 			}
@@ -517,7 +535,9 @@ func (ps *parser) parseEntity(h textproto.Header, rawHeader, body []byte, depth 
 		if sp.preEnd > 0 {
 			p.Preamble = body[:sp.preEnd:sp.preEnd]
 		}
-		p.closeTail = body[sp.tail:sp.epi:sp.epi]
+		if sp.closeAt >= 0 {
+			p.closeTail = body[sp.tail:sp.epi:sp.epi]
+		}
 		if sp.nl != "\r\n" {
 			p.nl = sp.nl
 		}
@@ -527,14 +547,17 @@ func (ps *parser) parseEntity(h textproto.Header, rawHeader, body []byte, depth 
 		return nil
 	}
 	err := split(boundary)
-	if err != nil && !errors.Is(err, ErrTooManyParts) && !errors.Is(err, ErrTooDeep) {
+	if err == nil && sp.closeAt < 0 || err != nil && !errors.Is(err, ErrTooManyParts) && !errors.Is(err, ErrTooDeep) {
 		// A repeated boundary parameter (boundary="A"; boundary="Z"): the
 		// last value is used above, but clients that keep the first one
 		// read the body split on that. Fall back to it rather than fail
-		// the whole message. The part is reported as conflicting (see
-		// conflictingContentHeaders).
+		// the whole message (or take it for one without its end). The part is
+		// reported as conflicting (see conflictingContentHeaders).
 		if fb := firstParam(h.Get("Content-Type"), "boundary"); fb != "" && fb != boundary {
-			err = split(fb)
+			last := err
+			if err = split(fb); last == nil && (err != nil || sp.closeAt < 0) {
+				err = split(boundary)
+			}
 		}
 	}
 	if err != nil {
@@ -543,17 +566,21 @@ func (ps *parser) parseEntity(h textproto.Header, rawHeader, body []byte, depth 
 	if len(p.Children) == 0 {
 		return nil, fmt.Errorf("mimeproc: %s has no parts", mt)
 	}
-	p.snapshot(rawHeader, boundary)
+	ps.snapshot(p, rawHeader, boundary, sp)
 	return p, nil
 }
 
 // splitResult is where splitMultipart found the parts of a multipart body:
 // the end of the preamble (the start of the first delimiter line), the
 // start of what follows "--boundary--" on the close delimiter line, and
-// the start of the epilogue (after the close delimiter line).
+// the start of the epilogue (after the close delimiter line); for each part,
+// where its delimiter line and its body start; and where the close delimiter
+// line starts, -1 without one (the last part ends with the body then).
 type splitResult struct {
 	preEnd, tail, epi int
 	nl                string
+	kidAt             [][2]int
+	closeAt           int
 }
 
 // splitMultipart walks the body parts of a multipart entity and calls fn with
@@ -562,7 +589,10 @@ type splitResult struct {
 // delimiter line and epilogue are (see splitResult). It follows
 // the delimiter rules of go-message's textproto.MultipartReader (derived from
 // mime/multipart) so parse results are unchanged; it only avoids the copy that
-// reading every part through an io.Reader would make at each nesting level.
+// reading every part through an io.Reader would make at each nesting level,
+// and it takes the end of the body for the end of the last part when the close
+// delimiter is missing (RFC 2046 5.1.2: the outer delimiter ends the inner
+// multipart too).
 func (ps *parser) splitMultipart(body []byte, boundary string, fn func(textproto.Header, []byte, []byte) error) (splitResult, error) {
 	dashBoundary := []byte("--" + boundary)
 	nl := []byte("\r\n")
@@ -571,21 +601,40 @@ func (ps *parser) splitMultipart(body []byte, boundary string, fn func(textproto
 	pos := 0
 	var sp splitResult
 	closeAt := func(lineStart, epi int) splitResult {
-		sp.tail, sp.epi, sp.nl = lineStart+len(dashBoundary)+2, epi, string(nl)
+		sp.tail, sp.epi, sp.nl, sp.closeAt = lineStart+len(dashBoundary)+2, epi, string(nl), lineStart
+		return sp
+	}
+	unclosed := func() splitResult {
+		sp.epi, sp.nl, sp.closeAt = len(body), string(nl), -1
 		return sp
 	}
 	for {
 		// NextPart: read lines until a delimiter line.
 		if pos >= len(body) {
+			if partsRead > 0 {
+				return unclosed(), nil
+			}
 			return sp, fmt.Errorf("mimeproc: multipart: NextPart: %w", io.EOF)
 		}
 		var line []byte
 		if end := bytes.IndexByte(body[pos:], '\n'); end >= 0 {
 			line = body[pos : pos+end+1]
 		} else {
-			// Last line without a newline: only a close delimiter is valid.
+			// Last line without a newline: a close delimiter, or that of a
+			// part cut off before it started.
 			if isFinalBoundary(body[pos:], dashBoundary, nl) {
 				return closeAt(pos, len(body)), nil
+			}
+			if bytes.HasPrefix(body[pos:], dashBoundary) && len(skipLWSP(body[pos+len(dashBoundary):])) == 0 {
+				if partsRead == 0 {
+					sp.preEnd = pos
+				}
+				end := len(body)
+				sp.kidAt = append(sp.kidAt, [2]int{pos, end})
+				if err := fn(textproto.Header{}, body[end:end:end], body[end:]); err != nil {
+					return sp, err
+				}
+				return unclosed(), nil
 			}
 			return sp, fmt.Errorf("mimeproc: multipart: NextPart: %w", io.EOF)
 		}
@@ -603,10 +652,8 @@ func (ps *parser) splitMultipart(body []byte, boundary string, fn func(textproto
 				return sp, fmt.Errorf("mimeproc: multipart: %w", err)
 			}
 			bs := pos + hlen
-			be, next, err := findBodyEnd(body, bs, dashBoundary, nl)
-			if err != nil {
-				return sp, err
-			}
+			be, next := findBodyEnd(body, bs, dashBoundary, nl)
+			sp.kidAt = append(sp.kidAt, [2]int{lineStart, bs})
 			if err := fn(h, body[pos:bs:bs], body[bs:be]); err != nil {
 				return sp, err
 			}
@@ -631,10 +678,10 @@ func (ps *parser) splitMultipart(body []byte, boundary string, fn func(textproto
 
 // findBodyEnd returns the end of the part body starting at bs (the newline
 // before the delimiter is not part of the body) and the offset of the
-// delimiter line that follows it.
-func findBodyEnd(body []byte, bs int, dashBoundary, nl []byte) (end, next int, err error) {
+// delimiter line that follows it; both the end of body when none does.
+func findBodyEnd(body []byte, bs int, dashBoundary, nl []byte) (end, next int) {
 	if bytes.HasPrefix(body[bs:], dashBoundary) && matchAfter(body[bs:], len(dashBoundary)) {
-		return bs, bs, nil // empty body directly followed by the delimiter
+		return bs, bs // empty body directly followed by the delimiter
 	}
 	nlDash := make([]byte, 0, len(nl)+len(dashBoundary))
 	nlDash = append(append(nlDash, nl...), dashBoundary...)
@@ -642,11 +689,11 @@ func findBodyEnd(body []byte, bs int, dashBoundary, nl []byte) (end, next int, e
 	for {
 		i := bytes.Index(body[from:], nlDash)
 		if i < 0 {
-			return 0, 0, fmt.Errorf("mimeproc: multipart body: %w", io.ErrUnexpectedEOF)
+			return len(body), len(body)
 		}
 		at := from + i
 		if matchAfter(body[at:], len(nlDash)) {
-			return at, at + len(nl), nil
+			return at, at + len(nl)
 		}
 		from = at + len(nlDash)
 	}
@@ -720,62 +767,64 @@ func (p *Part) Bytes() ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// prepareBoundaries sets, bottom-up, which parts are unmodified since they
-// were parsed (hdrClean, bodyClean: such a subtree is written from its
-// input bytes; bodyUnmodified has checked it for collisions) and
-// fixes the boundary of every other multipart, so the single pass of write never has to buffer a
-// subtree: a node whose boundary is missing or collides with a line (see
-// strayDelimiter) of its preamble, epilogue or one of its (already fixed)
-// children's serialisation gets a fresh one. The
-// collision check streams each child through a matcher and allocates
-// O(1) regardless of the message size.
+// prepareBoundaries sets which parts are unmodified since they were parsed
+// (hdrClean, bodyClean: such a subtree is written from its input bytes;
+// bodyUnmodified has checked it for collisions) and gives every other
+// multipart whose boundary is missing or collides with a line (see
+// strayDelimiter) a fresh one. The check streams what is to be written through
+// a collisionSink once, whatever the depth, and allocates little regardless of
+// the message size.
 func (p *Part) prepareBoundaries() {
-	defer func() { p.hdrClean = p.headerUnmodified() }()
-	if !p.IsMultipart() {
-		p.wire = ""
-		p.bodyClean = p.bodyUnmodified()
+	p.markClean()
+	if p.bodyClean || !p.IsMultipart() {
 		return
+	}
+	p.write(&collisionSink{})
+	p.renewBoundaries()
+}
+
+// markClean sets hdrClean and bodyClean bottom-up, and gives a multipart
+// without a boundary one.
+func (p *Part) markClean() {
+	for _, c := range p.Children {
+		c.markClean()
+	}
+	p.bodyClean, p.collides = p.bodyUnmodified(), false
+	if !p.bodyClean && p.IsMultipart() {
+		if _, params := p.MediaType(); params["boundary"] == "" {
+			p.newBoundary()
+		}
+	}
+	p.hdrClean = p.headerUnmodified()
+}
+
+// renewBoundaries gives the multiparts that collide a fresh boundary, which
+// no line in them starts with.
+func (p *Part) renewBoundaries() {
+	if p.bodyClean || !p.IsMultipart() {
+		return
+	}
+	if p.collides {
+		p.newBoundary()
+		p.hdrClean = false
 	}
 	for _, c := range p.Children {
-		c.prepareBoundaries()
+		c.renewBoundaries()
 	}
-	if p.bodyClean = p.bodyUnmodified(); p.bodyClean {
-		p.wire = p.Boundary
-		return
-	}
+}
+
+func (p *Part) newBoundary() {
 	mt, params := p.MediaType()
-	boundary := params["boundary"]
-	collides := boundary == ""
-	if !collides {
-		// p's own preamble and epilogue too, and the children one by one:
-		// the only such lines left may be those of nested longer boundaries.
-		d := readDelimiters(p.rawValue("Content-Type"), boundary)
-		m := &lineMatcher{needles: d.needles, lines: make([]int, len(d.needles))}
-		m.check(func(w writer) { w.Write(p.Preamble) })
-		m.check(func(w writer) { w.Write(p.Epilogue) })
-		for _, c := range p.Children {
-			m.check(func(w writer) { c.write(w) })
-		}
-		collides = p.frameCollides(d)
-		for i, needle := range d.needles {
-			collides = collides || m.lines[i] != p.nestedDelimiters(needle)
-		}
+	params["boundary"] = NewBoundary()
+	ct := mime.FormatMediaType(mt, params)
+	if ct == "" || readDelimiters([]byte(ct), params["boundary"]).ambiguous {
+		// Odd parameters: keep only the boundary.
+		ct = mime.FormatMediaType(mt, map[string]string{"boundary": params["boundary"]})
 	}
-	if collides {
-		params["boundary"] = NewBoundary()
-		ct := mime.FormatMediaType(mt, params)
-		if ct == "" || readDelimiters([]byte(ct), params["boundary"]).ambiguous {
-			// Odd parameters: keep only the boundary.
-			ct = mime.FormatMediaType(mt, map[string]string{"boundary": params["boundary"]})
-		}
-		if ct == "" {
-			ct = "multipart/mixed; boundary=" + params["boundary"]
-		}
-		p.Header.Set("Content-Type", ct)
-		p.hdrClean = false
-		boundary = params["boundary"]
+	if ct == "" {
+		ct = "multipart/mixed; boundary=" + params["boundary"]
 	}
-	p.wire = boundary
+	p.Header.Set("Content-Type", ct)
 }
 
 type writer interface {
@@ -801,7 +850,12 @@ func (p *Part) write(w writer) error {
 		_, err := w.Write(p.Body)
 		return err
 	}
+	sink, _ := w.(*collisionSink)
 	if p.bodyClean {
+		if sink != nil {
+			p.orig.emit(sink, false)
+			return nil
+		}
 		_, err := w.Write(p.Raw)
 		return err
 	}
@@ -809,6 +863,14 @@ func (p *Part) write(w writer) error {
 	boundary := params["boundary"]
 	if boundary == "" {
 		return errors.New("mimeproc: multipart without boundary")
+	}
+	delimiter := func() {}
+	if sink != nil {
+		d := readDelimiters(p.rawValue("Content-Type"), boundary)
+		p.collides = p.frameCollides(d)
+		sink.open(d, boundary, &p.collides)
+		defer sink.close()
+		delimiter = sink.delimiter
 	}
 	nl := p.nl
 	if nl == "" {
@@ -824,6 +886,7 @@ func (p *Part) write(w writer) error {
 		if i > 0 {
 			w.WriteString(nl)
 		}
+		delimiter()
 		w.WriteString("--" + boundary + nl)
 		if err := c.write(w); err != nil {
 			return err
@@ -832,6 +895,7 @@ func (p *Part) write(w writer) error {
 	if len(p.Children) > 0 {
 		w.WriteString(nl)
 	}
+	delimiter()
 	_, err := w.WriteString("--" + boundary + "--")
 	tail := p.closeTail
 	if tail == nil || (len(p.Epilogue) > 0 && !bytes.HasSuffix(tail, []byte("\n"))) {
@@ -844,66 +908,182 @@ func (p *Part) write(w writer) error {
 	return err
 }
 
-// lineMatcher counts, for each of its needles (dash-boundaries, see
-// countLines), the lines in the bytes written to it that start with it.
-// Matches span Write calls; the state is O(1).
-type lineMatcher struct {
-	needles [][]byte
-	lines   []int
-	start   []byte // the start of the current line, while it may match
-	skip    bool   // done with this line
+// collisionSink finds the multiparts written to it that have a boundary
+// collision (see frameCollides): every line is matched once, against the
+// needles of all multiparts around it together (needleSet).
+type collisionSink struct {
+	parts []openPart
+	set   needleSet
+	line  []byte // the start of the current line, while it may match
+	skip  bool   // done with this line
+	real  int    // the current line is a delimiter line of parts[real-1]
 }
 
-// check streams one segment, which starts at the start of a line.
-func (m *lineMatcher) check(fn func(writer)) {
-	m.start, m.skip = m.start[:0], false
-	fn(m)
-	m.endLine()
+type openPart struct {
+	own int   // the length of its own dashBoundary
+	hit *bool // it collides
 }
 
-// endLine counts the line start gathered and skips the rest of the line.
-func (m *lineMatcher) endLine() {
-	if !m.skip {
-		for i, needle := range m.needles {
-			if bytes.HasPrefix(m.start, needle) {
-				m.lines[i]++
-			}
-		}
+// open is called where the body of a multipart starts, close where it ends.
+func (s *collisionSink) open(d delimiters, boundary string, hit *bool) {
+	s.parts = append(s.parts, openPart{len(dashBoundary(boundary)), hit})
+	s.set.open(d.needles)
+}
+
+func (s *collisionSink) close() {
+	if !s.skip {
+		s.endLine()
 	}
-	m.start, m.skip = m.start[:0], true
+	s.set.close()
+	s.parts = s.parts[:len(s.parts)-1]
 }
 
-func (m *lineMatcher) Write(b []byte) (int, error) {
+// delimiter is called where a delimiter line of the innermost open multipart
+// starts.
+func (s *collisionSink) delimiter() { s.real = len(s.parts) }
+
+// endLine matches the line start gathered and skips the rest of the line.
+func (s *collisionSink) endLine() {
+	real, longest := s.real-1, 0
+	if real >= 0 {
+		longest = s.parts[real].own // parsers match the longest open boundary
+	}
+	s.set.match(s.line, func(i, n int) bool {
+		if i == real || n < longest {
+			return true
+		}
+		*s.parts[i].hit = true
+		return false // one is enough, however many lines there are
+	})
+	s.line, s.skip, s.real = s.line[:0], true, 0
+}
+
+func (s *collisionSink) Write(b []byte) (int, error) {
 	n := len(b)
 	for len(b) > 0 {
-		if m.skip {
+		if s.skip {
 			i := bytes.IndexAny(b, "\r\n")
 			if i < 0 {
 				return n, nil
 			}
 			b = b[i+1:]
-			m.skip = false
+			s.skip = false
 			continue
 		}
 		c := b[0]
 		b = b[1:]
 		if c == '\n' || c == '\r' {
-			m.endLine()
-			m.skip = false
+			if len(s.line) >= 2 {
+				s.endLine()
+			}
+			s.line, s.skip, s.real = s.line[:0], false, 0
 			continue
 		}
-		m.start = append(m.start, c)
-		if l := len(m.start); l <= 2 && c != '-' {
-			m.start, m.skip = m.start[:0], true
+		s.line = append(s.line, c)
+		if l := len(s.line); l <= 2 && c != '-' {
+			s.line, s.skip = s.line[:0], true
 		} else if l == maxBoundaryLen+2 {
-			m.endLine()
+			s.endLine()
 		}
 	}
 	return n, nil
 }
 
-func (m *lineMatcher) WriteString(s string) (int, error) {
-	return m.Write([]byte(s))
+func (s *collisionSink) WriteString(b string) (int, error) {
+	return s.Write([]byte(b))
+}
+
+// needleSet holds the needles (see delimiters) of the multiparts open around a
+// line, to match its start against all of them at once: the cost of a line
+// does not depend on how many there are. A trie; node 0 is the empty string.
+type needleSet struct {
+	nodes []needleNode
+	marks []needleMark // for each open multipart
+}
+
+type needleNode struct {
+	kids   []needleKid
+	owners []int // the multiparts (by depth, ascending) this is a needle of
+}
+
+type needleKid struct {
+	c  byte
+	to int
+}
+
+type needleMark struct {
+	nodes   int   // how many there were before
+	touched []int // which got a child or an owner
+}
+
+// open adds the needles of a multipart in the ones open.
+func (s *needleSet) open(needles [][]byte) {
+	if len(s.nodes) == 0 {
+		s.nodes = make([]needleNode, 1)
+	}
+	m := needleMark{nodes: len(s.nodes)}
+	for _, needle := range needles {
+		n := 0
+		for _, c := range needle {
+			to := s.nodes[n].next(c)
+			if to == 0 {
+				to = len(s.nodes)
+				s.nodes[n].kids = append(s.nodes[n].kids, needleKid{c, to})
+				m.touched = append(m.touched, n)
+				s.nodes = append(s.nodes, needleNode{})
+			}
+			n = to
+		}
+		s.nodes[n].owners = append(s.nodes[n].owners, len(s.marks))
+		m.touched = append(m.touched, n)
+	}
+	s.marks = append(s.marks, m)
+}
+
+// close removes those of the innermost one.
+func (s *needleSet) close() {
+	depth := len(s.marks) - 1
+	m := s.marks[depth]
+	s.marks = s.marks[:depth]
+	s.nodes = s.nodes[:m.nodes]
+	for _, i := range m.touched {
+		if i < m.nodes {
+			n := &s.nodes[i]
+			n.kids = slices.DeleteFunc(n.kids, func(k needleKid) bool { return k.to >= m.nodes })
+			n.owners = slices.DeleteFunc(n.owners, func(o int) bool { return o >= depth })
+		}
+	}
+}
+
+func (n *needleNode) next(c byte) int {
+	for _, k := range n.kids {
+		if k.c == c {
+			return k.to
+		}
+	}
+	return 0
+}
+
+// match calls keep with the depth of each multipart that has a needle line
+// starts with and that needle's length; false: that needle is no longer
+// looked for.
+func (s *needleSet) match(line []byte, keep func(depth, n int) bool) {
+	if len(s.nodes) == 0 {
+		return
+	}
+	at := 0
+	for i := 0; ; i++ {
+		n := &s.nodes[at]
+		if len(n.owners) > 0 {
+			n.owners = slices.DeleteFunc(n.owners, func(o int) bool { return !keep(o, i) })
+		}
+		if i == len(line) {
+			return
+		}
+		if at = n.next(line[i]); at == 0 {
+			return
+		}
+	}
 }
 
 func NewBoundary() string {
