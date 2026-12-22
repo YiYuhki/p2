@@ -60,6 +60,39 @@ pub fn auth_results(rs: &[Result]) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Keys
+
+/// A new RSA key for signing: the private key (PKCS#8 PEM) and the `p=` value
+/// of its DNS record.
+pub fn generate_key(bits: u32) -> std::result::Result<(String, String), String> {
+    use aws_lc_rs::encoding::AsDer;
+    use aws_lc_rs::rsa::{KeyPair, KeySize};
+    use aws_lc_rs::signature::KeyPair as _;
+    let size = match bits {
+        2048 => KeySize::Rsa2048,
+        3072 => KeySize::Rsa3072,
+        4096 => KeySize::Rsa4096,
+        8192 => KeySize::Rsa8192,
+        _ => return Err(format!("-bits {bits}: must be 2048, 3072, 4096 or 8192")),
+    };
+    let failed = |_| "generating the key failed".to_string();
+    let key = KeyPair::generate(size).map_err(failed)?;
+    let private = key.as_der().map_err(failed)?;
+    let public = key.public_key().as_der().map_err(failed)?;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let text = b64(private.as_ref());
+    let lines: Vec<&str> = (0..text.len())
+        .step_by(64)
+        .map(|i| &text[i..text.len().min(i + 64)])
+        .collect();
+    let pem = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        lines.join("\n")
+    );
+    Ok((pem, b64(public.as_ref())))
+}
+
+// ---------------------------------------------------------------------------
 // Message parsing
 
 /// A raw header field: full bytes (including folding and the final CRLF) and

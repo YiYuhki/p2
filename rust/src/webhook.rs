@@ -424,13 +424,15 @@ pub fn parse_url(u: &str) -> Result<Url, String> {
     } else {
         path.to_string()
     };
-    if auth.is_empty()
-        || auth.contains('@')
-        || path.contains('#')
-        || u.contains(char::is_whitespace)
-    {
+    // (A user name and password go into a header, see `basic_auth`; error
+    // messages must not show them.)
+    let (u, auth) = match auth.rsplit_once('@') {
+        Some((cred, host)) => (u.replacen(cred, "***", 1), host),
+        None => (u.to_string(), auth),
+    };
+    if auth.is_empty() || path.contains('#') || u.contains(char::is_whitespace) {
         return Err(format!(
-            "webhook url {u:?}: needs a host, no credentials, fragment or spaces"
+            "webhook url {u:?}: needs a host, no fragment or spaces"
         ));
     }
     let default_port = if tls { 443 } else { 80 };
@@ -458,6 +460,20 @@ pub fn parse_url(u: &str) -> Result<Url, String> {
         port,
         path,
     })
+}
+
+/// The Authorization header of a URL with `user:password@`.
+fn basic_auth(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let cred = rest.split(['/', '?']).next()?.rsplit_once('@')?.0;
+    let (user, password) = cred.split_once(':').unwrap_or((cred, ""));
+    use base64::Engine;
+    let decode = crate::httpclient::pct;
+    let plain = format!("{}:{}", decode(user), decode(password));
+    Some(format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(plain)
+    ))
 }
 
 /// `scheme://host[:port]` of a webhook URL, for logs: the path and query
@@ -509,7 +525,13 @@ impl HttpTransport {
         Err(last)
     }
 
-    fn exchange(&self, u: &Url, body: &[u8], signature: Option<&Signature>) -> Result<u16, String> {
+    fn exchange(
+        &self,
+        u: &Url,
+        auth: Option<String>,
+        body: &[u8],
+        signature: Option<&Signature>,
+    ) -> Result<u16, String> {
         let host_hdr = if (u.tls && u.port == 443) || (!u.tls && u.port == 80) {
             u.host.clone()
         } else if u.host.contains(':') {
@@ -523,6 +545,9 @@ impl HttpTransport {
             u.path,
             body.len()
         );
+        if let Some(a) = auth {
+            req.push_str(&format!("Authorization: {a}\r\n"));
+        }
         if let Some(sig) = signature {
             req.push_str(&format!(
                 "{TIMESTAMP_HEADER}: {}\r\n{SIGNATURE_HEADER}: {}\r\n",
@@ -591,7 +616,7 @@ impl Transport for HttpTransport {
             Ok(u) => u,
             Err(e) => return PostOutcome::Terminal(e),
         };
-        match self.exchange(&u, body, signature) {
+        match self.exchange(&u, basic_auth(url), body, signature) {
             Ok(code) => classify(code),
             Err(e) => PostOutcome::Retryable(e),
         }
@@ -1090,10 +1115,22 @@ mod tests {
         assert_eq!((u.tls, u.port, u.path.as_str()), (false, 8088, "/"));
         let u = parse_url("http://[::1]:9/h").unwrap();
         assert_eq!((u.host.as_str(), u.port), ("::1", 9));
+        let u = parse_url("https://us%40er:p%3Aw@siem:8443/h").unwrap();
+        assert_eq!(
+            (u.host.as_str(), u.port, u.path.as_str()),
+            ("siem", 8443, "/h")
+        );
+        assert_eq!(
+            basic_auth("https://us%40er:p%3Aw@siem:8443/h").as_deref(),
+            Some("Basic dXNAZXI6cDp3")
+        );
+        assert_eq!(basic_auth("https://siem/a@b"), None);
+        assert_eq!(redacted_url("http://u:p@x/"), "http://x");
+        let e = parse_url("http://u:secret@x/ y").unwrap_err();
+        assert!(!e.contains("secret"), "{e}");
         for bad in [
             "ftp://x/",
             "http://",
-            "http://u:p@x/",
             "http://x/#f",
             "http://x:port/",
             "x/y",

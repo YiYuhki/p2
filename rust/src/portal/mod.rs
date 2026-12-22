@@ -1,12 +1,15 @@
 //! The user-facing web portal. Port of the Go `internal/portal`.
 //!
 //! ```text
-//! GET  /dl/{token}            download gate (alias /d/{token}): streams the file
-//!                             when CLEAN, else a status page (PENDING polls,
-//!                             MALICIOUS/ERROR 403, EXPIRED 410)
-//! GET  /dl/{token}/status     JSON status (polled by the PENDING page)
-//! POST /dl/{token}/auth       OTP login (otp mode)
-//! POST /dl/{token}/logout     end the session
+//! GET  /d/{token}             status page (PENDING polls, CLEAN has the download
+//!                             button, MALICIOUS/ERROR 403, EXPIRED 410)
+//! GET  /d/{token}/status      JSON status (polled by the PENDING page)
+//! POST /d/{token}/download    issues a one-time ticket (CLEAN only), 303 -> file
+//! GET  /d/{token}/file?t=     streams the file once per ticket
+//! POST /d/{token}/auth        OTP login (otp mode)
+//! POST /d/{token}/logout      end the session
+//!      /dl/{token}...         the same: links of earlier Rust versions
+//! GET  /healthz               "ok"
 //! GET  /dlp/{token}           DLP hold review page (admins), see `dlp`
 //! POST /dlp/{token}/release|reject|auth|logout
 //! GET  /dlp/admin[...]        DLP admin dashboard, see `admin`
@@ -14,7 +17,7 @@
 //!
 //! Every response carries the Go `securityHeaders`; HTML pages add a CSP with a
 //! per-request nonce. Cross-site POSTs are rejected (`Sec-Fetch-Site` /
-//! `Origin`). Token lookups are rate limited per client IP, with a separate
+//! `Origin`; strictly for the DLP pages). Token lookups are rate limited per client IP, with a separate
 //! enumeration budget charged on misses.
 
 // Handlers return `Result<_, Response>` so a guard can hand back the exact
@@ -45,23 +48,26 @@ use crate::store::{Store, StoreError};
 
 mod admin;
 mod auth;
+pub mod codes;
 mod dlp;
 mod html;
 mod limiter;
 mod proxy;
 #[cfg(test)]
 mod tests;
+pub mod tickets;
 
 pub use admin::csv_safe;
 pub use auth::{
-    code_message, normalize_email, sign_session, valid_email, verify_session, CodeCheck, CodeStore,
-    Mailer, MemoryCodes, NoopMailer, RecordingMailer, SESSION_COOKIE,
+    code_message, normalize_email, sign_session, valid_email, verify_session, Mailer, NoopMailer,
+    RecordingMailer, SESSION_COOKIE,
 };
+pub use codes::{CodeStore, Limits as OtpLimits, MemoryCodes, RedisCodes};
 pub use dlp::{truncate, truncate_reason, HoldReviewer, StoreHoldReviewer};
 pub use html::html_escape;
 pub use proxy::{bucket_key, parse_nets, Net};
+pub use tickets::{MemoryTickets, RedisTickets, Tickets};
 
-use auth::OtpGuard;
 use auth::{authorize, Guard, Who};
 use html::{esc, fill, Html};
 use limiter::IpLimiter;
@@ -118,6 +124,8 @@ pub struct PortalOptions {
     pub dlp_auditors: Vec<String>,
     /// Used to validate the Origin of POST requests.
     pub public_base_url: String,
+    /// Lifetime of a one-time download ticket.
+    pub ticket_ttl: Duration,
     /// Display time zone of times shown in pages.
     pub tz: crate::config::DisplayZone,
     /// General per-IP lookup budget (`rps <= 0` disables it).
@@ -148,6 +156,7 @@ impl Default for PortalOptions {
             dlp_admins: Vec::new(),
             dlp_auditors: Vec::new(),
             public_base_url: String::new(),
+            ticket_ttl: Duration::from_secs(60),
             tz: Default::default(),
             rate_limit_rps: 5.0,
             rate_limit_burst: 20,
@@ -219,13 +228,19 @@ pub struct Portal {
     pub metrics: Arc<Metrics>,
     pub mailer: Arc<dyn Mailer>,
     pub codes: Arc<dyn CodeStore>,
+    pub tickets: Arc<dyn Tickets>,
     pub holds: Option<Arc<dyn HoldReviewer>>,
     options: Arc<PortalOptions>,
     limiter: Arc<IpLimiter>,
     /// Reverse proxies whose X-Forwarded-For / identity header is trusted.
     trusted_proxies: Arc<Vec<Net>>,
-    otp_guard: Arc<OtpGuard>,
+    /// Throttles the CSV export per user: each one walks up to 50k rows.
+    exports: Arc<crate::ratelimit::Limiter>,
 }
+
+/// Export throttle: a burst, then one per 30 s and user.
+const EXPORT_RPS: f64 = 1.0 / 30.0;
+const EXPORT_BURST: i64 = 3;
 
 impl Portal {
     /// Download-only portal with default options (auth `none`, no DLP pages).
@@ -236,15 +251,15 @@ impl Portal {
             storage,
             metrics,
             mailer: Arc::new(NoopMailer),
-            codes: Arc::new(MemoryCodes::new()),
+            codes: Arc::new(MemoryCodes::default()),
+            tickets: Arc::new(MemoryTickets::new()),
             holds: None,
             limiter: Arc::new(limiter_for(&options)),
             options: Arc::new(options),
             trusted_proxies: Arc::new(Vec::new()),
-            otp_guard: Arc::new(OtpGuard::new(
-                auth::OTP_LOCKOUT_FAILURES,
-                auth::OTP_LOCKOUT_WINDOW,
-            )),
+            exports: Arc::new(
+                crate::ratelimit::Limiter::new(EXPORT_RPS, EXPORT_BURST).expect("positive rate"),
+            ),
         }
     }
 
@@ -255,14 +270,6 @@ impl Portal {
     pub fn with_trusted_proxies(mut self, proxies: &[String]) -> Result<Self, String> {
         self.trusted_proxies = Arc::new(parse_nets(proxies)?);
         Ok(self)
-    }
-
-    /// Per-address OTP lockout: after `max_failures` wrong codes within
-    /// `window` (across re-sent codes) the address is locked for the rest of
-    /// the window; no code is accepted or sent meanwhile. Defaults: 10 / 1h.
-    pub fn with_otp_lockout(mut self, max_failures: u32, window: Duration) -> Self {
-        self.otp_guard = Arc::new(OtpGuard::new(max_failures, window));
-        self
     }
 
     /// Replaces the options (and rebuilds the rate limiter from them).
@@ -281,6 +288,12 @@ impl Portal {
     /// Sets the OTP code store (default: in-memory).
     pub fn with_codes(mut self, codes: Arc<dyn CodeStore>) -> Self {
         self.codes = codes;
+        self
+    }
+
+    /// Sets the download ticket store (default: in-memory).
+    pub fn with_tickets(mut self, tickets: Arc<dyn Tickets>) -> Self {
+        self.tickets = tickets;
         self
     }
 
@@ -327,10 +340,12 @@ const MAX_FORM_BYTES: usize = 64 * 1024;
 /// Builds the portal router.
 pub fn router(state: impl Into<Portal>) -> Router {
     let state: Portal = state.into();
-    let mut r = Router::new();
-    for p in ["/dl", "/d"] {
+    let mut r = Router::new().route("/healthz", get(|| async { "ok" }));
+    for p in ["/d", "/dl"] {
         r = r
-            .route(&format!("{p}/{{token}}"), get(download))
+            .route(&format!("{p}/{{token}}"), get(page))
+            .route(&format!("{p}/{{token}}/download"), post(download))
+            .route(&format!("{p}/{{token}}/file"), get(file))
             .route(&format!("{p}/{{token}}/status"), get(status))
             .route(&format!("{p}/{{token}}/auth"), post(auth_post))
             .route(&format!("{p}/{{token}}/logout"), post(logout));
@@ -395,11 +410,47 @@ async fn security_headers(req: Request, next: Next) -> Response {
 /// Rejects cross-site form posts (CSRF). Modern browsers send Sec-Fetch-Site;
 /// older ones are checked via Origin. Requests carrying neither (non-browser
 /// clients) are allowed.
+///
+/// The DLP endpoints (hold release/reject, the dashboard's decisions, login and
+/// logout) change security-relevant state, so they get the strict check
+/// instead: the browser must vouch for the request or send an Origin equal to
+/// the public_base_url origin; the Host header does not count.
 async fn check_origin(State(st): State<Portal>, req: Request, next: Next) -> Response {
-    if req.method() == Method::POST && !same_origin(&st.options.public_base_url, req.headers()) {
-        return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
+    if req.method() == Method::POST {
+        let base = &st.options.public_base_url;
+        let ok = if req.uri().path().starts_with("/dlp/") {
+            strict_same_origin(base, req.headers())
+        } else {
+            same_origin(base, req.headers())
+        };
+        if !ok {
+            return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
+        }
     }
     next.run(req).await
+}
+
+/// `scheme://host[:port]` of an absolute URL, lower-cased ("" when unparsable).
+fn url_origin(u: &str) -> String {
+    let host = url_host(u);
+    match u.split_once("://") {
+        Some((scheme, _)) if !host.is_empty() => {
+            format!("{}://{host}", scheme.to_ascii_lowercase())
+        }
+        _ => String::new(),
+    }
+}
+
+pub(crate) fn strict_same_origin(public_base_url: &str, h: &HeaderMap) -> bool {
+    let hv = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).unwrap_or("");
+    match hv("sec-fetch-site") {
+        // "none": started by the user, cannot be forged by another site.
+        "same-origin" | "none" => return true,
+        "" => {}
+        _ => return false,
+    }
+    let origin = url_origin(hv("origin"));
+    !origin.is_empty() && origin == url_origin(public_base_url)
 }
 
 /// Host[:port] of an absolute URL, lower-cased ("" when unparsable).
@@ -597,7 +648,7 @@ fn throttled(st: &Portal, as_json: bool, retry_after: &'static str) -> Response 
 /// else an identical 404 for every unknown token.
 pub(crate) fn miss(st: &Portal, r: &Req, as_json: bool) -> Response {
     if !st.limiter.allow_fail(&r.ip) {
-        eprintln!("portal: token enumeration throttled ip={}", r.ip);
+        tracing::warn!(ip = %r.ip, "portal: token enumeration throttled");
         return throttled(st, as_json, "30");
     }
     st.metrics
@@ -667,7 +718,12 @@ pub(crate) fn render_page(_st: &Portal, code: StatusCode, d: PageData) -> Respon
             r#"<span class="badge">검사 중</span>
   <h1>보안 검사가 진행 중입니다</h1>
   <p><span class="spinner"></span>현재 첨부파일의 악성코드 검사가 진행 중입니다. (예상 소요시간: 약 10초)</p>
-  <p>검사가 끝나면 이 페이지가 자동으로 갱신되고 다운로드가 시작됩니다.</p>"#,
+  <p>검사가 끝나면 이 페이지가 자동으로 갱신됩니다.</p>"#,
+        ),
+        "CLEAN" => Html::raw(
+            r#"<span class="badge">안전</span>
+  <h1>검증이 완료된 안전한 파일입니다</h1>
+  <p>악성코드 검사에서 위협이 발견되지 않았습니다.</p>"#,
         ),
         "MALICIOUS" => {
             let mut h = Html::raw(
@@ -772,6 +828,12 @@ pub(crate) fn render_page(_st: &Portal, code: StatusCode, d: PageData) -> Respon
   </form>"#
             ))
         }
+        "PENDING" | "CLEAN" => Html::raw(format!(
+            r#"<form method="post" action="{base}/download">
+    <button id="dl" type="submit"{}>다운로드</button>
+  </form>"#,
+            if d.state == "CLEAN" { "" } else { " disabled" }
+        )),
         _ => Html::default(),
     };
 
@@ -894,14 +956,17 @@ async fn lookup(st: &Portal, r: &Req, token: &str, as_json: bool) -> Result<Atta
         .get_attachment_by_token_hash(&sha256_hex(token.as_bytes()))
         .await
     {
-        Ok(a) => Ok(a),
+        Ok(a) => {
+            st.metrics.portal_requests.with_label_values(&["ok"]).inc();
+            Ok(a)
+        }
         Err(StoreError::NotFound) => Err(miss(st, r, as_json)),
         Err(e) => {
             st.metrics
                 .portal_requests
                 .with_label_values(&["error"])
                 .inc();
-            eprintln!("portal: lookup failed: {e}");
+            tracing::error!(err = %e, "portal: lookup failed");
             Err(fail(
                 st,
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -920,7 +985,7 @@ fn attachment_guard(base: String, a: &Attachment) -> Guard {
     }
 }
 
-async fn download(State(st): State<Portal>, Path(token): Path<String>, req: Request) -> Response {
+async fn page(State(st): State<Portal>, Path(token): Path<String>, req: Request) -> Response {
     let r = Req::read(&st, req).await;
     let base = link_base(&r, &token);
     let a = match lookup(&st, &r, &token, false).await {
@@ -932,27 +997,88 @@ async fn download(State(st): State<Portal>, Path(token): Path<String>, req: Requ
         Err(resp) => return resp,
     };
     let state = effective_status(&a.status, a.expires_at);
-    if state != Status::Clean {
-        let code = match state {
-            Status::Pending => StatusCode::OK,
-            Status::Expired => StatusCode::GONE,
-            _ => StatusCode::FORBIDDEN,
-        };
-        if state != Status::Pending {
-            st.metrics
-                .portal_requests
-                .with_label_values(&["denied"])
-                .inc();
+    let code = match state {
+        Status::Pending | Status::Clean => StatusCode::OK,
+        Status::Expired => StatusCode::GONE,
+        Status::Malicious | Status::Error => StatusCode::FORBIDDEN,
+    };
+    let mut d = PageData::state(state.as_str());
+    d.base = base;
+    d.size = a.size;
+    d.expires = st.fmt_time(a.expires_at, true);
+    d.filename = a.filename;
+    d.threat_name = a.threat_name;
+    d.can_logout = !user.is_empty() && st.options.auth_mode == AuthMode::Otp;
+    d.user = user;
+    render_page(&st, code, d)
+}
+
+/// Issues the ticket for one download of a CLEAN file.
+async fn download(State(st): State<Portal>, Path(token): Path<String>, req: Request) -> Response {
+    let r = Req::read(&st, req).await;
+    let base = link_base(&r, &token);
+    let a = match lookup(&st, &r, &token, false).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = authorize(&st, &r, &attachment_guard(base.clone(), &a), false).await {
+        return resp;
+    }
+    if effective_status(&a.status, a.expires_at) != Status::Clean {
+        return redirect(&base); // the page for the current state
+    }
+    match st.tickets.issue(&a.id, st.options.ticket_ttl).await {
+        Ok(t) => redirect(&format!("{base}/file?t={t}")),
+        Err(e) => {
+            tracing::error!(err = %e, "portal: issue ticket");
+            fail(
+                &st,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                false,
+                MSG_TEMP_ERROR,
+            )
         }
-        let mut d = PageData::state(state.as_str());
-        d.base = base;
-        d.filename = a.filename.clone();
-        d.size = a.size;
-        d.threat_name = a.threat_name.clone();
-        d.expires = st.fmt_time(a.expires_at, true);
-        d.can_logout = !user.is_empty() && st.options.auth_mode == AuthMode::Otp;
-        d.user = user;
-        return render_page(&st, code, d);
+    }
+}
+
+/// Streams the file, once per ticket.
+async fn file(State(st): State<Portal>, Path(token): Path<String>, req: Request) -> Response {
+    let r = Req::read(&st, req).await;
+    let base = link_base(&r, &token);
+    let a = match lookup(&st, &r, &token, false).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let user = match authorize(&st, &r, &attachment_guard(base.clone(), &a), false).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let internal = |msg| fail(&st, StatusCode::INTERNAL_SERVER_ERROR, false, msg);
+    // (A ticket is URL-safe text: nothing else is worth asking for.)
+    let ticket = r.query_value("t");
+    let id = match st.tickets.redeem(ticket).await {
+        Ok(id) if well_formed(ticket) => id,
+        Ok(_) => None,
+        Err(e) => {
+            tracing::error!(err = %e, "portal: redeem ticket");
+            None
+        }
+    };
+    if id.as_deref() != Some(a.id.as_str()) {
+        return redirect(&base); // expired or used: the page gives another one
+    }
+    // The verdict must still be CLEAN at the moment of transfer: the row was
+    // loaded before the ticket was redeemed, and a rescan may have changed it
+    // (or the link expired) since.
+    let a = match st.store.get_attachment(&a.id).await {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::error!(id = %a.id, err = %e, "portal: reload attachment");
+            return internal(MSG_TEMP_ERROR);
+        }
+    };
+    if effective_status(&a.status, a.expires_at) != Status::Clean {
+        return redirect(&base);
     }
 
     // Stream the object (never buffered whole). The first chunk is read
@@ -969,42 +1095,38 @@ async fn download(State(st): State<Portal>, Path(token): Path<String>, req: Requ
     let (first, rest) = match opened {
         Ok(x) => x,
         Err(e) => {
-            st.metrics
-                .portal_requests
-                .with_label_values(&["error"])
-                .inc();
-            eprintln!("portal: open object attachment={}: {e}", a.id);
-            return fail(
-                &st,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                false,
-                "파일을 불러오지 못했습니다.",
-            );
+            tracing::error!(attachment = %a.id, err = %e, "portal: open object");
+            return internal("파일을 불러오지 못했습니다.");
         }
     };
-
-    if let Err(e) = st
-        .store
-        .record_download(crate::model::DownloadEvent {
-            attachment_id: a.id.clone(),
-            user: user.clone(),
-            remote_ip: r.ip.clone(),
-            user_agent: r.user_agent(),
-            at: Utc::now(),
-        })
-        .await
-    {
-        eprintln!("portal: record download: {e}");
-    }
-    st.metrics.portal_requests.with_label_values(&["ok"]).inc();
-
-    let attachment_id = a.id.clone();
     let expected = u64::try_from(a.size).ok();
     let body = futures_util::stream::iter(first).chain(rest);
-    let body = exact_length(body, expected).inspect(move |c| {
-        if let Err(e) = c {
-            eprintln!("portal: download aborted attachment={attachment_id}: {e}");
+    let body = Box::pin(exact_length(body, expected));
+    let (store, id) = (st.store.clone(), a.id.clone());
+    let event = crate::model::DownloadEvent {
+        attachment_id: a.id.clone(),
+        user,
+        remote_ip: r.ip.clone(),
+        user_agent: r.user_agent(),
+        at: Utc::now(),
+    };
+    let body = finished(body, move |res| match res {
+        Ok(()) => {
+            let working = crate::shutdown::global().enter();
+            tokio::spawn(async move {
+                let _working = working;
+                let (user, ip) = (event.user.clone(), event.remote_ip.clone());
+                let event = crate::model::DownloadEvent {
+                    at: Utc::now(),
+                    ..event
+                };
+                if let Err(e) = store.record_download(event).await {
+                    tracing::warn!(err = %e, "portal: record download");
+                }
+                tracing::info!(attachment = %id, user = %user, ip = %ip, "portal: downloaded");
+            });
         }
+        Err(e) => tracing::warn!(attachment = %id, err = %e, "portal: stream interrupted"),
     });
     let mut resp = Response::new(Body::from_stream(body));
     let h = resp.headers_mut();
@@ -1027,6 +1149,57 @@ async fn download(State(st): State<Portal>, Path(token): Path<String>, req: Requ
         HeaderValue::from_static("default-src 'none'; sandbox"),
     );
     resp
+}
+
+type Chunk = std::io::Result<axum::body::Bytes>;
+
+/// Passes `s` through and calls `done` once with how it ended: with the last
+/// chunk, an error, or when the client went away before that. Each chunk waits
+/// until the next one is there, so the last is only sent when all of the
+/// object has been read and found good.
+fn finished<S>(
+    s: S,
+    done: impl FnOnce(Result<(), String>) + Send,
+) -> impl futures_util::Stream<Item = Chunk> + Send
+where
+    S: futures_util::Stream<Item = Chunk> + Send + Unpin,
+{
+    struct Done<F: FnOnce(Result<(), String>)>(Option<F>);
+    impl<F: FnOnce(Result<(), String>)> Done<F> {
+        fn call(&mut self, r: Result<(), String>) {
+            if let Some(f) = self.0.take() {
+                f(r);
+            }
+        }
+    }
+    impl<F: FnOnce(Result<(), String>)> Drop for Done<F> {
+        fn drop(&mut self) {
+            self.call(Err("the client closed the connection".into()));
+        }
+    }
+    let start = (s, None::<axum::body::Bytes>, Done(Some(done)), false);
+    futures_util::stream::unfold(start, |(mut s, mut held, mut done, over)| async move {
+        if over {
+            return None;
+        }
+        loop {
+            match s.next().await {
+                Some(Ok(c)) => {
+                    if let Some(prev) = held.replace(c) {
+                        return Some((Ok(prev), (s, held, done, false)));
+                    }
+                }
+                Some(Err(e)) => {
+                    done.call(Err(e.to_string()));
+                    return Some((Err(e), (s, None, done, true)));
+                }
+                None => {
+                    done.call(Ok(()));
+                    return held.take().map(|c| (Ok(c), (s, None, done, true)));
+                }
+            }
+        }
+    })
 }
 
 async fn status(State(st): State<Portal>, Path(token): Path<String>, req: Request) -> Response {

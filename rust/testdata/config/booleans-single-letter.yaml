@@ -1,0 +1,4 @@
+upstream: {addr: "mail.test:25", starttls: y, insecure_skip_verify: N}
+dkim: {strip_original: n}
+smtp: {accepted_domains: [corp.test]}
+internal_api: {token: internal-token-0123456789}

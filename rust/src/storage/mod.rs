@@ -1,7 +1,6 @@
 //! Object storage for quarantined attachments and held messages. Port of the Go
-//! `internal/storage`: an async `Storage` trait, a filesystem backend, and an
-//! at-rest AES-256-GCM encryption wrapper. (S3/MinIO lands with the object-store
-//! client wiring.)
+//! `internal/storage`: an async `Storage` trait, a filesystem backend, an
+//! S3 / MinIO backend and an at-rest AES-256-GCM encryption wrapper.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -10,11 +9,15 @@ use async_trait::async_trait;
 use axum::body::Bytes;
 use futures_util::stream::{self, Stream, StreamExt};
 
+mod creds;
 pub mod encrypt;
 pub mod fs;
+pub mod s3;
+mod sigv4;
 
 pub use encrypt::Encryptor;
 pub use fs::Fs;
+pub use s3::S3;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum StorageError {
@@ -76,11 +79,28 @@ pub trait Storage: Send + Sync {
     async fn remove_stale_uploads(&self, _before: std::time::SystemTime) -> Result<usize> {
         Ok(0)
     }
-    /// Backend type ("fs"; "fs+aes-gcm" when encrypted at rest), published
+    /// Backend type ("fs", "s3"; "fs+aes-gcm" when encrypted at rest), published
     /// in analysis jobs.
     fn kind(&self) -> &str;
     fn bucket(&self) -> &str;
     async fn ping(&self) -> Result<()>;
+}
+
+/// The configured storage, without encryption.
+pub async fn open(cfg: &crate::config::Storage) -> Result<Arc<dyn Storage>> {
+    if cfg.kind != "s3" {
+        return Ok(Arc::new(Fs::new(cfg.dir()).await?));
+    }
+    let c = &cfg.s3;
+    let s3 = S3::open(s3::Options {
+        endpoint: c.endpoint.clone(),
+        region: c.region.clone(),
+        bucket: c.bucket.clone(),
+        access_key: c.access_key.clone(),
+        secret_key: c.secret_key.clone(),
+        use_ssl: c.use_ssl,
+    });
+    Ok(Arc::new(s3.await?))
 }
 
 /// Stores the objects of one message: what makes them durable is done once for
@@ -114,7 +134,7 @@ impl<'a> Batch<'a> {
     pub async fn abort(self) {
         for k in &self.keys {
             if let Err(e) = self.s.delete(k).await {
-                eprintln!("storage: cleanup: delete object {k}: {e}");
+                tracing::warn!(key = %k, err = %e, "storage: cleanup: delete object");
             }
         }
     }

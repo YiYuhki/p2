@@ -1,0 +1,18 @@
+upstream: {addr: "mail.test:25"}
+smtp:
+  accepted_domains:
+  - Example.COM
+  - "sub.example.com"
+dlp:
+  min_counts: {kr.rrn: 3, "card": 0x10}
+  disabled: []
+  exempt_senders: [A@Corp.test,]
+  rules:
+  - id: org.a
+    name: A
+    pattern: 'A-\d+'
+    severity: medium
+    context: [x, "y z"]
+    min_count: 2
+  - {id: org.b, name: B, pattern: B, severity: low}
+internal_api: {token: internal-token-0123456789}

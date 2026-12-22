@@ -675,7 +675,7 @@ impl Janitor {
             .list_expired_holds(now, 500)
             .await
             .unwrap_or_else(|e| {
-                eprintln!("janitor: list expired holds: {e}");
+                tracing::error!(err = %e, "janitor: list expired holds");
                 st.errors += 1;
                 Vec::new()
             });
@@ -697,8 +697,14 @@ impl Janitor {
         if let Some(r) = self.audit_retention.filter(|d| !d.is_zero()) {
             let cutoff = now - chrono::Duration::from_std(r).unwrap_or(chrono::Duration::days(365));
             match self.store.prune_audit_events(cutoff).await {
-                Ok(n) => st.pruned = n,
-                Err(e) => eprintln!("janitor: prune audit events: {e}"),
+                Ok(n) => {
+                    st.pruned = n;
+                    if n > 0 {
+                        let older_than = crate::logging::nanos(r);
+                        tracing::info!(rows = n, older_than, "janitor: pruned audit events");
+                    }
+                }
+                Err(e) => tracing::error!(err = %e, "janitor: prune audit events"),
             }
         }
         st
@@ -719,8 +725,8 @@ impl Janitor {
                 uploads = now + STALE_UPLOAD;
                 match self.storage.remove_stale_uploads(now - STALE_UPLOAD).await {
                     Ok(0) => {}
-                    Ok(n) => eprintln!("janitor: removed {n} unfinished upload(s)"),
-                    Err(e) => eprintln!("janitor: unfinished uploads: {e}"),
+                    Ok(n) => tracing::info!(files = n, "janitor: removed unfinished uploads"),
+                    Err(e) => tracing::error!(err = %e, "janitor: unfinished uploads"),
                 }
             }
             tokio::select! {

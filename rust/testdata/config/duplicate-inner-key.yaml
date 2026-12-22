@@ -1,0 +1,3 @@
+upstream:
+  addr: "mail.test:25"
+  addr: "other.test:25"

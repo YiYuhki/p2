@@ -150,13 +150,13 @@ fn sighup_reloads_the_policy_under_open_sessions() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_secmail"))
         .arg("-config")
         .arg(&path)
-        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let log = Arc::new(Mutex::new(String::new()));
-    let (err, sink) = (child.stderr.take().unwrap(), log.clone());
+    let (out, sink) = (child.stdout.take().unwrap(), log.clone());
     std::thread::spawn(move || {
-        for line in BufReader::new(err).lines().map_while(Result::ok) {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
             *sink.lock().unwrap() += &(line + "\n");
         }
     });
@@ -186,7 +186,8 @@ fn sighup_reloads_the_policy_under_open_sessions() {
     hup(&gw);
     wait_for("reload", &log, || count("config reloaded") == 1);
     assert!(policy().contains(r#""High":"notify""#), "{}", policy());
-    let warned = "need a restart to take effect: portal.link_ttl\n";
+    let warned =
+        r#""msg":"changed settings need a restart to take effect","settings":["portal.link_ttl"]}"#;
     assert_eq!(count(warned), 1, "{}", log.lock().unwrap());
     assert_eq!(c.cmd("RCPT TO:<b@ext.org>"), 250);
     assert_eq!(c.cmd("DATA"), 354);

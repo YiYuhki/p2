@@ -1,0 +1,22 @@
+upstream: {addr: "mail.test:25"}
+webhook:
+  secret: |
+    line one # not a comment
+      indented
+    last
+redis:
+  password: >-
+    folded
+    text
+
+    second
+dlp:
+  rules:
+    - id: org.code
+      severity: high
+      name: |-
+        조직 코드
+      pattern: >-
+        CODE-\d{4}
+smtp: {accepted_domains: [corp.test]}
+internal_api: {token: internal-token-0123456789}

@@ -1,0 +1,6 @@
+upstream: {addr: "mail.test:25"}
+redis: {password: "pa$$word$1 ${ not-a-ref} $HOME"}
+webhook: {secret: "${GWTEST_UNSET:-de:fault}"}   # ${GWTEST_IN_COMMENT}
+portal: {auth: {session_secret: '${GWTEST_SET}#${GWTEST_EMPTY:-e}'}}
+smtp: {accepted_domains: [corp.test]}
+internal_api: {token: internal-token-0123456789}

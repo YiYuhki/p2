@@ -21,15 +21,15 @@ pub struct AppState {
 pub struct Readiness {
     pub store: Arc<dyn crate::store::Store>,
     pub storage: Arc<dyn crate::storage::Storage>,
-    pub queue: Arc<dyn crate::queue::Queue>,
 }
 
 /// Limit on each readiness check.
 const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Builds the ops router: `/metrics` (Prometheus text), `/healthz`
-/// (liveness: the process serves HTTP) and `/readyz` (readiness: the store,
-/// object storage and queue answer; 503 with the failing ones otherwise).
+/// (liveness: the process serves HTTP) and `/readyz` (readiness: the store and
+/// the object storage answer; 503 with the failing ones otherwise). Not the
+/// queue: mail is accepted without it, and analyzed once it is back.
 pub fn ops_router(state: AppState) -> Router {
     Router::new()
         .route("/metrics", get(metrics_handler))
@@ -51,14 +51,9 @@ async fn ready_handler(State(state): State<AppState>) -> impl IntoResponse {
     }
     let mut checks = serde_json::Map::new();
     if let Some(r) = &state.ready {
-        let (db, st, q) = tokio::join!(
-            check(r.store.ping()),
-            check(r.storage.ping()),
-            check(r.queue.ping())
-        );
+        let (db, st) = tokio::join!(check(r.store.ping()), check(r.storage.ping()));
         checks.insert("database".into(), db.into());
         checks.insert("storage".into(), st.into());
-        checks.insert("queue".into(), q.into());
     }
     let ok = checks.values().all(|v| v == "ok");
     (
@@ -93,8 +88,9 @@ pub const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// Time a client has to send a whole request body (bodies are small: form
 /// posts and JSON, at most a few hundred KiB). See [`buffer_body`].
 pub const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-/// Hard limit on one connection (long downloads included).
-pub const MAX_CONNECTION_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// How long a client may take none of a response it is being sent. A download
+/// that makes progress has no limit.
+pub const WRITE_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// TLS handshake limit.
 const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -145,6 +141,9 @@ pub struct ServeOptions {
     /// Peers not subject to `max_per_ip` (trusted reverse proxies, which
     /// carry many clients' connections).
     pub per_ip_exempt: Vec<crate::portal::Net>,
+    /// Once true, no connection is accepted any more, idle ones are closed
+    /// and requests being answered (downloads) are finished.
+    pub stop: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl Default for ServeOptions {
@@ -152,13 +151,14 @@ impl Default for ServeOptions {
         ServeOptions {
             max_per_ip: MAX_HTTP_CONNECTIONS_PER_IP,
             per_ip_exempt: Vec::new(),
+            stop: None,
         }
     }
 }
 
 /// Serves `router` over plain HTTP until the listener fails.
 pub async fn serve(listener: tokio::net::TcpListener, router: Router) -> std::io::Result<()> {
-    serve_with(listener, router, None, ServeOptions::default()).await
+    serve_with(vec![listener], router, None, ServeOptions::default()).await
 }
 
 /// Serves `router` over HTTPS.
@@ -167,7 +167,7 @@ pub async fn serve_tls(
     router: Router,
     cfg: std::sync::Arc<rustls::ServerConfig>,
 ) -> std::io::Result<()> {
-    serve_with(listener, router, Some(cfg), ServeOptions::default()).await
+    serve_with(vec![listener], router, Some(cfg), ServeOptions::default()).await
 }
 
 /// The per-IP accounting key: IPv4 address, or the /64 of an IPv6 one.
@@ -215,13 +215,28 @@ impl Drop for IpSlot {
     }
 }
 
+/// The next connection of any of `listeners`, and which it was.
+async fn accept(
+    listeners: &[tokio::net::TcpListener],
+) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    std::future::poll_fn(|cx| {
+        for l in listeners {
+            if let std::task::Poll::Ready(r) = l.poll_accept(cx) {
+                return std::task::Poll::Ready(r);
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
 /// Accept loop shared by HTTP and HTTPS: bounded connection count overall
 /// and per client address, TLS handshakes in their own tasks (under the
-/// same caps), header-read timeout and a maximum connection age. The client
-/// address is exposed to handlers as `ConnectInfo<SocketAddr>` (per-IP
-/// limits).
+/// same caps), header-read timeout and a limit on stalled responses. The
+/// client address is exposed to handlers as `ConnectInfo<SocketAddr>`
+/// (per-IP limits). Returns once told to stop and the last connection ended.
 pub async fn serve_with(
-    listener: tokio::net::TcpListener,
+    listeners: Vec<tokio::net::TcpListener>,
     router: Router,
     tls: Option<std::sync::Arc<rustls::ServerConfig>>,
     opts: ServeOptions,
@@ -229,16 +244,27 @@ pub async fn serve_with(
     let tls = tls.map(tokio_rustls::TlsAcceptor::from);
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_HTTP_CONNECTIONS));
     let per_ip: PerIp = Arc::default();
+    let (never, stop) = tokio::sync::watch::channel(false);
+    let mut stop = opts.stop.clone().unwrap_or(stop);
     loop {
-        let (sock, addr) = match listener.accept().await {
+        let conn = tokio::select! {
+            c = accept(&listeners) => c,
+            _ = stop.wait_for(|s| *s) => break,
+        };
+        let (sock, addr) = match conn {
             Ok(x) => x,
-            Err(_) => {
+            Err(e) => {
+                tracing::warn!(err = %e, "http: accept");
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 continue;
             }
         };
+        let rejected = |reason: &str| {
+            tracing::warn!(reason, remote = %addr, "connection rejected: limit reached");
+        };
         let Ok(permit) = slots.clone().try_acquire_owned() else {
             drop(sock); // over capacity: shed load
+            rejected("max_connections");
             continue;
         };
         let ip_slot =
@@ -249,31 +275,102 @@ pub async fn serve_with(
                     Some(s) => Some(s),
                     None => {
                         drop(sock); // this address already holds its share
+                        rejected("max_connections_per_ip");
                         continue;
                     }
                 }
             };
         let app = router.clone();
         let tls = tls.clone();
+        let stop = stop.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let _ip_slot = ip_slot;
             match tls {
-                None => serve_conn(sock, addr, app).await,
+                None => serve_conn(sock, addr, app, stop).await,
                 Some(acc) => {
                     if let Ok(Ok(s)) =
                         tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(sock)).await
                     {
-                        serve_conn(s, addr, app).await;
+                        serve_conn(s, addr, app, stop).await;
                     }
                 }
             }
         });
     }
+    drop((listeners, never));
+    let all = MAX_HTTP_CONNECTIONS as u32;
+    let _ = slots.acquire_many(all).await;
+    Ok(())
 }
 
-async fn serve_conn<I>(io: I, addr: std::net::SocketAddr, app: Router)
-where
+/// Fails once the client has taken nothing for [`WRITE_STALL_TIMEOUT`].
+struct StallLimit<I> {
+    io: I,
+    stalled: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<I> StallLimit<I> {
+    fn check<T>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        r: std::task::Poll<std::io::Result<T>>,
+    ) -> std::task::Poll<std::io::Result<T>> {
+        use std::future::Future;
+        if r.is_ready() {
+            self.stalled = None;
+            return r;
+        }
+        let limit = || Box::pin(tokio::time::sleep(WRITE_STALL_TIMEOUT));
+        let timer = self.stalled.get_or_insert_with(limit);
+        timer
+            .as_mut()
+            .poll(cx)
+            .map(|()| Err(std::io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl<I: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for StallLimit<I> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for StallLimit<I> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let r = std::pin::Pin::new(&mut self.io).poll_write(cx, buf);
+        self.check(cx, r)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let r = std::pin::Pin::new(&mut self.io).poll_flush(cx);
+        self.check(cx, r)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let r = std::pin::Pin::new(&mut self.io).poll_shutdown(cx);
+        self.check(cx, r)
+    }
+}
+
+async fn serve_conn<I>(
+    io: I,
+    addr: std::net::SocketAddr,
+    app: Router,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     use tower_service::Service;
@@ -286,8 +383,17 @@ where
     let conn = hyper::server::conn::http1::Builder::new()
         .timer(hyper_util::rt::TokioTimer::new())
         .header_read_timeout(HEADER_READ_TIMEOUT)
-        .serve_connection(hyper_util::rt::TokioIo::new(io), svc);
-    let _ = tokio::time::timeout(MAX_CONNECTION_AGE, conn).await;
+        .serve_connection(
+            hyper_util::rt::TokioIo::new(StallLimit { io, stalled: None }),
+            svc,
+        );
+    let mut conn = std::pin::pin!(conn);
+    tokio::select! {
+        _ = &mut conn => return,
+        _ = stop.wait_for(|s| *s) => {}
+    }
+    conn.as_mut().graceful_shutdown();
+    let _ = conn.await;
 }
 
 #[cfg(test)]
@@ -318,21 +424,6 @@ mod tests {
         assert!(m.contains("secmail_inbound_messages_total"));
     }
 
-    struct DownQueue;
-    #[async_trait::async_trait]
-    impl crate::queue::Queue for DownQueue {
-        async fn enqueue(
-            &self,
-            _j: crate::model::Job,
-            _p: crate::queue::Priority,
-        ) -> Result<(), String> {
-            Err("down".into())
-        }
-        async fn ping(&self) -> Result<(), String> {
-            Err("down".into())
-        }
-    }
-
     #[tokio::test]
     async fn readyz_checks_dependencies_healthz_does_not() {
         let dir = std::env::temp_dir().join(format!("secmail-ready-{}", uuid::Uuid::new_v4()));
@@ -341,14 +432,17 @@ mod tests {
                 .await
                 .unwrap(),
         );
+        let gone = dir.with_extension("gone");
+        let down = crate::storage::Fs::new(gone.to_str().unwrap()).await;
+        let down: Arc<dyn crate::storage::Storage> = Arc::new(down.unwrap());
+        std::fs::remove_dir_all(&gone).unwrap();
         let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::Memory::new());
-        let start = |queue: Arc<dyn crate::queue::Queue>| {
+        let start = |storage: Arc<dyn crate::storage::Storage>| {
             let app = ops_router(AppState {
                 metrics: Arc::new(Metrics::new()),
                 ready: Some(Readiness {
                     store: store.clone(),
-                    storage: storage.clone(),
-                    queue,
+                    storage,
                 }),
             });
             async move {
@@ -360,21 +454,15 @@ mod tests {
                 addr
             }
         };
-        let addr = start(Arc::new(crate::queue::Memory::new())).await;
+        let addr = start(storage).await;
         let r = get_path(&addr, "/readyz").await;
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-        assert!(
-            r.contains(r#""database":"ok""#) && r.contains(r#""queue":"ok""#),
-            "{r}"
-        );
+        assert!(r.ends_with(r#"{"database":"ok","storage":"ok"}"#), "{r}");
 
-        let addr = start(Arc::new(DownQueue)).await;
+        let addr = start(down).await;
         let r = get_path(&addr, "/readyz").await;
         assert!(r.starts_with("HTTP/1.1 503"), "{r}");
-        assert!(
-            r.contains(r#""queue":"fail""#) && r.contains(r#""storage":"ok""#),
-            "{r}"
-        );
+        assert!(r.ends_with(r#"{"database":"ok","storage":"fail"}"#), "{r}");
         // Liveness is independent of dependencies.
         assert!(get_path(&addr, "/healthz")
             .await
@@ -526,7 +614,7 @@ mod tests {
         let n = s.read(&mut buf).await.unwrap();
         assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"));
         // Keep-alive: the connection now idles. It must not hold its slot for
-        // MAX_CONNECTION_AGE, only until the next request's header deadline.
+        // ever, only until the next request's header deadline.
         let t0 = tokio::time::Instant::now();
         let n = tokio::time::timeout(
             HEADER_READ_TIMEOUT + std::time::Duration::from_secs(5),
@@ -593,8 +681,9 @@ mod tests {
         let opts = ServeOptions {
             max_per_ip: 1,
             per_ip_exempt: crate::portal::parse_nets(&["127.0.0.1".into()]).unwrap(),
+            stop: None,
         };
-        tokio::spawn(serve_with(l, app, None, opts));
+        tokio::spawn(serve_with(vec![l], app, None, opts));
         let _a = connect_from("127.0.0.1", addr).await;
         let _b = connect_from("127.0.0.2", addr).await;
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -611,9 +700,9 @@ mod tests {
         let addr = l.local_addr().unwrap();
         let opts = ServeOptions {
             max_per_ip: 0,
-            per_ip_exempt: Vec::new(),
+            ..Default::default()
         };
-        tokio::spawn(serve_with(l, app, None, opts));
+        tokio::spawn(serve_with(vec![l], app, None, opts));
         let mut held = Vec::new();
         for _ in 0..MAX_HTTP_CONNECTIONS_PER_IP + 8 {
             held.push(connect_from("127.0.0.1", addr).await);
@@ -621,6 +710,77 @@ mod tests {
         for (i, s) in held.into_iter().enumerate() {
             assert!(!refused(s).await, "connection {} refused", i + 1);
         }
+    }
+
+    /// Told to stop, the server closes idle connections, takes no new ones,
+    /// and finishes the response it is sending before it returns.
+    #[tokio::test]
+    async fn stops_after_the_responses_being_sent() {
+        let part = || async { Ok::<_, std::io::Error>(vec![b'x'; 1 << 20]) };
+        let slow = move || async move {
+            use futures_util::StreamExt;
+            let s = futures_util::stream::iter(0..32).then(move |_| async move {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                part().await
+            });
+            axum::body::Body::from_stream(s)
+        };
+        let app = Router::new()
+            .route("/slow", get(slow))
+            .route("/", get(|| async { "ok" }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let opts = ServeOptions {
+            stop: Some(rx),
+            ..Default::default()
+        };
+        let server = tokio::spawn(serve_with(vec![l], app, None, opts));
+        let mut idle = tokio::net::TcpStream::connect(addr).await.unwrap();
+        idle.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut b = [0u8; 1024];
+        assert!(idle.read(&mut b).await.unwrap() > 0);
+        let mut busy = tokio::net::TcpStream::connect(addr).await.unwrap();
+        busy.write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(busy.read(&mut b[..1]).await.unwrap() > 0);
+        tx.send(true).unwrap();
+        assert_eq!(idle.read(&mut b).await.unwrap(), 0, "closed");
+        assert!(!server.is_finished());
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+        let mut all = Vec::new();
+        busy.read_to_end(&mut all).await.unwrap();
+        let body = all.iter().filter(|c| **c == b'x').count();
+        assert!(body >= 32 << 20, "{body}");
+        assert!(all.ends_with(b"0\r\n\r\n"));
+        server.await.unwrap().unwrap();
+    }
+
+    /// A client that reads nothing any more is given up, one that goes on
+    /// reading (slower than any limit on the whole) is not.
+    #[tokio::test(start_paused = true)]
+    async fn only_stalled_responses_are_cut_off() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let mut io = StallLimit {
+            io: server,
+            stalled: None,
+        };
+        let write = tokio::spawn(async move {
+            let t0 = tokio::time::Instant::now();
+            let r = io.write_all(&[0u8; 10 * 1024]).await;
+            (r.map_err(|e| e.kind()), t0.elapsed())
+        });
+        let mut b = [0u8; 1024];
+        for _ in 0..5 {
+            tokio::time::sleep(WRITE_STALL_TIMEOUT / 2 + WRITE_STALL_TIMEOUT / 4).await;
+            client.read_exact(&mut b).await.unwrap();
+        }
+        let (r, took) = write.await.unwrap();
+        assert_eq!(r, Err(std::io::ErrorKind::TimedOut));
+        assert!(took > WRITE_STALL_TIMEOUT * 4, "{took:?}");
     }
 
     #[test]

@@ -70,14 +70,31 @@ where
     loop {
         match handler.handle(v).await {
             Ok(()) => return,
-            Err(HandlerError::Permanent(_)) => {
+            Err(HandlerError::Permanent(e)) => {
+                tracing::warn!(
+                    attachment = %v.attachment_id,
+                    err = %e,
+                    "results: permanent verdict error, dead-lettering"
+                );
                 dead_letter();
                 return;
             }
-            Err(HandlerError::Transient(_)) => {
+            Err(HandlerError::Transient(e)) => {
                 if attempt >= MAX_DELIVER_TRIES {
+                    tracing::error!(
+                        attachment = %v.attachment_id,
+                        attempts = attempt,
+                        err = %e,
+                        "results: apply verdict failed after retries; stale-job sweep will re-queue"
+                    );
                     return;
                 }
+                tracing::warn!(
+                    attachment = %v.attachment_id,
+                    attempt,
+                    err = %e,
+                    "results: apply verdict failed, retrying"
+                );
                 sleep(retry_backoff(attempt)).await;
                 attempt += 1;
             }

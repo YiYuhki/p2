@@ -18,7 +18,9 @@ use serde_json::Value as Json;
 use std::time::Duration;
 use tokio::time::timeout;
 use tokio_postgres::types::ToSql;
-use tokio_postgres::{NoTls, Row};
+use tokio_postgres::Row;
+
+mod dsn;
 
 use super::{EventFilter, Page, Result, Store, StoreError};
 use crate::model::{
@@ -216,22 +218,33 @@ impl Postgres {
         .await
     }
 
+    /// Reports what is wrong with a DSN, without connecting.
+    pub fn check_dsn(dsn: &str) -> std::result::Result<(), String> {
+        let r = dsn::parse(dsn).map(|_| ());
+        r.map_err(|e| format!("postgres: parse dsn: {e}"))
+    }
+
     /// Like [`Self::connect`] with the full pool settings
     /// (`database.max_conns`, `min_conns`, `conn_max_lifetime`).
     pub async fn connect_with(dsn: &str, opts: PoolOptions) -> std::result::Result<Self, String> {
-        let mut cfg: tokio_postgres::Config = dsn
-            .parse()
-            .map_err(|e| format!("postgres: parse dsn: {e}"))?;
+        let parsed = dsn::parse(dsn).map_err(|e| format!("postgres: parse dsn: {e}"))?;
+        let mut cfg = parsed.config;
+        let mut opts = opts;
+        if opts.max_conns == 0 {
+            opts.max_conns = parsed.pool_max_conns.unwrap_or(0);
+        }
+        if opts.min_conns == 0 {
+            opts.min_conns = parsed.pool_min_conns.unwrap_or(0);
+        }
         // A hung database must fail calls, not stall mail processing: bound
         // connecting and every statement unless the DSN says otherwise.
         if cfg.get_connect_timeout().is_none() {
             cfg.connect_timeout(Duration::from_secs(10));
         }
-        if cfg.get_options().is_none() {
-            cfg.options(format!(
-                "-c statement_timeout={}",
-                STATEMENT_TIMEOUT.as_millis()
-            ));
+        let given = cfg.get_options().unwrap_or("").to_string();
+        if pg_option_of(&given, "statement_timeout").is_none() {
+            let ms = STATEMENT_TIMEOUT.as_millis();
+            cfg.options(format!("{given} -c statement_timeout={ms}").trim_start());
         }
         let limit = match cfg.get_options().and_then(dsn_statement_timeout) {
             // 0 lifts the server's limit; a dead connection still needs one.
@@ -247,9 +260,12 @@ impl Postgres {
                 .keepalives_interval(Duration::from_secs(10))
                 .keepalives_retries(3);
         }
-        let mgr = Manager::from_config(
+        let mgr = Manager::from_connect(
             cfg,
-            NoTls,
+            dsn::Opener {
+                tls: parsed.tls,
+                plain_fallback: parsed.plain_fallback,
+            },
             ManagerConfig {
                 recycling_method: RecyclingMethod::Fast,
             },
@@ -1595,6 +1611,7 @@ mod tests {
     use super::*;
     use chrono::Duration;
     use serde_json::json;
+    use tokio_postgres::NoTls;
 
     struct TestDb {
         store: Postgres,
@@ -2379,16 +2396,16 @@ mod tests {
         let Some(db) = TestDb::new().await else {
             return;
         };
-        let host = db
-            .dsn
-            .split_whitespace()
-            .find_map(|p| p.strip_prefix("host="))
-            .unwrap();
-        let proxy = crate::testproxy::Proxy::start(&format!("{host}:5432")).await;
+        let part = |k: &str| db.dsn.split_whitespace().find_map(|p| p.strip_prefix(k));
+        let server = format!(
+            "{}:{}",
+            part("host=").unwrap(),
+            part("port=").unwrap_or("5432")
+        );
+        let proxy = crate::testproxy::Proxy::start(&server).await;
         let (addr, port) = proxy.addr.split_once(':').unwrap();
-        let dsn = db
-            .dsn
-            .replace(&format!("host={host}"), &format!("host={addr} port={port}"));
+        // (Without TLS: the proxy looks for the text of statements.)
+        let dsn = format!("{} host={addr} port={port} sslmode=disable", db.dsn);
         let mut s = Postgres::connect(&format!("{dsn} options='-c search_path={}'", db.schema), 2)
             .await
             .unwrap();

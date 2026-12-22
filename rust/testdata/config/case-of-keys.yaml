@@ -1,0 +1,4 @@
+Upstream: {addr: "mail.test:25"}
+upstream: {Addr: "mail.test:25", addr: "real.test:25"}
+smtp: {accepted_domains: [corp.test]}
+internal_api: {token: internal-token-0123456789}
