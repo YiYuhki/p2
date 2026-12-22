@@ -2106,14 +2106,20 @@ Content-Disposition: attachment; filename=\"fwd{k}.eml\"\r\nContent-Transfer-Enc
         let eml = nested_eml(5, size, pii);
         let z = build_zip(&[("mail/fwd.eml", &eml)]);
         let s = crate::dlp::Scanner::new(crate::dlp::Options::default()).unwrap();
+        // The bound is relative to one level scanned just before, so a busy
+        // machine slows both: read once per level, five levels cost
+        // about as much as one; doubling per level costs over 10 times it.
+        let one = build_zip(&[("mail/fwd.eml", &nested_eml(1, size, pii))]);
+        let t = std::time::Instant::now();
+        s.scan_message(&mail_with("a.zip", "application/zip", &one));
+        let max = t.elapsed() * 4;
         let t = std::time::Instant::now();
         let rep = s.scan_message(&mail_with("a.zip", "application/zip", &z));
         let took = t.elapsed();
         assert!(has_rrn(&rep), "{:?}", rep.findings);
         assert!(rep.incomplete.is_empty(), "{:?}", rep.incomplete);
         assert!(rep.uninspectable.is_empty(), "{:?}", rep.uninspectable);
-        let max = std::time::Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 3 });
-        assert!(took < max, "{took:?}");
+        assert!(took < max, "{took:?}, limit {max:?}");
         // The same messages attached directly (mimeproc's own expansion).
         let t = std::time::Instant::now();
         let rep = s.scan_message(&mail_with("fwd.eml", "message/rfc822", &eml));
