@@ -1,0 +1,28 @@
+From: Alice <alice@example.org>
+To: bob@example.com
+Subject: Outlook
+Date: Mon, 21 Dec 2026 10:00:00 +0900
+Message-ID: <o1@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/alternative;
+	boundary="----=_NextPart_000_0012_01DB1234.56789AB0"
+X-Mailer: Microsoft Outlook 16.0
+
+This is a multipart message in MIME format.
+
+------=_NextPart_000_0012_01DB1234.56789AB0
+Content-Type: text/plain;
+	charset="us-ascii"
+Content-Transfer-Encoding: 7bit
+
+Hi
+
+------=_NextPart_000_0012_01DB1234.56789AB0
+Content-Type: text/html;
+	charset="us-ascii"
+Content-Transfer-Encoding: quoted-printable
+
+<html><body><p>Hi</p></body></html>
+
+------=_NextPart_000_0012_01DB1234.56789AB0--
+

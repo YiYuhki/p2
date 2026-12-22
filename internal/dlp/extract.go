@@ -836,9 +836,15 @@ func isMediaPath(n string) bool {
 }
 
 // Element local names that end a line / cell in OOXML, HWPX and ODF.
+// Numeric containers are cells too: a chart cache's points and values
+// (<c:numCache>/<c:strCache> of <c:pt><c:v>4503</c:v></c:pt>...) and an
+// ODF cell (also a covered one), so adjacent numbers never run together
+// into one (a card number, say).
 var xmlBreak = map[string]string{
 	"p": "\n", "si": "\n", "row": "\n", "tr": "\n", "br": "\n", "h": "\n",
-	"c": cellSep, "tc": cellSep, "tab": "\t", "table-cell": cellSep,
+	"line-break": "\n", "lineBreak": "\n", "cr": "\n",
+	"c": cellSep, "tc": cellSep, "tab": "\t", "table-cell": cellSep, "covered-table-cell": cellSep,
+	"pt": cellSep, "v": cellSep,
 }
 
 func xmlText(sb *strings.Builder, b []byte) {
@@ -857,7 +863,8 @@ func xmlText(sb *strings.Builder, b []byte) {
 				sb.WriteString(s)
 			}
 		case xml.StartElement:
-			if t.Name.Local == "br" || t.Name.Local == "tab" {
+			switch t.Name.Local {
+			case "br", "tab", "s": // <text:s/> is ODF's run of spaces
 				sb.WriteString(" ")
 			}
 		}

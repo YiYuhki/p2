@@ -17,18 +17,17 @@ func FuzzParse(f *testing.F) {
 		"Content-Transfer-Encoding: base64\r\n\r\n!!!!notbase64!!!!",
 		"Subject: =?utf-8?B?bad==?=\r\n\r\n",
 		strings.Repeat("A:", 1000),
+		"Content-Type: multipart/mixed; boundary=b\r\n\r\npre\r\n\r\n--b\r\n\r\nx\r\n--b--",
+		"Content-Type: multipart/related; boundary=R\n\n\n--R\nContent-Type: multipart/alternative; boundary=R0\n\n--R0\n\np\n--R0--\n--R \n\nz\n--R--\nepi",
 	}
 	for _, s := range seeds {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, raw []byte) {
-		root, err := Parse(raw)
-		if err != nil {
-			return // rejecting malformed input is fine; it must not panic
-		}
-		// A successfully parsed message must be re-serialisable without panic.
-		if _, err := root.Bytes(); err != nil {
-			return
+		// Rejecting malformed input is fine; it must not panic. A
+		// successfully parsed message is written back byte-identically.
+		if msg := roundTripProblem(raw); msg != "" {
+			t.Fatal(msg)
 		}
 	})
 }
