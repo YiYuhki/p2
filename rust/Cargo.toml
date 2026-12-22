@@ -50,6 +50,14 @@ zip = { version = "9.10.0", default-features = false, features = ["deflate-flate
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 serde_ignored = "0.1.14"
 bytes = "1.12.2"
+rustix = { version = "1.1.7", features = ["process", "fs", "event", "time"] }
+png = "0.18.1"
+zune-jpeg = { version = "0.5.17", default-features = false, features = ["std"] }
+gif = { version = "0.14.2", default-features = false }
+image-webp = "0.2.5"
+weezl = "0.1.12"
+md-5 = "0.11.0"
+aes = "0.8.4"
 
 [dev-dependencies]
 getrandom = { version = "0.4.3", features = ["sys_rng"] }
