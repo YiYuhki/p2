@@ -30,6 +30,12 @@ func conformance(t *testing.T, s Store) {
 	if err := s.CreateMessage(ctx, msg, []*model.Attachment{a1, a2}); err != nil {
 		t.Fatal(err)
 	}
+	// Leave nothing that will later expire in a shared test database.
+	t.Cleanup(func() {
+		for _, a := range []*model.Attachment{a1, a2} {
+			_ = s.MarkExpired(context.Background(), a.ID, now)
+		}
+	})
 
 	m, err := s.GetMessage(ctx, msg.ID)
 	if err != nil || len(m.RcptTo) != 2 || m.RcptTo[1] != "u2@example.com" {
@@ -210,7 +216,7 @@ func TestPostgresConformance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-running migrations: %v", err)
 	}
-	defer p.Close()
+	t.Cleanup(p.Close) // after the conformance cleanups (LIFO)
 	conformance(t, p)
 	holdConformance(t, p)
 	paginationConformance(t, p)
@@ -237,6 +243,9 @@ func paginationConformance(t *testing.T, s Store) {
 			RcptTo: []string{"x@ext.org"}, Findings: json.RawMessage(`{}`), CreatedAt: at, ExpiresAt: at.Add(time.Hour)}); err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() {
+			_ = s.DecideHold(context.Background(), hid, model.HoldExpired, "test", "cleanup", at)
+		})
 		if err := s.RecordDLPEvent(ctx, &model.DLPEvent{ID: eid, MailFrom: "a@ex.org", RcptTo: []string{"x@ext.org"},
 			Action: "notify", Severity: "low", Findings: json.RawMessage(`{}`), At: at}); err != nil {
 			t.Fatal(err)
