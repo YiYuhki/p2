@@ -283,6 +283,9 @@ impl Extractor<'_> {
             if name == "mimetype" {
                 continue; // already checked by is_office_package
             }
+            if is_package_internal(&name) {
+                continue; // printer settings, embedded fonts, caches: no user content
+            }
             let xml = name.ends_with(".xml") || name.ends_with(".rels");
             if xml && text_full {
                 continue;
@@ -386,6 +389,19 @@ pub fn xml_text(out: &mut String, b: &[u8]) {
         }
     }
     out.push_str(&decode_entities(rest));
+}
+
+/// Office package parts that carry no user content (printer settings, font
+/// binaries, LibreOffice caches). Everything else that is not XML is
+/// extracted or reported; macros (`vbaProject.bin`) stay reported.
+fn is_package_internal(lower_name: &str) -> bool {
+    let base = lower_name.rsplit('/').next().unwrap_or(lower_name);
+    (lower_name.contains("printersettings/") && base.ends_with(".bin"))
+        || ((lower_name.contains("/fonts/") || lower_name.starts_with("fonts/"))
+            && [".odttf", ".ttf", ".otf", ".fntdata", ".eot"]
+                .iter()
+                .any(|e| base.ends_with(e)))
+        || base == "layout-cache"
 }
 
 #[cfg(test)]
@@ -670,5 +686,17 @@ Content-Transfer-Encoding: base64\r\n\r\n{b64}\r\n--B--\r\n"
         z[c + 8] |= 1;
         let rep = s.scan_message(&mail_with("e.zip", "application/zip", &z));
         assert!(rep.has_encrypted(), "{rep:?}");
+    }
+
+    #[test]
+    fn package_internal_parts_are_not_uninspectable() {
+        assert!(is_package_internal(
+            "xl/printersettings/printersettings1.bin"
+        ));
+        assert!(is_package_internal("word/fonts/font1.odttf"));
+        assert!(is_package_internal("layout-cache"));
+        assert!(!is_package_internal("xl/vbaproject.bin"));
+        assert!(!is_package_internal("word/embeddings/oleobject1.bin"));
+        assert!(!is_package_internal("fonts/secret.csv"));
     }
 }
