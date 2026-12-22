@@ -1446,6 +1446,11 @@ fn card_spans(s: &str) -> Vec<(usize, usize)> {
             i += 1;
         }
     }
+    let layouts: Vec<Vec<usize>> = CARD_LAYOUTS
+        .iter()
+        .map(|l| l.to_vec())
+        .chain((2..=7).filter(|&x| x != 4).map(|x| vec![4, 4, 4, x]))
+        .collect();
     let mut out = Vec::new();
     let mut c = 0;
     while c < runs.len() {
@@ -1467,9 +1472,11 @@ fn card_spans(s: &str) -> Vec<(usize, usize)> {
             if (13..=19).contains(&len(k)) && valid_card(&s[chain[k].0..chain[k].1]) {
                 return Some(1);
             }
-            let mut layouts: Vec<Vec<usize>> = CARD_LAYOUTS.iter().map(|l| l.to_vec()).collect();
-            layouts.extend((2..=7).filter(|&x| x != 4).map(|x| vec![4, 4, 4, x]));
-            for l in layouts {
+            // Every grouped layout starts with a 4-digit group.
+            if len(k) != 4 {
+                return None;
+            }
+            for l in layouts.iter() {
                 let n = l.len();
                 if k + n > chain.len() || (0..n).any(|g| len(k + g) != l[g]) {
                     continue;

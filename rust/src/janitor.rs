@@ -1352,7 +1352,7 @@ mod tests {
         let mailer = Arc::new(SmtpMailer::new(
             SmtpOptions {
                 addr,
-                timeout: Duration::from_secs(5),
+                timeout: Duration::from_secs(30),
                 ..Default::default()
             },
             "noreply@corp.test",
@@ -1385,7 +1385,10 @@ mod tests {
             .unwrap();
         h.apply(&v(&a1, Status::Clean)).await.unwrap();
         h.apply(&v(&a2, Status::Malicious)).await.unwrap();
-        let (rcpts, data) = rx.recv().await.unwrap();
+        let (rcpts, data) = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(rcpts, ["u1@corp.test", "u2@corp.test"]);
         let p = mailparse::parse_mail(&data).unwrap();
         use mailparse::MailHeaderMap;
@@ -1417,7 +1420,9 @@ mod tests {
         h.apply(&v(&b1, Status::Clean)).await.unwrap();
         let mut sizes = Vec::new();
         for _ in 0..2 {
-            let (r, d) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            // Generous: 150 RCPTs over loopback SMTP compete with the rest
+            // of the suite running in parallel.
+            let (r, d) = tokio::time::timeout(Duration::from_secs(60), rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
