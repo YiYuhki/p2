@@ -948,12 +948,10 @@ impl Part {
             .collect()
     }
 
-    /// The lowercase Content-Transfer-Encoding ("" when absent).
+    /// The Content-Transfer-Encoding mechanism ("" when absent): its first
+    /// token, lowercased (see [`cte_token`]).
     fn cte(&self) -> String {
-        self.header("content-transfer-encoding")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
+        cte_token(&self.header("content-transfer-encoding").unwrap_or_default())
     }
 
     /// uuencode used as a transfer encoding (not a registered CTE, but
@@ -965,10 +963,36 @@ impl Part {
         )
     }
 
-    /// Body with the transfer encoding removed. Multipart (and opaque)
-    /// entities are returned raw: `mailparse` is never run on them.
+    /// No Content-Type field (or an empty one): RFC 2045 text/plain, and to
+    /// Thunderbird untyped text, whose raw lines it scans for embedded files
+    /// whatever the transfer encoding says.
+    pub(crate) fn is_untyped(&self) -> bool {
+        !self.digest_child
+            && !self
+                .header("content-type")
+                .is_some_and(|v| !v.trim().is_empty())
+    }
+
+    /// The transfer encoding is one this gateway decodes (identity,
+    /// base64, quoted-printable, uuencode). Anything else leaves the body
+    /// undecodable: a text leaf under it is handled as an attachment.
+    pub(crate) fn is_decodable_cte(&self) -> bool {
+        matches!(
+            self.cte().as_str(),
+            "" | "7bit" | "8bit" | "binary" | "base64" | "quoted-printable"
+        ) || self.is_uuencoded_cte()
+    }
+
+    /// Body with the transfer encoding removed, as leniently as Thunderbird
+    /// decodes it (see [`decode_base64_lenient`], [`decode_qp_lenient`]).
+    /// Multipart (and opaque) entities, and unknown transfer encodings, are
+    /// returned raw.
     pub fn decode_body(&self) -> Vec<u8> {
-        if self.is_uuencoded_cte() && self.opaque.is_none() && !self.is_multipart() {
+        let mt = self.media_type().0;
+        if self.opaque.is_some() || self.is_multipart() || mt.starts_with("multipart/") {
+            return self.body.clone();
+        }
+        if self.is_uuencoded_cte() {
             // One entity, one attachment: no block limit needed here.
             let (blocks, _) = encoded_blocks(&self.body, usize::MAX);
             let uu: Vec<EncodedBlock> = blocks
@@ -978,48 +1002,36 @@ impl Part {
             if !uu.is_empty() {
                 return uu.into_iter().flat_map(|b| b.data).collect();
             }
-        }
-        let Some(lb) = self.leaf_bytes() else {
             return self.body.clone();
-        };
-        match mailparse::parse_mail(&lb) {
-            Ok(m) => m.get_body_raw().unwrap_or_else(|_| self.body.clone()),
-            Err(_) => self.body.clone(),
+        }
+        match self.cte().as_str() {
+            "base64" => decode_base64_lenient(&self.body),
+            "quoted-printable" => decode_qp_lenient(&self.body),
+            _ => self.body.clone(),
         }
     }
 
     /// Body decoded to UTF-8 text using the declared charset (None for
     /// multiparts or an undecodable body).
     pub fn text(&self) -> Option<String> {
-        mailparse::parse_mail(&self.leaf_bytes()?)
-            .ok()?
-            .get_body()
-            .ok()
-    }
-
-    /// A self-contained single-part entity for `mailparse`: a synthesized,
-    /// non-multipart Content-Type plus the first Content-Transfer-Encoding.
-    /// None for multiparts, so `mailparse`'s multipart recursion is unreachable.
-    fn leaf_bytes(&self) -> Option<Vec<u8>> {
-        let (mt, mut params) = self.media_type();
-        if self.opaque.is_some() || self.is_multipart() || mt.starts_with("multipart/") {
+        if self.opaque.is_some() || self.is_multipart() {
             return None;
         }
-        // Only the charset steers decoding; other parameters (names with
-        // quoted ';') could be split differently by mailparse.
+        self.charset_text(&self.decode_body())
+    }
+
+    /// `data` (a decoded body) as text in the entity's declared charset, as
+    /// [`Part::text`] reads it (None for multiparts).
+    fn charset_text(&self, data: &[u8]) -> Option<String> {
+        let (mt, mut params) = self.media_type();
+        if mt.starts_with("multipart/") {
+            return None;
+        }
         params.retain(|k, _| k == "charset");
-        let mut out = Vec::with_capacity(self.body.len() + 128);
-        if mt != "message/rfc822" || self.header("content-type").is_some() {
-            out.extend_from_slice(
-                format!("Content-Type: {}\r\n", format_media_type(&mt, &params)).as_bytes(),
-            );
-        }
-        if let Some(cte) = self.header("content-transfer-encoding") {
-            out.extend_from_slice(format!("Content-Transfer-Encoding: {cte}\r\n").as_bytes());
-        }
-        out.extend_from_slice(b"\r\n");
-        out.extend_from_slice(&self.body);
-        Some(out)
+        let mut leaf =
+            format!("Content-Type: {}\r\n\r\n", format_media_type(&mt, &params)).into_bytes();
+        leaf.extend_from_slice(data);
+        mailparse::parse_mail(&leaf).ok()?.get_body().ok()
     }
 
     fn make_multipart_mixed(&mut self) {
@@ -1303,6 +1315,100 @@ fn valid_media_type(mt: &str) -> bool {
     }
 }
 
+/// The mechanism of a Content-Transfer-Encoding value: its first token,
+/// lowercased, cut at `;`, `,`, whitespace or `(` (clients read
+/// "base64; x", "base64 (c)" and "base64," as base64).
+pub(crate) fn cte_token(v: &str) -> String {
+    let v = v.trim_start();
+    let end = v
+        .find(|c: char| c == ';' || c == ',' || c == '(' || c.is_whitespace())
+        .unwrap_or(v.len());
+    v[..end].to_ascii_lowercase()
+}
+
+/// Base64 decoded as leniently as Thunderbird: characters outside the
+/// alphabet are skipped, a '=' (anywhere, also mid-stream) ends the
+/// current quantum, whose complete bytes are kept, and a partial final
+/// quantum is decoded as far as it goes (missing padding). Never fails.
+pub(crate) fn decode_base64_lenient(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len() * 3 / 4 + 3);
+    let (mut acc, mut n) = (0u32, 0u32);
+    let flush = |acc: u32, n: u32, out: &mut Vec<u8>| {
+        // n sextets hold n*6/8 whole bytes.
+        let v = acc << (6 * (4 - n));
+        let bytes = [(v >> 16) as u8, (v >> 8) as u8, v as u8];
+        out.extend_from_slice(&bytes[..(n as usize * 6 / 8)]);
+    };
+    for &c in b {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                if n > 0 {
+                    flush(acc, n, &mut out);
+                }
+                (acc, n) = (0, 0);
+                continue;
+            }
+            _ => continue,
+        };
+        acc = (acc << 6) | v as u32;
+        n += 1;
+        if n == 4 {
+            flush(acc, n, &mut out);
+            (acc, n) = (0, 0);
+        }
+    }
+    if n > 0 {
+        flush(acc, n, &mut out);
+    }
+    out
+}
+
+/// Quoted-printable decoded leniently: "=XX" (hex, either case) is the
+/// byte, "=" followed by optional spaces or tabs and a line break (or the
+/// end) is a soft line break, and anything else, an invalid "=" sequence
+/// or a raw byte, passes through literally. Never fails.
+pub(crate) fn decode_qp_lenient(b: &[u8]) -> Vec<u8> {
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c != b'=' {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if let (Some(h), Some(l)) = (
+            b.get(i + 1).and_then(|&x| hex(x)),
+            b.get(i + 2).and_then(|&x| hex(x)),
+        ) {
+            out.push(h << 4 | l);
+            i += 3;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < b.len() && matches!(b[j], b' ' | b'\t') {
+            j += 1;
+        }
+        if j == b.len() {
+            i = j;
+        } else if b[j] == b'\n' {
+            i = j + 1;
+        } else if b[j] == b'\r' {
+            i = j + 1 + usize::from(b.get(j + 1) == Some(&b'\n'));
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // uuencode / yEnc / BinHex in text bodies
 //
@@ -1337,6 +1443,54 @@ pub(crate) struct EncodedBlock {
     /// The decoded file (uuencode, yEnc) or, for BinHex, which is not
     /// decoded here, the block's text from its marker line on.
     pub(crate) data: Vec<u8>,
+    /// The block is in its format, not prose Thunderbird would decode all
+    /// the same: uuencode whose data lines mostly have the length their
+    /// length character announces and that ends with a "`" or "end" line;
+    /// yEnc with line=, size= and name= closed by "=yend"; BinHex with the
+    /// full "BinHex 4.0)" marker and its data between two ':'.
+    pub(crate) well_formed: bool,
+}
+
+/// State of a block [`encoded_blocks`] is reading.
+struct OpenBlock {
+    b: EncodedBlock,
+    /// uuencode: data lines, and those of the announced length.
+    lines: usize,
+    fit: usize,
+    /// uuencode: the last data line was "`" (a zero-length line).
+    backtick: bool,
+    /// BinHex: the opening ':' was seen.
+    colon: bool,
+}
+
+impl OpenBlock {
+    /// The finished block (None when it decoded to nothing): `closed` is
+    /// whether its closing line ("end", "=yend", the second ':') was read.
+    fn finish(mut self, closed_by_end: bool) -> Option<EncodedBlock> {
+        let b = &mut self.b;
+        if b.data.is_empty() {
+            return None;
+        }
+        b.well_formed = match b.kind {
+            EncodedKind::Uu => {
+                self.lines > 0 && self.fit * 2 > self.lines && (closed_by_end || self.backtick)
+            }
+            _ => b.well_formed && closed_by_end,
+        };
+        Some(self.b)
+    }
+}
+
+/// A uuencoded data line has the length its length character announces
+/// (give or take two characters: some encoders add a checksum character,
+/// transports strip trailing spaces).
+fn uu_line_fits(t: &[u8]) -> bool {
+    let Some(&first) = t.first() else {
+        return false;
+    };
+    let n = (first.wrapping_sub(b' ') & 63) as usize;
+    let want = 1 + n.div_ceil(3) * 4;
+    t.len().abs_diff(want) <= 2
 }
 
 /// Put in front of every line Thunderbird would open an attachment at (see
@@ -1479,79 +1633,101 @@ fn trim_eol(l: &[u8]) -> &[u8] {
 /// recognises and runs to the line that closes it in Thunderbird
 /// (uuencode: see [`uu_end_line`]; yEnc: "=yend"; BinHex: the second ':'),
 /// the next begin line or the end of the text. Lines are decoded leniently
-/// (see [`uu_decode_line`]). A file may be empty. The offset of the first
-/// begin line beyond `max`, if any, comes back too. Linear.
+/// (see [`uu_decode_line`]). A block that decodes to nothing is left out
+/// (and does not count against `max`). The offset of the first begin line
+/// beyond `max`, if any, comes back too. Linear.
 pub(crate) fn encoded_blocks(data: &[u8], max: usize) -> (Vec<EncodedBlock>, Option<usize>) {
     let mut out: Vec<EncodedBlock> = Vec::new();
     let mut more = None;
     if !may_have_encoded_line(data) {
         return (out, more);
     }
-    let mut cur: Option<EncodedBlock> = None;
-    // BinHex: the opening ':' was seen.
-    let mut colon = false;
+    let mut cur: Option<OpenBlock> = None;
     for_each_line(data, |t, start| {
         if let Some((kind, name)) = encoded_begin(t) {
-            out.extend(cur.take());
+            out.extend(cur.take().and_then(|o| o.finish(false)));
             if out.len() >= max {
                 more = Some(start);
                 return false;
             }
+            let well_formed = match kind {
+                EncodedKind::Uu => false,
+                EncodedKind::Yenc => [" line=", " size=", " name="]
+                    .iter()
+                    .all(|k| t.windows(k.len()).any(|w| w == k.as_bytes())),
+                EncodedKind::BinHex => {
+                    t.starts_with(b"(This file must be converted with BinHex 4.0)")
+                }
+            };
             let mut b = EncodedBlock {
                 kind,
                 name,
                 data: Vec::new(),
+                well_formed,
             };
             if kind == EncodedKind::BinHex {
                 b.data.extend_from_slice(t);
                 b.data.push(b'\n');
             }
-            cur = Some(b);
-            colon = false;
+            cur = Some(OpenBlock {
+                b,
+                lines: 0,
+                fit: 0,
+                backtick: false,
+                colon: false,
+            });
             return true;
         }
-        let Some(b) = cur.as_mut() else {
+        let Some(o) = cur.as_mut() else {
             return true;
         };
-        match b.kind {
+        match o.b.kind {
             EncodedKind::Uu => {
                 if uu_end_line(t) {
                     if t != b"end" {
                         // Thunderbird hands the closing line to the decoder.
-                        uu_decode_line(t, &mut b.data);
+                        uu_decode_line(t, &mut o.b.data);
                     }
-                    out.extend(cur.take());
+                    let end = t.get(..3).is_some_and(|p| p.eq_ignore_ascii_case(b"end"));
+                    out.extend(cur.take().and_then(|o| o.finish(end)));
                 } else {
-                    uu_decode_line(t, &mut b.data);
+                    uu_decode_line(t, &mut o.b.data);
+                    if !t.is_empty() {
+                        o.backtick = t == b"`";
+                        if !o.backtick {
+                            o.lines += 1;
+                            o.fit += usize::from(uu_line_fits(t));
+                        }
+                    }
                 }
             }
             EncodedKind::Yenc => {
                 if t.starts_with(b"=yend") {
-                    out.extend(cur.take());
+                    out.extend(cur.take().and_then(|o| o.finish(true)));
                 } else if !t.starts_with(b"=ypart ") {
-                    y_decode_line(t, &mut b.data);
+                    y_decode_line(t, &mut o.b.data);
                 }
             }
             EncodedKind::BinHex => {
-                b.data.extend_from_slice(t);
-                b.data.push(b'\n');
+                o.b.data.extend_from_slice(t);
+                o.b.data.push(b'\n');
                 let mut rest = t;
-                if !colon {
+                if !o.colon {
                     let Some(i) = t.iter().position(|&c| c == b':') else {
                         return true;
                     };
-                    colon = true;
+                    o.colon = true;
                     rest = &t[i + 1..];
                 }
                 if rest.contains(&b':') {
-                    out.extend(cur.take());
+                    out.extend(cur.take().and_then(|o| o.finish(true)));
                 }
             }
         }
         true
     });
     if more.is_none() {
-        out.extend(cur);
+        out.extend(cur.and_then(|o| o.finish(false)));
     }
     (out, more)
 }
@@ -1573,7 +1749,10 @@ fn uu_decode_line(t: &[u8], out: &mut Vec<u8>) {
         if got >= n {
             break;
         }
-        let c: Vec<u8> = (0..4).map(|i| v(*ch.get(i).unwrap_or(&b'`'))).collect();
+        let mut c = [0u8; 4];
+        for (i, x) in c.iter_mut().enumerate() {
+            *x = v(*ch.get(i).unwrap_or(&b'`'));
+        }
         let bytes = [
             (c[0] << 2) | (c[1] >> 4),
             (c[1] << 4) | (c[2] >> 2),
@@ -2183,12 +2362,23 @@ fn any_blocked_name_in(p: &Part, blocked: &dyn Fn(&str) -> bool, msg_depth: usiz
     }
     if !p.is_multipart()
         && p.opaque.is_none()
-        && p.media_type().0 == "text/plain"
-        && has_encoded_line(&p.decode_body())
+        && p.is_uuencoded_cte()
+        && p.uu_names()
+            .iter()
+            .all(|n| crate::mimeproc::sanitize_filename(n).is_empty())
     {
-        // A line Thunderbird opens an embedded attachment at: it must be
-        // defanged, which breaks a signature (no passthrough).
+        // A uuencoded file whose name cannot be checked.
         return true;
+    }
+    if !p.is_multipart() && p.opaque.is_none() && mt == "text/plain" {
+        // Undecodable text is quarantined whole; a line Thunderbird opens
+        // an embedded attachment at (in any reading of the body) must be
+        // defanged: either breaks a signature (no passthrough).
+        if !p.is_decodable_cte()
+            || (is_defang_target(p) && text_views(p).iter().any(|v| has_encoded_line(v)))
+        {
+            return true;
+        }
     }
     p.children
         .iter()
@@ -2323,7 +2513,12 @@ pub fn extract_with(
     if root.is_multipart() && root.children.is_empty() {
         root.make_multipart_mixed();
     }
-    Ok(ctx.finish())
+    let res = ctx.finish();
+    if res.defanged > 0 || res.signature_removed || !res.attachments.is_empty() {
+        // Rewritten: no kept line may pass for a delimiter.
+        fix_boundary_collisions(root);
+    }
+    Ok(res)
 }
 
 fn walk(p: &mut Part, ctx: &mut Ctx) -> Result<bool, ExtractError> {
@@ -2424,19 +2619,24 @@ fn process_child(c: Part, ctx: &mut Ctx) -> Result<(Option<Part>, bool), Extract
 /// line Thunderbird would open a uuencode, yEnc or BinHex attachment at
 /// gets [`DEFANG_PREFIX`] in front of it (see [`defang_encoded_lines`]),
 /// the rest of the text is left as it is, and the body is re-encoded in its
-/// own transfer encoding (charset untouched). A decoded copy of every
-/// non-empty block is extracted as an attachment named from its begin line,
-/// within the per-message entity budget (the text beyond it goes undecoded
-/// into the overflow blob). Returns true when the body changed.
+/// own transfer encoding (charset untouched). Three readings of the body
+/// are searched ([`text_views`]): the decoded bytes, the raw (still
+/// encoded) lines, which Thunderbird scans in an untyped part whatever the
+/// transfer encoding, and the text in its charset (UTF-7 "+AGI-egin" is
+/// "begin" there). When a begin line only shows in the charset reading,
+/// the body is rewritten as defanged UTF-8 (quoted-printable). A decoded
+/// copy of every non-empty block is extracted as an attachment named from
+/// its begin line, within the per-message entity budget (the text beyond
+/// it goes undecoded into the overflow blob). Returns true when the body
+/// changed.
 fn defang_text(p: &mut Part, ctx: &mut Ctx) -> bool {
-    if p.is_multipart()
-        || p.opaque.is_some()
-        || p.is_uuencoded_cte()
-        || p.media_type().0 != "text/plain"
-    {
+    if !is_defang_target(p) {
         return false;
     }
-    let data = p.decode_body();
+    let views = text_views(p);
+    if !views.iter().any(|v| has_encoded_line(v)) {
+        return false;
+    }
     let mut prefix = DEFANG_PREFIX.to_vec();
     if p.media_type()
         .1
@@ -2445,31 +2645,111 @@ fn defang_text(p: &mut Part, ctx: &mut Ctx) -> bool {
     {
         prefix.extend_from_slice(DEFANG_PREFIX);
     }
-    let Some((text, n)) = defang_encoded_lines(&data, &prefix) else {
-        return false;
-    };
+    // The copies, each once whichever readings show it.
     let max = ctx.budget.min(MAX_ATTACHMENTS);
-    let (blocks, more) = encoded_blocks(&data, max);
-    ctx.budget = ctx.budget.saturating_sub(blocks.len());
-    for b in blocks {
-        if b.data.is_empty() {
-            continue;
+    let hasher = std::collections::hash_map::RandomState::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut copies: Vec<EncodedBlock> = Vec::new();
+    let mut rest: Option<Vec<u8>> = None;
+    for v in &views {
+        let (blocks, more) = encoded_blocks(v, max);
+        let mut found = Vec::new();
+        for b in blocks {
+            use std::hash::BuildHasher;
+            let h = hasher.hash_one((b.kind as u8, &b.name, &b.data));
+            if seen.contains(&h) {
+                // Already found in an earlier reading.
+                continue;
+            }
+            found.push(h);
+            if copies.len() >= max {
+                rest.get_or_insert_with(|| v.clone());
+                break;
+            }
+            copies.push(b);
         }
+        seen.extend(found);
+        if let (Some(off), None) = (more, &rest) {
+            rest = Some(v[off..].to_vec());
+        }
+    }
+    ctx.budget = ctx.budget.saturating_sub(copies.len());
+    for b in copies {
         ctx.push(encoded_copy(b));
     }
-    if let Some(off) = more {
+    if let Some(r) = rest {
         // Beyond the budget: the rest of the text, undecoded, as one blob.
-        ctx.push_raw(data[off..].to_vec());
+        ctx.push_raw(r);
     }
-    p.body = match p.cte().as_str() {
-        "base64" => encode_base64_lines(&text),
-        "quoted-printable" => encode_qp_safe(&text),
-        // 7bit, 8bit, binary, none: the decoded body is the body.
-        _ => text,
-    };
+    let decoded = &views[0];
+    let (text, mut n) = defang_encoded_lines(decoded, &prefix).unwrap_or((decoded.clone(), 0));
+    let utf8 = p
+        .charset_text(&text)
+        .filter(|t| t.as_bytes() != text.as_slice() && has_encoded_line(t.as_bytes()));
+    match utf8 {
+        Some(t) => {
+            // Only the charset reading opens an attachment: rewritten as
+            // the defanged text in UTF-8.
+            let (t, m) =
+                defang_encoded_lines(t.as_bytes(), &prefix).unwrap_or_else(|| (t.into_bytes(), 0));
+            n = m;
+            let (mt, mut params) = p.media_type();
+            params.insert("charset".into(), "utf-8".into());
+            p.set_header("Content-Type", &format_media_type(&mt, &params));
+            p.set_header("Content-Transfer-Encoding", "quoted-printable");
+            p.body = encode_qp_safe(&t);
+        }
+        None => {
+            p.body = match p.cte().as_str() {
+                "base64" => encode_base64_lines(&text),
+                "quoted-printable" => encode_qp_safe(&text),
+                // 7bit, 8bit, binary, none: the decoded body is the body.
+                _ => text,
+            };
+        }
+    }
+    // The raw lines too (a quoted-printable soft break can put a begin
+    // line at column 0 of the encoded text).
+    if let Some((b, m)) = defang_encoded_lines(&p.body, &prefix) {
+        p.body = b;
+        n += m;
+    }
+    if n == 0 {
+        // Only raw lines of a re-encoded body (gone with the re-encoding).
+        n = views[1..].iter().filter(|v| has_encoded_line(v)).count();
+    }
     p.has_sep = true;
     ctx.res.defanged += n;
     true
+}
+
+/// A kept leaf [`defang_text`] works on: text/plain (or untyped) in a
+/// transfer encoding it decodes, not uuencode (that is an attachment).
+fn is_defang_target(p: &Part) -> bool {
+    !p.is_multipart()
+        && p.opaque.is_none()
+        && !p.is_uuencoded_cte()
+        && p.is_decodable_cte()
+        && p.media_type().0 == "text/plain"
+}
+
+/// The readings of a text leaf's body searched for embedded files: the
+/// decoded bytes first, then the raw body when the transfer encoding is not
+/// the identity, then the text in its charset when it differs from the
+/// decoded bytes.
+pub(crate) fn text_views(p: &Part) -> Vec<Vec<u8>> {
+    let decoded = p.decode_body();
+    let mut views = Vec::with_capacity(3);
+    if decoded != p.body {
+        views.push(p.body.clone());
+    }
+    if let Some(t) = p.charset_text(&decoded) {
+        if t.as_bytes() != decoded.as_slice() {
+            views.push(t.into_bytes());
+        }
+    }
+    views.insert(0, decoded);
+    views
 }
 
 /// The quarantined copy of an embedded file, named from its begin line
@@ -2503,21 +2783,11 @@ fn encode_base64_lines(b: &[u8]) -> Vec<u8> {
     out
 }
 
-/// [`encode_qp`], with a leading '-' encoded so no line of the re-encoded
-/// body can be taken for a multipart boundary.
+/// [`encode_qp`], with a '-' at the start of any encoded line (after a
+/// hard or a soft line break) written "=2D", so no line of the body can be
+/// taken for a multipart boundary. Lines stay within 76 characters.
 fn encode_qp_safe(b: &[u8]) -> Vec<u8> {
-    let q = encode_qp(b);
-    let mut out = Vec::with_capacity(q.len() + 8);
-    let mut bol = true;
-    for &c in &q {
-        if bol && c == b'-' {
-            out.extend_from_slice(b"=2D");
-        } else {
-            out.push(c);
-        }
-        bol = c == b'\n';
-    }
-    out
+    encode_qp_with(b, true)
 }
 
 fn is_raster_image(mt: &str) -> bool {
@@ -2740,6 +3010,11 @@ fn is_attachment(p: &Part, ctx: &Ctx) -> bool {
         return true; // opaque, or an unsplit multipart (no boundary)
     }
     if p.is_uuencoded_cte() {
+        return true; // a file, named on its begin line or not
+    }
+    if mt == "text/plain" && !p.is_decodable_cte() {
+        // Text this gateway cannot decode (an unknown transfer encoding)
+        // cannot be checked for embedded files: fails closed.
         return true;
     }
     let (disp, _) = p.disposition();
@@ -2886,6 +3161,65 @@ pub fn insert_banner(root: &mut Part, b: &Banner) {
     if !(ok_plain || ok_html) {
         add_banner_part(root, b);
     }
+    fix_boundary_collisions(root);
+}
+
+/// Invariant of a rewritten tree: no leaf body line starts with
+/// "--" + the boundary of a multipart it is in (a client could take it for
+/// a delimiter and see a part the gateway never inspected). A multipart
+/// whose boundary collides gets a fresh one.
+pub(crate) fn fix_boundary_collisions(root: &mut Part) {
+    for _ in 0..4 {
+        let mut hits: Vec<Vec<usize>> = Vec::new();
+        find_collisions(root, &mut Vec::new(), &mut Vec::new(), &mut hits);
+        if hits.is_empty() {
+            return;
+        }
+        for path in hits {
+            let n = node_mut(root, &path);
+            let b = new_boundary();
+            let raw = n.header("content-type").unwrap_or_default();
+            let (mt, mut params) = parse_params(&raw);
+            params.insert("boundary".into(), b.clone());
+            n.set_header("Content-Type", &format_media_type(&mt, &params));
+            n.boundary = Some(b);
+        }
+    }
+}
+
+/// Paths of the multiparts in `p`'s subtree (with `bounds`: the boundaries
+/// of `p`'s ancestors and their paths) that a leaf line collides with.
+fn find_collisions(
+    p: &Part,
+    path: &mut Vec<usize>,
+    bounds: &mut Vec<(String, Vec<usize>)>,
+    hits: &mut Vec<Vec<usize>>,
+) {
+    if let Some(b) = &p.boundary {
+        bounds.push((format!("--{b}"), path.clone()));
+        for (i, c) in p.children.iter().enumerate() {
+            path.push(i);
+            find_collisions(c, path, bounds, hits);
+            path.pop();
+        }
+        bounds.pop();
+        return;
+    }
+    if bounds.is_empty() || p.opaque.is_some() {
+        // Opaque entities (a verbatim remainder holds its parent's further
+        // delimiters) are always extracted, never kept.
+        return;
+    }
+    for line in p.body.split(|&c| c == b'\n' || c == b'\r') {
+        if !line.starts_with(b"--") {
+            continue;
+        }
+        for (d, at) in bounds.iter() {
+            if line.starts_with(d.as_bytes()) && !hits.contains(at) {
+                hits.push(at.clone());
+            }
+        }
+    }
 }
 
 fn node_mut<'a>(root: &'a mut Part, path: &[usize]) -> &'a mut Part {
@@ -2938,12 +3272,25 @@ fn append_to_text(p: &mut Part, banner: &str, is_html: bool) -> bool {
             banner
         )
     };
+    // The text is rewritten after its charset conversion: a line that
+    // opens an embedded file only there (UTF-7 "+AGI-egin") is defanged
+    // here too (its copy was extracted from the same reading, see
+    // defang_text).
+    let mut text = text.into_bytes();
+    if !is_html {
+        if let Some((t, _)) = defang_encoded_lines(&text, DEFANG_PREFIX) {
+            text = t;
+        }
+        debug_assert!(!has_encoded_line(&text));
+    }
     params.insert("charset".into(), "utf-8".into());
     params.remove("format"); // appending breaks format=flowed / delsp
     params.remove("delsp");
     p.set_header("Content-Type", &format_media_type(&mt, &params));
     p.set_header("Content-Transfer-Encoding", "quoted-printable");
-    p.body = encode_qp(text.as_bytes());
+    // No line may start with '-' (a decoded "--boundary" line, e.g. from
+    // UTF-7 "+AC0ALQ-", would end the part).
+    p.body = encode_qp_safe(&text);
     p.has_sep = true;
     true
 }
@@ -2972,6 +3319,11 @@ fn insert_before_body_end(html: &str, banner: &str) -> String {
 /// Quoted-printable encoding (RFC 2045 §6.7) with CRLF hard breaks and
 /// soft breaks keeping lines within 76 characters.
 pub fn encode_qp(b: &[u8]) -> Vec<u8> {
+    encode_qp_with(b, false)
+}
+
+/// [`encode_qp`]; with `dash`, a '-' starting an encoded line is encoded.
+fn encode_qp_with(b: &[u8], dash: bool) -> Vec<u8> {
     let text = crlf(b);
     let mut out = Vec::with_capacity(text.len() * 11 / 10);
     let lines: Vec<&[u8]> = text.split(|&c| c == b'\n').collect();
@@ -2980,19 +3332,25 @@ pub fn encode_qp(b: &[u8]) -> Vec<u8> {
         let mut col = 0;
         for (i, &c) in line.iter().enumerate() {
             let last = i + 1 == line.len();
-            let enc = !(c == b' ' || c == b'\t' || (33..=126).contains(&c) && c != b'=')
-                || ((c == b' ' || c == b'\t') && last);
-            let tok: Vec<u8> = if enc {
-                format!("={c:02X}").into_bytes()
-            } else {
-                vec![c]
+            let plain = (c == b' ' || c == b'\t' || (33..=126).contains(&c) && c != b'=')
+                && !((c == b' ' || c == b'\t') && last);
+            let width = |col: usize| {
+                if plain && !(dash && c == b'-' && col == 0) {
+                    1
+                } else {
+                    3
+                }
             };
-            if col + tok.len() > 75 {
+            if col + width(col) > 75 {
                 out.extend_from_slice(b"=\r\n");
                 col = 0;
             }
-            out.extend_from_slice(&tok);
-            col += tok.len();
+            if width(col) == 1 {
+                out.push(c);
+            } else {
+                out.extend_from_slice(format!("={c:02X}").as_bytes());
+            }
+            col += width(col);
         }
         if li + 1 < lines.len() {
             out.extend_from_slice(b"\r\n");
@@ -4960,5 +5318,314 @@ mod defang_tests {
             assert_eq!(b.len(), 1, "{begin}");
             assert_eq!(b[0].data, b"MN", "{begin}");
         }
+    }
+
+    fn b64(d: &[u8]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(d)
+    }
+
+    const UU_BODY: &[u8] = b"hi!\r\nbegin 644 evil.exe\r\n#35H*\r\n`\r\nend\r\n";
+
+    fn signed(part: &str) -> String {
+        format!("From: a@x\r\nContent-Type: multipart/signed; boundary=S; protocol=\"application/pgp-signature\"\r\n\r\n--S\r\n{part}\r\n--S\r\nContent-Type: application/pgp-signature; name=signature.asc\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\niQEz\r\n-----END PGP SIGNATURE-----\r\n--S--\r\n")
+    }
+
+    fn sp() -> Options {
+        Options {
+            signed_passthrough: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn lenient_decoders() {
+        let enc = b64(UU_BODY);
+        assert!(enc.ends_with("=="));
+        let mut mid = enc.trim_end_matches('=').to_string();
+        assert_eq!(decode_base64_lenient(mid.as_bytes()), UU_BODY);
+        mid.insert(10, '!');
+        mid.insert(21, '.');
+        mid.insert(30, '\n');
+        assert_eq!(decode_base64_lenient(mid.as_bytes()), UU_BODY);
+        // Padding mid-stream ends a quantum; decoding goes on.
+        let two = format!("{}{}", b64(b"ab"), b64(b"cd"));
+        assert_eq!(decode_base64_lenient(two.as_bytes()), b"abcd");
+        assert_eq!(decode_base64_lenient(b"YW"), b"a");
+        assert_eq!(decode_base64_lenient(b"Y"), b"");
+        assert_eq!(
+            decode_qp_lenient(b"a=3Db=3d=ZZ=\r\nc= \r\nd=\ne =4\r\nf=\r=0"),
+            b"a=b==ZZcde =4\r\nf=0"
+        );
+        assert_eq!(cte_token(" Base64; x"), "base64");
+        assert_eq!(cte_token("base64 (c)"), "base64");
+        assert_eq!(cte_token("base64,"), "base64");
+        assert_eq!(cte_token("quoted-printable(x)"), "quoted-printable");
+    }
+
+    /// Strict decoding (mailparse) gave up on these and the begin line was
+    /// relayed as it was.
+    #[test]
+    fn malformed_transfer_encodings_are_still_defanged() {
+        let enc = b64(UU_BODY);
+        let nopad = enc.trim_end_matches('=').to_string();
+        let mut bang = enc.clone();
+        bang.insert(12, '!');
+        let mut dot = enc.clone();
+        dot.insert(20, '.');
+        let qp = "hi!=ZZ\r\nbegin 644 evil.exe\r\n#35H*\r\n`\r\nend\r\n=\r\n";
+        let mut cases: Vec<(String, String)> = vec![
+            ("base64".into(), nopad),
+            ("base64".into(), bang),
+            ("base64".into(), dot),
+            ("quoted-printable".into(), qp.into()),
+        ];
+        for cte in ["base64; x", "base64 (c)", "base64,", "BASE64 ;"] {
+            cases.push((cte.into(), enc.clone()));
+        }
+        for cte in [
+            "quoted-printable; x",
+            "quoted-printable (c)",
+            "quoted-printable,",
+        ] {
+            cases.push((cte.into(), qp.into()));
+        }
+        for (cte, body) in cases {
+            let part = format!(
+                "Content-Type: text/plain\r\nContent-Transfer-Encoding: {cte}\r\n\r\n{body}"
+            );
+            let (r, out, got) = run(&format!("From: a@x\r\n{part}"), &Options::default());
+            assert_eq!(r.defanged, 1, "{cte} {body:?}: {out}");
+            assert!(
+                got.contains("\r\n begin 644 evil.exe\r\n"),
+                "{cte}: {got:?}"
+            );
+            assert_eq!(r.attachments.len(), 1, "{cte}");
+            assert_eq!(r.attachments[0].filename, "evil.exe");
+            let p = parse(out.as_bytes());
+            for v in text_views(&p) {
+                assert!(!has_encoded_line(&v), "{cte}: {out}");
+            }
+            let (r, out, _) = run(&signed(&part), &sp());
+            assert_ne!(r.skipped, "signed", "{cte}");
+            assert!(!out.contains("multipart/signed"), "{cte}");
+        }
+        // A transfer encoding that is not decoded: the text fails closed.
+        let part = "Content-Type: text/plain\r\nContent-Transfer-Encoding: x-foo\r\n\r\nbegin 644 evil.exe\r\n#35H*\r\nend\r\n";
+        let (r, out, _) = run(&format!("From: a@x\r\n{part}"), &Options::default());
+        assert_eq!(r.attachments.len(), 1, "{out}");
+        assert!(!out.contains("\r\nbegin 644"), "{out}");
+        assert_ne!(run(&signed(part), &sp()).0.skipped, "signed");
+    }
+
+    fn banner_run(raw: &str) -> (ExtractResult, String) {
+        let mut p = parse(raw.as_bytes());
+        let r = extract(&mut p, &Options::default()).unwrap();
+        insert_banner(
+            &mut p,
+            &Banner {
+                text: "download: https://x/dl/1".into(),
+                html: "<p>download</p>".into(),
+            },
+        );
+        (r, String::from_utf8_lossy(&p.to_bytes()).to_string())
+    }
+
+    fn leaves(p: &Part, out: &mut Vec<Part>) {
+        if p.is_multipart() {
+            p.children.iter().for_each(|c| leaves(c, out));
+        } else {
+            out.push(p.clone());
+        }
+    }
+
+    /// UTF-7 "+AC0ALQ-B" is "--B": the banner rewrite (UTF-8,
+    /// quoted-printable) must not turn it into a delimiter.
+    #[test]
+    fn charset_conversion_cannot_forge_a_boundary() {
+        let raw = "From: a@x\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\
+Content-Type: text/plain; charset=utf-7\r\n\r\nhello\r\n+AC0ALQ-B\r\n\
+Content-Type: application/octet-stream; name=x.exe\r\n\r\nMZ+AAA-\r\n+AC0ALQ-B+AC0ALQ-\r\n\
+--B\r\nContent-Type: application/pdf; name=a.pdf\r\n\r\n%PDF\r\n--B--\r\n";
+        let (r, out) = banner_run(raw);
+        assert_eq!(r.attachments.len(), 1);
+        let p = parse(out.as_bytes());
+        let mut ls = Vec::new();
+        leaves(&p, &mut ls);
+        assert!(
+            ls.iter()
+                .all(|l| !l.names().iter().any(|n| n.contains("x.exe"))),
+            "{out}"
+        );
+        let text: Vec<String> = ls.iter().filter_map(|l| l.text()).collect();
+        assert!(
+            text.iter()
+                .any(|t| t.contains("\r\n--B\r\nContent-Type: application/octet-stream")),
+            "{out}"
+        );
+        assert_eq!(ls.len(), 1, "{out}");
+        // Quoted-printable that never starts a line with '-' (the boundary
+        // is not even regenerated).
+        assert_eq!(p.boundary.as_deref(), Some("B"), "{out}");
+        assert!(
+            ls[0]
+                .raw_body()
+                .split(|&c| c == b'\n')
+                .all(|l| !l.starts_with(b"-")),
+            "{out}"
+        );
+    }
+
+    /// A kept leaf line that starts with an ancestor's delimiter gets the
+    /// ancestor a fresh boundary.
+    #[test]
+    fn boundary_collisions_are_fixed() {
+        let raw = "From: a@x\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\
+Content-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: text/calendar\r\n\r\nBEGIN:VCALENDAR\r\n--Bx\r\n\
+--B\r\nContent-Type: application/pdf; name=a.pdf\r\n\r\n%PDF\r\n--B--\r\n";
+        let (_, out) = banner_run(raw);
+        let p = parse(out.as_bytes());
+        assert_ne!(p.boundary.as_deref(), Some("B"), "{out}");
+        assert_eq!(p.children.len(), 2, "{out}");
+        assert!(p.children[1].text().unwrap().contains("\r\n--Bx"), "{out}");
+    }
+
+    /// UTF-7 "+AGI-egin" is "begin" once the charset is decoded (the banner
+    /// rewrites the text so): defanged there, and its copy extracted.
+    #[test]
+    fn begin_lines_after_charset_conversion_are_defanged() {
+        let body = "see\r\n+AGI-egin 644 evil.exe\r\n#35H*\r\n`\r\nend\r\n";
+        let part = format!("Content-Type: text/plain; charset=utf-7\r\n\r\n{body}");
+        let raw = format!("From: a@x\r\n{part}");
+        let (r, out, _) = run(&raw, &Options::default());
+        assert!(r.defanged >= 1, "{out}");
+        assert_eq!(r.attachments.len(), 1, "{out}");
+        assert_eq!(r.attachments[0].filename, "evil.exe");
+        let t = parse(out.as_bytes()).text().unwrap();
+        assert!(t.contains("\r\n begin 644 evil.exe\r\n"), "{t:?}");
+        assert!(!has_encoded_line(t.as_bytes()));
+        let (_, out) = banner_run(&raw);
+        let p = parse(out.as_bytes());
+        let mut ls = Vec::new();
+        leaves(&p, &mut ls);
+        for l in &ls {
+            for v in text_views(l) {
+                assert!(!has_encoded_line(&v), "{out}");
+            }
+        }
+        assert_ne!(run(&signed(&part), &sp()).0.skipped, "signed");
+        // The banner rewrite defangs on its own too.
+        let mut p = parse(raw.as_bytes());
+        insert_banner(&mut p, &banner_for_test());
+        let mut ls = Vec::new();
+        leaves(&parse(&p.to_bytes()), &mut ls);
+        for l in &ls {
+            let t = l.text().unwrap();
+            assert!(!has_encoded_line(t.as_bytes()), "{t:?}");
+        }
+    }
+
+    fn banner_for_test() -> Banner {
+        Banner {
+            text: "download".into(),
+            html: "<p>download</p>".into(),
+        }
+    }
+
+    /// No Content-Type: Thunderbird ignores the transfer encoding and scans
+    /// the raw lines.
+    #[test]
+    fn untyped_parts_are_scanned_raw() {
+        let mut exe = String::from("begin 644 \r\n");
+        for l in uuencode("x", EXE).lines().skip(1) {
+            exe.push_str(l);
+            exe.push_str("\r\n");
+        }
+        let part = format!("Content-Transfer-Encoding: x-uuencode\r\n\r\n{exe}");
+        let (r, out, _) = run(&format!("From: a@x\r\n{part}"), &Options::default());
+        assert_eq!(r.attachments.len(), 1, "{out}");
+        assert_eq!(r.attachments[0].data, EXE);
+        assert!(!out.contains("\r\nbegin 644"), "{out}");
+        assert_ne!(run(&signed(&part), &sp()).0.skipped, "signed");
+        // base64 over a raw block.
+        let raw_block = "begin 644 evil.exe\r\n#35H*\r\n`\r\nend\r\n";
+        let part = format!("Content-Transfer-Encoding: base64\r\n\r\n{raw_block}");
+        let (r, out, _) = run(&format!("From: a@x\r\n{part}"), &Options::default());
+        assert!(r.defanged >= 1, "{out}");
+        assert_eq!(r.attachments.len(), 1, "{out}");
+        assert_eq!(r.attachments[0].filename, "evil.exe");
+        assert!(!has_encoded_line(parse(out.as_bytes()).raw_body()), "{out}");
+        assert_ne!(run(&signed(&part), &sp()).0.skipped, "signed");
+    }
+
+    /// A headerless child of multipart/digest is a message/rfc822.
+    #[test]
+    fn digest_children_are_messages() {
+        let raw = "From: a@x\r\nContent-Type: multipart/digest; boundary=D\r\n\r\n--D\r\n\r\n\
+From: b@y\r\nSubject: inner\r\nContent-Type: multipart/mixed; boundary=I\r\n\r\n--I\r\n\
+Content-Type: text/plain\r\n\r\nhi\r\n--I\r\nContent-Type: application/octet-stream; name=evil.exe\r\n\r\nMZ\r\n--I--\r\n--D--\r\n";
+        let p = parse(raw.as_bytes());
+        assert_eq!(p.children[0].media_type().0, "message/rfc822");
+        let (r, _, _) = run(raw, &Options::default());
+        assert_eq!(r.attachments.len(), 1);
+        assert_eq!(r.attachments[0].content_type, "message/rfc822");
+        let blocked = |n: &str| n.ends_with(".exe");
+        assert!(any_blocked_name(&p, &blocked));
+    }
+
+    /// Blocks that decode to nothing do not use up the copy budget.
+    #[test]
+    fn empty_blocks_do_not_consume_the_budget() {
+        let mut body = String::new();
+        for _ in 0..MAX_ATTACHMENTS + 10 {
+            body.push_str("begin 644 a.exe\r\nend\r\n");
+        }
+        body.push_str("begin 644 evil.exe\r\n#35H*\r\n`\r\nend\r\n");
+        let (b, more) = encoded_blocks(body.as_bytes(), 1);
+        assert_eq!((b.len(), more), (1, None));
+        let raw = format!("From: a@x\r\nContent-Type: text/plain\r\n\r\n{body}");
+        let (r, _, _) = run(&raw, &Options::default());
+        assert_eq!(r.defanged, MAX_ATTACHMENTS + 11);
+        assert_eq!(r.attachments.len(), 1);
+        assert_eq!(r.attachments[0].filename, "evil.exe");
+    }
+
+    #[test]
+    fn safe_qp_lines_stay_short() {
+        let mut text = String::new();
+        for n in [0, 1, 74, 75, 76, 150, 300] {
+            text.push_str(&"-".repeat(n));
+            text.push_str("\r\n");
+            text.push_str(&"x".repeat(n));
+            text.push_str("-----\r\n");
+        }
+        let q = encode_qp_safe(text.as_bytes());
+        for l in q.split(|&c| c == b'\n') {
+            let l = l.strip_suffix(b"\r").unwrap_or(l);
+            assert!(l.len() <= 76, "{}", String::from_utf8_lossy(l));
+            assert!(!l.starts_with(b"-"), "{}", String::from_utf8_lossy(l));
+        }
+        assert_eq!(decode_qp_lenient(&q), text.as_bytes());
+    }
+
+    /// Only well-formed blocks count as files in their format.
+    #[test]
+    fn block_format_is_reported() {
+        let prose = "Hi team, the workshop will\r\nbegin 1400 sharp in room 3.\r\nPlease bring your laptop and the quarterly report printouts with you.\r\nThanks, Kim\r\n";
+        let (b, _) = encoded_blocks(prose.as_bytes(), 10);
+        assert!(b.iter().all(|b| !b.well_formed));
+        let (b, _) = encoded_blocks(uuencode("a.exe", EXE).as_bytes(), 10);
+        assert!(b[0].well_formed);
+        let (b, _) = encoded_blocks(b"=ybegin line=128 size=2 name=a\nwx\n=yend\n", 10);
+        assert!(b[0].well_formed);
+        let (b, _) = encoded_blocks(b"=ybegin of the story\nwx\n", 10);
+        assert!(!b[0].well_formed);
+        let (b, _) = encoded_blocks(
+            b"(This file must be converted with BinHex 4.0)\n:abc:\n",
+            10,
+        );
+        assert!(b[0].well_formed);
+        let (b, _) = encoded_blocks(b"(This file must be converted with BinHex, said Bob)\n", 10);
+        assert!(!b[0].well_formed);
     }
 }

@@ -321,7 +321,7 @@ fn field_readings(name: &str, vals: &[String]) -> Vec<String> {
 /// differently never share a key. Computed without parsing.
 fn effective_key(name: &str, v: &str) -> String {
     if name == "content-transfer-encoding" {
-        return v.trim().to_ascii_lowercase();
+        return mimetree::cte_token(v);
     }
     const STEERING: [&str; 6] = [
         "boundary",
@@ -513,7 +513,7 @@ fn walk(
         if is_text_like(&mt) && !part.is_uuencoded_cte() {
             // Files embedded in a text file, as in a text body.
             let label = format!("{prefix}{name} > ");
-            encoded_in_text(&data, &label, &label, out, b);
+            encoded_in_text(&mimetree::text_views(part), &label, &label, out, b);
         }
         let in_raw = in_raw && data == part.raw_body();
         out.attachments.push(Attachment {
@@ -529,7 +529,15 @@ fn walk(
     if is_text_like(&mt) {
         let body = part.decode_body();
         if mt == "text/plain" {
-            encoded_in_text(&body, &format!("{prefix}본문 내장 첨부 "), prefix, out, b);
+            // In every reading of the body: decoded, raw (an untyped part's
+            // lines as Thunderbird scans them) and in its charset.
+            encoded_in_text(
+                &mimetree::text_views(part),
+                &format!("{prefix}본문 내장 첨부 "),
+                prefix,
+                out,
+                b,
+            );
         }
         let mut text = match decode_text(&body, charset.as_deref()) {
             Decoded::Text(t) => t,
@@ -538,6 +546,14 @@ fn walk(
             Decoded::UnknownCharset(t) | Decoded::Lossy(t) => part.text().unwrap_or(t),
         };
         text = all_readings(text, &body, charset.as_deref());
+        if part.is_untyped() && part.raw_body() != body.as_slice() {
+            // No Content-Type: Thunderbird shows the raw lines, whatever
+            // the transfer encoding says.
+            add_reading(
+                &mut text,
+                all_readings(String::new(), part.raw_body(), None),
+            );
+        }
         if mt == "text/plain" && is_flowed(&params) {
             // RFC 3676: clients join soft-broken lines (and with delsp=yes
             // drop the space), so a value split across lines is one there.
@@ -596,66 +612,88 @@ fn decoded_is_text(d: &[u8]) -> bool {
 }
 
 /// The files embedded in a text/plain body, as recipients' clients show
-/// them: every uuencode / yEnc block decoded as leniently as Thunderbird
-/// decodes it (no guess whether it is real), within the per-message
-/// budget. Text (or a few bytes) is scanned as text, anything else as an
-/// attachment; a BinHex block, not decoded, is uninspectable. The text
+/// them: every uuencode / yEnc block in any of the body's readings `views`
+/// (each block once) decoded as leniently as Thunderbird decodes it,
+/// within the per-message budget. Text (or a few bytes) is scanned as
+/// text. Anything else is inspected as an attachment when the block is in
+/// its format ([`mimetree::EncodedBlock::well_formed`]: e.g. uuencode whose
+/// lines have their announced lengths, closed by "`" or "end"), and scanned
+/// as text otherwise (prose after a "begin 1400 sharp" line is no file); a
+/// well-formed BinHex block, not decoded, is uninspectable. The text
 /// itself is scanned as it is by the caller.
 /// Text copies are located at `text_label` + name, attachments named
 /// `att_label` + name (`att_label` also prefixes the problems reported).
 fn encoded_in_text(
-    body: &[u8],
+    views: &[Vec<u8>],
     text_label: &str,
     att_label: &str,
     out: &mut Parsed,
     b: &mut Budget,
 ) {
+    use std::hash::BuildHasher;
     let prefix = att_label;
-    let (blocks, more) = mimetree::encoded_blocks(body, b.uu);
-    b.uu = b.uu.saturating_sub(blocks.len());
-    if let Some(off) = more {
-        out.uninspectable.push(format!(
-            "{prefix}uuencode 파일이 {}개를 초과하여 나머지를 검사할 수 없음",
-            mimetree::MAX_ATTACHMENTS
-        ));
-        out.attachments.push(Attachment {
-            filename: format!("{prefix}{}", mimetree::OVERFLOW_NAME),
-            content_type: "application/octet-stream".into(),
-            charset: None,
-            data: body[off..].to_vec(),
-            expanded: false,
-            in_raw: false,
-        });
-    }
-    for blk in blocks {
-        if blk.kind == mimetree::EncodedKind::BinHex {
+    let hasher = std::collections::hash_map::RandomState::new();
+    let mut seen = std::collections::HashSet::new();
+    for body in views {
+        let (blocks, more) = mimetree::encoded_blocks(body, b.uu);
+        let mut found = Vec::new();
+        if let Some(off) = more {
             out.uninspectable.push(format!(
-                "{prefix}BinHex로 인코딩된 파일이 포함되어 검사할 수 없음"
+                "{prefix}uuencode 파일이 {}개를 초과하여 나머지를 검사할 수 없음",
+                mimetree::MAX_ATTACHMENTS
             ));
-            continue;
-        }
-        let mut name = sanitize_filename(&blk.name);
-        if name.is_empty() {
-            name = "attachment".into();
-        }
-        if decoded_is_text(&blk.data) {
-            let (Decoded::Text(t) | Decoded::UnknownCharset(t) | Decoded::Lossy(t)) =
-                decode_text(&blk.data, None);
-            out.text_parts.push(TextPart {
-                location: format!("{text_label}{name}"),
-                text: all_readings(t, &blk.data, None),
-                html: false,
+            out.attachments.push(Attachment {
+                filename: format!("{prefix}{}", mimetree::OVERFLOW_NAME),
+                content_type: "application/octet-stream".into(),
+                charset: None,
+                data: body[off..].to_vec(),
+                expanded: false,
+                in_raw: false,
             });
-            continue;
         }
-        out.attachments.push(Attachment {
-            filename: format!("{prefix}{name}"),
-            content_type: "application/octet-stream".into(),
-            charset: None,
-            data: blk.data,
-            expanded: false,
-            in_raw: false,
-        });
+        for blk in blocks {
+            let h = hasher.hash_one((blk.kind as u8, &blk.name, &blk.data));
+            if seen.contains(&h) {
+                // Already found in an earlier reading.
+                continue;
+            }
+            found.push(h);
+            b.uu = b.uu.saturating_sub(1);
+            if blk.kind == mimetree::EncodedKind::BinHex {
+                if blk.well_formed {
+                    out.uninspectable.push(format!(
+                        "{prefix}BinHex로 인코딩된 파일이 포함되어 검사할 수 없음"
+                    ));
+                }
+                continue;
+            }
+            let mut name = sanitize_filename(&blk.name);
+            if name.is_empty() {
+                name = "attachment".into();
+            }
+            if !blk.well_formed || decoded_is_text(&blk.data) {
+                let (Decoded::Text(t) | Decoded::UnknownCharset(t) | Decoded::Lossy(t)) =
+                    decode_text(&blk.data, None);
+                out.text_parts.push(TextPart {
+                    location: format!("{text_label}{name}"),
+                    text: all_readings(t, &blk.data, None),
+                    html: false,
+                });
+                continue;
+            }
+            out.attachments.push(Attachment {
+                filename: format!("{prefix}{name}"),
+                content_type: "application/octet-stream".into(),
+                charset: None,
+                data: blk.data,
+                expanded: false,
+                in_raw: false,
+            });
+        }
+        seen.extend(found);
+        if more.is_some() {
+            break;
+        }
     }
 }
 

@@ -3144,6 +3144,9 @@ mod r2_tests {
             "Hi,\r\nbegin 0600 Monday.\r\nrrn 900101-1234567\r\n-- \r\nKim\r\n",
             "The meeting will\r\nbegin 1400 sharp.\r\n------\r\nAgenda\r\n",
             "Attached:\r\nbegin 2026 report.pdf\r\nThanks\r\n",
+            "Hi team, the workshop will\r\nbegin 1400 sharp in room 3.\r\nPlease bring your laptop and the quarterly report printouts with you.\r\nThanks, Kim\r\n",
+            "Note:\r\n=ybegin of the story\r\nPlease bring your laptop and the quarterly report printouts with you.\r\n",
+            "Note:\r\n(This file must be converted with BinHex, they said)\r\nok\r\n",
         ] {
             let raw = format!("Content-Type: text/plain\r\n\r\n{body}");
             let r = s().scan_message(raw.as_bytes());
@@ -3170,6 +3173,47 @@ mod r2_tests {
         );
         let r = s().scan_message(raw.as_bytes());
         assert!(!r.uninspectable.is_empty(), "{:?}", r.findings);
+    }
+
+    /// Bodies a strict decoder gives up on, untyped parts (raw lines) and
+    /// headerless multipart/digest children (messages) are scanned as
+    /// recipients' clients read them.
+    #[test]
+    fn lenient_and_untyped_readings_are_scanned() {
+        use base64::Engine;
+        let b64 = |d: &[u8]| base64::engine::general_purpose::STANDARD.encode(d);
+        let text = b"hi\r\nrrn 900101-1234567\r\n";
+        let enc = b64(text);
+        let mut bang = enc.clone();
+        bang.insert(8, '!');
+        for (cte, body) in [
+            ("base64", enc.trim_end_matches('=').to_string()),
+            ("base64", bang),
+            ("base64; x", enc.clone()),
+            ("base64 (c)", enc.clone()),
+            (
+                "quoted-printable; x",
+                "hi=ZZ\r\nrrn 900101-12=\r\n34567\r\n".into(),
+            ),
+        ] {
+            let raw = format!(
+                "Content-Type: text/plain\r\nContent-Transfer-Encoding: {cte}\r\n\r\n{body}\r\n"
+            );
+            assert_rrn(cte, raw.as_bytes());
+        }
+        // Untyped, base64 declared over a raw uuencoded csv.
+        let uu = "begin 644 a.csv\r\n2<G)N(#DP,#$P,2TQ,C,T-38W\r\n`\r\nend\r\n";
+        let raw = format!("Content-Transfer-Encoding: base64\r\n\r\n{uu}");
+        assert_rrn("untyped raw uu", raw.as_bytes());
+        let raw = "Content-Transfer-Encoding: base64\r\n\r\nrrn 900101-1234567\r\n";
+        assert_rrn("untyped raw text", raw.as_bytes());
+        // A digest child without headers is a message (its base64 text
+        // decoded).
+        let raw = format!(
+            "Content-Type: multipart/digest; boundary=D\r\n\r\n--D\r\n\r\n\
+Subject: inner\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n--D--\r\n"
+        );
+        assert_rrn("digest", raw.as_bytes());
     }
 
     /// Charsets whose decode hides ASCII data: WHATWG "replacement"
