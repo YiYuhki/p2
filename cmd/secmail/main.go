@@ -395,6 +395,7 @@ func run(cfgPath, components string, log *slog.Logger) error {
 		}
 		if cfg.Greylist.Enabled {
 			gl := greylist.New(cfg.Greylist.Delay, cfg.Greylist.Expiry)
+			gl.SetLogger(log)
 			beOpts.Greylist = gl
 			log.Info("greylisting enabled", "delay", cfg.Greylist.Delay, "expiry", cfg.Greylist.Expiry)
 			wg.Add(1)

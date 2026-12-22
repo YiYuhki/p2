@@ -4,36 +4,37 @@
 // delay. Legitimate MTAs retry and succeed; much spamware does not retry at
 // all, so it never gets through.
 //
+// Greylisting is a spam heuristic, not a security control: a sender defeats
+// it simply by retrying. So the gate never evicts a pending triplet to make
+// room for another one in a full table (every such policy can be gamed into
+// evicting legitimate senders just before they retry); a new triplet that
+// finds the table full is let through unrecorded instead (fail open).
+//
 // State is kept in memory, so it is per-instance and reset on restart (a
 // restart just re-defers in-flight triplets, which legitimate senders retry).
 package greylist
 
 import (
-	"container/list"
+	"hash/maphash"
+	"log/slog"
 	"net/netip"
 	"strings"
 	"sync"
 	"time"
-)
 
-type entry struct {
-	net    string    // client network key (see netKey)
-	ip     string    // exact client address (see ipKey)
-	first  time.Time // when the triplet was first seen
-	last   time.Time // most recent attempt (passed entries only, for expiry)
-	passed bool
-	lru    *list.Element // position in the passed LRU (passed entries only)
-}
+	"github.com/yiyuhki/p2/internal/metrics"
+)
 
 const (
 	// DefaultMaxEntries caps the number of tracked triplets. When the table
-	// is full the oldest pending entry of the largest address of the network
-	// with the most pending entries is evicted, so memory stays bounded under
-	// a flood of distinct triplets and the gate never fails open.
+	// is full (after dropping expired entries) a new triplet is allowed
+	// through without being recorded: pending entries are never evicted to
+	// make room (see the package comment).
 	DefaultMaxEntries = 200000
 	// passedShare is the share (in percent) of DefaultMaxEntries that passed
-	// triplets may occupy; the least recently used one is evicted beyond it,
-	// so room for new (pending) triplets is always available.
+	// triplets may occupy; the least recently used one is evicted beyond it
+	// (which only re-greylists that triplet), so room for new (pending)
+	// triplets is normally available.
 	passedShare = 80
 	// DefaultMaxPendingPerIP caps the pending triplets of one client address.
 	// Beyond it a new triplet of that address is deferred without being
@@ -51,51 +52,93 @@ const (
 	// pendingTTL drops a pending triplet that was never retried long before
 	// the general expiry: legitimate MTAs retry within minutes to an hour.
 	pendingTTL = 4 * time.Hour
+	// fullLogEvery rate-limits the "table full" warning.
+	fullLogEvery = time.Minute
 )
 
-// counter tracks a pending count per key and finds a key with the largest
-// count in amortised O(1).
-type counter struct {
-	n   map[string]int
-	by  map[int]map[string]struct{}
-	top int // upper bound of the largest count
+// tkey identifies a triplet: 128 bits of a per-process keyed hash of the
+// lowercased network, sender and recipient. A fixed-size key keeps the
+// memory per entry independent of the address lengths (a MAIL FROM can be
+// close to 2 KB); the secret seed keeps collisions out of an attacker's reach.
+type tkey [2]uint64
+
+// link chains an entry into one intrusive doubly linked list.
+type link struct{ prev, next *entry }
+
+type entry struct {
+	key tkey
+	// t is when the triplet was first seen while pending, and its most
+	// recent use once passed (UnixNano).
+	t      int64
+	ip     *ipState // owning address (pending entries only)
+	passed bool
+	ipl    link // position in ip's pending queue (pending only)
+	gl     link // position in the pending FIFO or the passed LRU
 }
 
-func newCounter() *counter {
-	return &counter{n: map[string]int{}, by: map[int]map[string]struct{}{}}
+// list is an intrusive list of entries threaded through the link sel picks.
+type list struct {
+	head, tail *entry
+	n          int
+	sel        func(*entry) *link
 }
 
-func (c *counter) add(k string, d int) {
-	old := c.n[k]
-	n := old + d
-	if b := c.by[old]; old > 0 && b != nil {
-		delete(b, k)
-		if len(b) == 0 {
-			delete(c.by, old)
+func ipLink(e *entry) *link     { return &e.ipl }
+func globalLink(e *entry) *link { return &e.gl }
+
+func (l *list) pushBack(e *entry) {
+	ln := l.sel(e)
+	ln.prev, ln.next = l.tail, nil
+	if l.tail != nil {
+		l.sel(l.tail).next = e
+	} else {
+		l.head = e
+	}
+	l.tail = e
+	l.n++
+}
+
+func (l *list) remove(e *entry) {
+	ln := l.sel(e)
+	if ln.prev != nil {
+		l.sel(ln.prev).next = ln.next
+	} else {
+		l.head = ln.next
+	}
+	if ln.next != nil {
+		l.sel(ln.next).prev = ln.prev
+	} else {
+		l.tail = ln.prev
+	}
+	ln.prev, ln.next = nil, nil
+	l.n--
+}
+
+// ipState is one client address's pending queue (oldest first).
+type ipState struct {
+	h   uint64 // hashed ipKey
+	q   list
+	net *netState
+	idx int // position in net.ips
+}
+
+// netState tracks one client network's pending entries.
+type netState struct {
+	h   uint64 // hashed netKey
+	n   int    // pending entries of the network
+	ips []*ipState
+}
+
+// largest returns the network's address with the most pending entries. The
+// scan is bounded by the per-network cap and only runs at that cap.
+func (n *netState) largest() *ipState {
+	var best *ipState
+	for _, s := range n.ips {
+		if best == nil || s.q.n > best.q.n {
+			best = s
 		}
 	}
-	if n <= 0 {
-		delete(c.n, k)
-		return
-	}
-	c.n[k] = n
-	b := c.by[n]
-	if b == nil {
-		b = map[string]struct{}{}
-		c.by[n] = b
-	}
-	b[k] = struct{}{}
-	c.top = max(c.top, n)
-}
-
-// largest returns a key with the largest count, or false if all are zero.
-func (c *counter) largest() (string, bool) {
-	for ; c.top > 0; c.top-- {
-		for k := range c.by[c.top] {
-			return k, true
-		}
-	}
-	return "", false
+	return best
 }
 
 // Greylist tracks triplets. The zero value is not usable; call New.
@@ -103,6 +146,7 @@ type Greylist struct {
 	delay  time.Duration
 	expiry time.Duration
 	now    func() time.Time
+	seeds  [2]maphash.Seed
 
 	maxEntries    int
 	maxPassed     int
@@ -110,15 +154,16 @@ type Greylist struct {
 	maxPendingNet int
 
 	mu   sync.Mutex
-	seen map[string]*entry
-	// ipQ holds each client address's pending triplet keys, oldest first.
-	ipQ map[string][]string
-	// nets counts pending triplets per network, netIPs per address within
-	// each network: eviction takes from the largest of each.
-	nets   *counter
-	netIPs map[string]*counter
-	// passed is the LRU of passed triplet keys, most recently used first.
-	passed *list.List
+	seen map[tkey]*entry
+	ips  map[uint64]*ipState
+	nets map[uint64]*netState
+	// pending holds pending entries in insertion (first-seen) order;
+	// passed is the LRU of passed entries, least recently used first.
+	pending, passed list
+
+	log         *slog.Logger
+	full        uint64 // triplets let through unrecorded since the last log
+	lastFullLog time.Time
 }
 
 // New returns a Greylist. delay is the minimum wait before a retry is accepted
@@ -131,11 +176,22 @@ func New(delay, expiry time.Duration) *Greylist {
 		expiry = 36 * time.Hour
 	}
 	g := &Greylist{delay: delay, expiry: expiry, now: time.Now,
+		seeds:        [2]maphash.Seed{maphash.MakeSeed(), maphash.MakeSeed()},
 		maxPendingIP: DefaultMaxPendingPerIP, maxPendingNet: DefaultMaxPendingPerNet,
-		seen: map[string]*entry{}, ipQ: map[string][]string{}, nets: newCounter(),
-		netIPs: map[string]*counter{}, passed: list.New()}
+		seen: map[tkey]*entry{}, ips: map[uint64]*ipState{}, nets: map[uint64]*netState{},
+		pending: list{sel: globalLink}, passed: list{sel: globalLink},
+		log: slog.Default()}
 	g.setMaxEntries(DefaultMaxEntries)
 	return g
+}
+
+// SetLogger sets the logger for the rate-limited "table full" warning.
+func (g *Greylist) SetLogger(l *slog.Logger) {
+	if l != nil {
+		g.mu.Lock()
+		g.log = l
+		g.mu.Unlock()
+	}
 }
 
 // setMaxEntries sets the table cap and the passed-entry cap derived from it.
@@ -169,36 +225,46 @@ func netKey(ip string) string {
 	return p.String()
 }
 
-func key(network, from, to string) string {
-	return strings.ToLower(network + "\x00" + from + "\x00" + to)
+// key hashes the lowercased triplet into its fixed-size table key.
+func (g *Greylist) key(network, from, to string) tkey {
+	s := strings.ToLower(network + "\x00" + from + "\x00" + to)
+	return tkey{maphash.String(g.seeds[0], s), maphash.String(g.seeds[1], s)}
+}
+
+func (g *Greylist) hash(s string) uint64 { return maphash.String(g.seeds[0], s) }
+
+// pendingTTL is how long a never-retried triplet is kept.
+func (g *Greylist) pendingTTL() time.Duration {
+	return min(g.expiry, max(pendingTTL, 4*g.delay))
 }
 
 // Allow records a delivery attempt for the triplet and reports whether it may
 // proceed now. The first attempt (and any retry sooner than delay) returns
 // false — the caller should defer with a 4xx. Once the delay has elapsed the
-// triplet passes and keeps passing until it expires or is evicted.
+// triplet passes and keeps passing until it expires or is evicted. A new
+// triplet that finds the table full is allowed without being recorded.
 func (g *Greylist) Allow(ip, from, to string) bool {
 	now := g.now()
 	nk := netKey(ip)
-	k := key(nk, from, to)
+	k := g.key(nk, from, to)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	e, ok := g.seen[k]
 	if !ok {
-		g.insertPending(k, nk, ipKey(ip), now)
-		return false
+		return g.insertPending(k, g.hash(nk), g.hash(ipKey(ip)), now)
 	}
 	if e.passed {
-		e.last = now
-		g.passed.MoveToFront(e.lru)
+		e.t = now.UnixNano()
+		g.passed.remove(e)
+		g.passed.pushBack(e)
 		return true
 	}
-	if now.Sub(e.first) >= g.delay {
-		g.dropPending(e, k)
-		e.passed, e.last = true, now
-		e.lru = g.passed.PushFront(k)
-		for g.passed.Len() > g.maxPassed {
-			g.remove(g.passed.Back().Value.(string))
+	if now.Sub(time.Unix(0, e.t)) >= g.delay {
+		g.dropPending(e)
+		e.passed, e.t = true, now.UnixNano()
+		g.passed.pushBack(e)
+		for g.passed.n > g.maxPassed {
+			g.remove(g.passed.head)
 		}
 		return true
 	}
@@ -207,86 +273,95 @@ func (g *Greylist) Allow(ip, from, to string) bool {
 }
 
 // insertPending records a new pending triplet within the caps (see
-// DefaultMaxPendingPerIP and DefaultMaxPendingPerNet).
-func (g *Greylist) insertPending(k, nk, ipk string, now time.Time) {
-	if len(g.ipQ[ipk]) >= g.maxPendingIP {
-		return
+// DefaultMaxPendingPerIP, DefaultMaxPendingPerNet and DefaultMaxEntries) and
+// returns the verdict for it: false (defer), or true when the table is full
+// and the triplet is let through unrecorded.
+func (g *Greylist) insertPending(k tkey, nh, iph uint64, now time.Time) bool {
+	s := g.ips[iph]
+	if s != nil && s.q.n >= g.maxPendingIP {
+		return false
 	}
-	if g.nets.n[nk] >= g.maxPendingNet {
-		g.evictFromNet(nk)
-	}
-	if len(g.seen) >= g.maxEntries {
-		g.evictOne()
-	}
-	g.seen[k] = &entry{net: nk, ip: ipk, first: now, last: now}
-	g.ipQ[ipk] = append(g.ipQ[ipk], k)
-	g.nets.add(nk, 1)
-	c := g.netIPs[nk]
-	if c == nil {
-		c = newCounter()
-		g.netIPs[nk] = c
-	}
-	c.add(ipk, 1)
-}
-
-// evictFromNet removes the oldest pending entry of the address of network nk
-// with the most pending entries.
-func (g *Greylist) evictFromNet(nk string) {
-	if c := g.netIPs[nk]; c != nil {
-		if ipk, ok := c.largest(); ok {
-			g.remove(g.ipQ[ipk][0])
+	if n := g.nets[nh]; n != nil && n.n >= g.maxPendingNet {
+		// Local fairness: the network's biggest contributor makes room;
+		// the table size does not grow.
+		g.remove(n.largest().q.head)
+		s = g.ips[iph] // the eviction may have dropped the address
+	} else if len(g.seen) >= g.maxEntries {
+		g.expire(now)
+		if len(g.seen) >= g.maxEntries {
+			g.tableFull(now)
+			return true
 		}
 	}
+	if s == nil {
+		n := g.nets[nh]
+		if n == nil {
+			n = &netState{h: nh}
+			g.nets[nh] = n
+		}
+		s = &ipState{h: iph, q: list{sel: ipLink}, net: n, idx: len(n.ips)}
+		n.ips = append(n.ips, s)
+		g.ips[iph] = s
+	}
+	e := &entry{key: k, t: now.UnixNano(), ip: s}
+	g.seen[k] = e
+	s.q.pushBack(e)
+	s.net.n++
+	g.pending.pushBack(e)
+	return false
 }
 
-// evictOne makes room in a full table: it evicts from the network with the
-// most pending entries (taking from that network's largest address), so a
-// flood only displaces its own or an equally large network's entries. Passed
-// entries are capped below the table size, so this only falls back to the
-// least recently used passed entry when nothing is pending (tiny tables).
-func (g *Greylist) evictOne() {
-	if nk, ok := g.nets.largest(); ok {
-		g.evictFromNet(nk)
-		return
-	}
-	if b := g.passed.Back(); b != nil {
-		g.remove(b.Value.(string))
+// tableFull counts a triplet let through because the table is full and
+// logs it at most once per fullLogEvery.
+func (g *Greylist) tableFull(now time.Time) {
+	metrics.GreylistFull.Inc()
+	g.full++
+	if now.Sub(g.lastFullLog) >= fullLogEvery {
+		g.log.Warn("greylist table full: new triplets allowed without greylisting",
+			"entries", len(g.seen), "allowed_since_last_log", g.full)
+		g.lastFullLog, g.full = now, 0
 	}
 }
 
-// remove deletes triplet k and its index entries.
-func (g *Greylist) remove(k string) {
-	e, ok := g.seen[k]
-	if !ok {
-		return
+// expire drops the pending and passed entries that have aged out. Both lists
+// are ordered by their timestamps, so this only touches expired entries.
+func (g *Greylist) expire(now time.Time) {
+	ts := now.UnixNano()
+	for e := g.pending.head; e != nil && ts-e.t > int64(g.pendingTTL()); e = g.pending.head {
+		g.remove(e)
 	}
+	for e := g.passed.head; e != nil && ts-e.t > int64(g.expiry); e = g.passed.head {
+		g.remove(e)
+	}
+}
+
+// remove deletes entry e and its index entries.
+func (g *Greylist) remove(e *entry) {
 	if e.passed {
-		g.passed.Remove(e.lru)
+		g.passed.remove(e)
 	} else {
-		g.dropPending(e, k)
+		g.dropPending(e)
 	}
-	delete(g.seen, k)
+	delete(g.seen, e.key)
 }
 
-// dropPending removes pending triplet k (entry e) from the pending indexes.
-func (g *Greylist) dropPending(e *entry, k string) {
-	q := g.ipQ[e.ip]
-	for i, v := range q {
-		if v == k {
-			q = append(q[:i:i], q[i+1:]...)
-			break
-		}
+// dropPending removes pending entry e from the pending indexes.
+func (g *Greylist) dropPending(e *entry) {
+	s := e.ip
+	e.ip = nil
+	g.pending.remove(e)
+	s.q.remove(e)
+	n := s.net
+	n.n--
+	if s.q.n == 0 {
+		last := n.ips[len(n.ips)-1]
+		n.ips[s.idx], last.idx = last, s.idx
+		n.ips[len(n.ips)-1] = nil
+		n.ips = n.ips[:len(n.ips)-1]
+		delete(g.ips, s.h)
 	}
-	if len(q) == 0 {
-		delete(g.ipQ, e.ip)
-	} else {
-		g.ipQ[e.ip] = q
-	}
-	g.nets.add(e.net, -1)
-	if c := g.netIPs[e.net]; c != nil {
-		if c.add(e.ip, -1); len(c.n) == 0 {
-			delete(g.netIPs, e.net)
-		}
+	if n.n == 0 {
+		delete(g.nets, n.h)
 	}
 }
 
@@ -294,16 +369,17 @@ func (g *Greylist) dropPending(e *entry, k string) {
 // expiry, or a never-retried triplet older than max(4h, 4×delay) (at most
 // expiry). Call it periodically.
 func (g *Greylist) Sweep() {
-	now := g.now()
+	now := g.now().UnixNano()
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for k, e := range g.seen {
-		ref, ttl := e.first, min(g.expiry, max(pendingTTL, 4*g.delay))
+	pttl := int64(g.pendingTTL())
+	for _, e := range g.seen {
+		ttl := pttl
 		if e.passed {
-			ref, ttl = e.last, g.expiry
+			ttl = int64(g.expiry)
 		}
-		if now.Sub(ref) > ttl {
-			g.remove(k)
+		if now-e.t > ttl {
+			g.remove(e)
 		}
 	}
 }

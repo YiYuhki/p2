@@ -60,6 +60,15 @@ var (
 		Help: "Webhook events dropped because the delivery queue was full.",
 	})
 
+	// GreylistFull counts new greylist triplets allowed through unrecorded
+	// because the triplet table was full (greylisting fails open rather than
+	// evicting pending senders). A sustained rise means a flood of distinct
+	// triplets or a table too small for the traffic.
+	GreylistFull = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "secmail_greylist_full_total",
+		Help: "New greylist triplets allowed without greylisting because the table was full.",
+	})
+
 	// DLPScanSeconds measures how long a full message scan takes.
 	DLPScanSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
 		Name:    "secmail_dlp_scan_seconds",
@@ -115,7 +124,7 @@ func init() {
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		InboundMessages, Attachments, Verdicts, OutboundMessages,
 		DLPFindings, DLPScanSeconds, ExternalToolSeconds, Holds, PortalRequests, InboundAuth,
-		TLSCertExpiry, WebhookDropped, EnqueueFailures,
+		TLSCertExpiry, WebhookDropped, EnqueueFailures, GreylistFull,
 	)
 }
 

@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/emersion/go-smtp"
@@ -218,7 +219,24 @@ type session struct {
 	conn   *smtp.Conn
 	remote string
 
+	// mu serialises the session's upstream and transaction state. go-smtp
+	// normally calls the session from the connection's goroutine only, but
+	// with CHUNKING (always advertised by go-smtp v0.26) Data runs in its own
+	// goroutine for the whole BDAT sequence, while RSET, EHLO or QUIT between
+	// chunks call Reset or Logout from the connection's goroutine; Server.Close
+	// calls Logout from yet another. Data holds mu throughout. go-smtp closes
+	// the chunk pipe before calling Reset, so Data's read fails and it
+	// releases mu promptly; Logout never waits (see Logout).
+	mu sync.Mutex
+
 	up *smtp.Client
+	// upConn is up's underlying connection, guarded by connMu rather than
+	// mu so that Logout can abort an in-flight Data's upstream I/O.
+	connMu sync.Mutex
+	upConn net.Conn
+	// loggedOut is set by Logout: a Data call still in flight must not
+	// re-dial the upstream it just lost.
+	loggedOut atomic.Bool
 	// inTx is set once a MAIL command was accepted by the gateway and the
 	// upstream: only then are RCPT and DATA allowed. from alone cannot tell,
 	// since the null sender "" is a valid reverse-path.
@@ -263,14 +281,39 @@ func hostOnly(remote string) string {
 	return remote
 }
 
-func (s *session) dialUpstream() (*smtp.Client, error) {
-	return smtpclient.Dial(s.b.opts.Upstream)
+// connectUpstream dials the upstream and makes it the session's connection.
+func (s *session) connectUpstream() error {
+	if s.loggedOut.Load() {
+		return errSessionClosed
+	}
+	up, conn, err := smtpclient.DialConn(s.b.opts.Upstream)
+	if err != nil {
+		s.b.log.Error("upstream dial failed", "addr", s.b.opts.Upstream.Addr, "err", err)
+		return err
+	}
+	s.up = up
+	s.connMu.Lock()
+	s.upConn = conn
+	s.connMu.Unlock()
+	return nil
+}
+
+var errSessionClosed = errors.New("session closed")
+
+// dropUpstream forgets the upstream connection (the caller closed or quit it).
+func (s *session) dropUpstream() {
+	s.up = nil
+	s.connMu.Lock()
+	s.upConn = nil
+	s.connMu.Unlock()
 }
 
 var errSenderDenied = &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 7, 1},
 	Message: "Sender domain not allowed"}
 
 func (s *session) Mail(from string, opts *smtp.MailOptions) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	// go-smtp passes a second MAIL through while a transaction is open. It
 	// is refused here, before the upstream sees it: forwarding it would get
 	// the upstream's own 503 while the local state was already reset, so
@@ -297,25 +340,19 @@ func (s *session) Mail(from string, opts *smtp.MailOptions) error {
 	}
 	reused := s.up != nil
 	if !reused {
-		up, err := s.dialUpstream()
-		if err != nil {
-			s.b.log.Error("upstream dial failed", "addr", s.b.opts.Upstream.Addr, "err", err)
+		if err := s.connectUpstream(); err != nil {
 			return errUpstreamUnavailable
 		}
-		s.up = up
 	}
 	err := s.up.Mail(from, upOpts)
 	if err != nil && reused && connGone(err) {
 		// The connection kept from the previous transaction was dropped
 		// by the upstream while idle: dial a fresh one.
 		s.up.Close()
-		s.up = nil
-		up, derr := s.dialUpstream()
-		if derr != nil {
-			s.b.log.Error("upstream dial failed", "addr", s.b.opts.Upstream.Addr, "err", derr)
+		s.dropUpstream()
+		if err := s.connectUpstream(); err != nil {
 			return errUpstreamUnavailable
 		}
-		s.up = up
 		err = s.up.Mail(from, upOpts)
 	}
 	if err != nil {
@@ -327,6 +364,8 @@ func (s *session) Mail(from string, opts *smtp.MailOptions) error {
 }
 
 func (s *session) Rcpt(to string, _ *smtp.RcptOptions) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if !s.inTx {
 		return errNoMail
 	}
@@ -368,6 +407,8 @@ func domainIn(addr string, domains []string) bool {
 }
 
 func (s *session) Data(r io.Reader) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if !s.inTx || len(s.rcpt) == 0 {
 		return &smtp.SMTPError{Code: 503, EnhancedCode: smtp.EnhancedCode{5, 5, 1}, Message: "Need RCPT command"}
 	}
@@ -428,7 +469,18 @@ func (s *session) Data(r io.Reader) error {
 	}
 	// Bare CR/LF are normalised so the DATA writer dot-stuffs every line and
 	// no "\r.\r\n" reaches the next hop unstuffed (SMTP smuggling).
-	if _, err := w.Write(smtpclient.NormalizeCRLF(out)); err != nil {
+	body := smtpclient.NormalizeCRLF(out)
+	// go-smtp sets no deadline while the body is written (it clears its
+	// command deadline after the 354): bound the write, the terminating "."
+	// included, so an upstream that stops reading cannot hold the session
+	// and its processing slot forever. Reading the final reply sets its own
+	// deadline.
+	s.connMu.Lock()
+	if s.upConn != nil {
+		_ = s.upConn.SetDeadline(time.Now().Add(smtpclient.BodyDeadline(len(body))))
+	}
+	s.connMu.Unlock()
+	if _, err := w.Write(body); err != nil {
 		w.Close()
 		return s.upstreamErr(err)
 	}
@@ -458,13 +510,10 @@ func (s *session) openUpstreamData() (io.WriteCloser, error) {
 	}
 	s.b.log.Info("upstream connection lost before DATA, redialling", "err", err)
 	s.up.Close()
-	s.up = nil
-	up, derr := s.dialUpstream()
-	if derr != nil {
-		s.b.log.Error("upstream dial failed", "addr", s.b.opts.Upstream.Addr, "err", derr)
+	s.dropUpstream()
+	if derr := s.connectUpstream(); derr != nil {
 		return nil, derr
 	}
-	s.up = up
 	if err := s.replayTx(false); err != nil {
 		return nil, err
 	}
@@ -556,6 +605,8 @@ func (s *session) resetState() {
 }
 
 func (s *session) Reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.inTx || len(s.rcpt) > 0 {
 		s.abortUpstream()
 	}
@@ -569,17 +620,32 @@ func (s *session) Reset() {
 func (s *session) closeUpstream() {
 	if s.up != nil {
 		s.up.Close()
-		s.up = nil
+		s.dropUpstream()
 	}
 	if s.inTx {
 		s.broken = true
 	}
 }
 
+// Logout ends the session. If a Data call is still running (a BDAT sequence
+// cut short by QUIT, a dropped connection or STARTTLS, or Server.Close from
+// another goroutine), it does not wait for it: it closes the upstream
+// connection, which makes Data's upstream I/O fail promptly, and Data drops
+// the connection itself.
 func (s *session) Logout() error {
+	s.loggedOut.Store(true)
+	if !s.mu.TryLock() {
+		s.connMu.Lock()
+		if s.upConn != nil {
+			s.upConn.Close()
+		}
+		s.connMu.Unlock()
+		return nil
+	}
+	defer s.mu.Unlock()
 	if s.up != nil {
 		s.up.Quit()
-		s.up = nil
+		s.dropUpstream()
 	}
 	return nil
 }

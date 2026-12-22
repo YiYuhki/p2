@@ -26,8 +26,30 @@ type Options struct {
 
 // Dial connects, greets with HeloName and optionally upgrades to TLS.
 func Dial(o Options) (*smtp.Client, error) {
-	c, _, err := dial(context.Background(), o)
+	c, _, err := DialConn(o)
 	return c, err
+}
+
+// DialConn is Dial that also returns the client's underlying connection (the
+// TLS connection when StartTLS is set). go-smtp sets no deadline while the
+// DATA body is written, so a caller relaying a message sets one on it itself
+// (see BodyDeadline); closing it aborts a call blocked on the client from
+// another goroutine.
+func DialConn(o Options) (*smtp.Client, net.Conn, error) {
+	c, _, conn, err := dialConn(context.Background(), o)
+	return c, conn, err
+}
+
+// BodyWriteMin and BodyWriteRate set BodyDeadline: a body of size bytes may
+// take max(BodyWriteMin, size/BodyWriteRate) to reach the server.
+var (
+	BodyWriteMin  = 5 * time.Minute
+	BodyWriteRate = 10 << 10 // bytes per second
+)
+
+// BodyDeadline is how long writing a DATA body of size bytes may take.
+func BodyDeadline(size int) time.Duration {
+	return max(BodyWriteMin, time.Duration(size/max(1, BodyWriteRate))*time.Second)
 }
 
 // dial is Dial bounded by ctx: once ctx is done the TCP connection is closed,
@@ -35,6 +57,11 @@ func Dial(o Options) (*smtp.Client, error) {
 // (go-smtp sets its own per-command deadlines, which would override a
 // deadline set here). The caller must call stop when done with the client.
 func dial(ctx context.Context, o Options) (c *smtp.Client, stop func() bool, err error) {
+	c, stop, _, err = dialConn(ctx, o)
+	return c, stop, err
+}
+
+func dialConn(ctx context.Context, o Options) (c *smtp.Client, stop func() bool, _ net.Conn, err error) {
 	if o.Timeout <= 0 {
 		o.Timeout = time.Minute
 	}
@@ -43,13 +70,13 @@ func dial(ctx context.Context, o Options) (c *smtp.Client, stop func() bool, err
 	}
 	raw, err := (&net.Dialer{Timeout: o.Timeout}).DialContext(ctx, "tcp", o.Addr)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	stop = context.AfterFunc(ctx, func() { raw.Close() })
-	fail := func(err error) (*smtp.Client, func() bool, error) {
+	fail := func(err error) (*smtp.Client, func() bool, net.Conn, error) {
 		stop()
 		raw.Close()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	conn := raw
 	if o.StartTLS {
@@ -68,7 +95,7 @@ func dial(ctx context.Context, o Options) (c *smtp.Client, stop func() bool, err
 		c.Close()
 		return fail(err)
 	}
-	return c, stop, nil
+	return c, stop, conn, nil
 }
 
 // ResultUnknownError reports a failure after the whole message, including
