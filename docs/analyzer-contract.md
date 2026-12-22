@@ -22,6 +22,7 @@ secmail ──LPUSH job──▶ Redis  secmail:jobs:high / secmail:jobs:normal
 `BRPOP secmail:jobs:high secmail:jobs:normal 0` 으로 소비하면 Redis가 high를 먼저 비웁니다.
 작업 유실을 막으려면 `BLMOVE ... secmail:jobs:processing` 패턴을 권장합니다
 (유실되더라도 secmail의 janitor가 `analysis.timeout` 후 재큐잉하고, `max_attempts` 초과 시 `ERROR`로 막습니다).
+큐 자체에 넣지 못한 경우(Redis 장애)에는 시도 횟수를 소모하지 않고 다음 janitor 주기에 다시 넣으므로, 장애가 길어져도 한 번도 큐에 들어가지 못한 채 `ERROR`가 되지는 않습니다.
 
 - 타임아웃은 `queued_at` 과 **`picked_at`** 중 늦은 시각부터 잽니다. `picked_at` 은 분석기가
   `GET /internal/v1/attachments/{id}/content` 로 내용을 받아갈 때 기록되므로(하트비트), 이 API로
@@ -53,7 +54,7 @@ secmail ──LPUSH job──▶ Redis  secmail:jobs:high / secmail:jobs:normal
 
 - `filename`/`content_type` 은 **발신자가 주장한 값**입니다. 신뢰하지 말고 파일 매직으로 재판별하세요.
 - `content_url`/`verdict_url` 은 `internal_api.advertise_url` 이 설정된 경우에만 채워집니다.
-- 동일 SHA-256 파일이 `analysis.verdict_reuse_window` 안에 이미 판정되었다면 작업이 발행되지 않습니다.
+- 동일 SHA-256 파일이 `analysis.verdict_reuse_window` 안에 이미 판정되었다면 작업이 발행되지 않습니다. 단, 재사용 원본은 실제 분석 판정뿐입니다(재사용된 판정과 확장자 정책 차단(`reason: blocked_extension`)은 원본이 되지 않음).
 
 ## 2. 파일 획득
 

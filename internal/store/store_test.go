@@ -111,7 +111,7 @@ func conformance(t *testing.T, s Store) {
 func analysisConformance(t *testing.T, s Store) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	msg := &model.Message{ID: uuid.NewString(), RcptTo: []string{"u@example.com"}, ReceivedAt: now, AttachmentCount: 5}
+	msg := &model.Message{ID: uuid.NewString(), RcptTo: []string{"u@example.com"}, ReceivedAt: now, AttachmentCount: 7}
 	sha := uuid.NewString() + uuid.NewString()[:28]
 	mk := func(st model.Status, detail string, analyzed time.Time) *model.Attachment {
 		a := &model.Attachment{ID: uuid.NewString(), MessageID: msg.ID, Filename: "f", ContentType: "x/y",
@@ -128,19 +128,54 @@ func analysisConformance(t *testing.T, s Store) {
 	root := mk(model.StatusClean, `{"engine":"x"}`, now.Add(-50*time.Minute))
 	reused := mk(model.StatusClean, `{"reused_from":"`+root.ID+`","original_analyzed_at":"x"}`, now)
 	scalar := mk(model.StatusClean, `"just a string"`, now.Add(-55*time.Minute)) // non-object detail
+	// A policy verdict (blocked extension), newer than the root: never a source.
+	blocked := mk(model.StatusMalicious, `{"reason":"blocked_extension","ext":"exe"}`, now.Add(-time.Minute))
 	p1 := mk(model.StatusPending, "", now)
 	p1.SHA256 = uuid.NewString() + uuid.NewString()[:28]
 	p2 := mk(model.StatusPending, "", now)
 	p2.SHA256 = p1.SHA256
-	if err := s.CreateMessage(ctx, msg, []*model.Attachment{root, reused, scalar, p1, p2}); err != nil {
+	p3 := mk(model.StatusPending, "", now)
+	p3.SHA256 = p1.SHA256
+	if err := s.CreateMessage(ctx, msg, []*model.Attachment{root, reused, scalar, blocked, p1, p2, p3}); err != nil {
 		t.Fatal(err)
 	}
 	purge(t, s, "mail_messages", msg.ID)
 
-	// The newest row is a reuse; the source must be the real analysis.
+	// The newest rows are a reuse and a policy verdict; the source must be
+	// the real analysis.
 	r, err := s.FindReusableVerdict(ctx, sha, now.Add(-time.Hour))
 	if err != nil || r.ID != root.ID {
 		t.Fatalf("reuse source = %+v %v, want root %s", r, err, root.ID)
+	}
+	if r, err := s.FindReusableVerdict(ctx, sha, now.Add(-10*time.Minute)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("policy verdict served as source: %+v %v", r, err)
+	}
+
+	// A job that never reached the queue: the attempt is given back and the
+	// attachment is stale at once, whatever its age.
+	if st, _ := s.ListStalePending(ctx, now, 1000); containsID(st, p3.ID) {
+		t.Fatal("fresh p3 listed as stale")
+	}
+	if err := s.MarkNotQueued(ctx, p3.ID, now.Add(time.Second)); !errors.Is(err, ErrConflict) {
+		t.Fatalf("MarkNotQueued with another queued_at: %v", err)
+	}
+	if err := s.MarkNotQueued(ctx, p3.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if g, _ := s.GetAttachment(ctx, p3.ID); g.Attempts != 0 || g.Status != model.StatusPending {
+		t.Fatalf("not queued: %+v", g)
+	}
+	if st, _ := s.ListStalePending(ctx, now, 1000); !containsID(st, p3.ID) {
+		t.Fatal("never-queued attachment must be listed on the next sweep")
+	}
+	if err := s.MarkRequeued(ctx, p3.ID, now, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if g, _ := s.GetAttachment(ctx, p3.ID); g.Attempts != 1 {
+		t.Fatalf("requeued: %+v", g)
+	}
+	if err := s.MarkNotQueued(ctx, uuid.NewString(), now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("MarkNotQueued missing: %v", err)
 	}
 	// Window measured from the root: once it falls out, the reused row (fresh
 	// analyzed_at) must not keep the verdict alive.

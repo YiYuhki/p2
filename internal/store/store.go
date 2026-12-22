@@ -23,6 +23,11 @@ const TimeoutThreat = "analysis timeout"
 // ReusedFromKey is the verdict_detail key marking a reused verdict.
 const ReusedFromKey = "reused_from"
 
+// BlockedExtensionReason is the verdict_detail "reason" of an attachment made
+// MALICIOUS by the file-extension policy rather than by analysis. Such a
+// verdict says nothing about the bytes, so it is never a reuse source.
+const BlockedExtensionReason = "blocked_extension"
+
 type Store interface {
 	// CreateMessage atomically inserts a message and its attachments.
 	CreateMessage(ctx context.Context, m *model.Message, atts []*model.Attachment) error
@@ -46,17 +51,27 @@ type Store interface {
 	// FindReusableVerdict returns the most recent final verdict for sha256
 	// analyzed after since (CLEAN or MALICIOUS only). Verdicts that were
 	// themselves reused (detail has "reused_from") are never returned, so the
-	// window is always measured from a real analysis.
+	// window is always measured from a real analysis; neither are policy
+	// verdicts (detail "reason" is BlockedExtensionReason), which were never
+	// analyzed.
 	FindReusableVerdict(ctx context.Context, sha256 string, since time.Time) (*model.Attachment, error)
 	// MarkRequeued increments Attempts and resets QueuedAt to at, provided
 	// the attachment is still PENDING and still has the QueuedAt the caller
 	// listed (queuedAt); otherwise it returns ErrConflict, so that when several
-	// replicas sweep concurrently only one of them re-enqueues the job.
+	// replicas sweep concurrently only one of them counts the attempt. The
+	// caller enqueues the job first and records the attempt only on success.
 	MarkRequeued(ctx context.Context, id string, queuedAt, at time.Time) error
+	// MarkNotQueued records that the job of a PENDING attachment's current
+	// attempt (queued at queuedAt) never reached the queue: Attempts drops to
+	// 0, so the attempt is not consumed and ListStalePending returns the
+	// attachment on the next sweep. ErrConflict if it is no longer PENDING or
+	// was requeued meanwhile.
+	MarkNotQueued(ctx context.Context, id string, queuedAt time.Time) error
 	// RecordDownload increments the counter and appends an audit event.
 	RecordDownload(ctx context.Context, ev model.DownloadEvent) error
 	// ListStalePending returns PENDING attachments queued — and, if picked,
-	// last picked — before olderThan.
+	// last picked — before olderThan, and PENDING attachments whose job never
+	// reached the queue (Attempts 0) regardless of age.
 	ListStalePending(ctx context.Context, olderThan time.Time, limit int) ([]*model.Attachment, error)
 	// ListExpired returns non-EXPIRED attachments whose ExpiresAt < now.
 	ListExpired(ctx context.Context, now time.Time, limit int) ([]*model.Attachment, error)

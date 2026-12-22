@@ -114,8 +114,9 @@ type Link struct {
 // for analysis. It returns one Link per attachment, in order.
 //
 // Storage or database failures are returned so that the SMTP layer answers
-// with a temporary error and the sender retries; a queue failure is only
-// logged because the janitor re-queues PENDING items after AnalysisTimeout.
+// with a temporary error and the sender retries; a queue failure is logged,
+// counted and handed to the janitor, which enqueues the attachment on its next
+// sweep without consuming an attempt.
 func (s *Service) Quarantine(ctx context.Context, msg *model.Message, extracted []*mimeproc.Extracted) ([]Link, error) {
 	now := s.now().UTC()
 	msg.ID = uuid.NewString()
@@ -157,7 +158,7 @@ func (s *Service) Quarantine(ctx context.Context, msg *model.Message, extracted 
 		if ext := fileExt(e.Filename); ext != "" && (*s.blockedExt.Load())[ext] {
 			// Refused by file-type policy: block without analysis.
 			a.Status, a.ThreatName, a.AnalyzedAt = model.StatusMalicious, "차단된 파일 형식 (."+ext+")", &now
-			a.VerdictDetail = json.RawMessage(`{"reason":"blocked_extension","ext":"` + ext + `"}`)
+			a.VerdictDetail, _ = json.Marshal(map[string]string{"reason": store.BlockedExtensionReason, "ext": ext})
 			blocked[a.ID] = true
 		} else if s.opts.VerdictReuseWindow > 0 {
 			prev, err := s.store.FindReusableVerdict(ctx, a.SHA256, now.Add(-s.opts.VerdictReuseWindow))
@@ -201,11 +202,25 @@ func (s *Service) Quarantine(ctx context.Context, msg *model.Message, extracted 
 			continue
 		}
 		metrics.Attachments.WithLabelValues("pending").Inc()
-		if err := s.queue.Enqueue(ctx, s.job(a), queue.PriorityHigh); err != nil {
-			s.log.Error("enqueue failed; janitor will retry", "attachment", a.ID, "err", err)
-		}
+		s.enqueueInitial(ctx, a, "ingest")
 	}
 	return links, nil
+}
+
+// enqueueInitial queues the first job of a freshly PENDING attachment (attempt
+// 1). If the queue refuses it, the attempt is given back (MarkNotQueued), so
+// the janitor enqueues it on its next sweep without consuming the budget.
+func (s *Service) enqueueInitial(ctx context.Context, a *model.Attachment, source string) {
+	err := s.queue.Enqueue(ctx, s.job(a), queue.PriorityHigh)
+	if err == nil {
+		return
+	}
+	metrics.EnqueueFailures.WithLabelValues(source).Inc()
+	s.log.Error("enqueue failed; janitor will retry", "attachment", a.ID, "source", source, "err", err)
+	if err := s.store.MarkNotQueued(context.WithoutCancel(ctx), a.ID, a.QueuedAt); err != nil && !errors.Is(err, store.ErrConflict) {
+		// Still PENDING: the stale sweep requeues it after AnalysisTimeout.
+		s.log.Error("mark not queued", "attachment", a.ID, "err", err)
+	}
 }
 
 // reusedDetail points at the original analysis. The store only returns
@@ -388,10 +403,7 @@ func (s *Service) Reanalyze(ctx context.Context, id string) error {
 		return err
 	}
 	s.log.Info("attachment re-analysis requested", "attachment", id)
-	if err := s.queue.Enqueue(ctx, s.job(a), queue.PriorityHigh); err != nil {
-		// Still PENDING: the stale-job sweep re-queues it after the timeout.
-		s.log.Error("reanalyze: enqueue failed; janitor will retry", "attachment", id, "err", err)
-	}
+	s.enqueueInitial(ctx, a, "reanalyze")
 	return nil
 }
 
@@ -428,15 +440,21 @@ func (s *Service) SweepOnce(ctx context.Context) {
 			}
 			continue
 		}
+		// Enqueue first and count the attempt only once the job is in the
+		// queue: a queue outage must not burn the attempt budget (the row is
+		// left as it was, so the next sweep retries), and the last attempt is
+		// enqueued like any other. A replica that loses the MarkRequeued race
+		// may have queued a duplicate job; its verdict is an idempotent no-op.
+		a.Attempts++
+		if err := s.queue.Enqueue(ctx, s.job(a), queue.PriorityNormal); err != nil {
+			metrics.EnqueueFailures.WithLabelValues("janitor").Inc()
+			s.log.Error("janitor: enqueue failed; retrying next sweep", "attachment", a.ID, "err", err)
+			continue
+		}
 		if err := s.store.MarkRequeued(ctx, a.ID, a.QueuedAt, now); err != nil {
 			if !errors.Is(err, store.ErrConflict) { // conflict: another replica requeued it / verdict arrived
 				s.log.Error("janitor: requeue", "attachment", a.ID, "err", err)
 			}
-			continue
-		}
-		a.Attempts++
-		if err := s.queue.Enqueue(ctx, s.job(a), queue.PriorityNormal); err != nil {
-			s.log.Error("janitor: enqueue", "attachment", a.ID, "err", err)
 		}
 	}
 

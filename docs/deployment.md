@@ -28,7 +28,7 @@ secmail을 인터넷과 내부 메일 서버 사이에 넣을 때 필요한 DNS,
 
 그래서 내부 메일 서버는 다음과 같이 설정해야 합니다.
 1. 게이트웨이 IP에서 오는 연결을 **신뢰된 릴레이**로 등록하고, 그 연결에서는 SPF/DKIM/DMARC 재검사를 끕니다.
-2. 게이트웨이가 남긴 `Authentication-Results: secmail.example.com; spf=...; dkim=...; dmarc=...` 헤더(수정 전 원본 검증 결과)를 신뢰합니다. `spf`(`spf.verify_inbound`)는 접속 IP를 MAIL FROM 도메인의 SPF 레코드와 대조하고, `dkim`(`dkim.verify_inbound`)은 원본 서명을 검증하며, `dmarc`(`dmarc.verify_inbound`)는 그 둘의 정렬(alignment)을 평가해 `dmarc=pass|fail header.from=...`를 남깁니다(SPF·DKIM 중 하나 이상 필요, 조직 도메인 폴백·relaxed/strict 정렬 지원). DMARC는 **평가만** 하며 게이트웨이가 거부하지는 않습니다(거부는 내부 메일 서버 정책에 맡김). 게이트웨이는 발신자가 넣은 `X-SecMail-*` 헤더를 항상 지우고, **자신의 authserv-id(`hostname`)를 사칭한 인바운드 `Authentication-Results` 헤더도 제거**하므로(RFC 8601 §5) 위조할 수 없습니다. 다른 authserv-id로 된 상류 결과는 그대로 보존됩니다. 따라서 내부 서버의 `TrustedAuthservIDs`에는 게이트웨이 `hostname`만 신뢰 대상으로 등록하세요. (SPF 검증에는 게이트웨이의 아웃바운드 DNS가 필요합니다.)
+2. 게이트웨이가 남긴 `Authentication-Results: secmail.example.com; spf=...; dkim=...; dmarc=...` 헤더(수정 전 원본 검증 결과)를 신뢰합니다. `spf`(`spf.verify_inbound`)는 접속 IP를 MAIL FROM 도메인의 SPF 레코드와 대조하고, `dkim`(`dkim.verify_inbound`)은 원본 서명을 검증하며, `dmarc`(`dmarc.verify_inbound`)는 그 둘의 정렬(alignment)을 평가해 `dmarc=pass|fail header.from=...`를 남깁니다(SPF·DKIM 중 하나 이상 필요, 조직 도메인 폴백·relaxed/strict 정렬 지원). 헤더의 모든 From 필드를 위치와 무관하게 평가하며, 최상위 헤더 필드가 1000개를 넘거나 헤더를 해석할 수 없으면 `dmarc=permerror`로 기록하고 fail과 같이 취급합니다(강제 모드에서 거부, 게이트웨이 키로 재서명하지 않음). DMARC는 **평가만** 하며 게이트웨이가 거부하지는 않습니다(거부는 내부 메일 서버 정책에 맡김). 게이트웨이는 발신자가 넣은 `X-SecMail-*` 헤더를 항상 지우고, **자신의 authserv-id(`hostname`)를 사칭한 인바운드 `Authentication-Results` 헤더도 제거**하므로(RFC 8601 §5) 위조할 수 없습니다. 다른 authserv-id로 된 상류 결과는 그대로 보존됩니다. 따라서 내부 서버의 `TrustedAuthservIDs`에는 게이트웨이 `hostname`만 신뢰 대상으로 등록하세요. (SPF 검증에는 게이트웨이의 아웃바운드 DNS가 필요합니다.)
 3. 게이트웨이 IP 외에는 25번 포트를 막아 **게이트웨이 우회를 차단**합니다. 우회가 가능하면 첨부파일 격리가 무력화됩니다.
 
 ### Postfix
@@ -231,6 +231,7 @@ Internal API 리스너(`internal_api.listen`, 기본 8081)에서 다음을 인�
 | `secmail_holds_total{event}` | 보류 생성/승인/반려/만료 |
 | `secmail_portal_requests_total{outcome}` | 포털 토큰 조회 결과(ok/notfound/throttled/denied/error) — notfound·throttled 급증은 토큰 열거 신호 |
 | `secmail_inbound_auth_total{method,result}` | 인바운드 인증 결과(spf/dkim × pass/fail/none/…) — fail·none 급증은 스푸핑 신호 |
+| `secmail_enqueue_failures_total{source}` | 큐(Redis)가 거부한 분석 작업 수(ingest/janitor/reanalyze). 시도 횟수는 소모하지 않고 다음 janitor 주기에 다시 넣음 — 증가가 계속되면 Redis 장애 신호 |
 | `secmail_webhook_dropped_total` | 웹훅 전송 큐(기본 1000건, 워커 4개)가 가득 차 버려진 이벤트 수(dead-letter 파일이 있으면 그곳에 기록) |
 
 웹훅 서명: `webhook.secret`을 설정하면 각 요청에 `X-Secmail-Timestamp: <unix 초>`와 `X-Secmail-Signature: sha256=<hex>`가 붙습니다. 서명은 `"<timestamp>.<body>"`의 HMAC-SHA256이므로, 수신 측은 서명을 검증하고 타임스탬프가 오래된(예: 5분 초과) 요청은 재전송 공격으로 보고 거부하세요.

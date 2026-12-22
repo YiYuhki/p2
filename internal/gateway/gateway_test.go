@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -1083,5 +1084,118 @@ func TestInboundDKIMSigningGate(t *testing.T) {
 		if len(vs) != 1 || vs[0].Err != nil || vs[0].Domain != "example.com" {
 			t.Fatalf("%s: gateway DKIM signature invalid: %+v", tc.name, vs)
 		}
+	}
+}
+
+// Parity (Rust MIME parser capped header fields at 1000): a
+// "From: ceo@<our domain>" placed after many junk fields was invisible to
+// DMARC, and with an SPF-passing first From plus a rewrite the gateway even
+// re-signed it with d=<our domain>. Go's parsers drop no field, so every From
+// is evaluated wherever it is; a block with more than maxHeaderFields fields
+// is a DMARC permerror that enforcement rejects and that is never re-signed.
+func TestDMARCFromAfterManyHeaderFields(t *testing.T) {
+	res := spfResolver{txt: map[string][]string{
+		"ext.org":            {"v=spf1 ip4:203.0.113.0/24 -all"},
+		"_dmarc.ext.org":     {"v=DMARC1; p=reject"},
+		"example.com":        {"v=spf1 ip4:198.51.100.0/24 -all"},
+		"_dmarc.example.com": {"v=DMARC1; p=reject"},
+	}}
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	newProc := func(enforce bool) *Processor {
+		return NewProcessor(linkQ{}, ProcessorOptions{
+			Hostname: "gw.example.com", GatewayID: "test-gw", LinkTTL: time.Hour,
+			Rewrite: mimeproc.Options{KeepInlineImages: true}, StripOrigDKIM: true,
+			VerifySPF: true, VerifyDMARC: true, EnforceDMARC: enforce,
+			SPF: spfutil.New(res, 0), DMARC: dmarc.New(res, 0),
+			Signer: dkimutil.NewSigner("example.com", "sel", key),
+		}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}
+	env := Envelope{MailFrom: "sender@ext.org", RcptTo: []string{"user@example.com"},
+		RemoteAddr: "203.0.113.9:2500", Helo: "mail.ext.org"}
+	// SPF-passing first From, junk fields, then (optionally) a spoofed
+	// own-domain From and a forged gateway marker; the attachment makes the
+	// gateway rewrite the message.
+	build := func(junk int, lateFrom string) []byte {
+		var b strings.Builder
+		b.WriteString("From: sender@ext.org\n")
+		for i := 0; i < junk; i++ {
+			fmt.Fprintf(&b, "X-Junk-%d: filler\n", i)
+		}
+		if lateFrom != "" {
+			b.WriteString("From: " + lateFrom + "\n")
+		}
+		b.WriteString("X-SecMail-Notice: forged\n")
+		msg := strings.Replace(mailWithAttachment, "From: sender@ext.org\n", b.String(), 1)
+		return []byte(strings.ReplaceAll(msg, "\n", "\r\n"))
+	}
+	for _, tc := range []struct {
+		name     string
+		raw      []byte
+		wantAR   string
+		signable bool // DMARC passes: re-signed when relayed
+	}{
+		{"aligned, few fields (control)", build(10, ""), "dmarc=pass", true},
+		{"late own-domain From after 986 fields (995 in all)", build(985, "ceo@example.com"), "dmarc=fail header.from=example.com", false},
+		{"late own-domain From after 1000+ fields", build(1100, "ceo@example.com"), "dmarc=permerror", false},
+		{"only aligned From, 1000+ fields", build(1100, ""), "dmarc=permerror", false},
+	} {
+		// Evaluate-only: relayed, but the verdict is recorded and nothing
+		// that did not pass is signed with d=example.com.
+		out, err := newProc(false).Process(context.Background(), env, tc.raw)
+		if err != nil {
+			t.Fatalf("%s: evaluate-only: %v", tc.name, err)
+		}
+		parsed, err := mimeproc.Parse(out)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if ar := parsed.Header.Get("Authentication-Results"); !strings.Contains(ar, tc.wantAR) {
+			t.Errorf("%s: A-R %q, want %q", tc.name, ar, tc.wantAR)
+		}
+		if v := parsed.Header.Get("X-SecMail-Notice"); v == "forged" {
+			t.Errorf("%s: forged gateway header kept", tc.name)
+		}
+		n := len(parsed.Header.Values("DKIM-Signature"))
+		if tc.signable {
+			if n != 1 || len(verifyGatewayDKIM(t, out, &key.PublicKey)) != 1 {
+				t.Errorf("%s: control must be re-signed (%d)", tc.name, n)
+			}
+		} else if n != 0 {
+			t.Errorf("%s: re-signed with the gateway key (%d signatures)", tc.name, n)
+		}
+
+		// Enforcement: everything but the control is refused.
+		_, err = newProc(true).Process(context.Background(), env, tc.raw)
+		var se *smtp.SMTPError
+		rejected := errors.As(err, &se) && se.Code == 550
+		if rejected == tc.signable {
+			t.Errorf("%s: enforce: rejected=%v (err %v)", tc.name, rejected, err)
+		}
+	}
+	if got, ok := headerFroms(build(1100, "ceo@example.com")); ok || got != nil {
+		t.Errorf("oversized header block must not yield a From set: %q %v", got, ok)
+	}
+	if got, ok := headerFroms(build(985, "ceo@example.com")); !ok || strings.Join(got, ",") != "sender@ext.org,ceo@example.com" {
+		t.Errorf("late From not found: %q %v", got, ok)
+	}
+}
+
+func TestHeaderFromsFieldLimit(t *testing.T) {
+	block := func(fields int) []byte {
+		var b strings.Builder
+		for i := 1; i < fields; i++ {
+			fmt.Fprintf(&b, "X-F%d: v\r\n", i)
+		}
+		b.WriteString("From: late@example.com\r\n\r\nbody\r\n")
+		return []byte(b.String())
+	}
+	if got, ok := headerFroms(block(maxHeaderFields)); !ok || len(got) != 1 || got[0] != "late@example.com" {
+		t.Fatalf("%d fields: %q %v", maxHeaderFields, got, ok)
+	}
+	if _, ok := headerFroms(block(maxHeaderFields + 1)); ok {
+		t.Fatalf("%d fields must fail closed", maxHeaderFields+1)
+	}
+	if _, ok := headerFroms([]byte(" folded first line\r\nFrom: a@example.com\r\n\r\n")); ok {
+		t.Fatal("malformed header block must fail closed")
 	}
 }

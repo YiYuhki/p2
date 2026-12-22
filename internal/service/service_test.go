@@ -6,12 +6,15 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/yiyuhki/p2/internal/metrics"
 	"github.com/yiyuhki/p2/internal/mimeproc"
 	"github.com/yiyuhki/p2/internal/model"
 	"github.com/yiyuhki/p2/internal/queue"
@@ -460,5 +463,184 @@ func TestReanalyzeErrorAttachment(t *testing.T) {
 	}
 	if err := s.Reanalyze(ctx, "not-a-uuid"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatal(err)
+	}
+}
+
+// flakyQueue refuses the first fails enqueues (Redis down), then recovers.
+type flakyQueue struct {
+	*queue.Memory
+	mu    sync.Mutex
+	fails int
+}
+
+func (q *flakyQueue) Enqueue(ctx context.Context, job model.Job, p queue.Priority) error {
+	q.mu.Lock()
+	if q.fails > 0 {
+		q.fails--
+		q.mu.Unlock()
+		return errors.New("redis: connection refused")
+	}
+	q.mu.Unlock()
+	return q.Memory.Enqueue(ctx, job, p)
+}
+
+// enqueueFailures reads secmail_enqueue_failures_total{source=...}.
+func enqueueFailures(t *testing.T, source string) float64 {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	metrics.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	prefix := `secmail_enqueue_failures_total{source="` + source + `"} `
+	for _, line := range strings.Split(rec.Body.String(), "\n") {
+		if v, ok := strings.CutPrefix(line, prefix); ok {
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return f
+		}
+	}
+	return 0
+}
+
+// Parity (Rust janitor): an enqueue failure used to be logged only, after
+// the attempt had been counted, so a queue outage spanning MaxAttempts
+// sweeps turned the attachment into a timeout ERROR without any job ever
+// being queued. The job is now enqueued first and the attempt counted only
+// on success; a failed enqueue is retried on the next sweep and counted.
+func TestEnqueueFailureDoesNotConsumeAttempts(t *testing.T) {
+	st := store.NewMemory()
+	obj, _ := storage.NewFS(t.TempDir())
+	// Ingest enqueue plus three sweeps fail; MaxAttempts is 2.
+	q := &flakyQueue{Memory: queue.NewMemory(), fails: 4}
+	s := New(st, obj, q, Options{
+		PublicBaseURL: "https://p", LinkTTL: 24 * time.Hour,
+		AnalysisTimeout: time.Minute, MaxAttempts: 2,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	c := &clock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	s.now = c.now
+	ctx := context.Background()
+	ingest0, janitor0 := enqueueFailures(t, "ingest"), enqueueFailures(t, "janitor")
+
+	l := quarantine(t, s, "redis-down")
+	if a, _ := st.GetAttachment(ctx, l.AttachmentID); a.Attempts != 0 || a.Status != model.StatusPending {
+		t.Fatalf("failed ingest enqueue must give the attempt back: %+v", a)
+	}
+	// The never-queued attachment is retried on every sweep, not only after
+	// the analysis timeout, and failures never consume the budget.
+	for i := 0; i < 3; i++ {
+		c.t = c.t.Add(10 * time.Second)
+		s.SweepOnce(ctx)
+		a, _ := st.GetAttachment(ctx, l.AttachmentID)
+		if a.Status != model.StatusPending || a.Attempts != 0 {
+			t.Fatalf("sweep %d during outage: %+v", i, a)
+		}
+	}
+	if len(q.Snapshot()) != 0 {
+		t.Fatal("nothing can be queued during the outage")
+	}
+	// Queue recovered: the next sweep queues attempt 1.
+	c.t = c.t.Add(10 * time.Second)
+	s.SweepOnce(ctx)
+	jobs := q.Snapshot()
+	if len(jobs) != 1 || jobs[0].Attempt != 1 || jobs[0].AttachmentID != l.AttachmentID {
+		t.Fatalf("recovered sweep: %+v", jobs)
+	}
+	if a, _ := st.GetAttachment(ctx, l.AttachmentID); a.Attempts != 1 {
+		t.Fatalf("attempt not recorded after a successful enqueue: %+v", a)
+	}
+	if d := enqueueFailures(t, "ingest") - ingest0; d != 1 {
+		t.Fatalf("ingest failures counted %v, want 1", d)
+	}
+	if d := enqueueFailures(t, "janitor") - janitor0; d != 3 {
+		t.Fatalf("janitor failures counted %v, want 3", d)
+	}
+
+	// Outage during a stale requeue: the final attempt is not burnt either.
+	q.mu.Lock()
+	q.fails = 2
+	q.mu.Unlock()
+	for i := 0; i < 2; i++ {
+		c.t = c.t.Add(2 * time.Minute)
+		s.SweepOnce(ctx)
+		if a, _ := st.GetAttachment(ctx, l.AttachmentID); a.Status != model.StatusPending || a.Attempts != 1 {
+			t.Fatalf("requeue during outage %d: %+v", i, a)
+		}
+	}
+	c.t = c.t.Add(10 * time.Second) // still stale: retried on the very next sweep
+	s.SweepOnce(ctx)
+	jobs = q.Snapshot()
+	if len(jobs) != 2 || jobs[1].Attempt != 2 {
+		t.Fatalf("final attempt must be enqueued: %+v", jobs)
+	}
+	if d := enqueueFailures(t, "janitor") - janitor0; d != 5 {
+		t.Fatalf("janitor failures counted %v, want 5", d)
+	}
+	// The analyzer answers: analyzed, not ERROR.
+	if err := s.ApplyVerdict(ctx, model.Verdict{AttachmentID: l.AttachmentID, Status: model.StatusClean}); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := st.GetAttachment(ctx, l.AttachmentID); a.Status != model.StatusClean {
+		t.Fatalf("want CLEAN, got %+v", a)
+	}
+}
+
+// A failed re-analysis enqueue is retried by the next sweep, too.
+func TestReanalyzeEnqueueFailureRetried(t *testing.T) {
+	st := store.NewMemory()
+	obj, _ := storage.NewFS(t.TempDir())
+	q := &flakyQueue{Memory: queue.NewMemory()}
+	s := New(st, obj, q, Options{PublicBaseURL: "https://p", LinkTTL: time.Hour, AnalysisTimeout: time.Minute, MaxAttempts: 1},
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ctx := context.Background()
+	l := quarantine(t, s, "again")
+	if err := s.ApplyVerdict(ctx, model.Verdict{AttachmentID: l.AttachmentID, Status: model.StatusError}); err != nil {
+		t.Fatal(err)
+	}
+	q.fails = 1
+	if err := s.Reanalyze(ctx, l.AttachmentID); err != nil {
+		t.Fatal(err)
+	}
+	s.SweepOnce(ctx)
+	jobs := q.Snapshot()
+	if len(jobs) != 2 || jobs[1].Attempt != 1 {
+		t.Fatalf("reanalysis job not retried: %+v", jobs)
+	}
+	if a, _ := st.GetAttachment(ctx, l.AttachmentID); a.Status != model.StatusPending || a.Attempts != 1 {
+		t.Fatalf("%+v", a)
+	}
+}
+
+// LOW-2: a verdict set by the extension policy (blocked_extension) was never
+// an analysis, so the same bytes under an allowed name must be analyzed, not
+// inherit MALICIOUS.
+func TestBlockedExtensionVerdictNotReused(t *testing.T) {
+	s, _, q, _, _ := newSvc(t)
+	s.SetBlockedExtensions([]string{"exe"})
+	ctx := context.Background()
+	mk := func(name string) Link {
+		links, err := s.Quarantine(ctx, &model.Message{}, []*mimeproc.Extracted{
+			{Filename: name, ContentType: "application/octet-stream", Data: []byte("%PDF-1.7 same bytes")},
+		})
+		if err != nil || len(links) != 1 {
+			t.Fatal(err)
+		}
+		return links[0]
+	}
+	if l := mk("report.exe"); l.Status != model.StatusMalicious {
+		t.Fatalf("blocked: %s", l.Status)
+	}
+	l := mk("report.pdf")
+	if l.Status != model.StatusPending {
+		t.Fatalf("policy verdict reused: %s", l.Status)
+	}
+	if jobs := q.Snapshot(); len(jobs) != 1 || jobs[0].AttachmentID != l.AttachmentID {
+		t.Fatalf("report.pdf must be analyzed: %+v", jobs)
+	}
+	// A real analysis is still reused.
+	if err := s.ApplyVerdict(ctx, model.Verdict{AttachmentID: l.AttachmentID, Status: model.StatusClean}); err != nil {
+		t.Fatal(err)
+	}
+	if l2 := mk("copy.pdf"); l2.Status != model.StatusClean {
+		t.Fatalf("analysis not reused: %s", l2.Status)
 	}
 }

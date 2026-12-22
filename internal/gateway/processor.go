@@ -272,12 +272,18 @@ func (p *Processor) authenticate(ctx context.Context, env Envelope, raw []byte) 
 		for i, r := range dkim {
 			sigs[i] = dmarc.Signature{Result: r.Value, Domain: r.Domain}
 		}
-		res := p.evaluateDMARC(ctx, fromHeaderDomains(headerFroms(raw)), spf, sigs)
+		froms, ok := headerFroms(raw)
+		res := headerPermError
+		if ok {
+			res = p.evaluateDMARC(ctx, fromHeaderDomains(froms), spf, sigs)
+		}
 		methods = append(methods, res.AuthResults)
 		// Enforce only an unambiguous fail under a reject policy, so a transient
 		// temperror or a quarantine policy never hard-bounces legitimate mail.
-		rejects = p.opts.EnforceDMARC && res.Verdict == "fail" && res.Policy == "reject"
-		dmarcPass = res.Verdict == "pass"
+		// A header block we cannot fully read (oversized or malformed) is a
+		// permerror treated as fail: a From field could hide in it.
+		rejects = p.opts.EnforceDMARC && res.Policy == "reject" && (res.Verdict == "fail" || !ok)
+		dmarcPass = ok && res.Verdict == "pass"
 	}
 
 	arcCV := ""
@@ -293,14 +299,30 @@ func (p *Processor) authenticate(ctx context.Context, env Envelope, raw []byte) 
 	return authResult{results: joined, dmarcRejects: rejects, dmarcPass: dmarcPass, arcCV: arcCV}
 }
 
+// maxHeaderFields bounds the top-level header block DMARC accepts. No parser
+// the gateway uses caps or drops fields (go-message textproto, mimeproc and
+// go-msgauth read them all), but a receiver or MUA downstream may, so a block
+// with more fields than this — where a later From could be invisible to one
+// party and not another — fails closed (headerPermError).
+const maxHeaderFields = 1000
+
+// headerPermError is the DMARC result for a header block headerFroms rejects.
+// The reject policy makes enforcement refuse it; it never counts as a pass, so
+// such a message is never re-signed with the gateway's key.
+var headerPermError = dmarc.Result{
+	AuthResults: "dmarc=permerror (unreadable or oversized header)", Verdict: "permerror", Policy: "reject",
+}
+
 // headerFroms reads every From header field from a raw message (raw values,
-// before any RFC 2047 decoding).
-func headerFroms(raw []byte) []string {
+// before any RFC 2047 decoding), wherever they are in the header block. ok is
+// false when the block does not parse or has more than maxHeaderFields
+// fields: the From set is then not trustworthy.
+func headerFroms(raw []byte) (froms []string, ok bool) {
 	h, err := textproto.ReadHeader(bufio.NewReader(bytes.NewReader(raw)))
-	if err != nil {
-		return nil
+	if err != nil || h.Len() > maxHeaderFields {
+		return nil, false
 	}
-	return h.Values("From")
+	return h.Values("From"), true
 }
 
 // fromAddrParser parses addr-specs without caring about display-name

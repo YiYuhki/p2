@@ -177,6 +177,20 @@ func TestCardKeywordWordBoundary(t *testing.T) {
 		"companyName ACME ref 4532015112830366":  false,
 		"Panels shipped, ref 4532015112830366":   false,
 		"expectedShipping ref 4532015112830366":  false,
+		// LOW-1: long keywords must start a word (or a camelCase hump).
+		"discard 4532015112830366":                false,
+		"scorecard 4532015112830366":              false,
+		"postmaster ref 4532015112830366":         false,
+		"webmaster ref 4532015112830366":          false,
+		"accredited lab ref 4532015112830366":     false,
+		"envisaged order 4532015112830366":        false,
+		"debitCardNumber 4532015112830366":        true,
+		"creditCard=4532015112830366":             true,
+		"MasterCard 4532015112830366":             true,
+		"expiry 4532015112830366":                 true,
+		"ref 4532015112830366 (credit)":           true,
+		"카드 4532015112830366":                     true,
+		"Hidden discard 4532015112830366 discard": false,
 	} {
 		_, got := ids(s.ScanText("t", text))["credit_card"]
 		if got != want {
@@ -221,5 +235,25 @@ func TestIBANNotCreditCard(t *testing.T) {
 		if got != want {
 			t.Errorf("%q: credit_card = %v, want %v", text, got, want)
 		}
+	}
+}
+
+// The word-start rule looks at the whole text: a context window that begins
+// inside "discard" must not turn its "card" into a word start.
+func TestCardKeywordWindowEdgeNotABoundary(t *testing.T) {
+	num := "4532015112830366"
+	for _, prefix := range []string{"dis", "Dis"} {
+		text := prefix + "card" + strings.Repeat(" ", contextWindow-len("card")) + num
+		start := strings.Index(text, num)
+		if start-contextWindow != len(prefix) {
+			t.Fatalf("bad fixture: window starts at %d", start-contextWindow)
+		}
+		if hasContext(text, asciiLower(text), start, start+len(num), []string{"card"}) {
+			t.Errorf("%q: window edge treated as a word boundary", prefix+"card")
+		}
+	}
+	text := "card" + strings.Repeat(" ", contextWindow-len("card")) + num
+	if !hasContext(text, asciiLower(text), len(text)-len(num), len(text), []string{"card"}) {
+		t.Error("keyword at the window edge and text start must match")
 	}
 }

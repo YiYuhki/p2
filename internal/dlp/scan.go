@@ -438,49 +438,55 @@ func numberTokens(text string) [][2]int {
 }
 
 // hasContext reports whether a keyword occurs near lower[start:end] (text is
-// the original, same byte offsets). A keyword longer than 3 bytes matches as
-// a plain case-insensitive substring ("DebitCard", "debitCardNumber",
-// "giftCardNo", "Mastercard"). A short ASCII keyword (pan, exp, cvv, cvc,
-// jcb) must stand as a word: no ASCII letter right before or after it,
-// except that a lowercase→Uppercase transition in the raw text also counts
-// as a boundary ("cardPan", "panNo" match; "company", "japan", "panel" do
-// not). Non-ASCII keywords (Hangul) match anywhere, as Korean attaches
+// the original, same byte offsets). Every ASCII keyword must start at a word
+// boundary in the raw text: no ASCII letter right before it, or a
+// lowercase→Uppercase (camelCase) transition at its first letter
+// ("debitCard", "DebitCard", "giftCardNo", "Mastercard" match; "discard",
+// "postmaster", "accredited", "envisaged" do not). A short ASCII keyword
+// (≤ 3 bytes: pan, exp, cvv, cvc, jcb) must also end at a boundary: no ASCII
+// letter right after it, or an Uppercase letter after a lowercase end
+// ("panNo", "cardPan" match; "company", "japan", "panel" do not). Longer
+// keywords may run on ("cards", "expiry", "creditCard"). Boundaries are
+// checked against the whole text, not the window, so a window edge never
+// fakes one. Non-ASCII keywords (Hangul) match anywhere, as Korean attaches
 // particles to words.
 func hasContext(text, lower string, start, end int, kws []string) bool {
 	lo, hi := max(0, start-contextWindow), min(len(lower), end+contextWindow)
-	raw, win := text[lo:hi], lower[lo:hi]
 	for _, k := range kws {
-		if containsKeyword(raw, win, k) {
+		if containsKeyword(text, lower, lo, hi, k) {
 			return true
 		}
 	}
 	return false
 }
 
-// shortKeyword is the length up to which an ASCII keyword must match on word
-// boundaries.
+// shortKeyword is the length up to which an ASCII keyword must also end on a
+// word boundary.
 const shortKeyword = 3
 
-func containsKeyword(raw, s, k string) bool {
-	if k == "" || len(k) > shortKeyword || !isASCII(k) {
-		return strings.Contains(s, k)
+// containsKeyword reports whether k occurs within lower[lo:hi] under the
+// boundary rules of hasContext; raw is the original text, same offsets.
+func containsKeyword(raw, lower string, lo, hi int, k string) bool {
+	win := lower[lo:hi]
+	if k == "" || !isASCII(k) {
+		return strings.Contains(win, k)
 	}
 	isLower := func(c byte) bool { return c >= 'a' && c <= 'z' }
 	isUpper := func(c byte) bool { return c >= 'A' && c <= 'Z' }
 	for i := 0; ; {
-		j := strings.Index(s[i:], k)
+		j := strings.Index(win[i:], k)
 		if j < 0 {
 			return false
 		}
-		a, b := i+j, i+j+len(k)
-		// Boundary before a: start, a non-letter, or camelCase "cardPan".
-		startOK := a == 0 || !isASCIILetter(s[a-1]) || (isLower(raw[a-1]) && isUpper(raw[a]))
-		// Boundary after b: end, a non-letter, or camelCase "panNo".
-		endOK := b == len(s) || !isASCIILetter(s[b]) || (isLower(raw[b-1]) && isUpper(raw[b]))
+		a := lo + i + j // global offsets
+		b := a + len(k)
+		startOK := a == 0 || !isASCIILetter(raw[a-1]) || (isLower(raw[a-1]) && isUpper(raw[a]))
+		endOK := len(k) > shortKeyword || b == len(raw) || !isASCIILetter(raw[b]) ||
+			(isLower(raw[b-1]) && isUpper(raw[b]))
 		if startOK && endOK {
 			return true
 		}
-		i = a + 1
+		i += j + 1
 	}
 }
 

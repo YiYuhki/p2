@@ -295,8 +295,8 @@ func (p *Postgres) FindReusableVerdict(ctx context.Context, sha string, since ti
 	return scanAttachment(p.pool.QueryRow(ctx, `SELECT `+attachmentCols+` FROM attachments
 		WHERE sha256=$1 AND analyzed_at >= $2 AND status IN ('CLEAN','MALICIOUS')
 		  AND NOT COALESCE(jsonb_typeof(verdict_detail) = 'object'
-		                   AND verdict_detail ? 'reused_from', false)
-		ORDER BY analyzed_at DESC LIMIT 1`, sha, since))
+		                   AND (verdict_detail ? 'reused_from' OR verdict_detail->>'reason' = $3), false)
+		ORDER BY analyzed_at DESC LIMIT 1`, sha, since, BlockedExtensionReason))
 }
 
 func (p *Postgres) MarkTimedOut(ctx context.Context, id string, detail json.RawMessage, at time.Time) error {
@@ -350,6 +350,21 @@ func (p *Postgres) MarkRequeued(ctx context.Context, id string, queuedAt, at tim
 	return nil
 }
 
+func (p *Postgres) MarkNotQueued(ctx context.Context, id string, queuedAt time.Time) error {
+	tag, err := p.pool.Exec(ctx, `UPDATE attachments SET attempts=0
+		WHERE id=$1 AND status='PENDING' AND queued_at=$2`, id, queuedAt)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		if _, err := p.GetAttachment(ctx, id); err != nil {
+			return err
+		}
+		return ErrConflict
+	}
+	return nil
+}
+
 func (p *Postgres) RecordDownload(ctx context.Context, ev model.DownloadEvent) error {
 	return pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE attachments SET download_count=download_count+1, last_downloaded_at=$2
@@ -382,7 +397,7 @@ func (p *Postgres) GetMessage(ctx context.Context, id string) (*model.Message, e
 
 func (p *Postgres) ListStalePending(ctx context.Context, olderThan time.Time, limit int) ([]*model.Attachment, error) {
 	return p.queryAttachments(ctx, `SELECT `+attachmentCols+` FROM attachments
-		WHERE status='PENDING' AND queued_at < $1 AND (picked_at IS NULL OR picked_at < $1)
+		WHERE status='PENDING' AND (attempts = 0 OR queued_at < $1 AND (picked_at IS NULL OR picked_at < $1))
 		ORDER BY queued_at LIMIT $2`, olderThan, limit)
 }
 

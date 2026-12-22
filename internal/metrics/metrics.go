@@ -39,6 +39,14 @@ var (
 		Help: "Outbound messages inspected, by DLP action (allow/notify/hold/block/exempt).",
 	}, []string{"action"})
 
+	// EnqueueFailures counts analysis jobs the queue refused, by source
+	// (ingest/janitor/reanalyze). Each is retried by the next janitor sweep
+	// without consuming an attempt.
+	EnqueueFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "secmail_enqueue_failures_total",
+		Help: "Analysis jobs the queue refused, by source (ingest/janitor/reanalyze).",
+	}, []string{"source"})
+
 	// DLPFindings counts DLP findings by severity.
 	DLPFindings = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "secmail_dlp_findings_total",
@@ -107,7 +115,7 @@ func init() {
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		InboundMessages, Attachments, Verdicts, OutboundMessages,
 		DLPFindings, DLPScanSeconds, ExternalToolSeconds, Holds, PortalRequests, InboundAuth,
-		TLSCertExpiry, WebhookDropped,
+		TLSCertExpiry, WebhookDropped, EnqueueFailures,
 	)
 }
 

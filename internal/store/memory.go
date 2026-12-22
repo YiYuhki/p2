@@ -136,15 +136,19 @@ func (s *Memory) Reanalyze(_ context.Context, id string, at time.Time) error {
 	return nil
 }
 
-// isReused reports whether detail marks a reused verdict (a JSON object with
-// a "reused_from" key).
-func isReused(detail json.RawMessage) bool {
+// notReuseSource reports whether detail marks a verdict that must not be
+// reused: a reused verdict (a JSON object with a "reused_from" key) or a
+// policy verdict ("reason": BlockedExtensionReason).
+func notReuseSource(detail json.RawMessage) bool {
 	var m map[string]json.RawMessage
 	if json.Unmarshal(detail, &m) != nil {
 		return false
 	}
-	_, ok := m[ReusedFromKey]
-	return ok
+	if _, ok := m[ReusedFromKey]; ok {
+		return true
+	}
+	var reason string
+	return json.Unmarshal(m["reason"], &reason) == nil && reason == BlockedExtensionReason
 }
 
 func (s *Memory) FindReusableVerdict(_ context.Context, sha string, since time.Time) (*model.Attachment, error) {
@@ -155,7 +159,7 @@ func (s *Memory) FindReusableVerdict(_ context.Context, sha string, since time.T
 		if a.SHA256 != sha || a.AnalyzedAt == nil || a.AnalyzedAt.Before(since) {
 			continue
 		}
-		if a.Status != model.StatusClean && a.Status != model.StatusMalicious || isReused(a.VerdictDetail) {
+		if a.Status != model.StatusClean && a.Status != model.StatusMalicious || notReuseSource(a.VerdictDetail) {
 			continue
 		}
 		if best == nil || a.AnalyzedAt.After(*best.AnalyzedAt) {
@@ -180,6 +184,20 @@ func (s *Memory) MarkRequeued(_ context.Context, id string, queuedAt, at time.Ti
 	}
 	a.Attempts++
 	a.QueuedAt, a.UpdatedAt = at, at
+	return nil
+}
+
+func (s *Memory) MarkNotQueued(_ context.Context, id string, queuedAt time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.atts[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if a.Status != model.StatusPending || !a.QueuedAt.Equal(queuedAt) {
+		return ErrConflict
+	}
+	a.Attempts = 0
 	return nil
 }
 
@@ -215,8 +233,8 @@ func (s *Memory) ListStalePending(_ context.Context, olderThan time.Time, limit 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.list(limit, func(a *model.Attachment) bool {
-		return a.Status == model.StatusPending && a.QueuedAt.Before(olderThan) &&
-			(a.PickedAt == nil || a.PickedAt.Before(olderThan))
+		return a.Status == model.StatusPending && (a.Attempts == 0 || a.QueuedAt.Before(olderThan) &&
+			(a.PickedAt == nil || a.PickedAt.Before(olderThan)))
 	}), nil
 }
 
