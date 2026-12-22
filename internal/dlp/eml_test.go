@@ -109,3 +109,26 @@ func texts(ex Extracted) []string {
 	}
 	return out
 }
+
+// Ordinary text attachments that merely start with header-like lines (memos,
+// minutes, logs) are not reported as uninspectable when they don't parse as
+// a message; a declared .eml that doesn't parse still is.
+func TestSniffedMessageParseFailureIsSilent(t *testing.T) {
+	for _, body := range []string{
+		"To: 영업팀 전원\r\nSubject: 3분기 실적 보고\r\n아래와 같이 보고드립니다.\r\n",
+		"Date: 2026-12-01\r\n회의록\r\n참석: 김철수\r\n",
+		"From: 김철수\r\nTo: 이영희\r\n안녕하세요\r\n",
+	} {
+		ex := Extract("x", "notes.txt", []byte(body), DefaultLimits())
+		if len(ex.Problems) != 0 {
+			t.Errorf("%q: problems %v", body, ex.Problems)
+		}
+		if len(ex.Texts) == 0 {
+			t.Errorf("%q: text not scanned", body)
+		}
+	}
+	ex := Extract("x", "fwd.eml", []byte("From: a\r\nbroken line without colon\r\n\r\nbody"), DefaultLimits())
+	if len(ex.Problems) == 0 {
+		t.Error("a declared .eml that does not parse must still be reported")
+	}
+}

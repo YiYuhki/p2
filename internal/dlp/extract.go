@@ -467,7 +467,7 @@ func (x *extractor) file(loc, name string, data []byte, depth int) (known bool) 
 		// .eml in an archive): scan it as text, as a reader of the raw file
 		// sees it, and unpack it as a message so encoded parts are decoded.
 		x.add(loc, decodeText(data))
-		x.message(loc, data, depth)
+		x.message(loc, data, depth, ext == ".eml")
 	case isTextLike(ext, data):
 		t := decodeText(data)
 		if ext == ".tsv" {

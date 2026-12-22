@@ -60,15 +60,20 @@ func looksLikeMessage(ext string, data []byte) bool {
 // archive): the subject and every leaf part, decoded from its transfer
 // encoding, are extracted like any other file. Each attached message is one
 // nesting level (Limits.MaxDepth), and decoded bodies are charged to the
-// inflate budget.
-func (x *extractor) message(loc string, data []byte, depth int) {
+// inflate budget. declared is false when the file was only sniffed as a
+// message (not named .eml, not declared message/*): it was scanned as text
+// already, so a parse failure is not a problem worth reporting — memos and
+// logs that start with "To:" or "Date:" lines are ordinary attachments.
+func (x *extractor) message(loc string, data []byte, depth int, declared bool) {
 	if depth >= x.lim.MaxDepth {
 		x.tooDeep(loc)
 		return
 	}
 	root, err := mimeproc.Parse(data)
 	if err != nil {
-		x.problem(loc, "첨부 메일 구조 해석 실패 (원문만 텍스트로 검사)")
+		if declared {
+			x.problem(loc, "첨부 메일 구조 해석 실패 (원문만 텍스트로 검사)")
+		}
 		return
 	}
 	if subj := root.Header.Get("Subject"); subj != "" {
@@ -105,7 +110,7 @@ func (x *extractor) message(loc string, data []byte, depth int) {
 		switch {
 		case strings.HasPrefix(mt, "message/") && isMessageData(body):
 			x.add(sub, decodeText(body))
-			x.message(sub, body, depth+1)
+			x.message(sub, body, depth+1, true)
 		case strings.HasPrefix(mt, "text/") && params["charset"] != "" && !looksLikeMessage(strings.ToLower(path.Ext(name)), body):
 			if b, err := mimeproc.ToUTF8(params["charset"], body); err == nil {
 				x.add(sub, stripCellSep(string(b)))
