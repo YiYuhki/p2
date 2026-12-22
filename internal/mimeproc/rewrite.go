@@ -14,6 +14,7 @@ import (
 	"mime"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -164,12 +165,12 @@ func Extract(root *Part, opts Options) (*Result, error) {
 // without a Content-Type; attachments included) with a line at which
 // Thunderbird would open a uuencode, yEnc or BinHex attachment in one of
 // its readings (see textHasEncodedReading), or with a uuencode transfer
-// encoding, or a multipart preamble or epilogue with such a line (see
-// defangFrames). Attached messages are attachments themselves and not
+// encoding, or a multipart preamble or epilogue with such a line or with a
+// part (see defangFrames). Attached messages are attachments themselves and not
 // descended.
 func hasEncodedText(p *Part) bool {
 	if p.IsMultipart() {
-		if HasEncodedLine(p.Preamble) || HasEncodedLine(p.Epilogue) {
+		if HasEncodedLine(p.Preamble) || HasEncodedLine(p.Epilogue) || frameHasPart(p.Preamble) || frameHasPart(p.Epilogue) {
 			return true // see defangFrames
 		}
 		for _, c := range p.Children {
@@ -453,13 +454,15 @@ func blockedOrConflicting(p *Part, opts Options, msgDepth int) bool {
 	if conflictingContentHeaders(p) {
 		return true
 	}
+	if opts.Blocked != nil && slices.ContainsFunc(p.Filenames(), opts.Blocked) {
+		return true
+	}
 	if !p.IsMultipart() {
-		if opts.Blocked != nil {
-			for _, n := range p.Filenames() {
-				if opts.Blocked(n) {
-					return true
-				}
-			}
+		if p.hasInvalidType() || p.hidesParts() {
+			return true // whoever reads it as a multipart sees other parts
+		}
+		if r, ok := p.headerlessReading(); !ok || r != nil && blockedOrConflicting(r, opts, msgDepth) {
+			return true
 		}
 		mt, _ := p.MediaType()
 		if !strings.HasPrefix(mt, "message/") || reportMessageType[mt] {
@@ -471,11 +474,13 @@ func blockedOrConflicting(p *Part, opts Options, msgDepth int) bool {
 		if msgDepth >= maxNestedMessageDepth {
 			return true
 		}
-		inner, err := Parse(p.DecodeBody())
-		if err != nil {
+		decoded := p.DecodeBody()
+		if suspiciousMessage(decoded, opts, msgDepth+1) {
 			return true
 		}
-		return blockedOrConflicting(inner, opts, msgDepth+1)
+		// Software that ignores the transfer encoding (Dovecot) reads the
+		// body as it is (without a colon, as base64, it holds no header).
+		return !bytes.Equal(decoded, p.Body) && bytes.IndexByte(p.Body, ':') >= 0 && suspiciousMessage(p.Body, opts, msgDepth+1)
 	}
 	for _, c := range p.Children {
 		if blockedOrConflicting(c, opts, msgDepth) {
@@ -485,9 +490,18 @@ func blockedOrConflicting(p *Part, opts Options, msgDepth int) bool {
 	return false
 }
 
+// suspiciousMessage is blockedOrConflicting for an attached message, which
+// must also parse, have no boundary collision (whoever opens it may see
+// other parts) and no embedded files in its text.
+func suspiciousMessage(raw []byte, opts Options, msgDepth int) bool {
+	inner, err := Parse(raw)
+	return err != nil || blockedOrConflicting(inner, opts, msgDepth) || inner.hasStrayDelimiter() || hasEncodedText(inner)
+}
+
 // conflictingContentHeaders reports duplicate Content-Type,
 // Content-Transfer-Encoding or Content-Disposition fields whose values differ,
-// or a field that repeats a parameter with different values, or a header with
+// or a field that repeats a parameter with different values or has an
+// ambiguous boundary (see boundaryConflict), or a header with
 // a NUL (some parsers drop it: "Content-Type\x00:" is a Content-Type field to
 // Dovecot).
 // The parser uses the first; other MUAs use the last, so such a part could
@@ -512,7 +526,7 @@ func conflictingContentHeaders(p *Part) bool {
 			return true
 		}
 	}
-	return false
+	return boundaryConflict(p)
 }
 
 // validSigned reports whether p is a well-formed multipart/signed: exactly a
@@ -579,7 +593,7 @@ func walk(p *Part, opts Options, res *Result) bool {
 // every line Thunderbird would open a uuencode, yEnc or BinHex
 // attachment at gets DefangPrefix in front of it and a decoded copy of
 // each block is quarantined; when the text as defanged would still have
-// such a line, it is quarantined whole (as "preamble.txt" /
+// such a line, or it looks like a part (frameHasPart), it is quarantined whole (as "preamble.txt" /
 // "epilogue.txt") and removed. It reports whether it changed p.
 func defangFrames(p *Part, opts Options, res *Result) bool {
 	changed := false
@@ -588,14 +602,22 @@ func defangFrames(p *Part, opts Options, res *Result) bool {
 		name string
 	}{{&p.Preamble, "preamble.txt"}, {&p.Epilogue, "epilogue.txt"}} {
 		b := *fr.b
-		if !HasEncodedLine(b) {
+		part := frameHasPart(b)
+		if !part && !HasEncodedLine(b) {
 			continue
 		}
 		changed = true
 		quarantineEncoded(b, opts, res, nil, false)
 		out, n := DefangEncodedLines(b, DefangPrefix)
-		if HasEncodedLine(out) {
-			res.Attachments = append(res.Attachments, &Extracted{Filename: fr.name, Names: []string{fr.name},
+		if part || HasEncodedLine(out) {
+			names := []string{fr.name}
+			raw, _ := nameReadings(b)
+			for _, r := range raw {
+				if r := cleanFilename(r); r != "" {
+					names = append(names, r)
+				}
+			}
+			res.Attachments = append(res.Attachments, &Extracted{Filename: fr.name, Names: names,
 				ContentType: "text/plain", Data: append([]byte(nil), b...)})
 			*fr.b = nil
 			continue
@@ -733,6 +755,10 @@ func replaceContent(dst, src *Part) {
 			dst.Header.Add(fields.Key(), fields.Value())
 		}
 	}
+	if dst.Header.Len() == 0 && src.defaultType == "" {
+		// Never a part without a header (see headerlessReading).
+		dst.Header.Set("Content-Type", "text/plain; charset=us-ascii")
+	}
 	dst.Body = src.Body
 	dst.Children = src.Children
 	dst.Preamble = src.Preamble
@@ -756,15 +782,17 @@ func clearContentHeaders(p *Part) {
 
 func isAttachment(p *Part, opts Options) bool {
 	mt, _ := p.MediaType()
-	disp := p.Disposition()
 	names := p.Filenames()
 
 	switch {
-	case disp == "attachment":
+	case p.isAttachmentDisposition(), p.hidesParts(), strings.HasPrefix(mt, "multipart/"): // (of a headerlessReading)
 		return true
 	case strings.HasPrefix(mt, "message/") && !reportMessageType[mt]:
 		// Forwarded mails carry their own attachments; message/partial and
 		// message/external-body reassemble or fetch content in the client.
+		return true
+	}
+	if r, ok := p.headerlessReading(); !ok || r != nil && isAttachment(r, opts) {
 		return true
 	}
 	if opts.KeepInlineImages && keepInlineImage(p, mt, names, opts.inline) {
@@ -773,7 +801,7 @@ func isAttachment(p *Part, opts Options) bool {
 	// Any name, in either header, makes the part an attachment: a client
 	// may show it under the Content-Type name even when the disposition is
 	// inline with an empty filename.
-	if len(names) > 0 {
+	if len(names) > 0 || p.mayHaveName() {
 		return true
 	}
 	// A uuencode transfer encoding is a file whatever the type says, even
@@ -1184,7 +1212,13 @@ func extractLeaves(p *Part, budget *encodedBudget) []*Extracted {
 
 func extractLeaf(p *Part) *Extracted {
 	mt, _ := p.MediaType()
-	name := p.Filename()
+	name, names := p.Filename(), p.Filenames()
+	if name == "" && len(names) > 0 {
+		name = names[0]
+		if i := slices.IndexFunc(names, func(n string) bool { return path.Ext(n) != "" }); i >= 0 {
+			name = names[i]
+		}
+	}
 	if name == "" {
 		switch {
 		case strings.HasPrefix(mt, "message/") && !isUUTransferEncoding(p):
@@ -1200,7 +1234,7 @@ func extractLeaf(p *Part) *Extracted {
 			}
 		}
 	}
-	return &Extracted{Filename: name, Names: p.Filenames(), ContentType: mt, Data: p.DecodeBody()}
+	return &Extracted{Filename: name, Names: names, ContentType: mt, Data: p.DecodeBody()}
 }
 
 // ---- banner ----
@@ -1401,7 +1435,7 @@ func findBody(p *Part, path []int, want string) (found []int, isBody bool) {
 			return next(0)
 		}
 	}
-	if p.Disposition() == "attachment" {
+	if p.isAttachmentDisposition() {
 		return nil, false
 	}
 	if mt, _ := p.MediaType(); mt == want {
@@ -1419,7 +1453,7 @@ func displayableAlternative(p *Part) bool {
 	if strings.HasPrefix(mt, "multipart/") {
 		return !isEncrypted(mt, params) && len(p.Children) > 0
 	}
-	return (mt == "text/plain" || mt == "text/html") && p.Disposition() != "attachment"
+	return (mt == "text/plain" || mt == "text/html") && !p.isAttachmentDisposition()
 }
 
 // hasTextBody reports a leaf of type want that is not an attachment anywhere
@@ -1437,7 +1471,7 @@ func hasTextBody(p *Part, want string) bool {
 		}
 		return false
 	}
-	return mt == want && p.Disposition() != "attachment"
+	return mt == want && !p.isAttachmentDisposition()
 }
 
 func appendToText(p *Part, banner string, isHTML bool) bool {

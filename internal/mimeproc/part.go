@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"slices"
 	"strings"
 
 	"github.com/emersion/go-message/textproto"
@@ -113,6 +114,9 @@ type Part struct {
 	// message/rfc822 for a child of multipart/digest (RFC 2046 5.1.5),
 	// else "" (text/plain, RFC 2045).
 	defaultType string
+	// inDigest: some multipart around the part as parsed is a
+	// multipart/digest.
+	inDigest bool
 	// closeTail is what follows "--boundary--" on the close delimiter line
 	// as parsed (LWSP and the line break, or nothing when the close
 	// delimiter ends the body, as a nested one directly followed by the
@@ -232,24 +236,56 @@ func (p *Part) bodyUnmodified() bool {
 	return !p.strayDelimiter()
 }
 
-// A boundary collision is a line in a multipart that starts with "--" and its
-// boundary without being one of the delimiter lines the body was split at.
-// Whatever follows does not matter: RFC 2046 5.1.1 lets a parser compare only
-// the start of the line, and Dovecot does, so "--B20", "--B2 x" or "--B2:" is
-// a delimiter of boundary "B2" there, and what follows a part that was never
-// inspected here. The one exception is a delimiter line of a multipart nested
-// in it whose boundary is longer (B20 nested in B2 is fine): parsers
-// match the longest open boundary. A line starts after a CR, an LF or a CRLF,
-// and lines in part headers, the preamble and the epilogue count too.
+// A boundary collision is what lets software that reads the boundary or
+// compares delimiter lines differently see a part that was never inspected
+// here. The rule covers every reading of the boundary parameter (see
+// readDelimiters), so it does not depend on what one client does. A
+// multipart collides when
+//
+//   - a line in it starts with "--" and one of the readings without being one
+//     of the delimiter lines the body was split at. Whatever follows does not
+//     matter: RFC 2046 5.1.1 lets a parser compare only the start of the
+//     line, and Dovecot does, so "--B20", "--B2 x" or "--B2:" is a delimiter
+//     of boundary "B2" there. The one exception is a delimiter line of a
+//     multipart nested in it whose boundary is longer (B20 nested in B2 is
+//     fine): parsers match the longest open boundary. A line starts after a
+//     CR, an LF or a CRLF, and lines in part headers, the preamble and the
+//     epilogue count too;
+//   - its Content-Type is ambiguous (readings differ, or it does not parse
+//     strictly) and its preamble or epilogue is not blank: its own close
+//     delimiter may open a part there, or be a delimiter of the multipart
+//     around it, and the epilogue is that part. (Any other delimiter line of
+//     its own starts a part that was inspected, whichever multipart it is
+//     counted to; a blank epilogue is an empty part.)
+//   - its Content-Type is ambiguous and it is, is in, or contains a
+//     multipart/digest: which multipart a part is counted to decides its
+//     default type.
 
-// maxBoundaryLen is how much of a boundary Dovecot keeps (RFC 2046 allows
-// 70 characters): longer ones are compared by this prefix.
-const maxBoundaryLen = 80
+// frameCollides reports the last two cases for a multipart with delimiters d.
+func (p *Part) frameCollides(d delimiters) bool {
+	return d.ambiguous && (!isBlank(p.Preamble) || !isBlank(p.Epilogue) || p.inDigest || p.hasDigest())
+}
 
-// dashBoundary is what a line must start with to be taken for a delimiter of
-// boundary.
-func dashBoundary(boundary string) []byte {
-	return []byte("--" + boundary[:min(len(boundary), maxBoundaryLen)])
+// hasDigest reports a multipart/digest in p's subtree.
+func (p *Part) hasDigest() bool {
+	if len(p.Children) == 0 {
+		return false
+	}
+	if mt, _ := p.MediaType(); mt == "multipart/digest" {
+		return true
+	}
+	return slices.ContainsFunc(p.Children, (*Part).hasDigest)
+}
+
+// delimiterLines counts the lines of p that rightly start with needle: its
+// own delimiter lines (one per child and the close delimiter), split at
+// boundary, and those of longer boundaries nested in it.
+func (p *Part) delimiterLines(needle []byte, boundary string) int {
+	n := p.nestedDelimiters(needle)
+	if bytes.HasPrefix(dashBoundary(boundary), needle) {
+		n += len(p.Children) + 1
+	}
+	return n
 }
 
 // nestedDelimiters counts the delimiter lines of the multiparts below p that
@@ -274,9 +310,10 @@ func (p *Part) nestedDelimiters(needle []byte) int {
 // kept, so asking at every level of a deep tree stays cheap.
 func (p *Part) strayDelimiter() bool {
 	if o := p.orig; !o.checked {
-		needle := dashBoundary(p.Boundary)
-		// Its own delimiter lines: one per child and the close delimiter.
-		o.stray = countLines(p.Raw, needle) != len(p.Children)+1+p.nestedDelimiters(needle)
+		d := readDelimiters(p.rawValue("Content-Type"), p.Boundary)
+		o.stray = p.frameCollides(d) || slices.ContainsFunc(d.needles, func(needle []byte) bool {
+			return countLines(p.Raw, needle) != p.delimiterLines(needle, p.Boundary)
+		})
 		o.checked = true
 	}
 	return p.orig.stray
@@ -357,9 +394,15 @@ func (p *Part) MediaType() (string, map[string]string) {
 	mt, params, err := mime.ParseMediaType(ct)
 	if err != nil {
 		// Salvage the type even if params are malformed.
-		mt = strings.ToLower(strings.TrimSpace(SplitParams(ct)[0]))
-		if mt == "" || !strings.Contains(mt, "/") {
-			mt = "application/octet-stream"
+		mt = strings.ToLower(strings.TrimSpace(stripComments(SplitParams(ct)[0])))
+		if !isMediaType(mt) {
+			// Text is still displayed with something after the type (the
+			// ";" before charset= forgotten); anything else is a file.
+			if t, _, _ := strings.Cut(mt, " "); strings.HasPrefix(t, "text/") && isMediaType(t) {
+				mt = t
+			} else {
+				mt = "application/octet-stream"
+			}
 		}
 		params = looseParams(ct)
 	}
@@ -408,6 +451,8 @@ func (p *Part) Reparse(h textproto.Header) (*Part, error) {
 type parser struct {
 	rd bytes.Reader
 	br *bufio.Reader
+	// digests is the number of multipart/digest entities being parsed.
+	digests int
 }
 
 // readHeader parses the header block at the start of b and returns it with
@@ -436,11 +481,13 @@ func (ps *parser) parseEntity(h textproto.Header, rawHeader, body []byte, depth 
 	if depth > maxDepth {
 		return nil, ErrTooDeep
 	}
-	p := &Part{Header: h, Raw: body[:len(body):len(body)], defaultType: defaultType}
+	p := &Part{Header: h, Raw: body[:len(body):len(body)], defaultType: defaultType, inDigest: ps.digests > 0}
 	mt, params := p.MediaType()
 	childType := ""
 	if mt == "multipart/digest" {
 		childType = "message/rfc822"
+		ps.digests++
+		defer func() { ps.digests-- }()
 	}
 	if !strings.HasPrefix(mt, "multipart/") {
 		p.Body = body[:len(body):len(body)]
@@ -702,18 +749,23 @@ func (p *Part) prepareBoundaries() {
 	if !collides {
 		// p's own preamble and epilogue too, and the children one by one:
 		// the only such lines left may be those of nested longer boundaries.
-		m := &lineMatcher{needle: dashBoundary(boundary)}
+		d := readDelimiters(p.rawValue("Content-Type"), boundary)
+		m := &lineMatcher{needles: d.needles, lines: make([]int, len(d.needles))}
 		m.check(func(w writer) { w.Write(p.Preamble) })
 		m.check(func(w writer) { w.Write(p.Epilogue) })
 		for _, c := range p.Children {
 			m.check(func(w writer) { c.write(w) })
 		}
-		collides = m.lines != p.nestedDelimiters(m.needle)
+		collides = p.frameCollides(d)
+		for i, needle := range d.needles {
+			collides = collides || m.lines[i] != p.nestedDelimiters(needle)
+		}
 	}
 	if collides {
 		params["boundary"] = NewBoundary()
 		ct := mime.FormatMediaType(mt, params)
-		if ct == "" { // a parameter it cannot write: keep only the boundary
+		if ct == "" || readDelimiters([]byte(ct), params["boundary"]).ambiguous {
+			// Odd parameters: keep only the boundary.
 			ct = mime.FormatMediaType(mt, map[string]string{"boundary": params["boundary"]})
 		}
 		if ct == "" {
@@ -792,45 +844,59 @@ func (p *Part) write(w writer) error {
 	return err
 }
 
-// lineMatcher counts the lines in the bytes written to it that start with
-// needle, a dash-boundary (see countLines). Matches span Write calls; the
-// state is O(1).
+// lineMatcher counts, for each of its needles (dash-boundaries, see
+// countLines), the lines in the bytes written to it that start with it.
+// Matches span Write calls; the state is O(1).
 type lineMatcher struct {
-	needle  []byte
-	matched int // needle bytes matched from the line start; -1: done with this line
-	lines   int
+	needles [][]byte
+	lines   []int
+	start   []byte // the start of the current line, while it may match
+	skip    bool   // done with this line
 }
 
 // check streams one segment, which starts at the start of a line.
 func (m *lineMatcher) check(fn func(writer)) {
-	m.matched = 0
+	m.start, m.skip = m.start[:0], false
 	fn(m)
+	m.endLine()
+}
+
+// endLine counts the line start gathered and skips the rest of the line.
+func (m *lineMatcher) endLine() {
+	if !m.skip {
+		for i, needle := range m.needles {
+			if bytes.HasPrefix(m.start, needle) {
+				m.lines[i]++
+			}
+		}
+	}
+	m.start, m.skip = m.start[:0], true
 }
 
 func (m *lineMatcher) Write(b []byte) (int, error) {
 	n := len(b)
 	for len(b) > 0 {
-		if m.matched < 0 {
+		if m.skip {
 			i := bytes.IndexAny(b, "\r\n")
 			if i < 0 {
 				return n, nil
 			}
 			b = b[i+1:]
-			m.matched = 0
+			m.skip = false
 			continue
 		}
 		c := b[0]
 		b = b[1:]
-		switch {
-		case c == m.needle[m.matched]:
-			if m.matched++; m.matched == len(m.needle) {
-				m.lines++
-				m.matched = -1
-			}
-		case c == '\n' || c == '\r':
-			m.matched = 0
-		default:
-			m.matched = -1
+		if c == '\n' || c == '\r' {
+			m.endLine()
+			m.skip = false
+			continue
+		}
+		m.start = append(m.start, c)
+		if l := len(m.start); l <= 2 && c != '-' {
+			m.start, m.skip = m.start[:0], true
+		} else if l == maxBoundaryLen+2 {
+			m.endLine()
 		}
 	}
 	return n, nil
@@ -870,13 +936,14 @@ func SplitParams(v string) []string {
 }
 
 // ParamPair splits one "key=value" segment of SplitParams: the key is
-// lower-cased and a quoted value is unquoted (backslash escapes removed).
+// lower-cased, without RFC 822 comments and leading zeros of an RFC 2231
+// section number, and a quoted value is unquoted (backslash escapes removed).
 func ParamPair(seg string) (key, val string, ok bool) {
 	k, val, ok := strings.Cut(seg, "=")
 	if !ok {
 		return "", "", false
 	}
-	k = strings.ToLower(strings.TrimSpace(k))
+	k = sectionNumber(strings.ToLower(strings.TrimSpace(stripComments(k))))
 	val = strings.TrimSpace(val)
 	if len(val) >= 1 && val[0] == '"' {
 		var b strings.Builder
@@ -900,6 +967,23 @@ func ParamPair(seg string) (key, val string, ok bool) {
 		val = b.String()
 	}
 	return k, val, k != ""
+}
+
+// sectionNumber removes leading zeros from the RFC 2231 section number of a
+// parameter name: name*00 is name*0 to lenient readers.
+func sectionNumber(k string) string {
+	i := strings.IndexByte(k, '*') + 1
+	if i == 0 {
+		return k
+	}
+	n := strings.TrimLeft(k[i:], "0")
+	if n == k[i:] {
+		return k
+	}
+	if n == "" || n[0] < '0' || n[0] > '9' {
+		n = "0" + n
+	}
+	return k[:i] + n
 }
 
 // firstParam returns the first value of parameter key in a header value, or

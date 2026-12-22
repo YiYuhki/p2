@@ -1,0 +1,28 @@
+From: a@b.c
+To: x@y.z
+Subject: s
+MIME-Version: 1.0
+Content-Type: multipart/signed; protocol="application/pgp-signature"; micalg=pgp-sha256; boundary="SIG"
+
+--SIG
+Content-Type: message/rfc822; boundary=B
+
+--B
+X: y
+Content-Type: application/octet-stream; name=evil.exe
+Content-Disposition: attachment
+
+MZEVIL
+--B--
+
+--SIG
+Content-Type: application/pgp-signature; name="signature.asc"
+
+-----BEGIN PGP SIGNATURE-----
+
+iHUEABYKAB0WIQRC78+BHoxQw21ejmfxe6mQVaA9rwUCaynFVAAKCRDxe6mQVaA9
+r93BAQDppMoDxAQMgsy7JzLzaykekOH82LsebBh2ypsEDeuVzgD+IsEB3roxYDgl
+X5ii3RAnolTJK5mRCYfrGoJ/qjJdyww=
+=WJrd
+-----END PGP SIGNATURE-----
+--SIG--

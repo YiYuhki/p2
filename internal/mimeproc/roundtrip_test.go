@@ -129,7 +129,8 @@ func TestBoundaryPrefixCollides(t *testing.T) {
 		"nested, stray inner": {nested("B2", "B20", "\r\n--B200", ""), true},
 		"nested, stray outer": {nested("B2", "B20", "\r\n--B2x", ""), true},
 		"nested, after close": {nested("B2", "B20", "", "--B20\r\nX: y"), true},
-		"80 characters":       {mixed(long+"12345", "", "--"+long[1:], ""), false},
+		"70 characters":       {mixed(long+"12345", "", "--"+long[:69], ""), false},
+		"70 characters match": {mixed(long+"12345", "", "--"+long[:70]+"9\r\nX: y", ""), true},
 		"80 characters match": {mixed(long+"12345", "", "--"+long+"9\r\nX: y", ""), true},
 		"nested, same 80":     {nested(long+"1", long+"2", "", ""), true},
 	} {

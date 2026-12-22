@@ -487,16 +487,38 @@ func (p *Part) Filename() string {
 		if err != nil {
 			params = looseParams(cd)
 		}
-		name = params["filename"]
+		name = unescapedParam(cd, "filename", params)
 	}
 	if name == "" {
 		_, params := p.MediaType()
-		name = params["name"]
+		name = unescapedParam(p.Header.Get("Content-Type"), "name", params)
 	}
 	if n := cleanFilename(name); n != "" {
 		return n
 	}
+	// RFC 2231 continuations only a lenient reader joins (name*00).
+	for _, f := range [...]struct{ field, key string }{{"Content-Disposition", "filename"}, {"Content-Type", "name"}} {
+		if cs, b, ok := rfc2231Value(looseParams(p.Header.Get(f.field)), f.key); ok && len(b) <= maxRawFilenameBytes {
+			if n := SanitizeFilename(string(headerToUTF8(cs, b))); n != "" {
+				return n
+			}
+		}
+	}
 	return SanitizeFilename(p.uuTransferName())
+}
+
+// unescapedParam is params[key] with its quoted pairs resolved ("evil.e\xe"
+// is evil.exe), which mime.ParseMediaType does not do as senders put unescaped
+// Windows paths there; a value that looks like one stays as it is.
+func unescapedParam(v, key string, params map[string]string) string {
+	s := params[key]
+	if !strings.Contains(s, `\`) || strings.HasPrefix(s, `\\`) || len(s) > 2 && s[1] == ':' && s[2] == '\\' {
+		return s
+	}
+	if u := looseParams(v)[key]; u != "" {
+		return u
+	}
+	return s
 }
 
 // Filenames returns every distinct non-empty sanitised name a client could
@@ -506,7 +528,8 @@ func (p *Part) Filename() string {
 // values, RFC 2231 continuations and charsets, the last of repeated
 // parameters), and every reading of their encoded words and RFC 2231
 // bytes (the declared charset, CharsetFree and the plain readings, see
-// plainReadings), plus the "begin" line name of a uuencoded transfer
+// plainReadings), every other reading of the parameters (comments, quoted
+// pairs, odd RFC 2231 forms, see nameReadings), plus the "begin" line name of a uuencoded transfer
 // encoding. A part with any of them is an attachment, and file-type checks
 // must consider all of them: a client may prefer the Content-Type name
 // (e.g. when the disposition's filename is empty or sanitises to nothing).
@@ -565,6 +588,12 @@ func (p *Part) Filenames() []string {
 			if cs, b, ok := rfc2231Value(loose, f.key); ok {
 				addBytes(cs, b)
 			}
+		}
+	}
+	for _, k := range []string{"Content-Disposition", "Content-Type"} {
+		names, _ := nameReadings(p.rawValue(k))
+		for _, n := range names {
+			addRaw(n)
 		}
 	}
 	if n := p.uuTransferName(); n != "" {
@@ -660,7 +689,7 @@ func (p *Part) Disposition() string {
 	}
 	d, _, err := mime.ParseMediaType(cd)
 	if err != nil {
-		d = strings.SplitN(cd, ";", 2)[0]
+		d = stripComments(SplitParams(cd)[0])
 	}
 	return strings.ToLower(strings.TrimSpace(d))
 }

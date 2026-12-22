@@ -409,7 +409,23 @@ func domainIn(addr string, domains []string) bool {
 	return false
 }
 
+// Data handles one message (DATA, or all its BDAT chunks) and counts how it
+// ended for the inbound listener.
 func (s *session) Data(r io.Reader) error {
+	err := s.data(r)
+	var se *smtp.SMTPError
+	if s.b.opts.Name == "inbound" && errors.As(err, &se) {
+		switch se.Code / 100 {
+		case 4:
+			metrics.InboundMessages.WithLabelValues("tempfail").Inc()
+		case 5:
+			metrics.InboundMessages.WithLabelValues("rejected").Inc()
+		}
+	}
+	return err
+}
+
+func (s *session) data(r io.Reader) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.inTx || len(s.rcpt) == 0 {

@@ -24,6 +24,7 @@ pub mod mimetree;
 pub mod model;
 pub mod notify;
 pub mod outbound;
+mod paramread;
 pub mod portal;
 pub mod processor;
 pub mod queue;
