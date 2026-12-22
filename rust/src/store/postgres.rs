@@ -769,15 +769,17 @@ impl Store for Postgres {
     async fn list_stale_pending(
         &self,
         older_than: DateTime<Utc>,
+        created_before: DateTime<Utc>,
         limit: usize,
     ) -> Result<Vec<Attachment>> {
         let sql = format!(
             "SELECT {ATTACHMENT_COLS} FROM attachments
-             WHERE status = 'PENDING' AND queued_at < $1
-               AND (picked_at IS NULL OR picked_at < $1)
+             WHERE status = 'PENDING'
+               AND ((queued_at < $1 AND (picked_at IS NULL OR picked_at < $1))
+                    OR created_at < $3)
              ORDER BY queued_at LIMIT $2"
         );
-        self.attachments(&sql, &[&older_than, &limit_param(limit)])
+        self.attachments(&sql, &[&older_than, &limit_param(limit), &created_before])
             .await
     }
 
@@ -1420,7 +1422,11 @@ mod tests {
         );
 
         let stale = s
-            .list_stale_pending(Utc::now() + Duration::minutes(1), 10)
+            .list_stale_pending(
+                Utc::now() + Duration::minutes(1),
+                Utc::now() - Duration::days(365),
+                10,
+            )
             .await
             .unwrap();
         assert_eq!(stale.len(), 1);

@@ -351,41 +351,28 @@ struct Headers {
 }
 
 /// Parses the top-level header block (unfolded) without parsing the body.
+/// Fields are read like the inbound processor reads them (no field limit,
+/// CRLF / bare LF / bare CR line breaks, colon possibly on a continuation
+/// line). Only the first [`MAX_HEADER_BYTES`] are read: when the header
+/// block does not end within them a later From could be hidden, so no From
+/// is trusted (the exempt-sender rule fails closed).
 fn top_headers(raw: &[u8]) -> Headers {
     let head = &raw[..raw.len().min(MAX_HEADER_BYTES)];
-    let end = head
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .or_else(|| head.windows(2).position(|w| w == b"\n\n"))
-        .unwrap_or(head.len());
-    let text = String::from_utf8_lossy(&head[..end]);
-    let mut fields: Vec<(String, String)> = Vec::new();
-    for line in text.split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.starts_with([' ', '\t']) {
-            if let Some((_, v)) = fields.last_mut() {
-                v.push(' ');
-                v.push_str(line.trim_start());
-            }
-            continue;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            fields.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
-        }
-    }
+    let (fields, terminated) = crate::mimetree::scan_header_fields(head);
+    let complete = terminated || head.len() == raw.len();
     let mut out = Headers::default();
-    if let Some((_, v)) = fields.iter().find(|(k, _)| k == "subject") {
+    if let Some(f) = fields.iter().find(|f| f.name == "subject") {
         out.subject = clean_subject(&mimeproc::decode_header(mimeproc::head_str(
-            v,
+            &f.value,
             mimeproc::MAX_RAW_SUBJECT,
         )));
     }
     let froms: Vec<&String> = fields
         .iter()
-        .filter(|(k, _)| k == "from")
-        .map(|(_, v)| v)
+        .filter(|f| f.name == "from")
+        .map(|f| &f.value)
         .collect();
-    if froms.len() == 1 {
+    if froms.len() == 1 && complete {
         out.from_addr = single_mailbox(froms[0]);
     }
     out
@@ -871,6 +858,25 @@ mod tests {
         assert_eq!(h.from_addr, None, "repeated From");
         let long = format!("Subject: {}\r\n\r\n", "가".repeat(400));
         assert!(top_headers(long.as_bytes()).subject.len() <= MAX_SUBJECT_BYTES);
+        // A second From behind a bare CR or a colon on a continuation line
+        // is still a second From.
+        let h = top_headers(b"From: a@b.c\rFrom: d@e.f\r\n\r\n");
+        assert_eq!(h.from_addr, None, "bare CR");
+        let h = top_headers(b"From: a@b.c\r\nFrom\r\n : d@e.f\r\n\r\n");
+        assert_eq!(h.from_addr, None, "colon on continuation");
+        // A header block not ending within the read limit trusts no From.
+        let mut big = b"From: a@b.c\r\n".to_vec();
+        while big.len() <= MAX_HEADER_BYTES {
+            big.extend_from_slice(b"X-Junk: aaaaaaaaaaaaaaaaaaaa\r\n");
+        }
+        big.extend_from_slice(b"From: d@e.f\r\n\r\nbody\r\n");
+        assert_eq!(top_headers(&big).from_addr, None, "truncated header block");
+        let mut ok = b"From: a@b.c\r\n".to_vec();
+        for _ in 0..2000 {
+            ok.extend_from_slice(b"X-Junk: a\r\n");
+        }
+        ok.extend_from_slice(b"\r\nbody\r\n");
+        assert_eq!(top_headers(&ok).from_addr.as_deref(), Some("a@b.c"));
     }
 
     // ---- notifications ----

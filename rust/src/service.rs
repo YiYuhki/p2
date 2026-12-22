@@ -277,8 +277,18 @@ impl Service {
         if self.store.create_message(&msg, &atts).await.is_err() {
             return Err(ProcessError::TempFail);
         }
+        // A job that cannot be queued (queue outage) is not lost: the
+        // record stays PENDING with attempts = 1 and the janitor queues it
+        // once it is stale (its "first attempt" rule).
         for job in jobs {
-            let _ = self.queue.enqueue(job, Priority::High).await;
+            let id = job.attachment_id.clone();
+            if let Err(e) = self.queue.enqueue(job, Priority::High).await {
+                eprintln!("enqueue analysis {id}: {e}");
+                self.metrics
+                    .enqueue_failures
+                    .with_label_values(&["ingest"])
+                    .inc();
+            }
         }
         if let Some(h) = &self.verdicts {
             for a in atts

@@ -90,10 +90,15 @@ pub trait Store: Send + Sync {
     async fn mark_picked(&self, id: &str, at: DateTime<Utc>) -> Result<()>;
     async fn record_download(&self, ev: DownloadEvent) -> Result<()>;
     /// PENDING attachments whose last activity, the later of `queued_at` and
-    /// `picked_at`, is before `older_than`; oldest `queued_at` first.
+    /// `picked_at`, is before `older_than`, or that were created before
+    /// `created_before` whatever their activity (the janitor's absolute
+    /// deadline, so an analyzer that keeps fetching the content without
+    /// ever answering cannot keep one PENDING forever); oldest `queued_at`
+    /// first.
     async fn list_stale_pending(
         &self,
         older_than: DateTime<Utc>,
+        created_before: DateTime<Utc>,
         limit: usize,
     ) -> Result<Vec<Attachment>>;
     /// Non-EXPIRED attachments past `expires_at`, oldest `expires_at` first.
@@ -275,14 +280,18 @@ pub(crate) mod conformance {
             .unwrap();
         let cutoff = now - Duration::minutes(10);
         let stale = |v: Vec<Attachment>| -> Vec<String> { v.into_iter().map(|a| a.id).collect() };
-        assert!(stale(s.list_stale_pending(cutoff, 10).await.unwrap()).contains(&p));
+        let never = now - Duration::days(365);
+        assert!(stale(s.list_stale_pending(cutoff, never, 10).await.unwrap()).contains(&p));
         // Picked a minute ago: queued long ago, but not stale.
         s.mark_picked(&p, now - Duration::minutes(1)).await.unwrap();
         let a = s.get_attachment(&p).await.unwrap();
         assert!(a.picked_at.is_some());
-        let listed = stale(s.list_stale_pending(cutoff, 10).await.unwrap());
+        let listed = stale(s.list_stale_pending(cutoff, never, 10).await.unwrap());
         assert!(!listed.contains(&p) && listed.contains(&t));
-        assert!(stale(s.list_stale_pending(now, 10).await.unwrap()).contains(&p));
+        assert!(stale(s.list_stale_pending(now, never, 10).await.unwrap()).contains(&p));
+        // Past the absolute deadline it is listed although just picked.
+        let listed = stale(s.list_stale_pending(cutoff, now, 10).await.unwrap());
+        assert!(listed.contains(&p) && listed.contains(&t));
         assert_eq!(s.mark_picked(&id(), now).await, Err(StoreError::NotFound));
 
         // Timeout ERROR (janitor give-up) vs analyzer ERROR.

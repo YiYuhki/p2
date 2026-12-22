@@ -444,6 +444,8 @@ pub struct Janitor {
     pub advertise_url: String,
     /// Tells the sender/admins when an undecided DLP hold expires.
     pub hold_notifier: Option<Arc<crate::notify::Notifier>>,
+    /// Counts failed re-queues (`secmail_analysis_enqueue_failures_total`).
+    pub metrics: Option<Arc<Metrics>>,
 }
 
 /// Builds the analysis job for an attachment (analyzer contract). With an
@@ -487,6 +489,9 @@ pub struct SweepStats {
     /// job is enqueued.
     pub waiting: usize,
     pub gave_up: usize,
+    /// Re-queues that failed (queue unreachable): no attempt was consumed,
+    /// the next sweep tries again.
+    pub enqueue_failed: usize,
     pub expired: usize,
     pub holds_expired: usize,
     pub pruned: i64,
@@ -499,9 +504,16 @@ impl Janitor {
         let mut st = SweepStats::default();
         let timeout = chrono::Duration::from_std(self.analysis_timeout)
             .unwrap_or(chrono::Duration::minutes(10));
+        // Absolute deadline: twice the time all attempts may take. It bounds
+        // an attachment whose analyzer keeps fetching the content (crash
+        // loop) without ever answering, which never goes stale.
+        let deadline = timeout
+            .checked_mul(self.max_attempts.clamp(1, 1 << 20) * 2)
+            .and_then(|d| now.checked_sub_signed(d))
+            .unwrap_or(DateTime::<Utc>::MIN_UTC);
         let stale = self
             .store
-            .list_stale_pending(now - timeout, 500)
+            .list_stale_pending(now - timeout, deadline, 500)
             .await
             .unwrap_or_else(|e| {
                 eprintln!("janitor: list stale pending: {e}");
@@ -509,7 +521,7 @@ impl Janitor {
                 Vec::new()
             });
         for mut a in stale {
-            if a.attempts >= self.max_attempts {
+            if a.attempts >= self.max_attempts || a.created_at < deadline {
                 // Marked as a timeout: a late CLEAN/MALICIOUS verdict from
                 // a backlogged analyzer still replaces it.
                 let detail = serde_json::json!({
@@ -527,28 +539,28 @@ impl Janitor {
                 }
                 continue;
             }
-            match self.store.mark_requeued(&a.id, now).await {
-                Ok(()) => {}
-                // A verdict landed since the listing: nothing to re-queue.
-                Err(StoreError::Conflict) => continue,
-                Err(e) => {
-                    eprintln!("janitor: requeue {}: {e}", a.id);
-                    continue;
-                }
-            }
             // Only enqueue another job when the last one was demonstrably
             // taken (content fetched since it was queued: the analysis
-            // stalled or crashed), or once for the original job in case it
-            // was lost. A job never picked up is still in the backlog;
-            // more copies would only pile up behind it.
+            // stalled or crashed), once for the original job in case it was
+            // lost (or never queued: ingest enqueue failed), and always for
+            // the final attempt (in case the queue lost its data). A job
+            // never picked up otherwise is still in the backlog; more copies
+            // would only pile up behind it, so only the attempt is counted.
             let picked = a.picked_at.is_some_and(|p| p >= a.queued_at);
             let first = a.attempts <= 1;
-            a.attempts += 1;
-            if !picked && !first {
-                st.waiting += 1;
+            let last = a.attempts + 1 >= self.max_attempts;
+            if !picked && !first && !last {
+                match self.store.mark_requeued(&a.id, now).await {
+                    Ok(()) => st.waiting += 1,
+                    Err(StoreError::Conflict) => {}
+                    Err(e) => eprintln!("janitor: requeue {}: {e}", a.id),
+                }
                 continue;
             }
-            match self
+            // Enqueue first, then count the attempt: when the queue is down
+            // the attempt is not consumed and the next sweep tries again.
+            a.attempts += 1;
+            if let Err(e) = self
                 .queue
                 .enqueue(
                     job_for(&a, self.storage.as_ref(), &self.advertise_url),
@@ -556,8 +568,19 @@ impl Janitor {
                 )
                 .await
             {
+                eprintln!("janitor: enqueue {}: {e}", a.id);
+                st.enqueue_failed += 1;
+                if let Some(m) = &self.metrics {
+                    m.enqueue_failures.with_label_values(&["janitor"]).inc();
+                }
+                continue;
+            }
+            match self.store.mark_requeued(&a.id, now).await {
                 Ok(()) => st.requeued += 1,
-                Err(e) => eprintln!("janitor: enqueue {}: {e}", a.id),
+                // A verdict landed since the listing: the extra job's result
+                // is ignored.
+                Err(StoreError::Conflict) => {}
+                Err(e) => eprintln!("janitor: requeue {}: {e}", a.id),
             }
         }
         let expired = self.store.list_expired(now, 500).await.unwrap_or_else(|e| {
@@ -918,6 +941,7 @@ mod tests {
             audit_retention: None,
             advertise_url: "http://secmail:8081/".into(),
             hold_notifier: None,
+            metrics: None,
         };
         let st = j.sweep_once(now).await;
         assert_eq!(st.gave_up, 1);
@@ -1146,7 +1170,8 @@ mod tests {
                     att("waiting", old, 2, far),
                     picked("stalled", now - chrono::Duration::minutes(30)),
                     picked("working", now - chrono::Duration::minutes(1)),
-                    att(&gave_up, old, 3, far),
+                    att("last", old, 3, far),
+                    att(&gave_up, old, 4, far),
                 ],
             )
             .await
@@ -1156,21 +1181,26 @@ mod tests {
             storage,
             queue: queue.clone(),
             analysis_timeout: Duration::from_secs(600),
-            max_attempts: 3,
+            max_attempts: 4,
             audit_retention: None,
             advertise_url: String::new(),
             hold_notifier: None,
+            metrics: None,
         };
         let st = j.sweep_once(now).await;
-        assert_eq!((st.requeued, st.waiting, st.gave_up), (1, 1, 1), "{st:?}");
-        let jobs: Vec<String> = queue
+        assert_eq!((st.requeued, st.waiting, st.gave_up), (2, 1, 1), "{st:?}");
+        let mut jobs: Vec<String> = queue
             .snapshot()
             .into_iter()
             .map(|j| j.attachment_id)
             .collect();
-        assert_eq!(jobs, ["stalled"]);
+        jobs.sort();
+        assert_eq!(jobs, ["last", "stalled"]);
         // Never picked: the attempt counts, its queued job is not copied.
         assert_eq!(store.get_attachment("waiting").await.unwrap().attempts, 3);
+        // The final attempt is always queued (the queue may have lost the
+        // job), never picked or not.
+        assert_eq!(store.get_attachment("last").await.unwrap().attempts, 4);
         // Picked a minute ago: still being analyzed, untouched.
         assert_eq!(store.get_attachment("working").await.unwrap().attempts, 2);
         // Given up as a timeout; the backlogged analyzer's CLEAN still lands.
@@ -1188,6 +1218,192 @@ mod tests {
         assert_eq!(
             store.get_attachment(&gave_up).await.unwrap().status,
             Status::Clean
+        );
+    }
+
+    /// A queue that refuses every job while `down` is set.
+    struct FlakyQueue {
+        inner: crate::queue::Memory,
+        down: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl Queue for FlakyQueue {
+        async fn enqueue(&self, job: Job, priority: Priority) -> Result<(), String> {
+            if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("queue down".into());
+            }
+            self.inner.enqueue(job, priority).await
+        }
+    }
+
+    /// A queue outage at ingest and during the next sweeps: no attempt is
+    /// consumed while jobs cannot be queued, the failures are counted, and
+    /// once the queue is back the attachment is queued and its verdict
+    /// applies (instead of a timeout ERROR without ever being queued).
+    #[tokio::test]
+    async fn queue_outage_does_not_consume_attempts() {
+        let (store, storage, _) = deps().await;
+        let queue = Arc::new(FlakyQueue {
+            inner: crate::queue::Memory::new(),
+            down: std::sync::atomic::AtomicBool::new(true),
+        });
+        let metrics = Arc::new(Metrics::new());
+        let svc = crate::service::Service::new(
+            store.clone(),
+            storage.clone(),
+            queue.clone(),
+            metrics.clone(),
+            "https://sec.test".into(),
+            Duration::from_secs(86400),
+            "gw".into(),
+            &[],
+        );
+        let env = crate::gateway::Envelope {
+            mail_from: "a@ext.test".into(),
+            rcpt_to: vec!["b@corp.test".into()],
+            remote_addr: "192.0.2.1:25".into(),
+            helo: "ext.test".into(),
+            tls: false,
+        };
+        let raw = "From: a@ext.test\r\nSubject: s\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"B\"\r\n\r\n\
+             --B\r\nContent-Type: text/plain\r\n\r\nsee file\r\n\
+             --B\r\nContent-Type: application/pdf; name=\"a.pdf\"\r\n\
+             Content-Disposition: attachment; filename=\"a.pdf\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--B--\r\n";
+        svc.quarantine_shared(&env, bytes::Bytes::from(raw), false)
+            .await
+            .unwrap()
+            .expect("quarantined");
+        assert_eq!(
+            metrics
+                .enqueue_failures
+                .with_label_values(&["ingest"])
+                .get(),
+            1
+        );
+        let now = Utc::now();
+        let pending = store
+            .list_stale_pending(now + chrono::Duration::days(1), now, 10)
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        let id = pending[0].id.clone();
+        assert_eq!(pending[0].attempts, 1);
+
+        let j = Janitor {
+            store: store.clone(),
+            storage,
+            queue: queue.clone(),
+            analysis_timeout: Duration::from_secs(600),
+            max_attempts: 3,
+            audit_retention: None,
+            advertise_url: String::new(),
+            hold_notifier: None,
+            metrics: Some(metrics.clone()),
+        };
+        // Still down for several sweeps: nothing consumed, nothing given up.
+        for k in 1..=4 {
+            let st = j.sweep_once(now + chrono::Duration::minutes(11 * k)).await;
+            assert_eq!(
+                (st.enqueue_failed, st.requeued, st.gave_up),
+                (1, 0, 0),
+                "{st:?}"
+            );
+            let a = store.get_attachment(&id).await.unwrap();
+            assert_eq!((a.status, a.attempts), (Status::Pending, 1));
+        }
+        assert_eq!(
+            metrics
+                .enqueue_failures
+                .with_label_values(&["janitor"])
+                .get(),
+            4
+        );
+        // Back up: queued at the next sweep and analyzed.
+        queue.down.store(false, std::sync::atomic::Ordering::SeqCst);
+        let st = j.sweep_once(now + chrono::Duration::minutes(55)).await;
+        assert_eq!((st.enqueue_failed, st.requeued), (0, 1), "{st:?}");
+        let jobs = queue.inner.snapshot();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            (jobs[0].attachment_id.as_str(), jobs[0].attempt),
+            (id.as_str(), 2)
+        );
+        let h = VerdictHandler::new(store.clone(), metrics.clone());
+        h.apply(&Verdict {
+            attachment_id: id.clone(),
+            status: Status::Clean,
+            threat_name: String::new(),
+            detail: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            store.get_attachment(&id).await.unwrap().status,
+            Status::Clean
+        );
+    }
+
+    /// An analyzer that keeps fetching the content without ever answering
+    /// (crash loop) keeps the attachment fresh, but not forever: past the
+    /// absolute deadline (timeout x max_attempts x 2 since creation) it is
+    /// a timeout ERROR, and a late verdict still applies.
+    #[tokio::test]
+    async fn crash_looping_analyzer_cannot_keep_pending_forever() {
+        let (store, storage, queue) = deps().await;
+        let now = Utc::now();
+        let created = now - chrono::Duration::minutes(59);
+        let id = uuid::Uuid::new_v4().to_string();
+        store
+            .create_message(
+                &msg(),
+                &[att(&id, created, 2, now + chrono::Duration::days(1))],
+            )
+            .await
+            .unwrap();
+        let j = Janitor {
+            store: store.clone(),
+            storage,
+            queue: queue.clone(),
+            analysis_timeout: Duration::from_secs(600),
+            max_attempts: 3,
+            audit_retention: None,
+            advertise_url: String::new(),
+            hold_notifier: None,
+            metrics: None,
+        };
+        // Fetched 30 s before every sweep: never stale.
+        for t in [now, now + chrono::Duration::minutes(2)] {
+            store
+                .mark_picked(&id, t - chrono::Duration::seconds(30))
+                .await
+                .unwrap();
+            let st = j.sweep_once(t).await;
+            if t == now {
+                assert_eq!(st, SweepStats::default(), "within the deadline");
+                let a = store.get_attachment(&id).await.unwrap();
+                assert_eq!(a.status, Status::Pending);
+            } else {
+                assert_eq!(st.gave_up, 1, "past the deadline: {st:?}");
+            }
+        }
+        let a = store.get_attachment(&id).await.unwrap();
+        assert!(crate::store::is_timeout_error(&a), "{a:?}");
+        assert!(queue.snapshot().is_empty());
+        let h = VerdictHandler::new(store.clone(), Arc::new(Metrics::new()));
+        h.apply(&Verdict {
+            attachment_id: id.clone(),
+            status: Status::Malicious,
+            threat_name: "Eicar".into(),
+            detail: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            store.get_attachment(&id).await.unwrap().status,
+            Status::Malicious
         );
     }
 
@@ -1220,6 +1436,7 @@ mod tests {
             audit_retention: None,
             advertise_url: "http://secmail:8081/".into(),
             hold_notifier: None,
+            metrics: None,
         };
         let st = j.sweep_once(now).await;
         assert_eq!(st.requeued, 0);

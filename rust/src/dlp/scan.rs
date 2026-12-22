@@ -1623,14 +1623,18 @@ fn has_context(raw: &str, lower: &str, start: usize, end: usize, kws: &[String])
 }
 
 /// Keyword match in a context window (`lower` is `raw` ASCII-lowercased,
-/// same offsets). Keywords longer than 3 bytes match as case-insensitive
-/// substrings ("DebitCard", "giftCardNo", "mastercard"). A short ASCII one
-/// (pan, exp, cvv, cvc, jcb) must be a whole word, where a lowercase→
-/// uppercase transition in the raw text also separates words: "cardPan",
-/// "PAN:" match, "company", "japan", "panel", "PANEL" do not. Non-ASCII
-/// (Hangul) keywords match as substrings, since particles attach to them.
+/// same offsets), case-insensitive. An ASCII keyword must start a word: the
+/// previous raw char is not an ASCII letter, or a lowercase→uppercase
+/// (camelCase) transition starts it ("debitCardNumber", "DebitCard",
+/// "giftCardNo", "Mastercard" for "master"), so "discard", "scorecard",
+/// "webmaster", "accredited", "advisable" do not match. A short one (≤ 3
+/// bytes: pan, exp, cvv, cvc, jcb) must also end a word, the same way:
+/// "cardPan", "panNo", "PAN:" match, "company", "japan", "panel", "PANEL"
+/// do not. Lowercase-concatenated words ("debitcard") only match through a
+/// keyword at their start. Non-ASCII (Hangul) keywords match as
+/// substrings, since particles attach to them.
 fn contains_keyword(raw: &str, lower: &str, k: &str) -> bool {
-    if k.len() > 3 || !k.is_ascii() {
+    if !k.is_ascii() {
         return lower.contains(k);
     }
     let r = raw.as_bytes();
@@ -1643,9 +1647,10 @@ fn contains_keyword(raw: &str, lower: &str, k: &str) -> bool {
             || !alpha(i)
             || (r[i - 1].is_ascii_lowercase() && r[i].is_ascii_uppercase())
     };
+    let short = k.len() <= 3;
     lower
         .match_indices(k)
-        .any(|(a, _)| boundary(a) && boundary(a + k.len()))
+        .any(|(a, _)| boundary(a) && (!short || boundary(a + k.len())))
 }
 
 /// Whether one of `kws` occurs within `chars` characters of [start,end).
@@ -1859,6 +1864,47 @@ mod tests {
         ] {
             assert_eq!(card(t), want, "{t:?}");
         }
+    }
+
+    /// Long ASCII keywords must start a word too: no context from
+    /// "discard", "scorecard", "webmaster", "postmaster", "accredited",
+    /// "advisable"; camelCase and word starts still match.
+    #[test]
+    fn long_keywords_must_start_a_word() {
+        let s = scanner();
+        let card = |t: &str| {
+            s.scan_text("본문", &normalize_text(t, false))
+                .iter()
+                .any(|x| x.detector == "credit_card")
+        };
+        for (t, want) in [
+            ("discard 4532015112830366", false),
+            ("scorecard 4532015112830366", false),
+            ("webmaster 4532015112830366", false),
+            ("postmaster 4532015112830366", false),
+            ("accredited 4532015112830366", false),
+            ("advisable 4532015112830366", false),
+            ("SCORECARD 4532015112830366", false),
+            (r#"{"debitCardNumber":"4532015112830366"}"#, true),
+            ("DebitCard 4532015112830366", true),
+            (r#"{"giftCardNo":"4532015112830366"}"#, true),
+            (r#"{"cardPan":"4532015112830366"}"#, true),
+            (r#"{"panNo":"4532015112830366"}"#, true),
+            ("PAN: 4532015112830366", true),
+            ("Mastercard 4532015112830366", true),
+            ("cards 4532015112830366", true),
+            ("expiry 4532015112830366", true),
+            ("visa-card 4532015112830366", true),
+            ("(credit) 4532015112830366", true),
+        ] {
+            assert_eq!(card(t), want, "{t:?}");
+        }
+        let kw = |t: &str, k: &str| contains_keyword(t, &t.to_ascii_lowercase(), k);
+        assert!(!kw("discard", "card") && !kw("webmaster", "master"));
+        assert!(kw("debitcard", "debit") && !kw("debitcard", "card"));
+        assert!(kw("x DebitCard", "card") && kw("Mastercard", "master"));
+        assert!(kw("panNo", "pan") && !kw("panel", "pan") && !kw("Japan", "pan"));
+        assert!(kw("신용카드", "카드"));
     }
 
     #[test]

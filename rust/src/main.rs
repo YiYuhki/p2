@@ -306,6 +306,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             audit_retention,
             advertise_url: cfg.internal_api.advertise_url.clone(),
             hold_notifier: notifier.clone(),
+            metrics: Some(metrics.clone()),
         }
         .run(cfg.analysis.janitor_interval, shutdown_rx.clone()),
     );

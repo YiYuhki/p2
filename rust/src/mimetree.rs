@@ -180,6 +180,82 @@ pub fn parse(raw: &[u8]) -> Part {
     parse_part(&crlf(raw), 0, false, &mut budget)
 }
 
+/// One top-level header field found by [`scan_header_fields`].
+pub(crate) struct HeaderField {
+    /// Lowercased, trimmed name (empty for a line without a colon).
+    pub(crate) name: String,
+    /// Unfolded value (line breaks removed), lossily decoded and trimmed.
+    pub(crate) value: String,
+    /// Byte range of the whole field (all of its lines) in the input.
+    pub(crate) span: (usize, usize),
+}
+
+/// Every top-level header field of `raw` (through the first empty line), in
+/// order, with no field limit. Lines are split the way the MIME parser
+/// splits them (CRLF, bare LF or bare CR), continuation lines (SP/HT) are
+/// unfolded before the name is read, so the colon may sit on a continuation
+/// line ("Name\r\n : value", which unfold-then-parse readers accept). A line
+/// without a colon counts as a field with an empty name (as in the MIME
+/// tree). The flag tells whether the empty separator line was found.
+/// Security-relevant header lookups go through this instead of the MIME
+/// tree, which stops at [`MAX_FIELDS`], so a field cannot hide behind
+/// thousands of others.
+pub(crate) fn scan_header_fields(raw: &[u8]) -> (Vec<HeaderField>, bool) {
+    let n = raw.len();
+    let mut out: Vec<HeaderField> = Vec::new();
+    // (field start, unfolded bytes) of the field being collected.
+    let mut cur: Option<(usize, Vec<u8>)> = None;
+    let finish = |cur: Option<(usize, Vec<u8>)>, end: usize, out: &mut Vec<HeaderField>| {
+        if let Some((fs, unfolded)) = cur {
+            let (name, value) = match unfolded.iter().position(|&x| x == b':') {
+                Some(c) => (
+                    String::from_utf8_lossy(&unfolded[..c])
+                        .trim()
+                        .to_ascii_lowercase(),
+                    String::from_utf8_lossy(&unfolded[c + 1..])
+                        .trim()
+                        .to_string(),
+                ),
+                None => (String::new(), String::new()),
+            };
+            out.push(HeaderField {
+                name,
+                value,
+                span: (fs, end),
+            });
+        }
+    };
+    let mut i = 0;
+    let mut terminated = false;
+    while i < n {
+        let mut j = i;
+        while j < n && raw[j] != b'\n' && raw[j] != b'\r' {
+            j += 1;
+        }
+        let end = if j >= n {
+            n
+        } else if raw[j] == b'\r' && raw.get(j + 1) == Some(&b'\n') {
+            j + 2
+        } else {
+            j + 1
+        };
+        if j == i && j < n {
+            terminated = true;
+            break; // the empty separator line
+        }
+        match cur.as_mut() {
+            Some((_, u)) if matches!(raw[i], b' ' | b'\t') => u.extend_from_slice(&raw[i..j]),
+            _ => {
+                finish(cur.take(), i, &mut out);
+                cur = Some((i, raw[i..j].to_vec()));
+            }
+        }
+        i = end;
+    }
+    finish(cur, i, &mut out);
+    (out, terminated)
+}
+
 /// An opaque entity holding `raw` verbatim.
 fn verbatim_part(raw: &[u8], why: Opaque) -> Part {
     Part {

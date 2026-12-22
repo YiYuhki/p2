@@ -25,6 +25,8 @@ pub struct Metrics {
     pub inbound_auth: IntCounterVec,
     pub tls_cert_expiry: GaugeVec,
     pub webhook_dropped: IntCounterVec,
+    /// Analysis jobs that could not be queued, by source (ingest/janitor).
+    pub enqueue_failures: IntCounterVec,
 }
 
 impl Default for Metrics {
@@ -121,6 +123,13 @@ impl Metrics {
             r
         )
         .unwrap();
+        let enqueue_failures = register_int_counter_vec_with_registry!(
+            "secmail_analysis_enqueue_failures_total",
+            "Attachment analysis jobs that could not be queued, by source (ingest/janitor).",
+            &["source"],
+            r
+        )
+        .unwrap();
 
         Metrics {
             registry: r,
@@ -136,6 +145,7 @@ impl Metrics {
             inbound_auth,
             tls_cert_expiry,
             webhook_dropped,
+            enqueue_failures,
         }
     }
 

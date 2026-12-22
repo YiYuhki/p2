@@ -25,6 +25,7 @@ use crate::arc::{ChainStatus, Cv, Sealer};
 use crate::dns::Resolver;
 use crate::gateway::{Envelope, MessageProcessor, ProcessError, SmtpError};
 use crate::metrics::Metrics;
+use crate::mimetree::{scan_header_fields, HeaderField};
 use crate::service::Service;
 
 /// Inbound authentication settings.
@@ -149,9 +150,20 @@ impl InboundProcessor {
                     .unwrap_or(("", ""));
                 // Every distinct From domain is evaluated (RFC 7489 §6.6.1): a
                 // From listing several domains must not dodge the policy of
-                // any of them. Absurdly many domains are refused outright.
-                let domains = from_header_domains(raw);
-                if domains.len() > MAX_FROM_DOMAINS {
+                // any of them.
+                //
+                // The From fields are read with no field limit; a header
+                // block larger than the MIME tree's field limit is refused
+                // outright (other readers might stop early and see a
+                // different author), as is a From listing absurdly many
+                // domains. Both count as a DMARC failure: rejected under
+                // enforcement and never re-signed.
+                let (fields, _) = scan_header_fields(raw);
+                let domains = from_field_domains(&fields);
+                if fields.len() > crate::mimetree::MAX_FIELDS {
+                    methods.push("dmarc=permerror (too many header fields)".into());
+                    rejects = a.enforce_dmarc;
+                } else if domains.len() > MAX_FROM_DOMAINS {
                     methods.push("dmarc=permerror (too many From domains)".into());
                     rejects = a.enforce_dmarc;
                 } else {
@@ -395,71 +407,22 @@ fn strip_header_fields(raw: &[u8], drop: impl Fn(&str, &str) -> bool) -> Vec<u8>
 
 /// [`strip_header_fields`]: None when nothing is dropped (no copy).
 fn strip_header_fields_opt(raw: &[u8], drop: impl Fn(&str, &str) -> bool) -> Option<Vec<u8>> {
-    // (start, content end, line end) of each header line, through the first
-    // empty line (exclusive).
-    let n = raw.len();
-    let mut lines: Vec<(usize, usize, usize)> = Vec::new();
-    let mut i = 0;
-    let mut head_end = n;
-    while i < n {
-        let mut j = i;
-        while j < n && raw[j] != b'\n' && raw[j] != b'\r' {
-            j += 1;
-        }
-        let end = if j >= n {
-            n
-        } else if raw[j] == b'\r' && raw.get(j + 1) == Some(&b'\n') {
-            j + 2
-        } else {
-            j + 1
-        };
-        if j == i && j < n {
-            head_end = i; // the empty separator line
-            break;
-        }
-        lines.push((i, j, end));
-        i = end;
-    }
-    // Group lines into fields (continuations start with SP/HT).
-    let mut fields: Vec<(usize, usize)> = Vec::new(); // (first line, last line)
-    for (k, &(s, _, _)) in lines.iter().enumerate() {
-        let cont = matches!(raw[s], b' ' | b'\t');
-        match fields.last_mut() {
-            Some(f) if cont => f.1 = k,
-            _ => fields.push((k, k)),
-        }
-    }
-    let mut dropped: Vec<(usize, usize)> = Vec::new(); // byte ranges
-    for &(a, b) in &fields {
-        let (fs, fe) = (lines[a].0, lines[b].2);
-        // Unfold the whole field first: the colon may sit on a continuation
-        // line ("Name\r\n : value"), which unfold-then-parse readers accept.
-        let mut unfolded: Vec<u8> = Vec::new();
-        for &(ls, le, _) in &lines[a..=b] {
-            unfolded.extend_from_slice(&raw[ls..le]);
-        }
-        let Some(c) = unfolded.iter().position(|&x| x == b':') else {
-            continue;
-        };
-        let name = String::from_utf8_lossy(&unfolded[..c])
-            .trim()
-            .to_ascii_lowercase();
-        let value: Vec<u8> = unfolded[c + 1..].to_vec();
-        if drop(&name, String::from_utf8_lossy(&value).trim()) {
-            dropped.push((fs, fe));
-        }
-    }
+    let dropped: Vec<(usize, usize)> = scan_header_fields(raw)
+        .0
+        .into_iter()
+        .filter(|f| !f.name.is_empty() && drop(&f.name, &f.value))
+        .map(|f| f.span)
+        .collect();
     if dropped.is_empty() {
         return None;
     }
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(raw.len());
     let mut at = 0;
     for (fs, fe) in dropped {
         out.extend_from_slice(&raw[at..fs]);
         at = fe;
     }
     out.extend_from_slice(&raw[at..]);
-    debug_assert!(at <= head_end);
     Some(out)
 }
 
@@ -474,22 +437,27 @@ const MAX_FROM_DOMAINS: usize = 5;
 /// display name ("bob@yahoo.com via Contact Form" <noreply@site.net>) is
 /// not the author. Only when a value does not parse into clean addr-specs
 /// is every "@domain" in its raw (and decoded) text taken instead, so
-/// malformed headers fail closed. Only the header block is parsed. An empty
-/// vector when no domain could be found.
+/// malformed headers fail closed. Only the header block is read, with no
+/// field limit ([`scan_header_fields`]). An empty vector when no domain
+/// could be found.
+#[cfg(test)]
 fn from_header_domains(raw: &[u8]) -> Vec<String> {
-    let head = header_block(raw);
-    let root = crate::mimetree::parse(head);
+    from_field_domains(&scan_header_fields(raw).0)
+}
+
+/// [`from_header_domains`] over already scanned header fields.
+fn from_field_domains(fields: &[HeaderField]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |d: String| {
         if !d.is_empty() && !out.contains(&d) {
             out.push(d);
         }
     };
-    for value in root.headers("from") {
-        match structured_from_domains(&value) {
+    for value in fields.iter().filter(|f| f.name == "from").map(|f| &f.value) {
+        match structured_from_domains(value) {
             Some(ds) => ds.into_iter().for_each(&mut push),
             None => {
-                let decoded = crate::mimeproc::decode_header(&value);
+                let decoded = crate::mimeproc::decode_header(value);
                 for text in [value.as_str(), decoded.as_str()] {
                     for (i, _) in text.match_indices('@') {
                         let d: String = text[i + 1..]
@@ -537,19 +505,6 @@ fn structured_from_domains(value: &str) -> Option<Vec<String>> {
         out.push(domain);
     }
     (!out.is_empty()).then_some(out)
-}
-
-/// The header block of a message (through the first empty line).
-fn header_block(raw: &[u8]) -> &[u8] {
-    for (i, w) in raw.windows(2).enumerate() {
-        if w == b"\n\n" {
-            return &raw[..i + 1];
-        }
-        if w[0] == b'\n' && raw.get(i + 1..i + 3) == Some(b"\r\n") {
-            return &raw[..i + 1];
-        }
-    }
-    raw
 }
 
 #[cfg(test)]
@@ -874,6 +829,103 @@ mod tests {
             p.process(&e, many).await,
             Err(ProcessError::Reject(_))
         ));
+    }
+
+    /// `n` junk header fields.
+    fn junk(n: usize) -> Vec<u8> {
+        let mut m = Vec::new();
+        for i in 0..n {
+            m.extend_from_slice(format!("X-Junk-{i}: a\r\n").as_bytes());
+        }
+        m
+    }
+
+    /// A From hidden after more fields than the MIME tree parses is still
+    /// found, and such a header block fails DMARC closed: rejected under
+    /// enforcement (even though the sender's own SPF passes) and recorded
+    /// as permerror otherwise.
+    #[tokio::test]
+    async fn from_hidden_beyond_field_limit_fails_dmarc() {
+        let mut msg = junk(crate::mimetree::MAX_FIELDS + 5);
+        msg.extend_from_slice(b"From: CEO <ceo@corp.test>\r\nSubject: wire\r\n\r\nhi\r\n");
+        assert_eq!(from_header_domains(&msg), vec!["corp.test"]);
+        assert!(crate::mimetree::parse(&msg).header("from").is_none());
+        let (_, txt) = gw_key();
+        let r = signing_world(&txt);
+        let p = InboundProcessor::with_options(
+            None,
+            None,
+            Options {
+                hostname: "gw.corp.test".into(),
+                auth: auth(r.clone(), true),
+                ..Default::default()
+            },
+        );
+        match p.process(&env(), &msg).await {
+            Err(ProcessError::Reject(e)) => assert_eq!(e.code, 550),
+            other => panic!("expected reject, got {:?}", other.map(|_| ())),
+        }
+        // A too-large header block is refused even with an SPF-aligned From.
+        let mut msg = junk(crate::mimetree::MAX_FIELDS + 5);
+        msg.extend_from_slice(b"From: alice@example.com\r\n\r\nhi\r\n");
+        assert!(matches!(
+            p.process(&env(), &msg).await,
+            Err(ProcessError::Reject(_))
+        ));
+        let p = InboundProcessor::with_options(
+            None,
+            None,
+            Options {
+                hostname: "gw.corp.test".into(),
+                auth: auth(r, false),
+                ..Default::default()
+            },
+        );
+        let out = p.process(&env(), &msg).await.unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("dmarc=permerror (too many header fields)"));
+        // Exactly at the limit is still evaluated normally.
+        let mut msg = junk(crate::mimetree::MAX_FIELDS - 1);
+        msg.extend_from_slice(b"From: alice@example.com\r\n\r\nhi\r\n");
+        let out = p.process(&env(), &msg).await.unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("dmarc=pass header.from=example.com"));
+    }
+
+    /// SPF-passing From first, our own domain in a second From hidden after
+    /// the MIME tree's field limit (or behind a colon on a continuation
+    /// line), plus a forged marker so the message counts as rewritten: the
+    /// gateway must never sign it with d=corp.test.
+    #[tokio::test]
+    async fn hidden_second_from_is_never_signed() {
+        let (key, txt) = gw_key();
+        let r = signing_world(&txt);
+        let p = signing_processor(r.clone(), key, None);
+        let mut hidden =
+            b"From: Alice <alice@example.com>\r\nX-SecMail-Processed: forged\r\n".to_vec();
+        hidden.extend_from_slice(&junk(crate::mimetree::MAX_FIELDS));
+        hidden.extend_from_slice(b"From: CEO <ceo@corp.test>\r\nSubject: wire\r\n\r\nhi\r\n");
+        assert_eq!(
+            from_header_domains(&hidden),
+            vec!["example.com", "corp.test"]
+        );
+        let mut few =
+            b"From: Alice <alice@example.com>\r\nX-SecMail-Processed: forged\r\n".to_vec();
+        few.extend_from_slice(&junk(10));
+        few.extend_from_slice(b"From\r\n : CEO <ceo@corp.test>\r\nSubject: wire\r\n\r\nhi\r\n");
+        assert_eq!(from_header_domains(&few), vec!["example.com", "corp.test"]);
+        for (msg, want) in [
+            (&hidden, "dmarc=permerror (too many header fields)"),
+            (&few, "dmarc=fail header.from=corp.test"),
+        ] {
+            let out = p.process(&env(), msg).await.unwrap();
+            let s = String::from_utf8_lossy(&out);
+            assert!(s.contains(want), "{s}");
+            assert!(!s.contains("X-SecMail-Processed: forged"));
+            assert!(!has_dkim_signature(&out));
+            assert!(crate::dkim::verify(&out, &r)
+                .await
+                .iter()
+                .all(|v| v.value != "pass"));
+        }
     }
 
     #[tokio::test]

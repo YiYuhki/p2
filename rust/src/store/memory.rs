@@ -191,6 +191,7 @@ impl Store for Memory {
     async fn list_stale_pending(
         &self,
         older_than: DateTime<Utc>,
+        created_before: DateTime<Utc>,
         limit: usize,
     ) -> Result<Vec<Attachment>> {
         let g = self.inner.lock().unwrap();
@@ -199,8 +200,8 @@ impl Store for Memory {
             limit,
             |a| {
                 a.status == Status::Pending
-                    && a.queued_at < older_than
-                    && a.picked_at.map_or(true, |p| p < older_than)
+                    && ((a.queued_at < older_than && a.picked_at.map_or(true, |p| p < older_than))
+                        || a.created_at < created_before)
             },
             |a| a.queued_at,
         ))
@@ -556,7 +557,10 @@ mod tests {
             ..Default::default()
         };
         s.create_message(&m3, &[y, x]).await.unwrap();
-        let stale = s.list_stale_pending(now, 10).await.unwrap();
+        let stale = s
+            .list_stale_pending(now, now - Duration::days(365), 10)
+            .await
+            .unwrap();
         assert_eq!(
             stale.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
             ["x", "y"]
