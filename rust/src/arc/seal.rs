@@ -141,7 +141,7 @@ impl Sealer {
             cv = Cv::Fail; // never claim "no chain" over existing ARC headers
         }
         // (The instance is the sender's to choose, up to the largest number.)
-        let i = status.instances.checked_add(1).unwrap_or(usize::MAX);
+        let i = status.instances.saturating_add(1);
         if i > MAX_INSTANCES {
             return Err("arc: chain already has 50 sets; not sealed".into());
         }

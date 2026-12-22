@@ -316,12 +316,13 @@ mod tests {
     /// TestPendingHoldExpressions: what counts as an undecided hold.
     #[test]
     fn pending_hold_expressions() {
+        let re = regex::Regex::new(
+            r#"event="created"\}\)\s*- \(sum\(secmail_holds_total\{event=~"([^"\\]+)"\}\) or vector\(0\)\)"#,
+        );
+        let re = re.unwrap();
         for f in [ALERTS, DASHBOARD] {
             let f = f.replace("\\\"", "\"");
-            let re = regex::Regex::new(
-                r#"event="created"\}\)\s*- \(sum\(secmail_holds_total\{event=~"([^"\\]+)"\}\) or vector\(0\)\)"#,
-            );
-            let m = re.unwrap().captures(&f).expect("a pending-hold expression");
+            let m = re.captures(&f).expect("a pending-hold expression");
             let ends: Vec<&str> = m.get(1).unwrap().as_str().split('|').collect();
             for (event, is_end) in [
                 ("released", true),
@@ -356,6 +357,7 @@ mod tests {
         m.tls_cert_expiry.with_label_values(&["x"]).set(1.0);
         let out = m.render();
         let name = regex::Regex::new(r"secmail_[a-z_]+").unwrap();
+        let label = regex::Regex::new(r"(secmail_[a-z_]+)\{([a-z]+)=").unwrap();
         let mut seen = 0;
         for f in [ALERTS, DASHBOARD] {
             let f = f.replace("\\\"", "\"");
@@ -364,7 +366,6 @@ mod tests {
                 assert!(ok, "{n}");
                 seen += 1;
             }
-            let label = regex::Regex::new(r"(secmail_[a-z_]+)\{([a-z]+)=").unwrap();
             for c in label.captures_iter(&f) {
                 assert!(out.contains(&format!("\n{}{{", &c[1])), "{}", &c[1]);
                 assert!(out.contains(&format!("{}=\"", &c[2])), "{}", &c[2]);

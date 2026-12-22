@@ -183,10 +183,25 @@ impl Store for Memory {
         best.cloned().ok_or(StoreError::NotFound)
     }
 
-    async fn mark_requeued(&self, id: &str, at: DateTime<Utc>) -> Result<()> {
+    async fn mark_not_queued(&self, id: &str, queued_at: DateTime<Utc>) -> Result<()> {
         let mut g = self.inner.lock().unwrap();
         let a = g.atts.get_mut(id).ok_or(StoreError::NotFound)?;
-        if a.status != Status::Pending {
+        if a.status != Status::Pending || a.queued_at != queued_at {
+            return Err(StoreError::Conflict);
+        }
+        a.attempts = 0;
+        Ok(())
+    }
+
+    async fn mark_requeued(
+        &self,
+        id: &str,
+        queued_at: DateTime<Utc>,
+        at: DateTime<Utc>,
+    ) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        let a = g.atts.get_mut(id).ok_or(StoreError::NotFound)?;
+        if a.status != Status::Pending || a.queued_at != queued_at {
             return Err(StoreError::Conflict);
         }
         a.attempts += 1;
@@ -243,7 +258,9 @@ impl Store for Memory {
             limit,
             |a| {
                 a.status == Status::Pending
-                    && ((a.queued_at < older_than && a.picked_at.map_or(true, |p| p < older_than))
+                    && (a.attempts == 0
+                        || (a.queued_at < older_than
+                            && a.picked_at.map_or(true, |p| p < older_than))
                         || a.picked_count > max_picks)
             },
             |a| a.queued_at,
@@ -376,6 +393,37 @@ impl Store for Memory {
         Ok(())
     }
 
+    async fn recover_stale_releases(
+        &self,
+        decided_before: DateTime<Utc>,
+        unknown_reason: &str,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let mut g = self.inner.lock().unwrap();
+        let (mut reopened, mut flagged) = (Vec::new(), Vec::new());
+        for h in g.holds.values_mut() {
+            if h.status != HoldStatus::Released
+                || h.decided_at.map_or(true, |t| t >= decided_before)
+            {
+                continue;
+            }
+            match h.reason.as_str() {
+                super::HOLD_RELAY_PENDING => {
+                    h.status = HoldStatus::Held;
+                    h.decided_by.clear();
+                    h.reason.clear();
+                    h.decided_at = None;
+                    reopened.push(h.id.clone());
+                }
+                super::HOLD_RELAYING => {
+                    h.reason = unknown_reason.into();
+                    flagged.push(h.id.clone());
+                }
+                _ => {}
+            }
+        }
+        Ok((reopened, flagged))
+    }
+
     async fn reopen_hold(&self, id: &str) -> Result<()> {
         let mut g = self.inner.lock().unwrap();
         let h = g.holds.get_mut(id).ok_or(StoreError::NotFound)?;
@@ -397,37 +445,6 @@ impl Store for Memory {
         }
         h.reason = reason.to_string();
         Ok(())
-    }
-
-    // STUB: see Store::recover_stale_releases.
-    async fn recover_stale_releases(
-        &self,
-        decided_before: DateTime<Utc>,
-        unknown_reason: &str,
-    ) -> Result<(Vec<String>, Vec<String>)> {
-        let mut g = self.inner.lock().unwrap();
-        let (mut reopened, mut flagged) = (Vec::new(), Vec::new());
-        for h in g.holds.values_mut() {
-            if h.status != HoldStatus::Released || !h.decided_at.is_some_and(|t| t < decided_before)
-            {
-                continue;
-            }
-            match h.reason.as_str() {
-                crate::store::HOLD_RELAY_PENDING => {
-                    h.status = HoldStatus::Held;
-                    h.decided_by.clear();
-                    h.reason.clear();
-                    h.decided_at = None;
-                    reopened.push(h.id.clone());
-                }
-                crate::store::HOLD_RELAYING => {
-                    h.reason = unknown_reason.to_string();
-                    flagged.push(h.id.clone());
-                }
-                _ => {}
-            }
-        }
-        Ok((reopened, flagged))
     }
 
     async fn list_expired_holds(&self, now: DateTime<Utc>, limit: usize) -> Result<Vec<Hold>> {
@@ -631,12 +648,13 @@ mod tests {
             Err(StoreError::Conflict)
         );
         // mark_requeued only touches PENDING rows.
-        s.mark_requeued("a1", Utc::now()).await.unwrap();
+        let queued = s.get_attachment("a1").await.unwrap().queued_at;
+        s.mark_requeued("a1", queued, Utc::now()).await.unwrap();
         s.set_verdict("a1", Status::Clean, "", None, Utc::now())
             .await
             .unwrap();
         assert_eq!(
-            s.mark_requeued("a1", Utc::now()).await,
+            s.mark_requeued("a1", queued, Utc::now()).await,
             Err(StoreError::Conflict)
         );
         assert_eq!(s.get_attachment("a1").await.unwrap().attempts, 1);
@@ -667,6 +685,12 @@ mod tests {
             exp.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
             ["x", "y"]
         );
+    }
+
+    #[tokio::test]
+    async fn attempts_and_releases_conformance() {
+        crate::store::conformance::attempts(std::sync::Arc::new(Memory::new())).await;
+        crate::store::conformance::stale_releases(std::sync::Arc::new(Memory::new())).await;
     }
 
     #[tokio::test]

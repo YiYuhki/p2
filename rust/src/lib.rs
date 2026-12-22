@@ -18,6 +18,7 @@ pub mod greylist;
 pub mod http;
 pub mod internalapi;
 pub mod janitor;
+pub mod logging;
 pub mod mailbox;
 pub mod metrics;
 pub mod mimeproc;

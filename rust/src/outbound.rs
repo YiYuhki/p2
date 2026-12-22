@@ -60,7 +60,7 @@ impl Policy {
 
     /// Mail of an exempt sender. The envelope sender is unauthenticated: the
     /// visible From must be the same address.
-    fn from_exempt_sender(&self, env: &Envelope, hdr: &Headers) -> bool {
+    fn sent_by_exempt(&self, env: &Envelope, hdr: &Headers) -> bool {
         self.is_exempt_sender(&env.mail_from)
             && hdr
                 .from_addr
@@ -69,7 +69,7 @@ impl Policy {
     }
 
     /// *Every* recipient is in an exempt domain.
-    fn to_exempt_domains(&self, env: &Envelope) -> bool {
+    fn all_to_exempt(&self, env: &Envelope) -> bool {
         !self.exempt_recipient_domains.is_empty()
             && !env.rcpt_to.is_empty()
             && env.rcpt_to.iter().all(|r| {
@@ -620,7 +620,7 @@ impl MessageProcessor for Service {
         let policy = self.policy();
         let fx = self.effects();
         let hdr = top_headers(&raw);
-        if policy.from_exempt_sender(env, &hdr) {
+        if policy.sent_by_exempt(env, &hdr) {
             return Ok(raw);
         }
         if self.all_internal(&policy, env) {
@@ -695,7 +695,7 @@ impl MessageProcessor for Service {
             }
         }
         // (A message already held stays so, whatever the policy is now.)
-        let exempt = held.is_none() && policy.to_exempt_domains(env);
+        let exempt = held.is_none() && policy.all_to_exempt(env);
         let action = match &held {
             Some(_) => ACTION_HOLD.to_string(),
             None if exempt => ACTION_ALLOW.to_string(),

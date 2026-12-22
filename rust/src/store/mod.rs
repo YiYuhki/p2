@@ -61,13 +61,6 @@ impl Page {
 }
 
 /// The persistence interface.
-/// STUB for the storage branch's constants of the same names (take those when
-/// merging). Reasons a RELEASED hold carries while its relay is in progress,
-/// also in rows the Go gateway left behind: nothing was handed to the next hop
-/// yet / the next hop may have accepted the message.
-pub const HOLD_RELAY_PENDING: &str = "relay pending";
-pub const HOLD_RELAYING: &str = "relaying";
-
 #[async_trait]
 pub trait Store: Send + Sync {
     async fn ping(&self) -> Result<()>;
@@ -95,7 +88,17 @@ pub trait Store: Send + Sync {
         -> Result<Attachment>;
     /// Bumps attempts/queued_at of a still-PENDING attachment. `Conflict` when
     /// a verdict landed meanwhile (the caller must not enqueue it again).
-    async fn mark_requeued(&self, id: &str, at: DateTime<Utc>) -> Result<()>;
+    async fn mark_requeued(
+        &self,
+        id: &str,
+        queued_at: DateTime<Utc>,
+        at: DateTime<Utc>,
+    ) -> Result<()>;
+    /// Records that the job of the current attempt (queued at `queued_at`)
+    /// never reached the queue: `attempts` drops to 0, so the attempt is not
+    /// consumed and the next sweep lists the attachment whatever its age.
+    /// `Conflict` if it is no longer PENDING or was requeued meanwhile.
+    async fn mark_not_queued(&self, id: &str, queued_at: DateTime<Utc>) -> Result<()>;
     /// Returns an ERROR attachment to PENDING with a fresh attempt budget
     /// (admin action). `Conflict` if it is not ERROR.
     async fn reanalyze(&self, id: &str, at: DateTime<Utc>) -> Result<()>;
@@ -105,7 +108,8 @@ pub trait Store: Send + Sync {
     async fn mark_picked(&self, id: &str, at: DateTime<Utc>) -> Result<()>;
     async fn record_download(&self, ev: DownloadEvent) -> Result<()>;
     /// PENDING attachments whose last activity, the later of `queued_at` and
-    /// `picked_at`, is before `older_than`, or whose content was fetched
+    /// `picked_at`, is before `older_than`, or whose job never reached the
+    /// queue (`attempts` 0), or whose content was fetched
     /// more than `max_picks` times whatever their activity (an analyzer that
     /// keeps fetching the content without ever answering cannot keep one
     /// PENDING forever); oldest `queued_at` first.
@@ -155,16 +159,17 @@ pub trait Store: Send + Sync {
     /// Overwrites the decision reason of an already-decided hold (e.g. to flag
     /// a release whose relay outcome is unknown).
     async fn set_hold_reason(&self, id: &str, reason: &str) -> Result<()>;
-    async fn list_expired_holds(&self, now: DateTime<Utc>, limit: usize) -> Result<Vec<Hold>>;
-    /// STUB for the storage branch's method of the same signature (take that
-    /// one when merging): releases decided before `decided_before` marked
-    /// [`HOLD_RELAY_PENDING`] are HELD again, those marked
-    /// [`HOLD_RELAYING`] get `unknown_reason`. Returns the ids of both.
+    /// Handles RELEASED holds whose relay was abandoned (claimed before
+    /// `decided_before` and still marked in flight): those marked
+    /// [`HOLD_RELAY_PENDING`] are HELD again, those marked [`HOLD_RELAYING`]
+    /// get `unknown_reason`. Returns the ids of both.
     async fn recover_stale_releases(
         &self,
         decided_before: DateTime<Utc>,
         unknown_reason: &str,
     ) -> Result<(Vec<String>, Vec<String>)>;
+    async fn list_expired_holds(&self, now: DateTime<Utc>, limit: usize) -> Result<Vec<Hold>>;
+
     async fn record_dlp_event(&self, ev: &DlpEvent) -> Result<()>;
     async fn list_dlp_events(
         &self,
@@ -177,6 +182,15 @@ pub trait Store: Send + Sync {
     async fn record_admin_action(&self, a: AdminAction) -> Result<()>;
     async fn list_admin_actions(&self, limit: usize, page: Page) -> Result<Vec<AdminAction>>;
 }
+
+/// Reason recorded on a RELEASED hold while its relay is in flight. A hold
+/// still carrying it long after the release was claimed was abandoned (the
+/// process died); nothing was handed to the next hop yet, so it can be
+/// reopened.
+pub const HOLD_RELAY_PENDING: &str = "relay pending";
+/// Like [`HOLD_RELAY_PENDING`], but the next hop may have accepted the
+/// message, so an abandoned hold is only flagged.
+pub const HOLD_RELAYING: &str = "relaying";
 
 /// Key of the janitor's give-up detail marking an ERROR as a timeout (no
 /// analyzer result), which a late CLEAN/MALICIOUS verdict may replace.
@@ -285,6 +299,101 @@ pub(crate) mod conformance {
         uuid::Uuid::new_v4().to_string()
     }
 
+    /// An attempt is counted once, whoever sweeps; one whose job never reached
+    /// the queue is given back and listed at once.
+    pub(crate) async fn attempts(s: std::sync::Arc<dyn Store>) {
+        let now = Utc::now();
+        let m = Message {
+            id: id(),
+            received_at: Some(now),
+            ..Default::default()
+        };
+        let aid = id();
+        let att = Attachment {
+            id: aid.clone(),
+            message_id: m.id.clone(),
+            filename: "a.pdf".into(),
+            content_type: "application/pdf".into(),
+            size: 1,
+            sha256: "s".into(),
+            storage_key: format!("k/{aid}"),
+            token_hash: format!("th-{aid}"),
+            status: Status::Pending,
+            threat_name: String::new(),
+            verdict_detail: None,
+            attempts: 1,
+            created_at: now,
+            updated_at: now,
+            queued_at: now,
+            picked_at: None,
+            picked_count: 0,
+            analyzed_at: None,
+            expires_at: now + Duration::days(1),
+            download_count: 0,
+            last_downloaded_at: None,
+        };
+        s.create_message(&m, std::slice::from_ref(&att))
+            .await
+            .unwrap();
+        let cutoff = now - Duration::hours(1);
+        let listed = |v: Vec<Attachment>| v.iter().any(|a| a.id == aid);
+        assert!(!listed(
+            s.list_stale_pending(cutoff, 9, 1000).await.unwrap()
+        ));
+        // (With the time as the caller has it, before the store rounded it.)
+        s.mark_not_queued(&aid, att.queued_at).await.unwrap();
+        assert!(listed(s.list_stale_pending(cutoff, 9, 1000).await.unwrap()));
+        let a = s.get_attachment(&aid).await.unwrap();
+        assert_eq!(a.attempts, 0);
+
+        let later = now + Duration::minutes(1);
+        s.mark_requeued(&aid, a.queued_at, later).await.unwrap();
+        // Another instance that listed it at the same time.
+        let again = s.mark_requeued(&aid, a.queued_at, later).await;
+        assert_eq!(again, Err(StoreError::Conflict));
+        let not = s.mark_not_queued(&aid, a.queued_at).await;
+        assert_eq!(not, Err(StoreError::Conflict));
+        assert_eq!(s.get_attachment(&aid).await.unwrap().attempts, 1);
+        let none = s.mark_not_queued(&id(), now).await;
+        assert_eq!(none, Err(StoreError::NotFound));
+    }
+
+    /// Go's RecoverStaleReleases.
+    pub(crate) async fn stale_releases(s: std::sync::Arc<dyn Store>) {
+        let now = Utc::now();
+        let old = now - Duration::minutes(20);
+        let mut ids = Vec::new();
+        for (reason, at) in [
+            (HOLD_RELAY_PENDING, old),
+            (HOLD_RELAYING, old),
+            (HOLD_RELAY_PENDING, now),
+            (HOLD_RELAYING, now),
+            ("", old),
+        ] {
+            let h = hold(&id(), now - Duration::hours(1), Duration::hours(9));
+            s.create_hold(&h).await.unwrap();
+            s.decide_hold(&h.id, HoldStatus::Released, "a@x", reason, at)
+                .await
+                .unwrap();
+            ids.push(h.id);
+        }
+        let cutoff = now - Duration::minutes(15);
+        let (reopened, flagged) = s.recover_stale_releases(cutoff, "unknown").await.unwrap();
+        assert_eq!(reopened, [ids[0].clone()]);
+        assert_eq!(flagged, [ids[1].clone()]);
+        let h = s.get_hold(&ids[0]).await.unwrap();
+        assert_eq!((h.status, h.decided_at), (HoldStatus::Held, None));
+        assert_eq!((h.decided_by.as_str(), h.reason.as_str()), ("", ""));
+        let h = s.get_hold(&ids[1]).await.unwrap();
+        assert_eq!(h.status, HoldStatus::Released);
+        assert_eq!(h.reason, "unknown");
+        for i in &ids[2..] {
+            assert_eq!(s.get_hold(i).await.unwrap().status, HoldStatus::Released);
+        }
+        let r = s.recover_stale_releases(cutoff, "unknown").await.unwrap();
+        assert_eq!(r, (vec![], vec![]));
+    }
+
     /// Only an ERROR attachment is analyzed again, with nothing left of its
     /// earlier attempts and verdict.
     pub(crate) async fn reanalyze(s: std::sync::Arc<dyn Store>) {
@@ -324,7 +433,8 @@ pub(crate) mod conformance {
         assert_eq!(s.reanalyze(&id(), now).await, Err(StoreError::NotFound));
         assert_eq!(s.reanalyze(&aid, now).await, Err(StoreError::Conflict));
         s.mark_picked(&aid, now).await.unwrap();
-        s.mark_requeued(&aid, now).await.unwrap();
+        let queued = s.get_attachment(&aid).await.unwrap().queued_at;
+        s.mark_requeued(&aid, queued, now).await.unwrap();
         let detail = serde_json::json!({TIMED_OUT: true});
         s.set_verdict(&aid, Status::Error, "x", Some(detail), now)
             .await
@@ -404,7 +514,8 @@ pub(crate) mod conformance {
         assert!(listed.contains(&p) && listed.contains(&t));
         // The pick count only lists picked attachments: one never picked
         // (just re-queued) is not listed by it.
-        s.mark_requeued(&t, now).await.unwrap();
+        let queued = s.get_attachment(&t).await.unwrap().queued_at;
+        s.mark_requeued(&t, queued, now).await.unwrap();
         let listed = stale(s.list_stale_pending(cutoff, 1, 10).await.unwrap());
         assert!(listed.contains(&p) && !listed.contains(&t));
         assert_eq!(s.mark_picked(&id(), now).await, Err(StoreError::NotFound));

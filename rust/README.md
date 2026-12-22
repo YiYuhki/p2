@@ -74,7 +74,6 @@ A ground-up Rust reimplementation of the Go `secmail` secure mail gateway
   recipients): a client retry while the hold is live gets the same answer
   without a second hold or notice.
 - `timezone` accepts fixed offsets (`+09:00`) and a few common zone names.
-- DKIM verification supports `rsa-sha256` (not `ed25519-sha256`).
 
 ## Build & test
 
