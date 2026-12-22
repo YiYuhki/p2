@@ -1603,7 +1603,33 @@ fn has_context(lower: &str, start: usize, end: usize, kws: &[String]) -> bool {
     let lo = snap_down(lower, start.saturating_sub(CONTEXT_WINDOW));
     let hi = snap_up(lower, (end + CONTEXT_WINDOW).min(lower.len()));
     let win = &lower[lo..hi];
-    kws.iter().any(|k| win.contains(k.as_str()))
+    kws.iter().any(|k| contains_keyword(win, k))
+}
+
+/// Keyword match in a context window. An ASCII keyword must start a word
+/// ("pan" not in "company"/"japan"); a short one (pan, exp, cvv: up to 3
+/// bytes) must also end it ("panel"), a longer one may be a prefix ("cards",
+/// "mastercard"). Non-ASCII (Hangul) keywords match as substrings, since
+/// particles attach to them.
+fn contains_keyword(win: &str, k: &str) -> bool {
+    if k.is_empty() || !k.is_ascii() {
+        return win.contains(k);
+    }
+    let b = win.as_bytes();
+    let mut from = 0;
+    while let Some(j) = win[from..].find(k) {
+        let (a, e) = (from + j, from + j + k.len());
+        let starts = a == 0 || !b[a - 1].is_ascii_alphabetic();
+        let ends = k.len() > 3 || e == b.len() || !b[e].is_ascii_alphabetic();
+        if starts && ends {
+            return true;
+        }
+        from = a + 1;
+        while !win.is_char_boundary(from) {
+            from += 1;
+        }
+    }
+    false
 }
 
 /// Whether one of `kws` occurs within `chars` characters of [start,end).
@@ -1688,7 +1714,7 @@ fn has_context_chars(lower: &str, start: usize, end: usize, kws: &[String], char
         .map(|(i, _)| end + i)
         .unwrap_or(lower.len());
     let win = &lower[lo..hi];
-    kws.iter().any(|k| win.contains(k.as_str()))
+    kws.iter().any(|k| contains_keyword(win, k))
 }
 
 /// Compiles a candidate rule pattern and returns up to `max` masked matches.
@@ -1744,6 +1770,29 @@ mod tests {
         let s = scanner();
         let f = s.scan_text("본문", "card: 4111 1111 1111 1111");
         assert!(f.iter().any(|x| x.detector == "credit_card"));
+    }
+
+    #[test]
+    fn card_keywords_match_on_word_starts() {
+        let s = scanner();
+        let card = |t: &str| {
+            s.scan_text("본문", &normalize_text(t, false))
+                .iter()
+                .any(|x| x.detector == "credit_card")
+        };
+        for (t, want) in [
+            ("Shipment ref 4532015112830366 for ACME Company Ltd.", false),
+            ("Order 4532015112830366 shipped to Japan", false),
+            ("Panel id 4532015112830366", false),
+            ("PAN: 4532015112830366", true),
+            ("Mastercard 4532015112830366", true),
+            ("cards on file: 4532015112830366", true),
+            ("Expiry 12/27 4532015112830366", true),
+            ("credit 4532015112830366", true),
+            ("카드번호4532015112830366", true),
+        ] {
+            assert_eq!(card(t), want, "{t:?}");
+        }
     }
 
     #[test]

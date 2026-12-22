@@ -506,7 +506,7 @@ func Builtin() []*Detector {
 		{ID: "kr_rrn", Name: "주민등록번호/외국인등록번호", Category: CategoryPII, Severity: SeverityHigh, Digits: true,
 			Re: regexp.MustCompile(nd + `(\d{6}[- ]?[1-8]\d{6})` + ndE), Validate: validRRN, Mask: maskRRN},
 		{ID: "credit_card", Name: "신용카드번호", Category: CategoryPII, Severity: SeverityHigh,
-			Context: []string{"카드", "card", "신용", "체크", "결제", "visa", "master", "amex", "비자", "마스터", "pan",
+			Context: []string{"카드", "card", "신용", "체크", "결제", "visa", "master", "amex", "비자", "마스터", "credit", "expir", "pan",
 				"diners", "jcb", "unionpay", "유효기간", "cvc", "cvv"},
 			Find: findCards, Validate: validCard, Mask: maskCard},
 		{ID: "kr_passport", Name: "여권번호", Category: CategoryPII, Severity: SeverityMedium,

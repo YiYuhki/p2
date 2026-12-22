@@ -465,6 +465,8 @@ pub fn builtin() -> Vec<Detector> {
                 "amex",
                 "비자",
                 "마스터",
+                "credit",
+                "expir",
                 "pan",
                 "exp",
                 "cvv",

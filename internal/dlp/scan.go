@@ -462,7 +462,10 @@ func containsKeyword(s, k string) bool {
 			return false
 		}
 		a, b := i+j, i+j+len(k)
-		if (a == 0 || !isASCIILetter(s[a-1])) && (b == len(s) || !isASCIILetter(s[b])) {
+		// An ASCII keyword must start a word ("pan" not in "company"); a
+		// short one (pan, exp, cvv) must also end it ("panel"), a longer one
+		// may be a prefix ("cards", "mastercard").
+		if (a == 0 || !isASCIILetter(s[a-1])) && (len(k) > 3 || b == len(s) || !isASCIILetter(s[b])) {
 			return true
 		}
 		i = a + 1

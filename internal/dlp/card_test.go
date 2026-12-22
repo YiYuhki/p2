@@ -159,6 +159,10 @@ func TestCardKeywordWordBoundary(t *testing.T) {
 		"Card 4532015112830366":                               true,
 		"카드번호4532015112830366":                                true, // Hangul keyword as a substring
 		"신용카드로 4532015112830366":                              true,
+		"Mastercard 4532015112830366":                         true,
+		"cards on file: 4532015112830366":                     true,
+		"Expiry 12/27 4532015112830366":                       true,
+		"credit 4532015112830366":                             true,
 	} {
 		_, got := ids(s.ScanText("t", text))["credit_card"]
 		if got != want {
