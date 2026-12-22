@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, Utc};
 
 use crate::config::{ACTION_BLOCK, ACTION_HOLD, ACTION_NOTIFY};
 use crate::dlp::Report;
@@ -103,8 +103,8 @@ pub struct Options {
     pub own_domains: Vec<String>,
     /// `portal.public_base_url` (no trailing slash needed).
     pub public_base_url: String,
-    pub tz_offset_minutes: i32,
-    pub tz_label: String,
+    /// Display time zone of times in notices.
+    pub tz: crate::config::DisplayZone,
 }
 
 /// A flagged outbound message (notify / hold / block).
@@ -286,16 +286,7 @@ impl Notifier {
     }
 
     fn fmt_time(&self, t: DateTime<Utc>) -> String {
-        let off = FixedOffset::east_opt(self.opts.tz_offset_minutes * 60)
-            .unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
-        let label = if !self.opts.tz_label.is_empty() {
-            self.opts.tz_label.clone()
-        } else if self.opts.tz_offset_minutes == 0 {
-            "UTC".into()
-        } else {
-            off.to_string()
-        };
-        format!("{} {label}", t.with_timezone(&off).format("%Y-%m-%d %H:%M"))
+        self.opts.tz.format(t)
     }
 
     async fn send(&self, to: &[String], subject: &str, body: &str) -> bool {
@@ -559,7 +550,7 @@ pub struct Digest {
     store: Arc<dyn Store>,
     sender: Arc<dyn NoticeSender>,
     to: Vec<String>,
-    tz_offset_minutes: i32,
+    tz: crate::config::DisplayZone,
 }
 
 const MAX_DIGEST_ROWS: usize = 200;
@@ -570,7 +561,7 @@ impl Digest {
         store: Arc<dyn Store>,
         sender: Arc<dyn NoticeSender>,
         to: Vec<String>,
-        tz_offset_minutes: i32,
+        tz: crate::config::DisplayZone,
     ) -> Option<Self> {
         if to.is_empty() {
             return None;
@@ -579,7 +570,7 @@ impl Digest {
             store,
             sender,
             to,
-            tz_offset_minutes,
+            tz,
         })
     }
 
@@ -591,7 +582,7 @@ impl Digest {
         from: &str,
         recipients: &[String],
         admins: &[String],
-        tz_offset_minutes: i32,
+        tz: crate::config::DisplayZone,
     ) -> Option<Self> {
         if from.is_empty() {
             return None;
@@ -605,7 +596,7 @@ impl Digest {
             store,
             Arc::new(SmtpMailer::new(upstream, from, FROM_NAME)),
             to,
-            tz_offset_minutes,
+            tz,
         )
     }
 
@@ -642,9 +633,7 @@ impl Digest {
     }
 
     fn render(&self, held: &[Hold]) -> (String, String) {
-        let off = FixedOffset::east_opt(self.tz_offset_minutes * 60)
-            .unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
-        let fmt = |t: DateTime<Utc>| t.with_timezone(&off).format("%Y-%m-%d %H:%M").to_string();
+        let fmt = |t: DateTime<Utc>| self.tz.local(t).0;
         let n = held.len();
         let subject = format!("[보안메일] 발송 보류 메일 {n}건 검토 대기");
         let mut b = format!(
@@ -782,7 +771,13 @@ mod tests {
     async fn digest_lists_held_mail() {
         let store = Arc::new(Memory::new());
         let rec = Arc::new(RecordingSender::new());
-        let d = Digest::new(store.clone(), rec.clone(), vec!["sec@corp.com".into()], 0).unwrap();
+        let d = Digest::new(
+            store.clone(),
+            rec.clone(),
+            vec!["sec@corp.com".into()],
+            Default::default(),
+        )
+        .unwrap();
         assert!(!d.send_once().await.unwrap(), "nothing held: no mail");
         store.create_hold(&hold("a@corp.com")).await.unwrap();
         assert!(d.send_once().await.unwrap());
@@ -790,6 +785,6 @@ mod tests {
         assert_eq!(s.len(), 1);
         assert!(s[0].subject.contains("1건"));
         assert!(s[0].body.contains("a@corp.com"));
-        assert!(Digest::new(store, rec, vec![], 0).is_none());
+        assert!(Digest::new(store, rec, vec![], Default::default()).is_none());
     }
 }

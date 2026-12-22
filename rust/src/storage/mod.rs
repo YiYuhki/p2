@@ -49,7 +49,12 @@ pub const STREAM_CHUNK: usize = 64 * 1024;
 /// not buffered in memory.
 #[async_trait]
 pub trait Storage: Send + Sync {
-    async fn put(&self, key: &str, data: &[u8]) -> Result<()>;
+    /// Stores an owned buffer; backends may keep it without copying.
+    async fn put_bytes(&self, key: &str, data: Bytes) -> Result<()>;
+    /// Stores a borrowed slice (copied once into a [`Bytes`]).
+    async fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+        self.put_bytes(key, Bytes::copy_from_slice(data)).await
+    }
     async fn get(&self, key: &str) -> Result<Vec<u8>>;
     /// Streams an object. The default buffers [`Storage::get`]; backends
     /// override it to read incrementally. Lookup errors (not found, invalid
@@ -89,8 +94,10 @@ impl Encrypted {
 
 #[async_trait]
 impl Storage for Encrypted {
-    async fn put(&self, key: &str, data: &[u8]) -> Result<()> {
-        self.inner.put(key, &self.enc.encrypt(data, key)).await
+    async fn put_bytes(&self, key: &str, data: Bytes) -> Result<()> {
+        let ct = self.enc.encrypt(&data, key);
+        drop(data);
+        self.inner.put_bytes(key, Bytes::from(ct)).await
     }
     async fn get(&self, key: &str) -> Result<Vec<u8>> {
         let ct = self.inner.get(key).await?;

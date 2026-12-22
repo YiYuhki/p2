@@ -39,7 +39,7 @@ impl Fs {
 
 #[async_trait]
 impl Storage for Fs {
-    async fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+    async fn put_bytes(&self, key: &str, data: Bytes) -> Result<()> {
         let p = self.path(key)?;
         if let Some(parent) = p.parent() {
             tokio::fs::create_dir_all(parent)
@@ -50,9 +50,9 @@ impl Storage for Fs {
         // directory — success is only reported once the object (and its
         // directory entry) survive a crash.
         let tmp = p.with_extension(format!("upload-{}", uuid::Uuid::new_v4()));
-        let data = data.to_vec();
+        // The buffer moves into the blocking task: no copy.
         tokio::task::spawn_blocking(move || {
-            let r = write_durable(&tmp, &p, &data);
+            let r = write_durable(&tmp, &p, &data, sync_dir);
             if r.is_err() {
                 let _ = std::fs::remove_file(&tmp);
             }
@@ -126,18 +126,43 @@ impl Storage for Fs {
     }
 }
 
+/// Fsyncs a directory so a rename into it is durable.
+fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 /// Writes `data` to `tmp`, fsyncs it, renames it over `dst` and fsyncs the
-/// parent directory so the rename itself is durable.
-fn write_durable(tmp: &std::path::Path, dst: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+/// parent directory (`sync_dir`) so the rename itself is durable.
+///
+/// A failed directory fsync after a successful rename is only logged: the
+/// object is already in place under its final name (readers see it), so
+/// reporting the put as failed would make the caller retry or roll back
+/// an object that exists — worse than the small window in which a crash
+/// could lose the directory entry.
+fn write_durable(
+    tmp: &std::path::Path,
+    dst: &std::path::Path,
+    data: &[u8],
+    sync_dir: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::io::Write;
     let mut f = std::fs::File::create(tmp)?;
     f.write_all(data)?;
     f.sync_all()?;
     drop(f);
     std::fs::rename(tmp, dst)?;
-    #[cfg(unix)]
     if let Some(dir) = dst.parent() {
-        std::fs::File::open(dir)?.sync_all()?;
+        if let Err(e) = sync_dir(dir) {
+            eprintln!(
+                "storage fs: warning: fsync of directory {} after writing {} failed: {e}",
+                dir.display(),
+                dst.display()
+            );
+        }
     }
     Ok(())
 }
@@ -185,6 +210,38 @@ mod tests {
             !names.iter().any(|n| n.contains("upload-")),
             "temp file left: {names:?}"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The rename succeeded, only the directory fsync failed: the object is
+    /// in place, so the write reports success (with a warning).
+    #[test]
+    fn dir_fsync_failure_after_rename_is_not_an_error() {
+        let dir = std::env::temp_dir().join(format!("secmail-fs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dst = dir.join("obj");
+        let tmp = dir.join("obj.upload-x");
+        let r = write_durable(&tmp, &dst, b"payload", |_| {
+            Err(std::io::Error::other("injected fsync failure"))
+        });
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"payload");
+        assert!(!tmp.exists());
+        // A failure before the rename is still an error.
+        let r = write_durable(&dir.join("missing/obj.tmp"), &dst, b"x", sync_dir);
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"payload");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn put_bytes_stores_owned_buffer() {
+        let dir = std::env::temp_dir().join(format!("secmail-fs-{}", uuid::Uuid::new_v4()));
+        let fs = Fs::new(dir.to_str().unwrap()).await.unwrap();
+        fs.put_bytes("o", Bytes::from(vec![7u8; 100_000]))
+            .await
+            .unwrap();
+        assert_eq!(fs.get("o").await.unwrap(), vec![7u8; 100_000]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

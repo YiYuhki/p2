@@ -258,7 +258,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         }
         _ => None,
     };
-    let (tz_minutes, tz_label) = config::parse_timezone(&cfg.timezone)?;
+    let tz = config::parse_timezone(&cfg.timezone)?;
     // DLP notices (detections, hold review links, expiries) only exist with
     // the outbound listener.
     let notifier: Option<Arc<secmail::notify::Notifier>> = if cfg.outbound.enabled {
@@ -274,8 +274,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
                     cfg.outbound.sender_domains.clone()
                 },
                 public_base_url: cfg.portal.public_base_url.clone(),
-                tz_offset_minutes: tz_minutes,
-                tz_label: tz_label.clone(),
+                tz: tz.clone(),
             },
         )
         .map(Arc::new)
@@ -511,7 +510,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
                 &cfg.dlp.notify_from,
                 &cfg.dlp.digest.recipients,
                 &cfg.dlp.admins,
-                tz_minutes,
+                tz.clone(),
             ) {
                 Some(d) => {
                     tokio::spawn(d.run(cfg.dlp.digest.interval, shutdown_rx.clone()));
@@ -552,8 +551,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
                 dlp_admins: cfg.dlp.admins.clone(),
                 dlp_auditors: cfg.dlp.auditors.clone(),
                 public_base_url: cfg.portal.public_base_url.clone(),
-                tz_offset_minutes: tz_minutes,
-                tz_label,
+                tz,
                 rate_limit_rps: cfg.portal.rate_limit_rps,
                 rate_limit_burst: cfg.portal.rate_limit_burst as i64,
                 enum_per_ip_burst: cfg.portal.enum_per_ip_burst,

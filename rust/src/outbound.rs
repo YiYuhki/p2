@@ -482,7 +482,7 @@ async fn create_hold(
     let id = uuid::Uuid::new_v4().to_string();
     let key_path = format!("holds/{id}");
     storage
-        .put(&key_path, &raw)
+        .put_bytes(&key_path, raw.clone())
         .await
         .map_err(|_| ProcessError::TempFail)?;
     let token = random_token();
@@ -1233,9 +1233,9 @@ mod tests {
 
     #[async_trait]
     impl Storage for SlowStorage {
-        async fn put(&self, k: &str, d: &[u8]) -> crate::storage::Result<()> {
+        async fn put_bytes(&self, k: &str, d: Bytes) -> crate::storage::Result<()> {
             tokio::time::sleep(POST_SCAN_TIMEOUT + std::time::Duration::from_secs(1)).await;
-            self.0.put(k, d).await
+            self.0.put_bytes(k, d).await
         }
         async fn get(&self, k: &str) -> crate::storage::Result<Vec<u8>> {
             self.0.get(k).await

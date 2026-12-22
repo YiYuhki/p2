@@ -35,7 +35,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 
 use crate::metrics::Metrics;
@@ -118,10 +118,8 @@ pub struct PortalOptions {
     pub dlp_auditors: Vec<String>,
     /// Used to validate the Origin of POST requests.
     pub public_base_url: String,
-    /// Display time zone: offset east of UTC in minutes, and its label.
-    pub tz_offset_minutes: i32,
-    /// Label printed after times (empty: "UTC" or the numeric offset).
-    pub tz_label: String,
+    /// Display time zone of times shown in pages.
+    pub tz: crate::config::DisplayZone,
     /// General per-IP lookup budget (`rps <= 0` disables it).
     pub rate_limit_rps: f64,
     pub rate_limit_burst: i64,
@@ -150,8 +148,7 @@ impl Default for PortalOptions {
             dlp_admins: Vec::new(),
             dlp_auditors: Vec::new(),
             public_base_url: String::new(),
-            tz_offset_minutes: 0,
-            tz_label: String::new(),
+            tz: Default::default(),
             rate_limit_rps: 5.0,
             rate_limit_burst: 20,
             enum_per_ip_burst: 0,
@@ -306,20 +303,10 @@ impl Portal {
 
     /// Formats a time in the configured zone ("2006-01-02 15:04 MST" style).
     pub(crate) fn fmt_time(&self, t: DateTime<Utc>, with_zone: bool) -> String {
-        let o = &self.options;
-        let off = FixedOffset::east_opt(o.tz_offset_minutes * 60)
-            .unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
-        let s = t.with_timezone(&off).format("%Y-%m-%d %H:%M").to_string();
+        let (s, label) = self.options.tz.local(t);
         if !with_zone {
             return s;
         }
-        let label = if !o.tz_label.is_empty() {
-            o.tz_label.clone()
-        } else if o.tz_offset_minutes == 0 {
-            "UTC".into()
-        } else {
-            off.to_string()
-        };
         format!("{s} {label}")
     }
 }

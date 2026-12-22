@@ -829,26 +829,79 @@ fn expand_env(s: &str) -> String {
     out
 }
 
-/// Display offset (minutes east of UTC) and label for a configured time
-/// zone: "UTC" (or empty), a supported zone name, or a fixed offset written
-/// `±HH:MM`, `±HHMM` or `±HH` (labelled by the offset actually applied,
-/// e.g. "UTC+09:00"). Anything else is an error, never a silent UTC.
-pub fn parse_timezone(tz: &str) -> Result<(i32, String), String> {
+/// The display time zone for times shown to people (portal, notices,
+/// digests): a fixed offset with its label, or an IANA zone whose offset
+/// and abbreviation are resolved at the instant being formatted (so DST
+/// is applied per time, not frozen at startup).
+#[derive(Clone, Debug, PartialEq)]
+pub enum DisplayZone {
+    /// Minutes east of UTC and the label printed after times (empty: "UTC"
+    /// or the numeric offset).
+    Fixed(i32, String),
+    Iana(chrono_tz::Tz),
+}
+
+impl Default for DisplayZone {
+    fn default() -> Self {
+        DisplayZone::Fixed(0, "UTC".into())
+    }
+}
+
+impl DisplayZone {
+    /// `t` as "YYYY-MM-DD HH:MM" in this zone, and the zone's label at `t`
+    /// ("KST", "CEST", "UTC+09:00", ...).
+    pub fn local(&self, t: chrono::DateTime<chrono::Utc>) -> (String, String) {
+        const FMT: &str = "%Y-%m-%d %H:%M";
+        match self {
+            DisplayZone::Fixed(mins, label) => {
+                let off = chrono::FixedOffset::east_opt(mins * 60)
+                    .unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap());
+                let label = if !label.is_empty() {
+                    label.clone()
+                } else if *mins == 0 {
+                    "UTC".into()
+                } else {
+                    off.to_string()
+                };
+                (t.with_timezone(&off).format(FMT).to_string(), label)
+            }
+            DisplayZone::Iana(tz) => {
+                let l = t.with_timezone(tz);
+                let abbr = l.format("%Z").to_string();
+                // Zones without an abbreviation print a bare offset ("+04").
+                let label = if abbr.starts_with(['+', '-']) {
+                    format!("UTC{abbr}")
+                } else {
+                    abbr
+                };
+                (l.format(FMT).to_string(), label)
+            }
+        }
+    }
+
+    /// `t` formatted with its label: "2026-05-02 00:30 KST".
+    pub fn format(&self, t: chrono::DateTime<chrono::Utc>) -> String {
+        let (s, label) = self.local(t);
+        format!("{s} {label}")
+    }
+}
+
+/// Parses the configured display time zone: "UTC" (or empty), an IANA
+/// zone name (Europe/Berlin, America/New_York, Asia/Seoul, ...), or a fixed
+/// offset written `±HH:MM`, `±HHMM` or `±HH` (labelled by the offset
+/// actually applied, e.g. "UTC+09:00"). Anything else is an error, never a
+/// silent UTC.
+pub fn parse_timezone(tz: &str) -> Result<DisplayZone, String> {
     let t = tz.trim();
     match t {
-        "" | "UTC" | "Etc/UTC" | "Z" => return Ok((0, "UTC".into())),
-        "Asia/Seoul" => return Ok((540, "KST".into())),
-        "Asia/Tokyo" => return Ok((540, "JST".into())),
-        "Asia/Shanghai" | "Asia/Singapore" | "Asia/Taipei" | "Asia/Hong_Kong" => {
-            return Ok((480, t.into()))
-        }
+        "" | "UTC" | "Etc/UTC" | "Z" => return Ok(DisplayZone::default()),
         _ => {}
     }
+    if let Ok(z) = t.parse::<chrono_tz::Tz>() {
+        return Ok(DisplayZone::Iana(z));
+    }
     let bad = || {
-        format!(
-            "timezone {t:?}: unsupported (use UTC, +HH:MM, +HHMM, +HH or one of \
-             Asia/Seoul, Asia/Tokyo, Asia/Shanghai, Asia/Singapore, Asia/Taipei, Asia/Hong_Kong)"
-        )
+        format!("timezone {t:?}: unsupported (use UTC, an IANA zone name, +HH:MM, +HHMM or +HH)")
     };
     let (sign, rest) = match t.as_bytes().first() {
         Some(b'+') => (1, &t[1..]),
@@ -870,10 +923,10 @@ pub fn parse_timezone(tz: &str) -> Result<(i32, String), String> {
     }
     let mins = sign * (h * 60 + m);
     if mins == 0 {
-        return Ok((0, "UTC".into()));
+        return Ok(DisplayZone::default());
     }
     let s = if sign < 0 { '-' } else { '+' };
-    Ok((mins, format!("UTC{s}{h:02}:{m:02}")))
+    Ok(DisplayZone::Fixed(mins, format!("UTC{s}{h:02}:{m:02}")))
 }
 
 impl Config {
@@ -1238,22 +1291,33 @@ mod tests {
 
     #[test]
     fn timezone_parsing() {
-        for (tz, mins, label) in [
-            ("", 0, "UTC"),
-            ("UTC", 0, "UTC"),
-            ("Asia/Seoul", 540, "KST"),
-            ("+09:00", 540, "UTC+09:00"),
-            ("+0900", 540, "UTC+09:00"),
-            ("+09", 540, "UTC+09:00"),
-            ("-0530", -330, "UTC-05:30"),
-            ("-03:30", -210, "UTC-03:30"),
-            ("+00:00", 0, "UTC"),
+        use chrono::TimeZone;
+        let fixed = |m: i32, l: &str| DisplayZone::Fixed(m, l.into());
+        for (tz, want) in [
+            ("", fixed(0, "UTC")),
+            ("UTC", fixed(0, "UTC")),
+            ("+09:00", fixed(540, "UTC+09:00")),
+            ("+0900", fixed(540, "UTC+09:00")),
+            ("+09", fixed(540, "UTC+09:00")),
+            ("-0530", fixed(-330, "UTC-05:30")),
+            ("-03:30", fixed(-210, "UTC-03:30")),
+            ("+00:00", fixed(0, "UTC")),
+            ("Asia/Seoul", DisplayZone::Iana(chrono_tz::Asia::Seoul)),
+            (
+                "Europe/Berlin",
+                DisplayZone::Iana(chrono_tz::Europe::Berlin),
+            ),
+            (
+                "America/New_York",
+                DisplayZone::Iana(chrono_tz::America::New_York),
+            ),
         ] {
-            assert_eq!(parse_timezone(tz).unwrap(), (mins, label.into()), "{tz}");
+            assert_eq!(parse_timezone(tz).unwrap(), want, "{tz}");
         }
         for bad in [
             "KST",
-            "Europe/Berlin",
+            "Mars/Olympus",
+            "europe/berlin ",
             "+9",
             "+090",
             "+09:0",
@@ -1265,11 +1329,26 @@ mod tests {
         ] {
             assert!(parse_timezone(bad).is_err(), "{bad}");
         }
+        // IANA zones resolve offset and abbreviation at the formatted
+        // instant (DST), not once at startup.
+        let winter = chrono::Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
+        let summer = chrono::Utc.with_ymd_and_hms(2026, 7, 15, 12, 0, 0).unwrap();
+        let berlin = parse_timezone("Europe/Berlin").unwrap();
+        assert_eq!(berlin.format(winter), "2026-01-15 13:00 CET");
+        assert_eq!(berlin.format(summer), "2026-07-15 14:00 CEST");
+        let ny = parse_timezone("America/New_York").unwrap();
+        assert_eq!(ny.format(winter), "2026-01-15 07:00 EST");
+        assert_eq!(ny.format(summer), "2026-07-15 08:00 EDT");
+        let seoul = parse_timezone("Asia/Seoul").unwrap();
+        assert_eq!(seoul.format(summer), "2026-07-15 21:00 KST");
+        assert_eq!(fixed(330, "").format(winter), "2026-01-15 17:30 +05:30");
         let mut cfg = load_str(
             "upstream: {addr: 'mx:25'}\nsmtp: {accepted_domains: [a.com]}\ninternal_api: {listen: ''}\n",
         )
         .unwrap();
         cfg.timezone = "+0900".into();
+        assert!(cfg.validate().is_ok());
+        cfg.timezone = "America/New_York".into();
         assert!(cfg.validate().is_ok());
         cfg.timezone = "Mars/Olympus".into();
         let e = cfg.validate().unwrap_err();

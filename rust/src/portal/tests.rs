@@ -1353,14 +1353,13 @@ async fn time_formatting_uses_configured_zone() {
     );
     assert_eq!(st.fmt_time(t, true), "2026-05-01 15:30 UTC");
     let st = st.with_options(PortalOptions {
-        tz_offset_minutes: 9 * 60,
-        tz_label: "KST".into(),
+        tz: crate::config::DisplayZone::Fixed(9 * 60, "KST".into()),
         ..Default::default()
     });
     assert_eq!(st.fmt_time(t, true), "2026-05-02 00:30 KST");
     assert_eq!(st.fmt_time(t, false), "2026-05-02 00:30");
     let st = st.with_options(PortalOptions {
-        tz_offset_minutes: -300,
+        tz: crate::config::DisplayZone::Fixed(-300, String::new()),
         ..Default::default()
     });
     assert_eq!(st.fmt_time(t, true), "2026-05-01 10:30 -05:00");

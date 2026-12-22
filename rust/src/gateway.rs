@@ -47,6 +47,9 @@ pub const DEFAULT_MAX_CONCURRENT_DATA: usize = 32;
 pub const DEFAULT_DATA_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Concurrent DATA phases from one client IP (or IPv6 /64).
 pub const DEFAULT_MAX_DATA_PER_IP: usize = 8;
+
+/// Reply text while the upstream connection is unavailable or was lost.
+const UPSTREAM_LOST: &str = "4.4.1 Upstream mail server unavailable, please retry";
 /// How long DATA waits for a free slot before answering 451.
 const DATA_SLOT_WAIT: Duration = Duration::from_secs(30);
 /// How long a session waits for message processing before deferring.
@@ -598,6 +601,14 @@ impl Backend {
             Ok(()) => return Ok(txn.up.as_mut().expect("upstream present")),
         }
         txn.up = None;
+        // Any failure here, a recipient the new connection rejects with 5xx
+        // included, defers the whole message (451). Dropping that recipient
+        // and delivering to the rest is not honest: the client already got
+        // 250 for it, SMTP has no per-recipient reply after DATA (that is
+        // LMTP), and we generate no DSN, so the recipient would be lost
+        // silently. On the client's retry the RCPT reaches the upstream
+        // directly and gets its 5xx there, so every recipient ends with a
+        // truthful outcome.
         let replay = async {
             let mut c = Client::dial(&self.opts.upstream).await?;
             c.mail(&txn.from).await?;
@@ -879,11 +890,7 @@ impl Backend {
                                 txn.up = Some(c);
                             }
                             Err(_) => {
-                                conn.reply(
-                                    451,
-                                    "4.4.1 Upstream mail server unavailable, please retry",
-                                )
-                                .await?;
+                                conn.reply(451, UPSTREAM_LOST).await?;
                                 continue;
                             }
                         }
@@ -901,6 +908,10 @@ impl Backend {
                     }
                 }
                 "RCPT" => {
+                    if txn.broken {
+                        conn.reply(451, UPSTREAM_LOST).await?;
+                        continue;
+                    }
                     if !txn.mail_ok || txn.up.is_none() {
                         errors += 1;
                         conn.reply(503, "5.5.1 Need MAIL command").await?;
@@ -962,16 +973,23 @@ impl Backend {
                             txn.rcpt.push(addr);
                             conn.reply(250, "2.1.5 OK").await?;
                         }
-                        Err(e) => {
-                            let transport = matches!(e, smtpclient::Error::Transport(_));
-                            conn.upstream_err(e, &mut txn.up).await?;
-                            if transport {
-                                txn.clear();
-                            }
+                        Err(e) if e.connection_lost() => {
+                            // The upstream transaction is gone, but the
+                            // client holds 250s for earlier recipients: keep
+                            // the envelope and defer everything (451, never
+                            // 5xx) until RSET or a new MAIL re-dials.
+                            txn.up = None;
+                            txn.broken = true;
+                            conn.reply(451, UPSTREAM_LOST).await?;
                         }
+                        Err(e) => conn.upstream_err(e, &mut txn.up).await?,
                     }
                 }
                 "DATA" => {
+                    if txn.broken {
+                        conn.reply(451, UPSTREAM_LOST).await?;
+                        continue;
+                    }
                     if !txn.mail_ok || txn.up.is_none() || txn.rcpt.is_empty() {
                         errors += 1;
                         conn.reply(503, "5.5.1 Need RCPT command").await?;
@@ -1213,6 +1231,9 @@ struct Txn {
     open: bool,
     /// The SIZE= the client declared on MAIL, if any.
     size: Option<usize>,
+    /// The upstream connection was lost mid-transaction (after MAIL):
+    /// RCPT and DATA answer 451 until RSET or a new MAIL clears it.
+    broken: bool,
     /// Keeps graceful shutdown waiting while a transaction is open.
     inflight: Option<crate::shutdown::Guard<'static>>,
 }
@@ -1223,6 +1244,7 @@ impl Txn {
         self.rcpt.clear();
         self.mail_ok = false;
         self.size = None;
+        self.broken = false;
         self.inflight = None;
     }
 
@@ -1286,6 +1308,12 @@ impl Conn {
         up: &mut Option<Client>,
     ) -> std::io::Result<()> {
         match e {
+            // A 421 means the upstream is closing *its* session; ours
+            // continues, so it is reported like a lost connection.
+            smtpclient::Error::Transport(_) | smtpclient::Error::Smtp { code: 421, .. } => {
+                *up = None;
+                self.reply(451, UPSTREAM_LOST).await
+            }
             smtpclient::Error::Smtp { code, message } => {
                 // Relay the upstream text, minus anything that could break
                 // our reply framing.
@@ -1295,11 +1323,6 @@ impl Conn {
                     .take(512)
                     .collect();
                 self.reply(code, &clean).await
-            }
-            smtpclient::Error::Transport(_) => {
-                *up = None;
-                self.reply(451, "4.4.1 Upstream mail server unavailable, please retry")
-                    .await
             }
         }
     }
@@ -1875,6 +1898,188 @@ mod tests {
             let rcpts = cmds.iter().filter(|c| c.starts_with("RCPT")).count();
             assert_eq!(rcpts, 4, "both RCPTs replayed: {cmds:?}");
         }
+    }
+
+    /// What a scripted upstream does with one command (on connection
+    /// number `conn`, counted from 1).
+    enum Act {
+        Reply(&'static str),
+        /// Send the reply, then close the connection.
+        ReplyClose(&'static str),
+        /// Close without a reply.
+        Drop,
+    }
+
+    /// An upstream like [`fake_upstream_idle`] whose replies `rule` may
+    /// override (`None`: the default behaviour). Returns the address, the
+    /// recorder and the number of connections accepted.
+    async fn scripted_upstream(
+        idle: Option<Duration>,
+        rule: fn(usize, &str) -> Option<Act>,
+    ) -> (String, Arc<Upstream>, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let rec = Arc::new(Upstream::default());
+        let conns = Arc::new(AtomicUsize::new(0));
+        let (r2, c2) = (rec.clone(), conns.clone());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = l.accept().await {
+                let rec = r2.clone();
+                let n = c2.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let (r, mut w) = tokio::io::split(stream);
+                    let mut reader = BufReader::new(r);
+                    let _ = w.write_all(b"220 fake ESMTP\r\n").await;
+                    loop {
+                        let mut line = String::new();
+                        let read = reader.read_line(&mut line);
+                        let got = match idle {
+                            Some(d) => timeout(d, read).await.ok().and_then(|r| r.ok()),
+                            None => read.await.ok(),
+                        };
+                        if got.unwrap_or(0) == 0 {
+                            let _ = w.shutdown().await;
+                            break;
+                        }
+                        let up = line.trim_end().to_uppercase();
+                        rec.cmds.lock().unwrap().push(up.clone());
+                        match rule(n, &up) {
+                            Some(Act::Reply(t)) => {
+                                let _ = w.write_all(format!("{t}\r\n").as_bytes()).await;
+                                continue;
+                            }
+                            Some(Act::ReplyClose(t)) => {
+                                let _ = w.write_all(format!("{t}\r\n").as_bytes()).await;
+                                let _ = w.shutdown().await;
+                                break;
+                            }
+                            Some(Act::Drop) => {
+                                let _ = w.shutdown().await;
+                                break;
+                            }
+                            None => {}
+                        }
+                        if up == "DATA" {
+                            let _ = w.write_all(b"354 go\r\n").await;
+                            let data = smtpclient::read_data(&mut reader, 0)
+                                .await
+                                .unwrap_or_default();
+                            rec.data.lock().unwrap().push(data);
+                            let _ = w.write_all(b"250 queued\r\n").await;
+                        } else if up == "QUIT" {
+                            let _ = w.write_all(b"221 bye\r\n").await;
+                            break;
+                        } else {
+                            let _ = w.write_all(b"250 ok\r\n").await;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, rec, conns)
+    }
+
+    async fn cmd_full(r: &mut Reader, w: &mut Writer, line: &str) -> (u16, String) {
+        w.write_all(line.as_bytes()).await.unwrap();
+        w.write_all(b"\r\n").await.unwrap();
+        read_reply(r).await
+    }
+
+    /// Regression (parity with the Go review): the upstream answers 421 to
+    /// one RCPT, or drops the connection, mid-transaction. The local
+    /// transaction used to be cleared, so the next RCPT got 503 "Need MAIL"
+    /// and DATA 503 "Need RCPT" — sending MTAs then bounced recipients
+    /// that had already been accepted. Now the transaction is marked
+    /// broken: RCPT and DATA answer 451 4.4.1 until RSET or a new MAIL,
+    /// which re-dials.
+    #[tokio::test]
+    async fn upstream_lost_mid_transaction_defers_until_reset() {
+        fn say_421(_: usize, c: &str) -> Option<Act> {
+            c.starts_with("RCPT TO:<BUSY@")
+                .then_some(Act::ReplyClose("421 4.3.2 Service shutting down"))
+        }
+        fn drop_conn(_: usize, c: &str) -> Option<Act> {
+            c.starts_with("RCPT TO:<BUSY@").then_some(Act::Drop)
+        }
+        fn say_421_open(_: usize, c: &str) -> Option<Act> {
+            c.starts_with("RCPT TO:<BUSY@")
+                .then_some(Act::Reply("421 4.7.0 Try later"))
+        }
+        for (name, rule) in [
+            ("421+close", say_421 as fn(usize, &str) -> Option<Act>),
+            ("drop", drop_conn),
+            ("421 open", say_421_open),
+        ] {
+            let (up, rec, conns) = scripted_upstream(None, rule).await;
+            let addr = start(inbound(up)).await;
+            let (mut r, mut w) = session(&addr).await;
+            for clear in ["RSET", "MAIL"] {
+                assert_eq!(cmd(&mut r, &mut w, "MAIL FROM:<a@ext.org>").await, 250);
+                assert_eq!(cmd(&mut r, &mut w, "RCPT TO:<u@example.com>").await, 250);
+                for c in [
+                    "RCPT TO:<busy@example.com>",
+                    "RCPT TO:<v@example.com>",
+                    "DATA",
+                ] {
+                    let (code, text) = cmd_full(&mut r, &mut w, c).await;
+                    assert_eq!(code, 451, "{name}/{clear}: {c} -> {code} {text}");
+                    assert!(text.starts_with("4.4.1"), "{name}: {text}");
+                }
+                if clear == "RSET" {
+                    assert_eq!(cmd(&mut r, &mut w, "RSET").await, 250);
+                }
+                // A new MAIL (after RSET or directly) re-dials.
+                assert_eq!(cmd(&mut r, &mut w, "MAIL FROM:<a@ext.org>").await, 250);
+                assert_eq!(cmd(&mut r, &mut w, "RCPT TO:<u@example.com>").await, 250);
+                assert_eq!(cmd(&mut r, &mut w, "DATA").await, 354);
+                w.write_all(b"Subject: retry\r\n\r\nhi\r\n.\r\n")
+                    .await
+                    .unwrap();
+                assert_eq!(read_reply(&mut r).await.0, 250, "{name}/{clear}");
+                assert_eq!(cmd(&mut r, &mut w, "RSET").await, 250);
+            }
+            assert_eq!(cmd(&mut r, &mut w, "QUIT").await, 221);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(rec.data.lock().unwrap().len(), 2, "{name}");
+            assert_eq!(
+                conns.load(std::sync::atomic::Ordering::SeqCst),
+                3,
+                "{name}: re-dialed after each loss"
+            );
+        }
+    }
+
+    /// The upstream idles out during DATA and, on the replay connection,
+    /// rejects one already-accepted recipient with 550. The whole message
+    /// is deferred (451) rather than delivered to the rest with that
+    /// recipient silently dropped; nothing is relayed.
+    #[tokio::test]
+    async fn replay_rcpt_rejection_defers_whole_message() {
+        fn rule(conn: usize, c: &str) -> Option<Act> {
+            (conn > 1 && c.starts_with("RCPT TO:<OTHER@"))
+                .then_some(Act::Reply("550 5.1.1 No such user"))
+        }
+        let (up, rec, conns) = scripted_upstream(Some(Duration::from_secs(1)), rule).await;
+        let addr = start(inbound(up)).await;
+        let (mut r, mut w) = session(&addr).await;
+        assert_eq!(cmd(&mut r, &mut w, "MAIL FROM:<a@ext.org>").await, 250);
+        assert_eq!(cmd(&mut r, &mut w, "RCPT TO:<user@example.com>").await, 250);
+        assert_eq!(
+            cmd(&mut r, &mut w, "RCPT TO:<other@example.com>").await,
+            250
+        );
+        assert_eq!(cmd(&mut r, &mut w, "DATA").await, 354);
+        w.write_all(b"Subject: slow\r\n\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        w.write_all(b"body\r\n.\r\n").await.unwrap();
+        let (code, text) = read_reply(&mut r).await;
+        assert_eq!(code, 451, "{text}");
+        assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(rec.data.lock().unwrap().is_empty(), "nothing relayed");
+        // The session stays usable.
+        assert_eq!(cmd(&mut r, &mut w, "RSET").await, 250);
+        assert_eq!(cmd(&mut r, &mut w, "QUIT").await, 221);
     }
 
     #[tokio::test]
