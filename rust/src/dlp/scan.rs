@@ -1497,6 +1497,15 @@ fn card_spans(s: &str) -> Vec<(usize, usize)> {
                 // same separator style continues a number table.
                 let joined =
                     |g: usize, sep: CardSep, min: usize| len(g) >= min && styles.contains(&sep);
+                // A printed IBAN ("DE87 2253 1911 2628 7215 50"): the group
+                // before is the 2-digit check after a country code.
+                let iban = k > 0 && len(k - 1) == 2 && {
+                    let st = chain[k - 1].0;
+                    st >= 2 && b[st - 2].is_ascii_uppercase() && b[st - 1].is_ascii_uppercase()
+                };
+                if iban {
+                    continue;
+                }
                 if (k > 0 && joined(k - 1, seps[k - 1], 3))
                     || (k + n < chain.len() && joined(k + n, seps[k + n - 1], 4))
                 {
@@ -1775,6 +1784,9 @@ mod tests {
             assert!(card(t), "missed: {t:?}");
         }
         for t in [
+            // Printed IBANs (country code + check digits before the groups).
+            "IBAN: DE87 2253 1911 2628 7215 50",
+            "IBAN AT23 3427 3174 8622 9229",
             // Part of a longer run of groups: a number table / serial.
             "4111 1111 1111 1111 1234 5678",
             "카드 0000 4111 1111 1111 1111",
