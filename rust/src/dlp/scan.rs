@@ -304,8 +304,9 @@ fn token_boundary(s: &str, i: usize) -> usize {
         .rev()
         .find(|&j| {
             let c = b[j];
-            (c.is_ascii_whitespace() || c.is_ascii_punctuation())
-                && !(j > 0 && digit(j - 1) && digit(j + 1))
+            c == CELL as u8
+                || ((c.is_ascii_whitespace() || c.is_ascii_punctuation())
+                    && !(j > 0 && digit(j - 1) && digit(j + 1)))
         })
         .unwrap_or(i)
 }
@@ -413,6 +414,13 @@ impl Scanner {
     /// Runs every detector over one window of text, adding to `acc`.
     fn scan_window(&self, text: &str, acc: &mut [DetAcc]) {
         let lower = ascii_lower(text);
+        // Detectors that do not match digits see cell boundaries as tabs
+        // (their patterns already stop at whitespace).
+        let tabbed: Option<(String, String)> = text.contains(CELL).then(|| {
+            let t = text.replace(CELL, "\t");
+            let l = ascii_lower(&t);
+            (t, l)
+        });
         let mut num_tokens: Option<Vec<(usize, usize)>> = None;
         // (view, lowercased view, number tokens) for tolerant detectors;
         // `strict_views` only turn a literal dash into '-' (for detectors
@@ -425,7 +433,14 @@ impl Scanner {
                 continue; // beyond any threshold already
             }
             let tolerant = d.digits && is_separator_tolerant(&d.id);
-            let windows: Vec<(usize, usize)> = if d.digits {
+            let card = d.id == "credit_card" && d.validate.is_some();
+            let (text, lower): (&str, &str) = match &tabbed {
+                Some((t, l)) if !d.digits => (t, l),
+                _ => (text, &lower),
+            };
+            let windows: Vec<(usize, usize)> = if card {
+                vec![(0, text.len())]
+            } else if d.digits {
                 num_tokens
                     .get_or_insert_with(|| number_tokens(text))
                     .clone()
@@ -437,12 +452,12 @@ impl Scanner {
                         back = 32;
                     }
                 }
-                hint_windows(text, &lower, &d.hints, &d.hints_fold, back, ahead)
+                hint_windows(text, lower, &d.hints, &d.hints_fold, back, ahead)
             } else {
                 vec![(0, text.len())]
             };
             let strict = !d.sep_context.is_empty();
-            let mut sources: Vec<(&str, &str, Ranges)> = vec![(text, &lower, windows)];
+            let mut sources: Vec<(&str, &str, Ranges)> = vec![(text, lower, windows)];
             if tolerant {
                 let slot = if strict {
                     &mut strict_views
@@ -474,23 +489,21 @@ impl Scanner {
             for (si, (src, src_lower, windows)) in sources.into_iter().enumerate() {
                 for (ws, we) in windows {
                     let seg = &src[ws..we];
-                    for caps in d.re.captures_iter(seg) {
-                        let m = match caps.get(1) {
-                            Some(g) => g,
-                            None => caps.get(0).unwrap(),
-                        };
-                        let v = m.as_str();
-                        let abs_start = m.start() + ws;
-                        let abs_end = m.end() + ws;
-                        // Space-grouped card numbers must be the whole run
-                        // ("1234 5678 9012 3456 7890" is a list of numbers).
-                        if d.id == "credit_card"
-                            && v.contains(' ')
-                            && card_run_extends(src, abs_start, abs_end)
-                        {
-                            continue;
-                        }
-                        let key = if tolerant || d.id == "credit_card" {
+                    let spans: Vec<(usize, usize)> = if card {
+                        card_spans(seg)
+                    } else {
+                        d.re.captures_iter(seg)
+                            .map(|caps| {
+                                let m = caps.get(1).unwrap_or_else(|| caps.get(0).unwrap());
+                                (m.start(), m.end())
+                            })
+                            .collect()
+                    };
+                    for (ms, me) in spans {
+                        let v = &seg[ms..me];
+                        let abs_start = ms + ws;
+                        let abs_end = me + ws;
+                        let key = if tolerant || card {
                             super::detectors::digits(v)
                         } else {
                             v.to_string()
@@ -951,6 +964,20 @@ pub fn normalize_text(text: &str, html: bool) -> String {
     s.chars().filter_map(normalize_char).collect()
 }
 
+/// [`normalize_text`] for extracted document text, keeping its [`CELL`]
+/// boundaries.
+pub fn normalize_cells(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| {
+            if c == CELL {
+                Some(c)
+            } else {
+                normalize_char(c)
+            }
+        })
+        .collect()
+}
+
 /// Per-character normalization (see [`normalize_text`]).
 fn normalize_char(c: char) -> Option<char> {
     if crate::mimeproc::is_format_char(c) {
@@ -965,6 +992,8 @@ fn normalize_char(c: char) -> Option<char> {
         // Unicode spaces (Zs) incl. NBSP and the ideographic space.
         0x00A0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000 => ' ',
         0xFF61 => '.',
+        // A literal cell-boundary marker in free text is only a separator.
+        0x1F => ' ',
         _ => c,
     })
 }
@@ -1380,13 +1409,112 @@ fn is_separator_tolerant(id: &str) -> bool {
     )
 }
 
-/// The digit groups at `[start, end)` continue, across a single space, into
-/// more digits on either side.
-fn card_run_extends(src: &str, start: usize, end: usize) -> bool {
-    let b = src.as_bytes();
-    let digit = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_digit());
-    (start >= 2 && b[start - 1] == b' ' && digit(start - 2))
-        || (b.get(end) == Some(&b' ') && digit(end + 1))
+/// Marks a cell boundary (spreadsheet / table cell, shared string) in
+/// extracted document text. It never comes from free text
+/// ([`normalize_text`] turns a literal one into a space) and no detector
+/// bridges it, so numbers in neighbouring cells are never joined (a number
+/// split across two cells is not detected). Detectors that do not match
+/// digits see it as a tab.
+pub const CELL: char = '\u{1F}';
+
+/// Card digit-group layouts: printed 4-4-4-4 (+3 for 19-digit numbers),
+/// Amex 4-6-5 (34/37), Diners 4-6-4 (300-305/36/38/39).
+const CARD_LAYOUTS: &[&[usize]] = &[&[4, 4, 4, 4, 3], &[4, 4, 4, 4], &[4, 6, 5], &[4, 6, 4]];
+
+/// Byte spans of card-number candidates in `s`: 13-19 contiguous digits, or
+/// digit groups in a card layout joined by card separators
+/// ([`super::detectors::card_sep`]: up to 3 of space/tab/'-'/'.'), dashed
+/// 4-4-4-(2..7) too. A grouped candidate that is part of a longer run of
+/// groups — a group of 3+ digits joined by the same separator style right
+/// before or after it — is a number table / serial, not a card; short
+/// numbers around it ("1 4111 1111 1111 1111", "… 1111 3 payments") are
+/// not. Candidates still go through [`super::detectors::valid_card`].
+fn card_spans(s: &str) -> Vec<(usize, usize)> {
+    use super::detectors::{card_sep, valid_card, CardSep};
+    let b = s.as_bytes();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            let st = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            runs.push((st, i));
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = Vec::new();
+    let mut c = 0;
+    while c < runs.len() {
+        let mut seps: Vec<CardSep> = Vec::new();
+        let mut e = c + 1;
+        while e < runs.len() {
+            match card_sep(&b[runs[e - 1].1..runs[e].0]) {
+                Some(k) => seps.push(k),
+                None => break,
+            }
+            e += 1;
+        }
+        let chain = &runs[c..e];
+        let len = |k: usize| chain[k].1 - chain[k].0;
+        let digits_of = |k: usize, n: usize| -> String {
+            (k..k + n).map(|g| &s[chain[g].0..chain[g].1]).collect()
+        };
+        let candidate = |k: usize| -> Option<usize> {
+            if (13..=19).contains(&len(k)) && valid_card(&s[chain[k].0..chain[k].1]) {
+                return Some(1);
+            }
+            let mut layouts: Vec<Vec<usize>> = CARD_LAYOUTS.iter().map(|l| l.to_vec()).collect();
+            layouts.extend((2..=7).filter(|&x| x != 4).map(|x| vec![4, 4, 4, x]));
+            for l in layouts {
+                let n = l.len();
+                if k + n > chain.len() || (0..n).any(|g| len(k + g) != l[g]) {
+                    continue;
+                }
+                let styles = &seps[k..k + n - 1];
+                let dashed = l.len() == 4 && l[3] != 4;
+                if dashed && !styles.iter().all(|&x| x == CardSep::Dash) {
+                    continue;
+                }
+                let d = digits_of(k, n);
+                let prefix_ok = match l[..] {
+                    [4, 6, 5] => d.starts_with("34") || d.starts_with("37"),
+                    [4, 6, 4] => {
+                        matches!(&d[..2], "36" | "38" | "39")
+                            || d[..3]
+                                .parse::<u32>()
+                                .is_ok_and(|p| (300..=305).contains(&p))
+                    }
+                    _ => true,
+                };
+                if !prefix_ok || !valid_card(&d) {
+                    continue;
+                }
+                let joined = |g: usize, sep: CardSep| len(g) >= 3 && styles.contains(&sep);
+                if (k > 0 && joined(k - 1, seps[k - 1]))
+                    || (k + n < chain.len() && joined(k + n, seps[k + n - 1]))
+                {
+                    continue;
+                }
+                return Some(n);
+            }
+            None
+        };
+        let mut k = 0;
+        while k < chain.len() {
+            match candidate(k) {
+                Some(n) => {
+                    out.push((chain[k].0, chain[k + n - 1].1));
+                    k += n;
+                }
+                None => k += 1,
+            }
+        }
+        c = e;
+    }
+    out
 }
 
 /// Longest separator (in bytes) joining two digit groups in the normalized
@@ -1396,9 +1524,9 @@ const MAX_SEP: usize = 6;
 /// A copy of `text` where, between two digit groups, a separator made of at
 /// most one of [-./] plus spaces (at most one line break, at most
 /// [`MAX_SEP`] bytes) becomes '-' — or, when whitespace only, ' ' (dropped
-/// entirely when `drop_ws` and at most 3 bytes long). A tab is never
-/// bridged: extracted documents separate table cells with one, so numbers
-/// from different cells are never joined. With `dash_only`, only
+/// entirely when `drop_ws` and at most 3 bytes long). A tab or a [`CELL`]
+/// boundary is never bridged, so numbers from different table cells /
+/// columns are never joined. With `dash_only`, only
 /// a literal '-' becomes '-' ('.' and '/' become ' ', never dropped), so a
 /// dash in the view always stands for a dash in the text.
 fn collapse_numbers(text: &str, drop_ws: bool, dash_only: bool) -> String {
@@ -1603,6 +1731,88 @@ mod tests {
         let s = scanner();
         let f = s.scan_text("본문", "card: 4111 1111 1111 1111");
         assert!(f.iter().any(|x| x.detector == "credit_card"));
+    }
+
+    #[test]
+    fn card_numbers_in_free_text_and_number_runs() {
+        let s = scanner();
+        let card = |t: &str| {
+            s.scan_text("본문", &normalize_text(t, false))
+                .iter()
+                .any(|x| x.detector == "credit_card")
+        };
+        for t in [
+            "카드번호 4111-1111-1111-1111",
+            "카드번호 4111 1111 1111 1111",
+            "카드번호 4111 1111 1111 1111 12/27 123",
+            "카드번호: 4111 1111 1111 1111 12/27",
+            "card 4111 1111 1111 1111 exp 12/27",
+            "Card number 4111 1111 1111 1111 3 payments",
+            "1 4111 1111 1111 1111",
+            "카드 결제 1 4111 1111 1111 1111",
+            "카드번호 4111.1111.1111.1111",
+            "카드번호 4111  1111 1111 1111",
+            "카드번호 4111 - 1111 - 1111 - 1111",
+            "카드번호 4111-1111 1111-1111",
+            "카드번호 3056 930902 5904",
+            "카드번호 6212 3456 7890 1234 015", // Luhn-valid 19-digit
+            "카드번호 4111111111111111 12/27 123",
+            "카드 4111111111111111 1227",
+            "카드번호 4111-1111-1111-1111 12/27 123",
+            "card: 5555 5555 5555 4444 CVV 123",
+            "card\t4111\t1111\t1111\t1111",
+            "결제 카드\t4111 1111 1111 1111\t승인",
+            "amex 3782 822463 10005",
+            "visa 4222222222222",
+            "카드번호 4111\u{1F}1111\u{1F}1111\u{1F}1111",
+        ] {
+            assert!(card(t), "missed: {t:?}");
+        }
+        for t in [
+            // Part of a longer run of groups: a number table / serial.
+            "4111 1111 1111 1111 1234 5678",
+            "카드 0000 4111 1111 1111 1111",
+            "카드 4111-1111-1111-1111-1111",
+            "카드 4111.1111.1111.1111.123",
+            // Looser forms need a card keyword.
+            "id 4111\t1111\t1111\t1111",
+            "id 4111.1111.1111.1111",
+            "4111111111111111",
+            // Luhn / prefix.
+            "card 4111 1111 1111 1112",
+            "card 1234 567890 1234",
+            "card 4 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1",
+        ] {
+            assert!(!card(t), "false positive: {t:?}");
+        }
+        // Cell boundaries are hard breaks: groups in four cells are not a
+        // card even next to a keyword (extracted text keeps the marker).
+        let cells = "카드번호\u{1F}4111\u{1F}1111\u{1F}1111\u{1F}1111\n";
+        let f = s.scan_text("x", &normalize_cells(cells));
+        assert!(!f.iter().any(|x| x.detector == "credit_card"), "{f:?}");
+        // ... and so are RRNs split across two cells (documented).
+        let f = s.scan_text(
+            "x",
+            &normalize_cells("주민등록번호\u{1F}900101\u{1F}1234567\n"),
+        );
+        assert!(!f.iter().any(|x| x.detector == "kr_rrn"), "{f:?}");
+        // A whole RRN / card / mobile in a cell next to others is found.
+        let f = s.scan_text(
+            "x",
+            &normalize_cells(
+                "주민등록번호\u{1F}900101-1234567\u{1F}4111 1111 1111 1111\u{1F}010-1234-5678\n",
+            ),
+        );
+        assert!(f.iter().any(|x| x.detector == "kr_rrn"), "{f:?}");
+        assert!(f.iter().any(|x| x.detector == "credit_card"), "{f:?}");
+        // Secrets never run into the next cell.
+        let f = s.scan_text(
+            "x",
+            &normalize_cells("password: hunter2hunter2\u{1F}다음칸값\n"),
+        );
+        for x in &f {
+            assert!(x.samples.iter().all(|m| !m.contains('\u{1F}')), "{f:?}");
+        }
     }
 
     #[test]

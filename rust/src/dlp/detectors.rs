@@ -207,24 +207,81 @@ pub fn valid_iban(v: &str) -> bool {
 
 pub fn valid_card(v: &str) -> bool {
     let d = digits(v);
-    if d.len() < 14 || d.len() > 19 || !luhn(&d) {
+    if d.len() < 13 || d.len() > 19 || !luhn(&d) {
         return false;
     }
-    let p2: i32 = d[..2].parse().unwrap_or(-1);
-    let p4: i32 = d[..4].parse().unwrap_or(-1);
     let b0 = d.as_bytes()[0];
+    if d.len() == 13 && b0 != b'4' {
+        return false; // only (old) Visa numbers have 13 digits
+    }
+    let p2: i32 = d[..2].parse().unwrap_or(-1);
+    let p3: i32 = d[..3].parse().unwrap_or(-1);
+    let p4: i32 = d[..4].parse().unwrap_or(-1);
     let ok = b0 == b'4'
         || (b0 == b'9' && d.len() == 16)
         || (51..=55).contains(&p2)
         || (2221..=2720).contains(&p4)
         || matches!(p2, 34 | 37 | 35 | 62 | 65)
-        || p4 == 6011;
+        || p4 == 6011
+        // Diners Club.
+        || (300..=305).contains(&p3)
+        || matches!(p2, 36 | 38 | 39);
     if !ok {
         return false;
     }
     // Reject an all-same-digit number.
     let first = d.as_bytes()[0];
     d.bytes().any(|c| c != first)
+}
+
+/// Separator style of one join between card digit groups.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CardSep {
+    Space,
+    /// Whitespace with a tab (a TSV / text-table column break).
+    Tab,
+    Dash,
+    Dot,
+}
+
+/// The bytes between two card digit groups are a card separator: 1-3
+/// characters of space / tab / '-' / '.', at most one of them '-' or '.'.
+pub fn card_sep(sep: &[u8]) -> Option<CardSep> {
+    if sep.is_empty() || sep.len() > 3 {
+        return None;
+    }
+    let mut kind = CardSep::Space;
+    let mut punct = 0;
+    for &c in sep {
+        match c {
+            b' ' => {}
+            b'\t' if kind == CardSep::Space => kind = CardSep::Tab,
+            b'\t' => {}
+            b'-' => {
+                punct += 1;
+                kind = CardSep::Dash;
+            }
+            b'.' => {
+                punct += 1;
+                kind = CardSep::Dot;
+            }
+            _ => return None,
+        }
+    }
+    (punct <= 1).then_some(kind)
+}
+
+/// A card match that is not in a printed form — groups joined consistently
+/// by exactly one space or exactly one '-' — needs a card keyword nearby:
+/// contiguous digits, tabs, dots, double spaces, " - ", mixed separators.
+pub fn card_needs_context(v: &str) -> bool {
+    let mut seps = v
+        .split(|c: char| c.is_ascii_digit())
+        .filter(|s| !s.is_empty());
+    let Some(first) = seps.next() else {
+        return true;
+    };
+    !((first == " " || first == "-") && seps.all(|s| s == first))
 }
 
 fn entropy(s: &str) -> f64 {
@@ -409,14 +466,23 @@ pub fn builtin() -> Vec<Detector> {
                 "비자",
                 "마스터",
                 "pan",
+                "exp",
+                "cvv",
+                "cvc",
+                "유효기간",
+                "jcb",
+                "diners",
+                "unionpay",
+                "은련",
             ]),
-            needs_context: Some(|v| v == digits(v)),
-            // Contiguous, dashed, or grouped by single spaces exactly as
-            // printed on cards (4-4-4-4, Amex 4-6-5). Separators never span
-            // a tab or line break (spreadsheet cells, table columns); see
-            // also `card_run_extends` in the scanner.
+            needs_context: Some(card_needs_context),
+            // Not used for matching: card numbers are found by
+            // `card_spans` in the scanner (digit groups 4-4-4-4, 4-4-4-4-3,
+            // Amex 4-6-5, Diners 4-6-4 or 13-19 contiguous digits, joined
+            // by up to 3 of space/tab/'-'/'.', never across a cell
+            // boundary). Kept for documentation / rule testing.
             re: re(&format!(
-                r"{ND}(\d{{4}}-\d{{4}}-\d{{4}}-\d{{2,7}}|3[47]\d{{2}}-\d{{6}}-\d{{5}}|\d{{4}} \d{{4}} \d{{4}} \d{{4}}|3[47]\d{{2}} \d{{6}} \d{{5}}|\d{{14,19}}){NDE}"
+                r"{ND}(\d{{4}}(?:[ \t.-]{{1,3}}\d{{4}}){{3}}(?:[ \t.-]{{1,3}}\d{{3}})?|3\d{{3}}[ \t.-]{{1,3}}\d{{6}}[ \t.-]{{1,3}}\d{{4,5}}|\d{{13,19}}){NDE}"
             )),
             validate: Some(valid_card),
             mask: Box::new(mask_card),

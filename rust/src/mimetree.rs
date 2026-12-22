@@ -2144,7 +2144,6 @@ fn is_raster_image(mt: &str) -> bool {
 /// SOFn + EOI, GIF logical screen descriptor + trailer, BMP DIB header,
 /// WebP VP8/VP8L/VP8X chunk).
 fn raster_image_ok(mt: &str, d: &[u8]) -> bool {
-    let be16 = |i: usize| u32::from(d[i]) << 8 | u32::from(d[i + 1]);
     let be32 = |i: usize| u32::from_be_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
     let le16 = |i: usize| u32::from(d[i]) | u32::from(d[i + 1]) << 8;
     let le32 = |i: usize| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
@@ -2162,32 +2161,7 @@ fn raster_image_ok(mt: &str, d: &[u8]) -> bool {
                 && be32(20) > 0
                 && tail(b"IEND", 64)
         }
-        "image/jpeg" | "image/jpg" | "image/pjpeg" => {
-            if d.len() < 4 || !d.starts_with(b"\xFF\xD8\xFF") || !tail(b"\xFF\xD9", 64) {
-                return false;
-            }
-            // Walk the marker segments up to the first frame header.
-            let mut i = 2;
-            while i + 4 <= d.len() && d[i] == 0xFF {
-                let m = d[i + 1];
-                if m == 0xFF {
-                    i += 1; // fill byte
-                    continue;
-                }
-                let len = be16(i + 2) as usize;
-                if len < 2 {
-                    return false;
-                }
-                if matches!(m, 0xC0..=0xCF) && !matches!(m, 0xC4 | 0xC8 | 0xCC) {
-                    return i + 9 <= d.len() && be16(i + 5) > 0 && be16(i + 7) > 0;
-                }
-                if m == 0xDA || m == 0xD9 {
-                    return false; // scan data / end before any frame header
-                }
-                i += 2 + len;
-            }
-            false
-        }
+        "image/jpeg" | "image/jpg" | "image/pjpeg" => jpeg_ok(d),
         "image/gif" => {
             d.len() > 6 + 7
                 && (d.starts_with(b"GIF87a") || d.starts_with(b"GIF89a"))
@@ -2224,6 +2198,73 @@ fn raster_image_ok(mt: &str, d: &[u8]) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+/// The JPEG's marker structure is valid from SOI to EOI: length-prefixed
+/// segments, a frame header (SOFn, non-zero dimensions) before the first
+/// scan, entropy-coded data after each SOS (stuffed 0xFF00 bytes and RSTn
+/// markers), more segments between scans (progressive), then EOI. Data
+/// after EOI is allowed (Samsung SEFT trailers, Motion Photo videos, MPF
+/// secondary images). A JPEG/script polyglot with a valid structure still
+/// has to pass the name checks.
+fn jpeg_ok(d: &[u8]) -> bool {
+    if !d.starts_with(b"\xFF\xD8\xFF") {
+        return false;
+    }
+    let be16 = |i: usize| usize::from(d[i]) << 8 | usize::from(d[i + 1]);
+    let mut frame = false;
+    let mut i = 2;
+    loop {
+        // A marker: fill bytes, then its code.
+        if d.get(i) != Some(&0xFF) {
+            return false;
+        }
+        while d.get(i) == Some(&0xFF) {
+            i += 1;
+        }
+        let Some(&m) = d.get(i) else {
+            return false;
+        };
+        i += 1;
+        match m {
+            0xD9 => return frame,
+            0xD8 | 0x00 => return false,
+            0x01 | 0xD0..=0xD7 => continue, // TEM / RSTn: no length
+            _ => {}
+        }
+        if i + 2 > d.len() {
+            return false;
+        }
+        let len = be16(i);
+        if len < 2 || i + len > d.len() {
+            return false;
+        }
+        if matches!(m, 0xC0..=0xCF) && !matches!(m, 0xC4 | 0xC8 | 0xCC) {
+            if len < 8 || be16(i + 3) == 0 || be16(i + 5) == 0 {
+                return false;
+            }
+            frame = true;
+        }
+        i += len;
+        if m == 0xDA {
+            if !frame {
+                return false; // scan data before any frame header
+            }
+            // Entropy-coded data up to the next marker that is not a
+            // stuffed byte or a restart marker.
+            loop {
+                let Some(k) = d[i..].iter().position(|&b| b == 0xFF) else {
+                    return false;
+                };
+                i += k;
+                match d.get(i + 1) {
+                    Some(0x00 | 0xD0..=0xD7) => i += 2,
+                    Some(_) => break,
+                    None => return false,
+                }
+            }
+        }
     }
 }
 
@@ -2898,6 +2939,28 @@ pub(crate) mod tests {
                 );
             }
         }
+        // A structurally valid JPEG with a script after EOI (allowed
+        // trailer) is still extracted when a name hides ".js".
+        let mut jpg = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 8, 1, 1, 0,
+            0, 63, 0, 0x12, 0x34, 0xFF, 0xD9,
+        ];
+        jpg.extend_from_slice(b"\n;new ActiveXObject('WScript.Shell').Run('calc');");
+        assert!(raster_image_ok("image/jpeg", &jpg));
+        let jb = base64::engine::general_purpose::STANDARD.encode(&jpg);
+        for name in ["logo.jpg;.js", "logo.jpg\\\";.js"] {
+            let raw = mk(name, &jb).replace("image/gif", "image/jpeg");
+            let mut p = parse(raw.as_bytes());
+            let r = extract_with(&mut p, &keep, &js).unwrap();
+            assert_eq!(r.attachments.len(), 1, "{name}");
+            assert!(js(&r.attachments[0].filename), "{name}");
+        }
+        let raw = mk("logo.jpg", &jb).replace("image/gif", "image/jpeg");
+        let mut p = parse(raw.as_bytes());
+        assert!(extract_with(&mut p, &keep, &js)
+            .unwrap()
+            .attachments
+            .is_empty());
         // Ordinary inline logos stay inline.
         for (ct, name, body) in [
             ("image/gif", "logo.gif", GIF_1X1),
@@ -2929,6 +2992,51 @@ pub(crate) mod tests {
         ];
         assert!(raster_image_ok("image/jpeg", &jpg));
         assert!(!raster_image_ok("image/jpeg", b"\xFF\xD8\xFF\xE0;alert(1)"));
+        // A full baseline JPEG: SOI, APP0, DQT, SOF0, DHT, SOS, entropy
+        // data (with a stuffed 0xFF00 and a restart marker), EOI.
+        let mut full = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 16];
+        full.extend_from_slice(b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
+        full.extend_from_slice(&[0xFF, 0xDB, 0, 67, 0]);
+        full.extend_from_slice(&[1; 64]);
+        full.extend_from_slice(&[0xFF, 0xC0, 0, 11, 8, 0, 16, 0, 16, 1, 1, 0x11, 0]);
+        full.extend_from_slice(&[0xFF, 0xC4, 0, 20, 0, 1]);
+        full.extend_from_slice(&[0; 16]);
+        full.extend_from_slice(&[0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0]);
+        full.extend_from_slice(&[0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD0, 0x56, 0x78]);
+        full.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(raster_image_ok("image/jpeg", &full));
+        // Trailing data after EOI (Samsung SEFT / Motion Photo): accepted.
+        let mut trailer = full.clone();
+        trailer.extend_from_slice(&[0x5A; 3000]);
+        trailer.extend_from_slice(b"SEFHSEFT");
+        assert!(raster_image_ok("image/jpeg", &trailer));
+        let mut motion = full.clone();
+        motion.extend_from_slice(b"\0\0\0\x18ftypmp42");
+        motion.extend_from_slice(&[0; 100_000]);
+        assert!(raster_image_ok("image/jpeg", &motion));
+        // Broken structure before EOI: rejected (truncated, no frame
+        // before the scan, a segment running past the end, no EOI).
+        assert!(!raster_image_ok("image/jpeg", &full[..full.len() - 2]));
+        let no_frame: Vec<u8> = [&full[..89], &full[89 + 13..]].concat();
+        assert!(!raster_image_ok("image/jpeg", &no_frame));
+        let mut long_seg = full[..20].to_vec();
+        long_seg.extend_from_slice(&[0xFF, 0xE1, 0xFF, 0xFF, 0, 0]);
+        long_seg.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(!raster_image_ok("image/jpeg", &long_seg));
+        // A large header-only check stays cheap (no pixel decoding): a
+        // 6400x6400 16-bit PNG and a 60000x60000 JPEG frame.
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend_from_slice(&6400u32.to_be_bytes());
+        png.extend_from_slice(&6400u32.to_be_bytes());
+        png.extend_from_slice(&[16, 6, 0, 0, 0, 0, 0, 0, 0]);
+        png.extend_from_slice(b"\0\0\0\x04IDAT\x78\x9c\x03\0\0\0\0\0");
+        png.extend_from_slice(b"\0\0\0\0IEND\xaeB`\x82");
+        let t = std::time::Instant::now();
+        assert!(raster_image_ok("image/png", &png));
+        let mut big = full.clone();
+        big[89 + 5..89 + 9].copy_from_slice(&[0xEA, 0x60, 0xEA, 0x60]);
+        assert!(raster_image_ok("image/jpeg", &big));
+        assert!(t.elapsed() < std::time::Duration::from_millis(50));
         let mut bmp = b"BM".to_vec();
         bmp.extend_from_slice(&[0; 12]);
         bmp.extend_from_slice(&40u32.to_le_bytes());

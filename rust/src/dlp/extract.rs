@@ -6,21 +6,19 @@
 //! depth. Entry names are only used as location labels, never as paths.
 //!
 //! Password-protected entries are reported as encrypted; anything that cannot
-//! be read (corrupt archive, non-text entry, ordinary size/shape limits:
-//! entry count, nesting depth, one entry's compression ratio) as a problem,
-//! which the policy treats as uninspectable. Only signs of evasion — the
-//! message's inflate budget or an archive's overall ratio cap exhausted
-//! (zip bomb), or the scan deadline passed — also make the part
-//! incomplete, which the policy escalates to its strictest action.
+//! be read (corrupt archive, non-text entry) as a problem, which the policy
+//! treats as uninspectable. The limits are far above what real mail needs,
+//! so hitting one is itself a sign of evasion: nesting depth, entry count,
+//! one large entry's compression ratio, the message's inflate budget or an
+//! archive's overall ratio cap (zip bomb), or the scan deadline make the
+//! part incomplete, which the policy escalates to its strictest action.
 
 use std::io::{Cursor, Read};
 
 use super::scan::{decode_entities, TEXT_EXTS};
 
 /// Extraction bounds. Whenever one of them stops extraction the part is
-/// reported, never silently skipped: as uninspectable for the ordinary
-/// limits (depth, entries, one entry's ratio), as incomplete for the
-/// bomb-like ones (message inflate budget, archive ratio cap).
+/// reported as incomplete (and uninspectable), never silently skipped.
 #[derive(Clone, Debug)]
 pub struct Limits {
     /// Nesting depth of archives (an archive inside an archive is depth 1).
@@ -101,9 +99,11 @@ impl Deadline {
     }
 }
 
-/// Entries inflating to at most this many bytes skip the ratio check (small
-/// highly-compressible XML parts are normal).
-pub const RATIO_FLOOR: u64 = 1 << 20;
+/// Entries inflating to at most this many bytes skip the ratio check:
+/// highly-compressible XML parts are normal, and padding (e.g. megabytes of
+/// spaces around a list) is inflated and scanned like any other text,
+/// within the message and archive budgets.
+pub const RATIO_FLOOR: u64 = 16 << 20;
 /// Archives inflating to at most this many bytes in all skip the archive
 /// ratio check.
 pub const ARCHIVE_RATIO_FLOOR: u64 = 16 << 20;
@@ -219,10 +219,9 @@ fn label(name: &str) -> String {
 
 /// Why reading an entry failed.
 enum ReadErr {
-    /// The entry is unreadable (corrupt) or past an ordinary limit (its own
-    /// compression ratio): uninspectable.
+    /// The entry is unreadable (corrupt): uninspectable.
     Broken(String),
-    /// A bomb-like limit stopped inflation (message budget, archive ratio
+    /// A limit stopped inflation (message budget, archive or entry ratio
     /// cap) or the deadline passed: incomplete.
     Limit(String),
 }
@@ -232,8 +231,8 @@ impl Extractor<'_> {
         self.out.problems.push(format!("{loc}: {why}"));
     }
 
-    /// A bomb-like limit or the deadline kept part of the content from
-    /// being inspected (incomplete: escalated by the policy).
+    /// A limit or the deadline kept part of the content from being
+    /// inspected (incomplete: escalated by the policy).
     fn limit(&mut self, loc: &str, why: &str) {
         let p = format!("{loc}: {why}");
         self.out.problems.push(p.clone());
@@ -294,9 +293,11 @@ impl Extractor<'_> {
                 self.budget = 0;
                 return Err(ReadErr::Limit(BUDGET_MSG.into()));
             }
-            // One entry past its own ratio (e.g. a very repetitive log in
-            // a small archive): an ordinary limit.
-            return Err(ReadErr::Broken("파일 압축률 한도 초과".into()));
+            // One entry inflating past RATIO_FLOOR and its own ratio:
+            // bomb-like, the rest of it is not inspected.
+            return Err(ReadErr::Limit(
+                "파일 압축률 한도 초과 (zip bomb 의심, 나머지 미검사)".into(),
+            ));
         }
         self.budget -= b.len() as u64;
         self.archive_left -= b.len() as u64;
@@ -309,7 +310,7 @@ impl Extractor<'_> {
     /// only way back into extraction from a member.
     fn zip(&mut self, loc: &str, data: &[u8], depth: usize) {
         if depth >= self.lim.max_depth {
-            return self.problem(loc, "압축 중첩 한도 초과");
+            return self.limit(loc, DEPTH_MSG);
         }
         let mut za = match zip::ZipArchive::new(Cursor::new(data)) {
             Ok(z) => z,
@@ -354,7 +355,7 @@ impl Extractor<'_> {
             }
         }
         if n > self.lim.max_entries {
-            self.problem(loc, "압축파일 내 파일 수 한도 초과");
+            self.limit(loc, "압축파일 내 파일 수 한도 초과 (나머지 미검사)");
         }
     }
 
@@ -427,7 +428,7 @@ impl Extractor<'_> {
     /// anything else is reported as uninspectable.
     fn office(&mut self, loc: &str, za: &mut Archive<'_>, depth: usize) {
         if depth >= self.lim.max_depth {
-            return self.problem(loc, "압축 중첩 한도 초과");
+            return self.limit(loc, DEPTH_MSG);
         }
         self.sink.begin(loc);
         self.office_parts(loc, za, depth);
@@ -482,7 +483,7 @@ impl Extractor<'_> {
                 let mut t = String::new();
                 xml_text(&mut t, &b);
                 t.push('\n');
-                self.sink.text(&super::scan::normalize_text(&t, false));
+                self.sink.text(&super::scan::normalize_cells(&t));
             } else if is_media_folder(&name) && (is_image(&b) || is_media(&b)) {
                 // Pictures and audio/video in the package's own media
                 // folders (identified by magic bytes, not by name): no OCR /
@@ -492,11 +493,13 @@ impl Extractor<'_> {
             }
         }
         if n > self.lim.max_entries {
-            self.problem(loc, "문서 내 항목 수 한도 초과");
+            self.limit(loc, "문서 내 항목 수 한도 초과 (나머지 미검사)");
         }
     }
 }
 
+/// Archives nested deeper than [`Limits::max_depth`].
+const DEPTH_MSG: &str = "압축 중첩 한도 초과 (나머지 미검사)";
 /// The message's inflate budget ran out.
 const BUDGET_MSG: &str = "메일 전체 압축 해제 한도 초과 (나머지 미검사)";
 /// An archive inflated past its ratio cap.
@@ -617,13 +620,16 @@ fn is_media_folder(lower_name: &str) -> bool {
         })
 }
 
-/// Separator emitted after an element (by local name) in OOXML/ODF/HWPX.
+/// Separator emitted after an element (by local name) in OOXML/ODF/HWPX:
+/// line breaks, [`super::scan::CELL`] after table / spreadsheet cells and
+/// shared strings (never bridged by any detector), a tab for a tab stop.
 fn xml_break(local: &str) -> Option<&'static str> {
     match local {
         "p" | "row" | "tr" | "br" | "h" => Some("\n"),
         // Each shared string is a cell value of its own.
-        "si" => Some("\t\n"),
-        "c" | "tc" | "tab" | "table-cell" => Some("\t"),
+        "si" => Some("\u{1F}\n"),
+        "c" | "tc" | "table-cell" => Some("\u{1F}"),
+        "tab" => Some("\t"),
         _ => None,
     }
 }
@@ -634,8 +640,16 @@ fn xml_break(local: &str) -> Option<&'static str> {
 pub fn xml_text(out: &mut String, b: &[u8]) {
     let s = String::from_utf8_lossy(b);
     let mut rest: &str = &s;
+    // Character data never carries the cell marker itself.
+    let push = |out: &mut String, t: &str| {
+        if t.contains(super::scan::CELL) {
+            out.push_str(&t.replace(super::scan::CELL, " "));
+        } else {
+            out.push_str(t);
+        }
+    };
     while let Some(i) = rest.find('<') {
-        out.push_str(&decode_entities(&rest[..i]));
+        push(out, &decode_entities(&rest[..i]));
         let tail = &rest[i..];
         if let Some(t) = tail.strip_prefix("<!--") {
             rest = t.find("-->").map(|k| &t[k + 3..]).unwrap_or("");
@@ -643,7 +657,7 @@ pub fn xml_text(out: &mut String, b: &[u8]) {
         }
         if let Some(t) = tail.strip_prefix("<![CDATA[") {
             let k = t.find("]]>").unwrap_or(t.len());
-            out.push_str(&t[..k]);
+            push(out, &t[..k]);
             rest = t.get(k + 3..).unwrap_or("");
             continue;
         }
@@ -675,7 +689,7 @@ pub fn xml_text(out: &mut String, b: &[u8]) {
             }
         }
     }
-    out.push_str(&decode_entities(rest));
+    push(out, &decode_entities(rest));
 }
 
 /// Office package parts that carry no user content (printer settings, font
@@ -750,8 +764,11 @@ pub(crate) mod tests {
         let x = extract("a", &z, &Limits::default());
         assert!(x.problems.iter().any(|p| p.contains("중첩 한도")), "{x:?}");
         assert!(x.texts.is_empty());
-        // An ordinary limit: uninspectable, not incomplete.
-        assert!(x.incomplete.is_empty(), "{x:?}");
+        // Far beyond real mail: incomplete (strictest action).
+        assert!(
+            x.incomplete.iter().any(|p| p.contains("중첩 한도")),
+            "{x:?}"
+        );
         // Four levels (a zip of zips of office documents) are read.
         let mut z = build_zip(&[("t.txt", b"x")]);
         for i in 0..4 {
@@ -764,17 +781,43 @@ pub(crate) mod tests {
 
     #[test]
     fn ratio_and_budget_limits() {
-        // 8 MiB of zeros deflates far beyond 100:1.
+        // 8 MiB of zeros deflates far beyond 100:1, but is below the ratio
+        // floor: inflated and scanned.
         let big = vec![b'0'; 8 << 20];
+        let z = build_zip(&[("pad.txt", &big)]);
+        let x = extract("a", &z, &Limits::default());
+        assert_eq!(x.texts.len(), 1, "{:?}", x.problems);
+        assert!(x.problems.is_empty() && x.incomplete.is_empty(), "{x:?}");
+        // 20 MiB: past the floor and the ratio, incomplete.
+        let big = vec![b'0'; 20 << 20];
         let z = build_zip(&[("bomb.txt", &big)]);
         let x = extract("a", &z, &Limits::default());
         assert!(
-            x.problems.iter().any(|p| p.contains("압축률 한도")),
+            x.incomplete.iter().any(|p| p.contains("압축률 한도")),
             "{x:?}"
         );
         assert!(x.texts.is_empty());
-        // One small entry past its own ratio is an ordinary limit.
-        assert!(x.incomplete.is_empty(), "{x:?}");
+        // The per-entry ratio applies to an entry alone (the archive cap
+        // raised so it is the one hit).
+        let lim = Limits::default();
+        let mut c = Collect::default();
+        let mut x = Extractor {
+            lim: &lim,
+            deadline: &Deadline::default(),
+            budget: 1 << 30,
+            archive_left: 1 << 30,
+            sink: &mut c,
+            out: Extracted::default(),
+        };
+        x.zip("a", &z, 0);
+        assert!(
+            x.out
+                .incomplete
+                .iter()
+                .any(|p| p.contains("파일 압축률 한도")),
+            "{:?}",
+            x.out
+        );
         // Budget: two 600 KiB entries with a 1 MiB budget.
         let part = vec![b'a'; 600 << 10];
         let z = build_zip(&[("1.txt", &part), ("2.txt", &part)]);
@@ -787,6 +830,169 @@ pub(crate) mod tests {
         assert!(x.problems.iter().any(|p| p.contains("한도 초과")), "{x:?}");
         // The message budget running out is bomb-like: incomplete.
         assert_eq!(x.incomplete.len(), 1, "{x:?}");
+    }
+
+    fn default_policy() -> crate::outbound::Policy {
+        let a = crate::config::DlpActions::default();
+        crate::outbound::Policy {
+            high: a.high,
+            medium: a.medium,
+            low: a.low,
+            uninspectable: a.uninspectable,
+            encrypted: a.encrypted,
+            exempt_senders: vec![],
+            exempt_recipient_domains: vec![],
+            dry_run: false,
+        }
+    }
+
+    /// Limits far above real mail are evasion signs (incomplete → strictest
+    /// action), while padding below the entry ratio floor is inflated and
+    /// scanned.
+    #[test]
+    fn hitting_a_limit_holds_and_padding_is_scanned() {
+        let s = crate::dlp::Scanner::new(crate::dlp::Options::default()).unwrap();
+        let csv = "이름,주민등록번호\n김철수,900101-1234567\n".as_bytes();
+        let decide = |z: &[u8]| {
+            let rep = s.scan_message(&mail_with("a.zip", "application/zip", z));
+            (crate::outbound::decide(&rep, &default_policy()), rep)
+        };
+        // An RRN CSV in a 6-level nested zip.
+        let mut z = build_zip(&[("list.csv", csv)]);
+        for i in 0..6 {
+            z = build_zip(&[(&format!("l{i}.zip"), &z)]);
+        }
+        let (act, rep) = decide(&z);
+        assert!(!rep.incomplete.is_empty(), "{rep:?}");
+        assert_eq!(act, crate::config::ACTION_HOLD, "{rep:?}");
+        // 10,001 filler entries, then the RRN CSV.
+        let names: Vec<String> = (0..10_001).map(|i| format!("f{i}.txt")).collect();
+        let mut entries: Vec<(&str, &[u8])> =
+            names.iter().map(|n| (n.as_str(), &b"x"[..])).collect();
+        entries.push(("list.csv", csv));
+        let (act, rep) = decide(&build_zip(&entries));
+        assert!(
+            rep.incomplete.iter().any(|p| p.contains("파일 수 한도")),
+            "{:?}",
+            rep.incomplete
+        );
+        assert_eq!(act, crate::config::ACTION_HOLD);
+        // The RRN CSV padded with 3 MiB of spaces (deflate -9: ~1000:1).
+        let mut padded = csv.to_vec();
+        padded.extend(std::iter::repeat_n(b' ', 3 << 20));
+        padded.extend_from_slice("박영희,850505-2234567\n".as_bytes());
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        w.start_file(
+            "list.csv",
+            SimpleFileOptions::default().compression_level(Some(9)),
+        )
+        .unwrap();
+        w.write_all(&padded).unwrap();
+        let z = w.finish().unwrap().into_inner();
+        assert!(padded.len() / z.len() > 100, "{}", z.len());
+        let (act, rep) = decide(&z);
+        let f = rep.findings.iter().find(|f| f.detector == "kr_rrn");
+        assert!(f.is_some_and(|f| f.count == 2), "{rep:?}");
+        assert!(
+            rep.incomplete.is_empty() && rep.uninspectable.is_empty(),
+            "{rep:?}"
+        );
+        assert_eq!(act, crate::config::ACTION_HOLD);
+    }
+
+    /// The message budget running out with content left unread is
+    /// incomplete whatever the compression ratio (e.g. log-like padding at
+    /// ~6x filling the budget, then the real list).
+    #[test]
+    fn budget_exhausted_by_low_ratio_padding_is_incomplete() {
+        let lim = Limits {
+            max_inflate: 2 << 20,
+            inflate_per_byte: 1,
+            max_inflate_total: 2 << 20,
+            ..Default::default()
+        };
+        let mut log = String::new();
+        let mut i: u64 = 1;
+        while log.len() < 3 << 20 {
+            i = i.wrapping_mul(6364136223846793005).wrapping_add(1);
+            log.push_str(&format!(
+                "2026-12-{:02} 10:{:02}:{:02} INFO req={:016x} ok\n",
+                i % 28 + 1,
+                i % 60,
+                (i >> 8) % 60,
+                i >> 20
+            ));
+        }
+        let csv = "이름,주민등록번호\n김철수,900101-1234567\n".as_bytes();
+        for pad in [&log[..2 << 20], &log[..]] {
+            let z = build_zip(&[("app.log", pad.as_bytes()), ("list.csv", csv)]);
+            let ratio = pad.len() / z.len();
+            assert!((2..=20).contains(&ratio), "{ratio}");
+            let x = extract("a", &z, &lim);
+            assert!(
+                x.incomplete
+                    .iter()
+                    .any(|p| p.contains("메일 전체 압축 해제 한도")),
+                "{}: {x:?}",
+                pad.len()
+            );
+            assert!(x.texts.iter().all(|(l, _)| !l.contains("list.csv")));
+        }
+    }
+
+    /// Embedded objects in OOXML packages are extracted (an embedded
+    /// workbook) or flagged (an OLE object that cannot be read).
+    #[test]
+    fn embedded_office_objects_are_scanned_or_flagged() {
+        let s = crate::dlp::Scanner::new(crate::dlp::Options::default()).unwrap();
+        let xlsx = build_zip(&[
+            ("[Content_Types].xml", CT),
+            (
+                "xl/sharedStrings.xml",
+                "<sst><si><t>주민번호</t></si><si><t>900101-1234567</t></si></sst>".as_bytes(),
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                b"<worksheet><sheetData><row><c t=\"s\"><v>0</v></c><c t=\"s\"><v>1</v></c></row></sheetData></worksheet>",
+            ),
+        ]);
+        let mut ole = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        ole.extend((0..4096u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8));
+        for (name, part) in [
+            ("a.docx", "word/embeddings/Microsoft_Excel_Worksheet.xlsx"),
+            ("b.pptx", "ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx"),
+        ] {
+            let doc = build_zip(&[
+                ("[Content_Types].xml", CT),
+                (
+                    "word/document.xml",
+                    b"<w:document><w:p><w:t>see table</w:t></w:p></w:document>",
+                ),
+                (part, &xlsx),
+            ]);
+            let rep = s.scan_message(&mail_with(name, "application/octet-stream", &doc));
+            assert!(
+                rep.findings
+                    .iter()
+                    .any(|f| f.detector == "kr_rrn" && f.location.contains("embeddings")),
+                "{name}: {rep:?}"
+            );
+            let doc = build_zip(&[
+                ("[Content_Types].xml", CT),
+                (
+                    "word/document.xml",
+                    b"<w:document><w:p><w:t>see table</w:t></w:p></w:document>",
+                ),
+                ("word/embeddings/oleObject1.bin", &ole),
+            ]);
+            let rep = s.scan_message(&mail_with(name, "application/octet-stream", &doc));
+            assert!(
+                rep.uninspectable
+                    .iter()
+                    .any(|p| p.contains("oleObject1.bin")),
+                "{name}: {rep:?}"
+            );
+        }
     }
 
     #[test]
@@ -827,13 +1033,36 @@ pub(crate) mod tests {
         let x = extract("a", &z, &lim);
         assert_eq!(x.texts.len(), 10);
         assert!(x.problems.iter().any(|p| p.contains("파일 수 한도")));
-        assert!(x.incomplete.is_empty(), "{x:?}");
+        assert!(
+            x.incomplete.iter().any(|p| p.contains("파일 수 한도")),
+            "{x:?}"
+        );
         // Realistic archives (1200 photos / documents) are read whole.
         let names: Vec<String> = (0..1200).map(|i| format!("{i}.txt")).collect();
         let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"x"[..])).collect();
         let x = extract("a", &build_zip(&entries), &Limits::default());
         assert_eq!(x.texts.len(), 1200);
         assert!(x.problems.is_empty() && x.incomplete.is_empty());
+        // A 520-slide deck (slide + rels + notes per slide) is read whole.
+        let mut parts: Vec<(String, Vec<u8>)> = vec![("[Content_Types].xml".into(), CT.to_vec())];
+        for i in 1..=520 {
+            parts.push((
+                format!("ppt/slides/slide{i}.xml"),
+                format!("<p:sld><a:p><a:t>slide {i}</a:t></a:p></p:sld>").into_bytes(),
+            ));
+            parts.push((
+                format!("ppt/slides/_rels/slide{i}.xml.rels"),
+                b"<Relationships/>".to_vec(),
+            ));
+            parts.push((
+                format!("ppt/notesSlides/notesSlide{i}.xml"),
+                format!("<p:notes><a:t>note {i}</a:t></p:notes>").into_bytes(),
+            ));
+        }
+        let entries: Vec<(&str, &[u8])> = parts.iter().map(|(n, d)| (n.as_str(), &d[..])).collect();
+        let x = extract("deck.pptx", &build_zip(&entries), &Limits::default());
+        assert_eq!(x.texts.len(), 1);
+        assert!(x.problems.is_empty() && x.incomplete.is_empty(), "{x:?}");
     }
 
     #[test]
@@ -1032,6 +1261,53 @@ Content-Transfer-Encoding: base64\r\n\r\n{b64}\r\n--B--\r\n"
                 .sum();
             assert_eq!(n, extra.len(), "{name}: {rep:?}");
         }
+        // The same rows as tab-separated text (free text: tabs are card
+        // separators there, but a group joined to a 3+ digit neighbour by
+        // the same style is a number table, and tab-joined groups need a
+        // card keyword).
+        let mut x: u64 = 12345;
+        let mut tsv = String::new();
+        for r in 0..20_000 {
+            let row: Vec<String> = [10_000u64, 10_000, 10_000, 100_000]
+                .iter()
+                .map(|m| {
+                    x = x
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    ((x >> 33) % m).to_string()
+                })
+                .collect();
+            tsv.push_str(&row.join("\t"));
+            if r == 0 {
+                for e in extra {
+                    tsv.push('\t');
+                    tsv.push_str(e);
+                }
+            }
+            tsv.push('\n');
+        }
+        // Also four 4-digit columns per row (one in ten Luhn-valid).
+        for r in 0..5_000u64 {
+            let v = 4000 + (r * 7919) % 1000;
+            tsv.push_str(&format!(
+                "{v}\t{}\t{}\t{}\n",
+                1000 + r % 9000,
+                2000 + r % 7000,
+                3000 + r % 6000
+            ));
+        }
+        let rep = s.scan_message(&mail_with(
+            "t.tsv",
+            "text/tab-separated-values",
+            tsv.as_bytes(),
+        ));
+        let n: usize = rep
+            .findings
+            .iter()
+            .filter(|f| f.detector == "credit_card")
+            .map(|f| f.count)
+            .sum();
+        assert_eq!(n, extra.len(), "tsv: {rep:?}");
     }
 
     #[test]

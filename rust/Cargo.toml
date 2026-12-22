@@ -52,3 +52,4 @@ bytes = "1.12.2"
 
 [dev-dependencies]
 getrandom = { version = "0.4.3", features = ["sys_rng"] }
+tokio = { version = "1.47.1", features = ["test-util"] }

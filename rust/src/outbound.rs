@@ -156,35 +156,6 @@ impl Service {
             })
     }
 
-    fn post_webhook(
-        &self,
-        env: &Envelope,
-        subject: &str,
-        action: &str,
-        report: &Report,
-        hold_id: &str,
-    ) {
-        let Some(w) = &self.webhook else {
-            return;
-        };
-        if action == ACTION_ALLOW {
-            return;
-        }
-        w.send(crate::webhook::Event {
-            kind: "dlp_outbound".into(),
-            at: Some(Utc::now()),
-            action: action.to_string(),
-            severity: report.max_severity().as_str().to_string(),
-            mail_from: env.mail_from.clone(),
-            rcpt_to: env.rcpt_to.clone(),
-            subject: subject.to_string(),
-            hold_id: hold_id.to_string(),
-            summary: report.summary(),
-            dry_run: self.policy.dry_run,
-            ..Default::default()
-        });
-    }
-
     /// Sends admin review links and sender notices through `n`. Without a
     /// notifier holds are only reachable from the admin dashboard / API.
     pub fn with_notifier(mut self, n: Arc<Notifier>) -> Self {
@@ -232,6 +203,93 @@ impl Service {
                     dom == d || (d.starts_with('.') && dom.ends_with(&d))
                 })
             })
+    }
+
+    /// Where a decision is recorded and announced (cheap to clone into a
+    /// detached task).
+    fn effects(&self) -> Effects {
+        Effects {
+            store: self.store.clone(),
+            notifier: self.notifier.clone(),
+            webhook: self.webhook.clone(),
+            dry_run: self.policy.dry_run,
+        }
+    }
+
+    async fn record_event(
+        &self,
+        env: &Envelope,
+        subject: &str,
+        action: &str,
+        report: &Report,
+        hold_id: &str,
+    ) {
+        self.effects()
+            .record_event(env, subject, action, report, hold_id)
+            .await
+    }
+
+    fn post_webhook(
+        &self,
+        env: &Envelope,
+        subject: &str,
+        action: &str,
+        report: &Report,
+        hold_id: &str,
+    ) {
+        self.effects()
+            .post_webhook(env, subject, action, report, hold_id)
+    }
+
+    fn notify(
+        &self,
+        env: &Envelope,
+        subject: &str,
+        report: Report,
+        action: &str,
+        hold: Option<(&Hold, &str)>,
+    ) {
+        self.effects().notify(env, subject, report, action, hold)
+    }
+}
+
+/// The event store, webhook and notifier a decision is reported to.
+#[derive(Clone)]
+struct Effects {
+    store: Arc<dyn Store>,
+    notifier: Option<Arc<Notifier>>,
+    webhook: Option<Arc<crate::webhook::Notifier>>,
+    dry_run: bool,
+}
+
+impl Effects {
+    fn post_webhook(
+        &self,
+        env: &Envelope,
+        subject: &str,
+        action: &str,
+        report: &Report,
+        hold_id: &str,
+    ) {
+        let Some(w) = &self.webhook else {
+            return;
+        };
+        if action == ACTION_ALLOW {
+            return;
+        }
+        w.send(crate::webhook::Event {
+            kind: "dlp_outbound".into(),
+            at: Some(Utc::now()),
+            action: action.to_string(),
+            severity: report.max_severity().as_str().to_string(),
+            mail_from: env.mail_from.clone(),
+            rcpt_to: env.rcpt_to.clone(),
+            subject: subject.to_string(),
+            hold_id: hold_id.to_string(),
+            summary: report.summary(),
+            dry_run: self.dry_run,
+            ..Default::default()
+        });
     }
 
     async fn record_event(
@@ -477,9 +535,10 @@ const SCAN_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 /// Longest wait for one scan, whatever the configured timeout: the gateway
 /// waits 5 minutes for processing, and the decision must still be applied.
 const MAX_SCAN_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
-/// Bound on applying a hold after the scan. The hold is created in its own
-/// task: past this the client gets a temporary failure while the task
-/// finishes, and the retry finds the hold (idempotency key).
+/// Bound on applying a hold after the scan. The hold, its event, webhook
+/// and notices are applied in their own task: past this the client gets a
+/// temporary failure while the task finishes, and the retry finds the hold
+/// (idempotency key).
 const POST_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The report of a scan given up on after `wait`: incomplete, so the
@@ -569,31 +628,44 @@ impl MessageProcessor for Service {
                 )))
             }
             ACTION_HOLD => {
-                let task = tokio::spawn(create_hold(
-                    self.store.clone(),
-                    self.storage.clone(),
-                    self.hold_ttl,
-                    env.clone(),
-                    subject.clone(),
-                    serde_json::to_value(&report).ok(),
-                    raw.clone(),
-                    key.clone(),
-                ));
-                let created = match tokio::time::timeout(POST_SCAN_TIMEOUT, task).await {
+                // The whole post-decision sequence (store the message and
+                // the hold, record the event, post the webhook, queue the
+                // notices) runs in its own task, so once started it always
+                // completes: past POST_SCAN_TIMEOUT the client gets a
+                // temporary failure while it finishes, and the retry finds
+                // the hold (idempotency key) with its event and notices
+                // already sent.
+                let fx = self.effects();
+                let (store, storage, ttl) =
+                    (self.store.clone(), self.storage.clone(), self.hold_ttl);
+                let (env, findings) = (env.clone(), serde_json::to_value(&report).ok());
+                let task = tokio::spawn(async move {
+                    let created = create_hold(
+                        store,
+                        storage,
+                        ttl,
+                        env.clone(),
+                        subject.clone(),
+                        findings,
+                        raw,
+                        key,
+                    )
+                    .await?;
+                    if let Some((hold, token)) = created {
+                        fx.record_event(&env, &subject, &action, &report, &hold.id)
+                            .await;
+                        fx.post_webhook(&env, &subject, &action, &report, &hold.id);
+                        fx.notify(&env, &subject, report, &action, Some((&hold, &token)));
+                    }
+                    Ok::<(), ProcessError>(())
+                });
+                match tokio::time::timeout(POST_SCAN_TIMEOUT, task).await {
                     Ok(r) => r.map_err(|_| ProcessError::TempFail)??,
                     Err(_) => {
-                        eprintln!("dlp: storing the hold exceeded {POST_SCAN_TIMEOUT:?}");
+                        eprintln!("dlp: applying the hold exceeded {POST_SCAN_TIMEOUT:?}");
                         return Err(ProcessError::TempFail);
                     }
-                };
-                let Some((hold, token)) = created else {
-                    return Err(ProcessError::Held);
-                };
-                drop(raw);
-                self.record_event(env, &subject, &action, &report, &hold.id)
-                    .await;
-                self.post_webhook(env, &subject, &action, &report, &hold.id);
-                self.notify(env, &subject, report, &action, Some((&hold, &token)));
+                }
                 Err(ProcessError::Held)
             }
             ACTION_NOTIFY => {
@@ -1142,6 +1214,80 @@ mod tests {
                 .len(),
             3
         );
+    }
+
+    /// Storage whose writes take longer than [`POST_SCAN_TIMEOUT`].
+    struct SlowStorage(Arc<dyn Storage>);
+
+    #[async_trait]
+    impl Storage for SlowStorage {
+        async fn put(&self, k: &str, d: &[u8]) -> crate::storage::Result<()> {
+            tokio::time::sleep(POST_SCAN_TIMEOUT + std::time::Duration::from_secs(1)).await;
+            self.0.put(k, d).await
+        }
+        async fn get(&self, k: &str) -> crate::storage::Result<Vec<u8>> {
+            self.0.get(k).await
+        }
+        async fn delete(&self, k: &str) -> crate::storage::Result<()> {
+            self.0.delete(k).await
+        }
+        fn kind(&self) -> &str {
+            "slow"
+        }
+        fn bucket(&self) -> &str {
+            ""
+        }
+        async fn ping(&self) -> crate::storage::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hold_applied_past_the_timeout_still_records_and_notifies() {
+        let rec = Arc::new(RecordingSender::new());
+        let scanner = Arc::new(
+            Scanner::new(DlpOptions {
+                combine_pii: true,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let store: Arc<Memory> = Arc::new(Memory::new());
+        let dir = std::env::temp_dir().join(format!("secmail-out-{}", uuid::Uuid::new_v4()));
+        let fs: Arc<dyn Storage> = Arc::new(Fs::new(dir.to_str().unwrap()).await.unwrap());
+        let svc = Service::new(
+            scanner,
+            store.clone() as Arc<dyn Store>,
+            Arc::new(SlowStorage(fs.clone())),
+            policy(ACTION_HOLD),
+            std::time::Duration::from_secs(3600),
+        )
+        .with_notifier(notifier(&rec, true));
+        // Storing outlasts the bound: a temporary failure, while the
+        // detached task finishes the whole sequence.
+        let r = svc.process(&env(), RRN_MSG).await;
+        assert!(matches!(r, Err(ProcessError::TempFail)), "{r:?}");
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        // The retry finds the hold.
+        let r = svc.process(&env(), RRN_MSG).await;
+        assert!(matches!(r, Err(ProcessError::Held)), "{r:?}");
+        let holds = store.list_holds(None, 10, Page::default()).await.unwrap();
+        assert_eq!(holds.len(), 1);
+        let evs = store
+            .list_dlp_events(Default::default(), 10, Page::default())
+            .await
+            .unwrap();
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        assert_eq!(evs[0].hold_id, holds[0].id);
+        let sent = wait_sent(&rec, 2).await;
+        assert_eq!(sent.len(), 2, "admin review link + sender notice, once");
+        assert!(wait_sent(&rec, 3).await.len() == 2, "no second notice");
+        // The admin notice carries a working review link.
+        assert!(
+            sent.iter().any(|n| n.body.contains("http://portal.test/")),
+            "{sent:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
