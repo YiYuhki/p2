@@ -89,6 +89,19 @@ func New(url, secret string, timeout time.Duration, log *slog.Logger) *Notifier 
 
 // NewWithOptions returns a Notifier with retry/backoff and an optional
 // dead-letter sink, or nil when url is empty (disabled).
+// newClient returns the delivery client. Redirects are not followed: a 3xx
+// is reported as a (terminal) non-2xx failure, so the signed event body is
+// never re-sent to wherever the receiver (or anything between) points it,
+// e.g. an internal address.
+func newClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
 func NewWithOptions(url, secret string, o Options, log *slog.Logger) *Notifier {
 	if url == "" {
 		return nil
@@ -109,7 +122,7 @@ func NewWithOptions(url, secret string, o Options, log *slog.Logger) *Notifier {
 		o.QueueSize = 1000
 	}
 	n := &Notifier{
-		url: url, secret: []byte(secret), client: &http.Client{Timeout: o.Timeout}, log: log,
+		url: url, secret: []byte(secret), client: newClient(o.Timeout), log: log,
 		retries: o.Retries, backoff: o.Backoff, dlq: o.DeadLetter, sleep: time.Sleep, now: time.Now,
 		queue: make(chan job, o.QueueSize),
 	}

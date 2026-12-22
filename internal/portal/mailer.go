@@ -26,6 +26,11 @@ func NewSMTPMailer(opts smtpclient.Options, from string) *SMTPMailer {
 }
 
 func (m *SMTPMailer) SendCode(_ context.Context, to, code string, ttl time.Duration) error {
+	// Defense in depth: never mail a code to anything but a plain mailbox,
+	// whatever the caller validated.
+	if !validEmail(to) {
+		return fmt.Errorf("%w: %q", smtpclient.ErrInvalidRecipient, to)
+	}
 	return smtpclient.Send(m.opts, m.from, []string{to}, BuildCodeMessage(m.from, to, code, ttl, time.Now()))
 }
 

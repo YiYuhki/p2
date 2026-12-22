@@ -2,6 +2,7 @@ package portal
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/yiyuhki/p2/internal/model"
+	"github.com/yiyuhki/p2/internal/smtpclient"
 	"github.com/yiyuhki/p2/internal/storage"
 	"github.com/yiyuhki/p2/internal/store"
 	"github.com/yiyuhki/p2/internal/token"
@@ -514,5 +516,41 @@ func testOTPAddressLockdown(t *testing.T, c CodeStore, skipThrottle func(email s
 	}
 	if ok, _ := c.CheckFrom(ctx, email, net(2000), "555555", maxAttempts); !ok {
 		t.Fatal("fresh code must log in during the lockdown")
+	}
+}
+
+// Regression (Rust parity): with domain users allowed, an address whose last
+// "@" names an accepted domain passed the eligibility check while the next
+// hop could route the one-time code elsewhere (extra "@", "%" hack, bang
+// path). Only plain mailboxes are accepted, and the SMTP mailer refuses the
+// rest itself.
+func TestOTPRejectsRoutedAddresses(t *testing.T) {
+	f := newAuthFixture(t, AuthOptions{Mode: "otp", AllowDomainUsers: true})
+	c := browser(t)
+	for _, addr := range []string{
+		"attacker@evil.org@example.com", "attacker%evil.org@example.com", "evil.org!attacker@example.com",
+		`"attacker@evil.org"@example.com`, "@evil.org:attacker@example.com", "attacker@[192.0.2.1]",
+		"at\x01tacker@example.com", "atté@example.com", "a..b@example.com", "attacker@example.com.",
+	} {
+		_, body := fetch(t, c, "POST", f.base+"/auth", url.Values{"email": {addr}})
+		if !strings.Contains(body, "올바른 이메일 주소를 입력하세요") {
+			t.Errorf("%q: not rejected as invalid", addr)
+		}
+		f.mailer.mu.Lock()
+		n := len(f.mailer.codes)
+		f.mailer.mu.Unlock()
+		if n != 0 {
+			t.Fatalf("%q: a code was mailed", addr)
+		}
+	}
+	// A plain domain user still gets a code.
+	fetch(t, c, "POST", f.base+"/auth", url.Values{"email": {"carol@example.com"}})
+	if f.mailer.code("carol@example.com") == "" {
+		t.Fatal("domain user got no code")
+	}
+	// Defense in depth: the SMTP mailer refuses before dialling anything.
+	m := NewSMTPMailer(smtpclient.Options{Addr: "127.0.0.1:1"}, "otp@example.com")
+	if err := m.SendCode(context.Background(), "attacker@evil.org@example.com", "123456", time.Minute); !errors.Is(err, smtpclient.ErrInvalidRecipient) {
+		t.Fatalf("mailer sent to a routed address: %v", err)
 	}
 }

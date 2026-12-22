@@ -129,6 +129,16 @@ const (
 	HoldExpired  HoldStatus = "EXPIRED"  // not decided within hold_ttl (not sent)
 )
 
+// Reasons recorded on a RELEASED hold while its relay is in flight. A hold
+// still carrying one long after the release was claimed was abandoned (the
+// process died): with HoldRelayPending nothing was handed to the next hop yet,
+// so it can safely be reopened; with HoldRelaying the next hop may have
+// accepted it, so it is only flagged for manual follow-up.
+const (
+	HoldRelayPending = "relay pending"
+	HoldRelaying     = "relaying"
+)
+
 // Hold is an outgoing message withheld by DLP policy pending review.
 type Hold struct {
 	ID         string

@@ -15,6 +15,7 @@ import (
 	"net/textproto"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -786,5 +787,103 @@ func TestHeaderFromMatchesOversizedHeader(t *testing.T) {
 	}
 	if headerFromMatches([]byte(big), "hr-bot@example.com") {
 		t.Fatal("oversized header block must not match")
+	}
+}
+
+// cancelOnGet simulates the approving client disconnecting right after the
+// release was claimed: the request context is canceled when the stored copy
+// is fetched, and the fetch (like an S3 GET) honours the context it is given.
+type cancelOnGet struct {
+	storage.Storage
+	cancel context.CancelFunc
+}
+
+func (c cancelOnGet) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	c.cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return c.Storage.Get(ctx, key)
+}
+
+// Regression (M2): Release ran the load, relay and reopen on the request
+// context, so a disconnect after the claim left the hold RELEASED and unsent
+// forever. The work after the claim is detached from the caller.
+func TestReleaseSurvivesCanceledRequest(t *testing.T) {
+	e := setup(t, nil)
+	e.send("kim@example.com", []string{"partner@ext.org"}, mail("x", "AKIAIOSFODNN7EXAMPLE"))
+	holds, _ := e.store.ListHolds(context.Background(), model.HoldHeld, 10, store.Page{})
+	if len(holds) != 1 {
+		t.Fatalf("holds %d", len(holds))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	e.svc.storage = cancelOnGet{Storage: e.svc.storage, cancel: cancel}
+	before := e.next.count()
+	if err := e.svc.Release(ctx, holds[0].ID, "sec"); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if e.next.count() != before+1 {
+		t.Fatal("released mail was not relayed after the request was canceled")
+	}
+	h, _ := e.store.GetHold(context.Background(), holds[0].ID)
+	if h.Status != model.HoldReleased || h.Reason != "" {
+		t.Fatalf("hold = %s %q, want RELEASED with no in-flight marker", h.Status, h.Reason)
+	}
+}
+
+// A relay failure after a canceled request still reopens the hold.
+func TestReleaseFailureAfterCancelReopens(t *testing.T) {
+	e := setup(t, nil)
+	e.send("kim@example.com", []string{"partner@ext.org"}, mail("x", "AKIAIOSFODNN7EXAMPLE"))
+	holds, _ := e.store.ListHolds(context.Background(), model.HoldHeld, 10, store.Page{})
+	ctx, cancel := context.WithCancel(context.Background())
+	e.svc.relay = func(string, []string, []byte) ([]smtpclient.RcptFailure, error) {
+		cancel()
+		return nil, errors.New("next hop down")
+	}
+	if err := e.svc.Release(ctx, holds[0].ID, "sec"); err == nil {
+		t.Fatal("expected relay error")
+	}
+	if h, _ := e.store.GetHold(context.Background(), holds[0].ID); h.Status != model.HoldHeld {
+		t.Fatalf("hold must be reopened, got %s %q", h.Status, h.Reason)
+	}
+}
+
+// A release abandoned mid-flight (process crash) is recovered by the
+// janitor: before the hand-off to the next hop it is reopened, after it it is
+// flagged as result unknown, and fresh in-flight releases are left alone.
+func TestJanitorRecoversAbandonedReleases(t *testing.T) {
+	e := setup(t, nil)
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		e.send("kim@example.com", []string{"partner@ext.org"}, mail("x"+strconv.Itoa(i), "AKIAIOSFODNN7EXAMPLE"))
+	}
+	holds, _ := e.store.ListHolds(ctx, model.HoldHeld, 10, store.Page{})
+	if len(holds) != 3 {
+		t.Fatalf("holds %d", len(holds))
+	}
+	now := time.Now().UTC()
+	claim := func(h *model.Hold, reason string, at time.Time) {
+		if err := e.store.DecideHold(ctx, h.ID, model.HoldReleased, "sec", reason, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claim(holds[0], model.HoldRelayPending, now.Add(-time.Hour))
+	claim(holds[1], model.HoldRelaying, now.Add(-time.Hour))
+	claim(holds[2], model.HoldRelayPending, now) // still in flight
+	e.svc.SweepOnce(ctx)
+	if h, _ := e.store.GetHold(ctx, holds[0].ID); h.Status != model.HoldHeld {
+		t.Fatalf("abandoned pending release must be reopened, got %s %q", h.Status, h.Reason)
+	}
+	if h, _ := e.store.GetHold(ctx, holds[1].ID); h.Status != model.HoldReleased || h.Reason != RelayUnknown {
+		t.Fatalf("abandoned relaying release must be flagged, got %s %q", h.Status, h.Reason)
+	}
+	if h, _ := e.store.GetHold(ctx, holds[2].ID); h.Status != model.HoldReleased || h.Reason != model.HoldRelayPending {
+		t.Fatalf("fresh release must be left alone, got %s %q", h.Status, h.Reason)
+	}
+	// The reopened hold can be released (and is delivered) again.
+	before := e.next.count()
+	if err := e.svc.Release(ctx, holds[0].ID, "sec"); err != nil || e.next.count() != before+1 {
+		t.Fatalf("re-release: %v", err)
 	}
 }

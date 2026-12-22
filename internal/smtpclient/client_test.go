@@ -3,8 +3,11 @@ package smtpclient
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"net/textproto"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestNormalizeCRLF(t *testing.T) {
@@ -39,5 +42,34 @@ func TestBareCRDotIsStuffed(t *testing.T) {
 	}
 	if !bytes.Contains([]byte(out), []byte("hi\r\n..\r\nMAIL")) {
 		t.Fatalf("want stuffed dot line, got %q", out)
+	}
+}
+
+func TestValidMailbox(t *testing.T) {
+	good := []string{"a@b", "alice@example.com", "first.last+tag@sub.example.co.kr", "o'brien@example.com", "x_y-z@e-x.example"}
+	bad := []string{"", "a@", "@b", "ab", "a@b@c", "attacker@evil.org@example.com", "attacker%evil.org@example.com",
+		"evil!attacker@example.com", `"a b"@example.com`, "@r.example:a@example.com", "a@[192.0.2.1]", "a@-x.example",
+		"a@x-.example", "a@x..example", "a@example.com.", ".a@example.com", "a.@example.com", "a..b@example.com",
+		"a b@example.com", "a\r\n@example.com", "a\x00@example.com", "é@example.com", "a@exämple.com",
+		"<a@example.com>", "a,b@example.com", strings.Repeat("a", 65) + "@example.com"}
+	for _, a := range good {
+		if !ValidMailbox(a) {
+			t.Errorf("ValidMailbox(%q) = false", a)
+		}
+	}
+	for _, a := range bad {
+		if ValidMailbox(a) {
+			t.Errorf("ValidMailbox(%q) = true", a)
+		}
+	}
+}
+
+// Send refuses a routed or malformed recipient before dialling anything.
+func TestSendRefusesInvalidRecipient(t *testing.T) {
+	o := Options{Addr: "127.0.0.1:1", Timeout: time.Second}
+	for _, to := range [][]string{nil, {"attacker@evil.org@example.com"}, {"ok@example.com", "a%b@example.com"}} {
+		if err := Send(o, "otp@example.com", to, []byte("x")); !errors.Is(err, ErrInvalidRecipient) {
+			t.Errorf("Send(%q) = %v, want ErrInvalidRecipient", to, err)
+		}
 	}
 }

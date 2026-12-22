@@ -281,14 +281,6 @@ func (s *session) Mail(from string, opts *smtp.MailOptions) error {
 	if from != "" && len(s.b.opts.SenderDomains) > 0 && !domainIn(from, s.b.opts.SenderDomains) {
 		return errSenderDenied
 	}
-	if s.up == nil {
-		up, err := s.dialUpstream()
-		if err != nil {
-			s.b.log.Error("upstream dial failed", "addr", s.b.opts.Upstream.Addr, "err", err)
-			return errUpstreamUnavailable
-		}
-		s.up = up
-	}
 	var upOpts *smtp.MailOptions
 	if opts != nil {
 		upOpts = &smtp.MailOptions{Body: opts.Body, UTF8: opts.UTF8}
@@ -296,7 +288,30 @@ func (s *session) Mail(from string, opts *smtp.MailOptions) error {
 			upOpts.Body = smtp.Body8BitMIME // we never emit BINARYMIME
 		}
 	}
-	if err := s.up.Mail(from, upOpts); err != nil {
+	reused := s.up != nil
+	if !reused {
+		up, err := s.dialUpstream()
+		if err != nil {
+			s.b.log.Error("upstream dial failed", "addr", s.b.opts.Upstream.Addr, "err", err)
+			return errUpstreamUnavailable
+		}
+		s.up = up
+	}
+	err := s.up.Mail(from, upOpts)
+	if err != nil && reused && connGone(err) {
+		// The connection kept from the previous transaction was dropped
+		// by the upstream while idle: dial a fresh one.
+		s.up.Close()
+		s.up = nil
+		up, derr := s.dialUpstream()
+		if derr != nil {
+			s.b.log.Error("upstream dial failed", "addr", s.b.opts.Upstream.Addr, "err", derr)
+			return errUpstreamUnavailable
+		}
+		s.up = up
+		err = s.up.Mail(from, upOpts)
+	}
+	if err != nil {
 		// No transaction is open: RCPT is refused until a MAIL succeeds.
 		return s.upstreamErr(err)
 	}
@@ -388,13 +403,12 @@ func (s *session) Data(r io.Reader) error {
 		return err
 	}
 
-	if s.upExtra {
-		if err := s.rebuildUpstream(); err != nil {
-			return err
-		}
-	}
-	w, err := s.up.Data()
+	w, err := s.openUpstreamData()
 	if err != nil {
+		if errors.Is(err, errRcptReplay) {
+			s.abortUpstream()
+			return errTempFailRebuild
+		}
 		return s.upstreamErr(err)
 	}
 	// Bare CR/LF are normalised so the DATA writer dot-stuffs every line and
@@ -414,37 +428,95 @@ func (s *session) Data(r io.Reader) error {
 	return nil
 }
 
-// rebuildUpstream replaces the upstream transaction with one that carries
-// only the recipients the client was granted (RSET, MAIL, RCPT...).
-func (s *session) rebuildUpstream() error {
-	if err := s.up.Reset(); err != nil {
-		return s.upstreamErr(err)
+// openUpstreamData issues DATA upstream for the current transaction. The
+// upstream connection was opened at MAIL and sat idle while the client sent
+// the message and it was processed, so the upstream may have dropped it (idle
+// timeout). If the connection turns out dead before DATA was accepted (NOOP,
+// the transaction rebuild or DATA itself fails with a transport error or 421),
+// it is re-dialled once and MAIL plus the accepted recipients are replayed.
+// Nothing is replayed once the body could have been sent: the caller only
+// writes it after DATA got its 354.
+func (s *session) openUpstreamData() (io.WriteCloser, error) {
+	w, err := s.tryUpstreamData()
+	if err == nil || !connGone(err) {
+		return w, err
+	}
+	s.b.log.Info("upstream connection lost before DATA, redialling", "err", err)
+	s.up.Close()
+	s.up = nil
+	up, derr := s.dialUpstream()
+	if derr != nil {
+		s.b.log.Error("upstream dial failed", "addr", s.b.opts.Upstream.Addr, "err", derr)
+		return nil, derr
+	}
+	s.up = up
+	if err := s.replayTx(false); err != nil {
+		return nil, err
+	}
+	return s.up.Data()
+}
+
+func (s *session) tryUpstreamData() (io.WriteCloser, error) {
+	if err := s.up.Noop(); err != nil {
+		return nil, err
+	}
+	if s.upExtra {
+		if err := s.replayTx(true); err != nil {
+			return nil, err
+		}
+	}
+	return s.up.Data()
+}
+
+// errRcptReplay reports that the upstream refused a recipient it had
+// accepted earlier in the transaction while it was being rebuilt.
+var errRcptReplay = errors.New("upstream refused a recipient on transaction rebuild")
+
+// replayTx (re)creates the upstream transaction with only the recipients the
+// client was granted: RSET first when reset is set (dropping the refused,
+// greylisted recipients), then MAIL and RCPT.
+func (s *session) replayTx(reset bool) error {
+	if reset {
+		if err := s.up.Reset(); err != nil {
+			return err
+		}
 	}
 	if err := s.up.Mail(s.from, s.upOpts); err != nil {
-		return s.upstreamErr(err)
+		return err
 	}
 	for _, r := range s.rcpt {
 		if err := s.up.Rcpt(r, nil); err != nil {
-			s.abortUpstream()
+			if connGone(err) {
+				return err
+			}
 			s.b.log.Warn("upstream refused recipient on transaction rebuild", "rcpt", r, "err", err)
-			return errTempFailRebuild
+			return errRcptReplay
 		}
 	}
 	s.upExtra = false
 	return nil
 }
 
+// connGone reports whether err means the upstream connection is unusable: a
+// transport error (no SMTP reply) or 421 (the server is closing it).
+func connGone(err error) bool {
+	var se *smtp.SMTPError
+	return !errors.As(err, &se) || se.Code == 421
+}
+
 var errTempFailRebuild = &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 4, 0},
 	Message: "Temporary failure relaying the message, please retry"}
 
 // upstreamErr forwards upstream SMTP replies verbatim and maps transport
-// errors to a temporary failure. On transport errors the connection is
+// errors (and 421) to a temporary failure. On transport errors the connection is
 // dropped so the next transaction redials.
 func (s *session) upstreamErr(err error) error {
 	var se *smtp.SMTPError
-	if errors.As(err, &se) {
+	if errors.As(err, &se) && se.Code != 421 {
 		return se
 	}
+	// A 421 means the upstream is closing the connection: forwarding it
+	// would tell the client that the gateway is closing.
 	s.b.log.Warn("upstream error", "err", err)
 	s.closeUpstream()
 	return errUpstreamUnavailable

@@ -414,13 +414,19 @@ func (s *Service) createHold(ctx context.Context, env gateway.Envelope, subject 
 // may not have been accepted by the next hop.
 const RelayUnknown = "relay result unknown"
 
-// holdReasonSetter is implemented by stores that can annotate a decided hold.
-type holdReasonSetter interface {
-	SetHoldReason(ctx context.Context, id, reason string) error
-}
-
 // ErrNotHeld is returned when a hold was already decided (wraps store.ErrConflict).
 var ErrNotHeld = fmt.Errorf("hold is no longer pending: %w", store.ErrConflict)
+
+const (
+	// releaseTimeout bounds the work after a release was claimed (loading
+	// the stored copy, relaying, recording the outcome). It runs detached
+	// from the caller's context: a client that disconnects mid-request must
+	// not leave the hold RELEASED but unsent.
+	releaseTimeout = 2 * time.Minute
+	// staleReleaseAfter is how long a release may stay marked in flight
+	// before the janitor treats it as abandoned (the process died).
+	staleReleaseAfter = 10 * time.Minute
+)
 
 // Release relays a held message to the next hop.
 func (s *Service) Release(ctx context.Context, id, by string) error {
@@ -439,14 +445,23 @@ func (s *Service) Release(ctx context.Context, id, by string) error {
 		}
 		return ErrNotHeld
 	}
-	// Claim first so that concurrent approvals cannot send twice.
-	if err := s.store.DecideHold(ctx, id, model.HoldReleased, by, "", s.now().UTC()); err != nil {
+	// Claim first so that concurrent approvals cannot send twice. The
+	// claim is marked "relay pending" until the outcome is recorded, so an
+	// attempt abandoned by a crash is found and reopened by the janitor.
+	if err := s.store.DecideHold(ctx, id, model.HoldReleased, by, model.HoldRelayPending, s.now().UTC()); err != nil {
 		if errors.Is(err, store.ErrConflict) {
 			return ErrNotHeld
 		}
 		return err
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+	defer cancel()
 	raw, err := s.load(ctx, h)
+	if err == nil {
+		// From here on the next hop may accept the message: a crash must
+		// not lead to a reopen (and a second delivery).
+		err = s.store.SetHoldReason(ctx, id, model.HoldRelaying)
+	}
 	var failed []smtpclient.RcptFailure
 	if err == nil {
 		failed, err = s.relay(h.MailFrom, h.RcptTo, raw)
@@ -456,10 +471,8 @@ func (s *Service) Release(ctx context.Context, id, by string) error {
 		// (a second release would deliver it twice). Keep it RELEASED, flag
 		// it and keep the stored copy for manual follow-up.
 		s.log.Error("relay result unknown for released hold", "hold", id, "err", err)
-		if rs, ok := s.store.(holdReasonSetter); ok {
-			if rerr := rs.SetHoldReason(context.WithoutCancel(ctx), id, RelayUnknown); rerr != nil {
-				s.log.Error("flag hold relay result unknown", "hold", id, "err", rerr)
-			}
+		if rerr := s.store.SetHoldReason(ctx, id, RelayUnknown); rerr != nil {
+			s.log.Error("flag hold relay result unknown", "hold", id, "err", rerr)
 		}
 		metrics.Holds.WithLabelValues("relay_unknown").Inc()
 		return fmt.Errorf("relay held message: %s: %w", RelayUnknown, err)
@@ -470,7 +483,6 @@ func (s *Service) Release(ctx context.Context, id, by string) error {
 		}
 		return fmt.Errorf("relay held message: %w", err)
 	}
-	s.storage.Delete(ctx, h.StorageKey) // keep only masked findings after delivery
 	reason := ""
 	if len(failed) > 0 {
 		// Delivered to the accepted recipients; the permanently refused ones
@@ -478,16 +490,18 @@ func (s *Service) Release(ctx context.Context, id, by string) error {
 		// failures (recorded on the hold and told to the sender) instead of
 		// being reopened forever.
 		reason = deliveryFailures(failed)
-		if rs, ok := s.store.(holdReasonSetter); ok {
-			if rerr := rs.SetHoldReason(context.WithoutCancel(ctx), id, reason); rerr != nil {
-				s.log.Error("record hold recipient failures", "hold", id, "err", rerr)
-			}
-		}
 		metrics.Holds.WithLabelValues("released_partial").Inc()
 		s.log.Warn("hold released with recipient failures", "hold", id, "by", by, "failed", len(failed))
 	} else {
 		metrics.Holds.WithLabelValues("released").Inc()
 		s.log.Info("hold released", "hold", id, "by", by)
+	}
+	if rerr := s.store.SetHoldReason(ctx, id, reason); rerr != nil {
+		// Still marked "relaying": the janitor will flag it as result
+		// unknown, so keep the stored copy for that follow-up.
+		s.log.Error("record hold relay outcome", "hold", id, "err", rerr)
+	} else {
+		s.storage.Delete(ctx, h.StorageKey) // keep only masked findings after delivery
 	}
 	go s.sendDecisionNotice(context.WithoutCancel(ctx), h, model.HoldReleased, by, reason)
 	return nil
@@ -565,6 +579,7 @@ func (s *Service) Janitor(ctx context.Context, interval time.Duration) {
 }
 
 func (s *Service) SweepOnce(ctx context.Context) {
+	s.recoverStaleReleases(ctx)
 	hs, err := s.store.ListExpiredHolds(ctx, s.now().UTC(), 200)
 	if err != nil {
 		s.log.Error("list expired holds", "err", err)
@@ -574,5 +589,25 @@ func (s *Service) SweepOnce(ctx context.Context) {
 		if err := s.finish(ctx, h.ID, model.HoldExpired, "system", "검토 기한 만료"); err != nil && !errors.Is(err, ErrNotHeld) {
 			s.log.Error("expire hold", "hold", h.ID, "err", err)
 		}
+	}
+}
+
+// recoverStaleReleases finds releases abandoned mid-flight (the process died
+// between claiming a hold and recording the relay outcome): one not yet
+// handed to the next hop is reopened for another approval; one that may have
+// reached it is flagged RelayUnknown (stored copy kept) for manual follow-up.
+func (s *Service) recoverStaleReleases(ctx context.Context) {
+	reopened, flagged, err := s.store.RecoverStaleReleases(ctx, s.now().UTC().Add(-staleReleaseAfter), RelayUnknown)
+	if err != nil {
+		s.log.Error("recover stale releases", "err", err)
+		return
+	}
+	for _, id := range reopened {
+		metrics.Holds.WithLabelValues("release_reopened").Inc()
+		s.log.Warn("abandoned release reopened", "hold", id)
+	}
+	for _, id := range flagged {
+		metrics.Holds.WithLabelValues("relay_unknown").Inc()
+		s.log.Error("abandoned release flagged: relay result unknown", "hold", id)
 	}
 }

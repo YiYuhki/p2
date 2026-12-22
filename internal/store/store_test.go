@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -316,6 +317,51 @@ func holdConformance(t *testing.T, s Store) {
 	}
 }
 
+// RecoverStaleReleases reopens abandoned "relay pending" releases, flags
+// abandoned "relaying" ones and leaves recent or finished releases alone.
+func releaseRecoveryConformance(t *testing.T, s Store) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	var ids []string
+	mk := func(reason string, decided time.Time) string {
+		h := &model.Hold{ID: uuid.NewString(), TokenHash: uuid.NewString() + uuid.NewString()[:28],
+			MailFrom: "a@example.com", RcptTo: []string{"x@ext.org"}, StorageKey: "holds/k", Size: 1,
+			Findings: json.RawMessage(`{}`), Status: model.HoldHeld, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
+		if err := s.CreateHold(ctx, h); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, h.ID)
+		if err := s.DecideHold(ctx, h.ID, model.HoldReleased, "sec", reason, decided); err != nil {
+			t.Fatal(err)
+		}
+		return h.ID
+	}
+	old := now.Add(-time.Hour)
+	pending, relaying := mk(model.HoldRelayPending, old), mk(model.HoldRelaying, old)
+	fresh, done := mk(model.HoldRelayPending, now), mk("", old)
+	purge(t, s, "dlp_holds", ids...)
+	reopened, flagged, err := s.RecoverStaleReleases(ctx, now.Add(-10*time.Minute), "relay result unknown")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(reopened, pending) || slices.Contains(reopened, fresh) || slices.Contains(reopened, done) {
+		t.Fatalf("reopened %v", reopened)
+	}
+	if !slices.Contains(flagged, relaying) || len(flagged) == 0 || slices.Contains(flagged, done) {
+		t.Fatalf("flagged %v", flagged)
+	}
+	want := map[string][2]string{
+		pending: {string(model.HoldHeld), ""}, relaying: {string(model.HoldReleased), "relay result unknown"},
+		fresh: {string(model.HoldReleased), model.HoldRelayPending}, done: {string(model.HoldReleased), ""},
+	}
+	for id, w := range want {
+		g, err := s.GetHold(ctx, id)
+		if err != nil || string(g.Status) != w[0] || g.Reason != w[1] {
+			t.Fatalf("hold %s: %+v %v, want %v", id, g, err, w)
+		}
+	}
+}
+
 func containsID(list []*model.Attachment, id string) bool {
 	for _, a := range list {
 		if a.ID == id {
@@ -330,6 +376,7 @@ func TestMemoryConformance(t *testing.T) {
 	conformance(t, m)
 	analysisConformance(t, m)
 	holdConformance(t, m)
+	releaseRecoveryConformance(t, m)
 	paginationConformance(t, m)
 }
 
@@ -356,6 +403,7 @@ func TestPostgresConformance(t *testing.T) {
 	conformance(t, p)
 	analysisConformance(t, p)
 	holdConformance(t, p)
+	releaseRecoveryConformance(t, p)
 	paginationConformance(t, p)
 
 	var n int

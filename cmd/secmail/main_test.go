@@ -14,10 +14,14 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
+	dto "github.com/prometheus/client_model/go"
+
 	"github.com/yiyuhki/p2/internal/dnsbl"
+	"github.com/yiyuhki/p2/internal/metrics"
 )
 
 type blResolver struct{ hit string }
@@ -41,7 +45,9 @@ func TestDNSBLGate(t *testing.T) {
 	}
 }
 
-func TestCertExpiry(t *testing.T) {
+// The TLS-cert-expiry gauge reports the certificate actually served (loaded
+// by the reloader), not whatever is on disk.
+func TestCertReloaderPublishesServedExpiry(t *testing.T) {
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)
 	want := time.Now().Add(42 * 24 * time.Hour).UTC().Truncate(time.Second)
 	tmpl := &x509.Certificate{
@@ -54,17 +60,26 @@ func TestCertExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := filepath.Join(t.TempDir(), "cert.pem")
-	os.WriteFile(f, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
+	dir := t.TempDir()
+	cf, kf := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	os.WriteFile(cf, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
+	os.WriteFile(kf, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}), 0o600)
 
-	got, err := certExpiry(f)
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait() }()
+	rl, err := certReloader(ctx, &wg, quietLog(), "test-component", cf, kf)
 	if err != nil {
-		t.Fatalf("certExpiry: %v", err)
+		t.Fatalf("certReloader: %v", err)
 	}
-	if !got.Equal(want) {
-		t.Fatalf("expiry = %v, want %v", got, want)
+	if c, _ := rl.GetCertificate(nil); c == nil || !c.Leaf.NotAfter.Equal(want) {
+		t.Fatalf("served cert %v", c)
 	}
-	if _, err := certExpiry(filepath.Join(t.TempDir(), "missing.pem")); err == nil {
+	var m dto.Metric
+	if err := metrics.TLSCertExpiry.WithLabelValues("test-component").Write(&m); err != nil || m.GetGauge().GetValue() != float64(want.Unix()) {
+		t.Fatalf("gauge = %v (%v), want %v", m.GetGauge().GetValue(), err, want.Unix())
+	}
+	if _, err := certReloader(ctx, &wg, quietLog(), "x", filepath.Join(dir, "missing.pem"), kf); err == nil {
 		t.Fatal("missing file should error")
 	}
 }

@@ -56,6 +56,7 @@ import (
 	"github.com/yiyuhki/p2/internal/spfutil"
 	"github.com/yiyuhki/p2/internal/storage"
 	"github.com/yiyuhki/p2/internal/store"
+	"github.com/yiyuhki/p2/internal/tlsreload"
 	"github.com/yiyuhki/p2/internal/webhook"
 )
 
@@ -414,11 +415,12 @@ func run(cfgPath, components string, log *slog.Logger) error {
 		be := gateway.NewBackend(proc, beOpts, log)
 		var tlsConf *tls.Config
 		if cfg.SMTP.TLSCertFile != "" {
-			cert, err := tls.LoadX509KeyPair(cfg.SMTP.TLSCertFile, cfg.SMTP.TLSKeyFile)
+			// Reloaded when the files change (renewal) without a restart.
+			rl, err := certReloader(ctx, &wg, log, "smtp", cfg.SMTP.TLSCertFile, cfg.SMTP.TLSKeyFile)
 			if err != nil {
 				return fmt.Errorf("smtp tls: %w", err)
 			}
-			tlsConf = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+			tlsConf = &tls.Config{GetCertificate: rl.GetCertificate, MinVersion: tls.VersionTLS12}
 		}
 		shut, err := startSMTP(&wg, errCh, log, smtpParams{
 			name: "inbound smtp proxy", addr: cfg.SMTP.Listen, backend: be, tls: tlsConf,
@@ -494,7 +496,15 @@ func run(cfgPath, components string, log *slog.Logger) error {
 			DLPAuditors: cfg.DLP.Auditors,
 		}, log)
 		log.Info("portal recipient authentication", "mode", cfg.Portal.Auth.Mode)
-		shutdowns = append(shutdowns, serveHTTP(&wg, errCh, log, "portal", cfg.Portal.Listen, p.Handler(), cfg.Portal.TLSCertFile, cfg.Portal.TLSKeyFile))
+		var portalTLS *tls.Config
+		if cfg.Portal.TLSCertFile != "" {
+			rl, err := certReloader(ctx, &wg, log, "portal", cfg.Portal.TLSCertFile, cfg.Portal.TLSKeyFile)
+			if err != nil {
+				return fmt.Errorf("portal tls: %w", err)
+			}
+			portalTLS = &tls.Config{GetCertificate: rl.GetCertificate, MinVersion: tls.VersionTLS12}
+		}
+		shutdowns = append(shutdowns, serveHTTP(&wg, errCh, log, "portal", cfg.Portal.Listen, p.Handler(), portalTLS))
 	}
 
 	// ---- internal API for the analyzer ----
@@ -506,7 +516,7 @@ func run(cfgPath, components string, log *slog.Logger) error {
 		if outSvc != nil && cfg.InternalAPI.AdminToken != "" {
 			api.EnableDLPAdmin(cfg.InternalAPI.AdminToken, outSvc)
 		}
-		shutdowns = append(shutdowns, serveHTTP(&wg, errCh, log, "internal-api", cfg.InternalAPI.Listen, api.Handler(), "", ""))
+		shutdowns = append(shutdowns, serveHTTP(&wg, errCh, log, "internal-api", cfg.InternalAPI.Listen, api.Handler(), nil))
 	}
 
 	// ---- background workers ----
@@ -573,20 +583,6 @@ func run(cfgPath, components string, log *slog.Logger) error {
 				return fmt.Errorf("in-process analyzer: %w", err)
 			}
 		}
-	}
-
-	// ---- TLS certificate expiry metric ----
-	// Re-read each configured serving cert hourly so the gauge follows a
-	// renewal (e.g. certbot) without a restart; alerting lives in Prometheus.
-	for comp, file := range map[string]string{"smtp": cfg.SMTP.TLSCertFile, "portal": cfg.Portal.TLSCertFile} {
-		if file == "" {
-			continue
-		}
-		wg.Add(1)
-		go func(component, certFile string) {
-			defer wg.Done()
-			watchCertExpiry(ctx, log, component, certFile, time.Hour)
-		}(comp, file)
 	}
 
 	select {
@@ -700,55 +696,29 @@ func sweepEvery(ctx context.Context, interval time.Duration, fn func()) {
 	}
 }
 
-// watchCertExpiry reads the leaf certificate from certFile and publishes its
-// NotAfter to the TLS-cert-expiry gauge, refreshing every interval until ctx is
-// done so a renewed certificate updates the metric without a restart.
-func watchCertExpiry(ctx context.Context, log *slog.Logger, component, certFile string, interval time.Duration) {
-	read := func() {
-		exp, err := certExpiry(certFile)
-		if err != nil {
-			log.Warn("cert expiry read failed", "component", component, "file", certFile, "err", err)
-			return
-		}
-		metrics.SetCertExpiry(component, exp)
-	}
-	read()
-	t := time.NewTicker(interval)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			read()
-		}
-	}
-}
-
-// certExpiry returns the NotAfter of the first (leaf) certificate in a PEM file.
-func certExpiry(certFile string) (time.Time, error) {
-	raw, err := os.ReadFile(certFile)
+// certReloader loads a serving certificate that is reloaded when its files
+// change (see tlsreload) and publishes the expiry of the certificate actually
+// served to the TLS-cert-expiry gauge. A background check every
+// tlsreload.DefaultInterval picks up a renewal even while no handshakes
+// arrive, so the gauge follows it.
+func certReloader(ctx context.Context, wg *sync.WaitGroup, log *slog.Logger, component, certFile, keyFile string) (*tlsreload.Reloader, error) {
+	rl, err := tlsreload.New(certFile, keyFile, log.With("component", component), func(c *tls.Certificate) {
+		metrics.SetCertExpiry(component, c.Leaf.NotAfter)
+	})
 	if err != nil {
-		return time.Time{}, err
+		return nil, err
 	}
-	for {
-		var block *pem.Block
-		block, raw = pem.Decode(raw)
-		if block == nil {
-			return time.Time{}, errors.New("no CERTIFICATE block in PEM")
-		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		c, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return time.Time{}, err
-		}
-		return c.NotAfter, nil
-	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		sweepEvery(ctx, tlsreload.DefaultInterval, func() { rl.Current() })
+	}()
+	return rl, nil
 }
 
-func serveHTTP(wg *sync.WaitGroup, errCh chan<- error, log *slog.Logger, name, addr string, h http.Handler, certFile, keyFile string) func(context.Context) error {
+// serveHTTP serves h on addr, over TLS when tlsConf is set (its
+// GetCertificate supplies the certificate).
+func serveHTTP(wg *sync.WaitGroup, errCh chan<- error, log *slog.Logger, name, addr string, h http.Handler, tlsConf *tls.Config) func(context.Context) error {
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           h,
@@ -759,17 +729,15 @@ func serveHTTP(wg *sync.WaitGroup, errCh chan<- error, log *slog.Logger, name, a
 		ReadTimeout: 30 * time.Second,
 		IdleTimeout: 120 * time.Second,
 	}
-	tlsEnabled := certFile != ""
-	if tlsEnabled {
-		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-	}
+	tlsEnabled := tlsConf != nil
+	srv.TLSConfig = tlsConf
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		log.Info(name+" listening", "addr", addr, "tls", tlsEnabled)
 		var err error
 		if tlsEnabled {
-			err = srv.ListenAndServeTLS(certFile, keyFile)
+			err = srv.ListenAndServeTLS("", "")
 		} else {
 			err = srv.ListenAndServe()
 		}

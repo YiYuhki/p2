@@ -5,6 +5,7 @@ package smtpclient
 import (
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/textproto"
@@ -76,7 +77,20 @@ func IsResultUnknown(err error) bool {
 // after the message body was handed over (while finishing DATA or waiting
 // for the final reply) is returned as a *ResultUnknownError; every other
 // error means the message was not accepted.
+//
+// Every recipient must be a plain mailbox (ValidMailbox): Send carries
+// system-generated mail (one-time codes, notices) to addresses taken from
+// user input or envelopes, and a source-routed or "%"-hack address could make
+// the next hop forward it somewhere else.
 func Send(o Options, from string, to []string, msg []byte) error {
+	if len(to) == 0 {
+		return ErrInvalidRecipient
+	}
+	for _, r := range to {
+		if !ValidMailbox(r) {
+			return fmt.Errorf("%w: %q", ErrInvalidRecipient, r)
+		}
+	}
 	c, err := Dial(o)
 	if err != nil {
 		return err
@@ -90,6 +104,53 @@ func Send(o Options, from string, to []string, msg []byte) error {
 	// (e.g. reopen a released hold) and send it twice.
 	_ = c.Quit()
 	return nil
+}
+
+// ErrInvalidRecipient is returned by Send for a recipient that is not a plain
+// mailbox.
+var ErrInvalidRecipient = errors.New("smtp: invalid recipient address")
+
+// ValidMailbox reports whether addr is a plain ASCII mailbox local@domain:
+// exactly one "@", a dot-atom local part without "%" or "!" (no percent-hack
+// or bang-path relaying) and without quotes, an LDH domain name (no address
+// literal, no source route), at most 64/254 octets.
+func ValidMailbox(addr string) bool {
+	if len(addr) < 3 || len(addr) > 254 {
+		return false
+	}
+	at := strings.IndexByte(addr, '@')
+	if at <= 0 || at > 64 || strings.IndexByte(addr[at+1:], '@') >= 0 {
+		return false
+	}
+	local, domain := addr[:at], addr[at+1:]
+	for i := 0; i < len(local); i++ {
+		c := local[i]
+		switch {
+		case c == '.':
+			if i == 0 || i == len(local)-1 || local[i-1] == '.' {
+				return false
+			}
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case strings.IndexByte("#$&'*+-/=?^_`{|}~", c) >= 0:
+		default:
+			return false
+		}
+	}
+	if domain == "" {
+		return false
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // RcptFailure is one recipient the server permanently refused (5xx RCPT).

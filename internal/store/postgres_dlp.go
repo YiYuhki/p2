@@ -206,6 +206,36 @@ func (p *Postgres) SetHoldReason(ctx context.Context, id, reason string) error {
 	return nil
 }
 
+func (p *Postgres) RecoverStaleReleases(ctx context.Context, before time.Time, unknownReason string) (reopened, flagged []string, err error) {
+	// The marker values are inlined (they are constants without quotes) so
+	// the planner can use the partial index dlp_holds_relaying_idx.
+	reopened, err = p.returningIDs(ctx, `UPDATE dlp_holds SET status='HELD', decided_by='', reason='', decided_at=NULL
+		WHERE status='RELEASED' AND reason='`+model.HoldRelayPending+`' AND decided_at < $1 RETURNING id`, before)
+	if err != nil {
+		return nil, nil, err
+	}
+	flagged, err = p.returningIDs(ctx, `UPDATE dlp_holds SET reason=$2
+		WHERE status='RELEASED' AND reason='`+model.HoldRelaying+`' AND decided_at < $1 RETURNING id`, before, unknownReason)
+	return reopened, flagged, err
+}
+
+func (p *Postgres) returningIDs(ctx context.Context, sql string, args ...any) ([]string, error) {
+	rows, err := p.pool.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func (p *Postgres) ReopenHold(ctx context.Context, id string) error {
 	tag, err := p.pool.Exec(ctx, `UPDATE dlp_holds SET status='HELD', decided_by='', reason='', decided_at=NULL
 		WHERE id=$1 AND status='RELEASED'`, id)

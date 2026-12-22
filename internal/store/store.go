@@ -87,6 +87,14 @@ type Store interface {
 	// ReopenHold returns a RELEASED hold to HELD (used when relaying failed
 	// after the hold was claimed).
 	ReopenHold(ctx context.Context, id string) error
+	// SetHoldReason annotates an already decided hold; ErrConflict while it
+	// is still HELD.
+	SetHoldReason(ctx context.Context, id, reason string) error
+	// RecoverStaleReleases handles RELEASED holds whose relay was abandoned
+	// (claimed before decidedBefore and still marked in flight): those marked
+	// model.HoldRelayPending are reopened (HELD), those marked
+	// model.HoldRelaying get unknownReason. It returns the affected ids.
+	RecoverStaleReleases(ctx context.Context, decidedBefore time.Time, unknownReason string) (reopened, flagged []string, err error)
 	// ListExpiredHolds returns HELD holds whose ExpiresAt < now.
 	ListExpiredHolds(ctx context.Context, now time.Time, limit int) ([]*model.Hold, error)
 	RecordDLPEvent(ctx context.Context, ev *model.DLPEvent) error

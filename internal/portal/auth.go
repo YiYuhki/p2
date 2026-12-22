@@ -22,6 +22,7 @@ import (
 	"github.com/yiyuhki/p2/internal/config"
 	"github.com/yiyuhki/p2/internal/metrics"
 	"github.com/yiyuhki/p2/internal/model"
+	"github.com/yiyuhki/p2/internal/smtpclient"
 )
 
 // AuthOptions configures recipient authentication (see config.PortalAuthConfig).
@@ -49,12 +50,14 @@ func NormalizeEmail(s string) string {
 	return strings.ToLower(strings.TrimSpace(s))
 }
 
+// validEmail accepts only a plain mailbox with a dotted domain (see
+// smtpclient.ValidMailbox). In particular "a@evil.org@example.com",
+// "a%evil.org@example.com" and bang paths are refused: their last "@" names an
+// accepted domain (so they could pass the domain-user check) while the next
+// hop could route the one-time code to the attacker.
 func validEmail(s string) bool {
-	if len(s) < 3 || len(s) > 254 || strings.ContainsAny(s, " \t\r\n<>,;\"") {
-		return false
-	}
-	at := strings.LastIndexByte(s, '@')
-	return at > 0 && at < len(s)-1 && strings.Contains(s[at+1:], ".")
+	at := strings.IndexByte(s, '@')
+	return smtpclient.ValidMailbox(s) && strings.Contains(s[at+1:], ".")
 }
 
 // ---- session cookie: base64(email) "." expiry "." base64(hmac) ----

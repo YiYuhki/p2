@@ -184,3 +184,27 @@ type lockedDLQ struct {
 
 func (l *lockedDLQ) Fail(Event, []byte, string) { l.mu.Lock(); l.n++; l.mu.Unlock() }
 func (l *lockedDLQ) count() int                 { l.mu.Lock(); defer l.mu.Unlock(); return l.n }
+
+// A redirect is not followed: the event must not be re-posted to the
+// redirect target (e.g. an internal service); it fails as a non-2xx.
+func TestRedirectNotFollowed(t *testing.T) {
+	var targetHits int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&targetHits, 1)
+	}))
+	defer target.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	dlq := &capDLQ{}
+	n := NewWithOptions(srv.URL, "", Options{Timeout: time.Second, Retries: 2, Backoff: time.Millisecond, DeadLetter: dlq}, quiet())
+	n.sleep = func(time.Duration) {}
+	n.deliver(Event{Type: "t"}, []byte(`{}`))
+	if got := atomic.LoadInt32(&targetHits); got != 0 {
+		t.Fatalf("redirect followed: target got %d posts", got)
+	}
+	if dlq.n != 1 {
+		t.Fatalf("a redirected delivery should fail (dead-letter), got %d", dlq.n)
+	}
+}

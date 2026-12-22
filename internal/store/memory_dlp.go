@@ -197,6 +197,25 @@ func (s *Memory) SetHoldReason(_ context.Context, id, reason string) error {
 	return nil
 }
 
+func (s *Memory) RecoverStaleReleases(_ context.Context, before time.Time, unknownReason string) (reopened, flagged []string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, h := range s.holds {
+		if h.Status != model.HoldReleased || h.DecidedAt == nil || !h.DecidedAt.Before(before) {
+			continue
+		}
+		switch h.Reason {
+		case model.HoldRelayPending:
+			h.Status, h.DecidedBy, h.Reason, h.DecidedAt = model.HoldHeld, "", "", nil
+			reopened = append(reopened, h.ID)
+		case model.HoldRelaying:
+			h.Reason = unknownReason
+			flagged = append(flagged, h.ID)
+		}
+	}
+	return reopened, flagged, nil
+}
+
 func (s *Memory) ReopenHold(_ context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
