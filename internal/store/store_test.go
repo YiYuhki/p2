@@ -106,6 +106,112 @@ func conformance(t *testing.T, s Store) {
 	}
 }
 
+// analysisConformance covers verdict reuse roots, the timeout ERROR that a
+// late verdict may still replace, picked_at staleness and re-analysis.
+func analysisConformance(t *testing.T, s Store) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	msg := &model.Message{ID: uuid.NewString(), RcptTo: []string{"u@example.com"}, ReceivedAt: now, AttachmentCount: 5}
+	sha := uuid.NewString() + uuid.NewString()[:28]
+	mk := func(st model.Status, detail string, analyzed time.Time) *model.Attachment {
+		a := &model.Attachment{ID: uuid.NewString(), MessageID: msg.ID, Filename: "f", ContentType: "x/y",
+			Size: 1, SHA256: sha, StorageKey: "k/" + uuid.NewString(), TokenHash: uuid.NewString() + uuid.NewString()[:28],
+			Status: st, Attempts: 1, CreatedAt: now, UpdatedAt: now, QueuedAt: now, ExpiresAt: now.Add(time.Hour)}
+		if detail != "" {
+			a.VerdictDetail = json.RawMessage(detail)
+		}
+		if st != model.StatusPending {
+			a.AnalyzedAt = &analyzed
+		}
+		return a
+	}
+	root := mk(model.StatusClean, `{"engine":"x"}`, now.Add(-50*time.Minute))
+	reused := mk(model.StatusClean, `{"reused_from":"`+root.ID+`","original_analyzed_at":"x"}`, now)
+	scalar := mk(model.StatusClean, `"just a string"`, now.Add(-55*time.Minute)) // non-object detail
+	p1 := mk(model.StatusPending, "", now)
+	p1.SHA256 = uuid.NewString() + uuid.NewString()[:28]
+	p2 := mk(model.StatusPending, "", now)
+	p2.SHA256 = p1.SHA256
+	if err := s.CreateMessage(ctx, msg, []*model.Attachment{root, reused, scalar, p1, p2}); err != nil {
+		t.Fatal(err)
+	}
+	purge(t, s, "mail_messages", msg.ID)
+
+	// The newest row is a reuse; the source must be the real analysis.
+	r, err := s.FindReusableVerdict(ctx, sha, now.Add(-time.Hour))
+	if err != nil || r.ID != root.ID {
+		t.Fatalf("reuse source = %+v %v, want root %s", r, err, root.ID)
+	}
+	// Window measured from the root: once it falls out, the reused row (fresh
+	// analyzed_at) must not keep the verdict alive.
+	if r, err := s.FindReusableVerdict(ctx, sha, now.Add(-40*time.Minute)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("reused row served as source: %+v %v", r, err)
+	}
+
+	// Timeout ERROR: a late CLEAN is applied; an ERROR is not; final stays final.
+	if err := s.MarkTimedOut(ctx, p1.ID, json.RawMessage(`{"reason":"analysis timeout"}`), now); err != nil {
+		t.Fatal(err)
+	}
+	g, _ := s.GetAttachment(ctx, p1.ID)
+	if g.Status != model.StatusError || !g.TimedOut || g.ThreatName != TimeoutThreat {
+		t.Fatalf("timed out: %+v", g)
+	}
+	if err := s.MarkTimedOut(ctx, p1.ID, nil, now); !errors.Is(err, ErrConflict) {
+		t.Fatalf("second MarkTimedOut: %v", err)
+	}
+	if err := s.SetVerdict(ctx, p1.ID, model.StatusError, "late err", nil, now); !errors.Is(err, ErrConflict) {
+		t.Fatalf("ERROR over timeout: %v", err)
+	}
+	if err := s.SetVerdict(ctx, p1.ID, model.StatusClean, "", nil, now.Add(time.Second)); err != nil {
+		t.Fatalf("late CLEAN after timeout: %v", err)
+	}
+	g, _ = s.GetAttachment(ctx, p1.ID)
+	if g.Status != model.StatusClean || g.TimedOut || g.ThreatName != "" {
+		t.Fatalf("late verdict: %+v", g)
+	}
+	if err := s.SetVerdict(ctx, p1.ID, model.StatusMalicious, "T", nil, now); !errors.Is(err, ErrConflict) {
+		t.Fatalf("CLEAN must stay final: %v", err)
+	}
+	// Analyzer-reported ERROR is final too.
+	if err := s.SetVerdict(ctx, root.ID, model.StatusClean, "", nil, now); !errors.Is(err, ErrConflict) {
+		t.Fatalf("decided row: %v", err)
+	}
+
+	// picked_at postpones staleness.
+	cut := now.Add(time.Minute)
+	if st, _ := s.ListStalePending(ctx, cut, 1000); !containsID(st, p2.ID) {
+		t.Fatal("p2 should be stale")
+	}
+	if err := s.MarkPicked(ctx, p2.ID, now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := s.ListStalePending(ctx, cut, 1000); containsID(st, p2.ID) {
+		t.Fatal("picked attachment listed as stale")
+	}
+	if st, _ := s.ListStalePending(ctx, now.Add(3*time.Minute), 1000); !containsID(st, p2.ID) {
+		t.Fatal("stale again after the picked_at timeout")
+	}
+
+	// Re-analysis: only from ERROR.
+	if err := s.Reanalyze(ctx, p2.ID, now); !errors.Is(err, ErrConflict) {
+		t.Fatalf("reanalyze PENDING: %v", err)
+	}
+	if err := s.SetVerdict(ctx, p2.ID, model.StatusError, "engine crash", nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reanalyze(ctx, p2.ID, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	g, _ = s.GetAttachment(ctx, p2.ID)
+	if g.Status != model.StatusPending || g.Attempts != 1 || g.PickedAt != nil || g.AnalyzedAt != nil ||
+		g.ThreatName != "" || !g.QueuedAt.Equal(now.Add(time.Hour)) {
+		t.Fatalf("reanalyzed: %+v", g)
+	}
+	if err := s.Reanalyze(ctx, uuid.NewString(), now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("reanalyze missing: %v", err)
+	}
+}
+
 func holdConformance(t *testing.T, s Store) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Microsecond)
@@ -187,6 +293,7 @@ func containsID(list []*model.Attachment, id string) bool {
 func TestMemoryConformance(t *testing.T) {
 	m := NewMemory()
 	conformance(t, m)
+	analysisConformance(t, m)
 	holdConformance(t, m)
 	paginationConformance(t, m)
 }
@@ -212,6 +319,7 @@ func TestPostgresConformance(t *testing.T) {
 	}
 	t.Cleanup(p.Close) // after the conformance cleanups (LIFO)
 	conformance(t, p)
+	analysisConformance(t, p)
 	holdConformance(t, p)
 	paginationConformance(t, p)
 

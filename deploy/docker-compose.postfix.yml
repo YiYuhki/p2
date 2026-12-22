@@ -13,9 +13,14 @@
 #
 # The secrets have no defaults: compose refuses to start until they are set.
 #
-# Attachment analysis: no analyzer runs by default, so attachments stay
-# pending until a real analyzer (docs/analyzer-contract.md; see
-# docker-compose.analyzer.yml) consumes the queue. For a quick local demo only,
+# Attachment analysis: no analyzer runs by default. Attachments are queued
+# PENDING (download blocked); the janitor re-queues them every analysis.timeout
+# (10m in config.postfix.yaml) and after max_attempts marks them ERROR
+# ("analysis timeout", still blocked). If a real analyzer
+# (docs/analyzer-contract.md; see docker-compose.analyzer.yml) is started
+# later, it drains the queued jobs and its CLEAN/MALICIOUS verdicts still
+# replace those timeout ERRORs; an admin can also re-queue an ERROR attachment
+# via POST /internal/v1/attachments/{id}/reanalyze. For a quick local demo only,
 # "--profile demo" starts mock-analyzer, which marks EVERY attachment clean
 # (no scanning at all) — never use it with real mail.
 #

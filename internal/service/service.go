@@ -208,10 +208,14 @@ func (s *Service) Quarantine(ctx context.Context, msg *model.Message, extracted 
 	return links, nil
 }
 
+// reusedDetail points at the original analysis. The store only returns
+// original (non-reused) analyses, so prev is always the root and the detail
+// stays flat; a reused row is never the source of a later reuse, so the reuse
+// window cannot slide forward on resends.
 func reusedDetail(prev *model.Attachment) json.RawMessage {
 	b, _ := json.Marshal(map[string]any{
-		"reused_from": prev.ID,
-		"original":    prev.VerdictDetail,
+		store.ReusedFromKey:    prev.ID,
+		"original_analyzed_at": prev.AnalyzedAt,
 	})
 	return b
 }
@@ -243,7 +247,9 @@ var ErrInvalidVerdict = errors.New("invalid verdict")
 const maxDetailBytes = 64 << 10
 
 // ApplyVerdict records an analyzer result. Duplicate results for an already
-// decided attachment return store.ErrConflict.
+// decided attachment return store.ErrConflict. A CLEAN/MALICIOUS verdict for
+// an attachment the janitor gave up on (ERROR because of the analysis timeout)
+// is still applied, whatever job attempt produced it.
 func (s *Service) ApplyVerdict(ctx context.Context, v model.Verdict) error {
 	if _, err := uuid.Parse(v.AttachmentID); err != nil {
 		return fmt.Errorf("%w: bad attachment_id", ErrInvalidVerdict)
@@ -361,6 +367,34 @@ func (s *Service) ResultHandler() queue.ResultHandler {
 	}
 }
 
+// MarkPicked records that an analyzer is working on the attachment (content
+// fetched through the internal API), postponing the stale-job timeout.
+func (s *Service) MarkPicked(ctx context.Context, id string) error {
+	return s.store.MarkPicked(ctx, id, s.now().UTC())
+}
+
+// Reanalyze is the admin action for an ERROR attachment: it returns it to
+// PENDING with a fresh attempt budget and queues it again. ErrConflict if the
+// attachment is not ERROR.
+func (s *Service) Reanalyze(ctx context.Context, id string) error {
+	if _, err := uuid.Parse(id); err != nil {
+		return store.ErrNotFound
+	}
+	if err := s.store.Reanalyze(ctx, id, s.now().UTC()); err != nil {
+		return err
+	}
+	a, err := s.store.GetAttachment(ctx, id)
+	if err != nil {
+		return err
+	}
+	s.log.Info("attachment re-analysis requested", "attachment", id)
+	if err := s.queue.Enqueue(ctx, s.job(a), queue.PriorityHigh); err != nil {
+		// Still PENDING: the stale-job sweep re-queues it after the timeout.
+		s.log.Error("reanalyze: enqueue failed; janitor will retry", "attachment", id, "err", err)
+	}
+	return nil
+}
+
 // Janitor re-queues stalled analyses and removes expired attachments.
 func (s *Service) Janitor(ctx context.Context, interval time.Duration) {
 	t := time.NewTicker(interval)
@@ -383,8 +417,10 @@ func (s *Service) SweepOnce(ctx context.Context) {
 	}
 	for _, a := range stale {
 		if a.Attempts >= s.opts.MaxAttempts {
-			detail, _ := json.Marshal(map[string]any{"reason": "analysis timeout", "attempts": a.Attempts})
-			err := s.store.SetVerdict(ctx, a.ID, model.StatusError, "", detail, now)
+			// Marked distinctly (TimedOut): a verdict that still arrives from
+			// one of the queued jobs replaces this ERROR.
+			detail, _ := json.Marshal(map[string]any{"reason": store.TimeoutThreat, "attempts": a.Attempts})
+			err := s.store.MarkTimedOut(ctx, a.ID, detail, now)
 			if err != nil && !errors.Is(err, store.ErrConflict) {
 				s.log.Error("janitor: mark error", "attachment", a.ID, "err", err)
 			} else {

@@ -17,6 +17,12 @@ var (
 	ErrConflict = errors.New("store: state conflict")
 )
 
+// TimeoutThreat is the threat name of an attachment given up by the janitor.
+const TimeoutThreat = "analysis timeout"
+
+// ReusedFromKey is the verdict_detail key marking a reused verdict.
+const ReusedFromKey = "reused_from"
+
 type Store interface {
 	// CreateMessage atomically inserts a message and its attachments.
 	CreateMessage(ctx context.Context, m *model.Message, atts []*model.Attachment) error
@@ -24,10 +30,23 @@ type Store interface {
 	GetMessage(ctx context.Context, id string) (*model.Message, error)
 	GetAttachment(ctx context.Context, id string) (*model.Attachment, error)
 	GetAttachmentByTokenHash(ctx context.Context, tokenHash string) (*model.Attachment, error)
-	// SetVerdict moves a PENDING attachment to a final status.
+	// SetVerdict moves a PENDING attachment to a final status. An attachment
+	// that is ERROR only because of the analysis timeout (TimedOut) still
+	// accepts CLEAN/MALICIOUS; any other non-PENDING state is ErrConflict.
 	SetVerdict(ctx context.Context, id string, status model.Status, threat string, detail json.RawMessage, at time.Time) error
+	// MarkTimedOut moves a PENDING attachment to ERROR with TimedOut set
+	// (threat TimeoutThreat). ErrConflict if it is no longer PENDING.
+	MarkTimedOut(ctx context.Context, id string, detail json.RawMessage, at time.Time) error
+	// MarkPicked records that an analyzer fetched the content of a PENDING
+	// attachment (no-op otherwise).
+	MarkPicked(ctx context.Context, id string, at time.Time) error
+	// Reanalyze returns an ERROR attachment to PENDING with a fresh attempt
+	// budget (admin action). ErrConflict if it is not ERROR.
+	Reanalyze(ctx context.Context, id string, at time.Time) error
 	// FindReusableVerdict returns the most recent final verdict for sha256
-	// analyzed after since (CLEAN or MALICIOUS only).
+	// analyzed after since (CLEAN or MALICIOUS only). Verdicts that were
+	// themselves reused (detail has "reused_from") are never returned, so the
+	// window is always measured from a real analysis.
 	FindReusableVerdict(ctx context.Context, sha256 string, since time.Time) (*model.Attachment, error)
 	// MarkRequeued increments Attempts and resets QueuedAt to at, provided
 	// the attachment is still PENDING and still has the QueuedAt the caller
@@ -36,7 +55,8 @@ type Store interface {
 	MarkRequeued(ctx context.Context, id string, queuedAt, at time.Time) error
 	// RecordDownload increments the counter and appends an audit event.
 	RecordDownload(ctx context.Context, ev model.DownloadEvent) error
-	// ListStalePending returns PENDING attachments queued before olderThan.
+	// ListStalePending returns PENDING attachments queued — and, if picked,
+	// last picked — before olderThan.
 	ListStalePending(ctx context.Context, olderThan time.Time, limit int) ([]*model.Attachment, error)
 	// ListExpired returns non-EXPIRED attachments whose ExpiresAt < now.
 	ListExpired(ctx context.Context, now time.Time, limit int) ([]*model.Attachment, error)

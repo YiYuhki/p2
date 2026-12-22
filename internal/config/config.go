@@ -386,7 +386,8 @@ type InternalAPIConfig struct {
 	// AdvertiseURL is the base URL analyzers use to reach this API; it is
 	// embedded in every job (content_url / verdict_url). Optional.
 	AdvertiseURL string `yaml:"advertise_url"`
-	// AdminToken protects the DLP administration endpoints
+	// AdminToken protects the admin endpoints: attachment re-analysis
+	// (/internal/v1/attachments/{id}/reanalyze) and DLP administration
 	// (/internal/v1/dlp/*). Empty disables them.
 	AdminToken string `yaml:"admin_token"`
 }

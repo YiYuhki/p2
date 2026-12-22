@@ -324,3 +324,141 @@ func TestRecipientVerdictNotification(t *testing.T) {
 		t.Fatalf("recipient not notified: %v", got)
 	}
 }
+
+// M1: resending the same file every 50 minutes for 40h with a 1h reuse window
+// must not keep the first verdict alive forever: reuse is measured from the
+// real analysis, so a fresh analysis is queued once the root is > 1h old.
+func TestVerdictReuseWindowDoesNotSlide(t *testing.T) {
+	s, st, q, _, c := newSvc(t)
+	ctx := context.Background()
+	first := quarantine(t, s, "resent")
+	if err := s.ApplyVerdict(ctx, model.Verdict{AttachmentID: first.AttachmentID, Status: model.StatusClean}); err != nil {
+		t.Fatal(err)
+	}
+	rootID := first.AttachmentID
+	analyses := 1
+	for elapsed := 50 * time.Minute; elapsed <= 40*time.Hour; elapsed += 50 * time.Minute {
+		c.t = c.t.Add(50 * time.Minute)
+		l := quarantine(t, s, "resent")
+		if l.Status == model.StatusPending {
+			analyses++
+			if err := s.ApplyVerdict(ctx, model.Verdict{AttachmentID: l.AttachmentID, Status: model.StatusClean}); err != nil {
+				t.Fatal(err)
+			}
+			rootID = l.AttachmentID
+			continue
+		}
+		a, _ := st.GetAttachment(ctx, l.AttachmentID)
+		var d map[string]json.RawMessage
+		if err := json.Unmarshal(a.VerdictDetail, &d); err != nil || len(d) != 2 || d["original_analyzed_at"] == nil {
+			t.Fatalf("reused detail not flat: %s", a.VerdictDetail)
+		}
+		if string(d["reused_from"]) != `"`+rootID+`"` {
+			t.Fatalf("reused_from = %s, want root %s", d["reused_from"], rootID)
+		}
+	}
+	// 48 resends, one fresh analysis every other resend (root ages 50m, then 100m).
+	if analyses < 20 || len(q.Snapshot()) != analyses {
+		t.Fatalf("analyses=%d jobs=%d: verdict reuse slid forward", analyses, len(q.Snapshot()))
+	}
+}
+
+// M2: an analyzer that is slower than timeout × max_attempts still gets its
+// CLEAN verdict applied (the timeout ERROR is replaced), via the queue result
+// handler and whatever attempt produced it.
+func TestLateVerdictAfterTimeoutApplied(t *testing.T) {
+	s, st, q, _, c := newSvc(t)
+	ctx := context.Background()
+	l := quarantine(t, s, "backlog")
+	for i := 0; i < 5; i++ {
+		c.t = c.t.Add(2 * time.Minute)
+		s.SweepOnce(ctx)
+	}
+	a, _ := st.GetAttachment(ctx, l.AttachmentID)
+	if a.Status != model.StatusError || !a.TimedOut || a.ThreatName != store.TimeoutThreat {
+		t.Fatalf("want timeout ERROR, got %+v", a)
+	}
+	// Bounded duplicates: one initial job + (MaxAttempts-1) requeues.
+	jobs := q.Snapshot()
+	if len(jobs) != 2 || jobs[0].Attempt != 1 || jobs[1].Attempt != 2 {
+		t.Fatalf("jobs piled up: %+v", jobs)
+	}
+	// The verdict from the first job arrives late.
+	h := s.ResultHandler()
+	if err := h(ctx, model.Verdict{AttachmentID: l.AttachmentID, Status: model.StatusClean}); err != nil {
+		t.Fatal(err)
+	}
+	a, _ = st.GetAttachment(ctx, l.AttachmentID)
+	if a.Status != model.StatusClean || a.TimedOut || a.ThreatName != "" {
+		t.Fatalf("late CLEAN not applied: %+v", a)
+	}
+	// The duplicate job's verdict is an idempotent no-op; CLEAN stays final.
+	if err := h(ctx, model.Verdict{AttachmentID: l.AttachmentID, Status: model.StatusMalicious, ThreatName: "X"}); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ = st.GetAttachment(ctx, l.AttachmentID); a.Status != model.StatusClean {
+		t.Fatalf("final verdict changed: %+v", a)
+	}
+}
+
+// An analyzer-reported ERROR is final: a later CLEAN does not replace it.
+func TestAnalyzerErrorStaysFinal(t *testing.T) {
+	s, st, _, _, _ := newSvc(t)
+	ctx := context.Background()
+	l := quarantine(t, s, "broken")
+	if err := s.ApplyVerdict(ctx, model.Verdict{AttachmentID: l.AttachmentID, Status: model.StatusError, ThreatName: store.TimeoutThreat}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyVerdict(ctx, model.Verdict{AttachmentID: l.AttachmentID, Status: model.StatusClean}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("CLEAN over analyzer ERROR: %v", err)
+	}
+	if a, _ := st.GetAttachment(ctx, l.AttachmentID); a.Status != model.StatusError {
+		t.Fatalf("%+v", a)
+	}
+}
+
+// A content fetch (picked_at heartbeat) postpones the timeout, so a job that
+// is being worked on is not re-queued behind the analyzer's back.
+func TestPickedAttachmentNotRequeued(t *testing.T) {
+	s, st, q, _, c := newSvc(t)
+	ctx := context.Background()
+	l := quarantine(t, s, "big")
+	c.t = c.t.Add(50 * time.Second)
+	if err := s.MarkPicked(ctx, l.AttachmentID); err != nil {
+		t.Fatal(err)
+	}
+	c.t = c.t.Add(50 * time.Second) // 100s after queueing, 50s after pick
+	s.SweepOnce(ctx)
+	if n := len(q.Snapshot()); n != 1 {
+		t.Fatalf("picked job re-queued: jobs=%d", n)
+	}
+	c.t = c.t.Add(time.Minute)
+	s.SweepOnce(ctx)
+	if n := len(q.Snapshot()); n != 2 {
+		t.Fatalf("stale after pick timeout must requeue: jobs=%d", n)
+	}
+	if a, _ := st.GetAttachment(ctx, l.AttachmentID); a.Status != model.StatusPending || a.Attempts != 2 {
+		t.Fatalf("%+v", a)
+	}
+}
+
+func TestReanalyzeErrorAttachment(t *testing.T) {
+	s, st, q, _, _ := newSvc(t)
+	ctx := context.Background()
+	l := quarantine(t, s, "retry-me")
+	if err := s.Reanalyze(ctx, l.AttachmentID); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("PENDING reanalyze: %v", err)
+	}
+	s.ApplyVerdict(ctx, model.Verdict{AttachmentID: l.AttachmentID, Status: model.StatusError})
+	if err := s.Reanalyze(ctx, l.AttachmentID); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := st.GetAttachment(ctx, l.AttachmentID)
+	jobs := q.Snapshot()
+	if a.Status != model.StatusPending || len(jobs) != 2 || jobs[1].Attempt != 1 {
+		t.Fatalf("%+v %+v", a, jobs)
+	}
+	if err := s.Reanalyze(ctx, "not-a-uuid"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatal(err)
+	}
+}

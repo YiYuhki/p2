@@ -155,8 +155,8 @@ queue:
   key_prefix: secmail
 
 analysis:
-  timeout: 2m                    # PENDING longer than this is re-queued
-  max_attempts: 3                # then marked ERROR (download blocked, fail-closed)
+  timeout: 2m                    # PENDING longer than this (since queueing / last content fetch) is re-queued
+  max_attempts: 3                # then marked ERROR "analysis timeout" (blocked; a late verdict still applies)
   verdict_reuse_window: 24h      # reuse verdicts for identical SHA-256 (0 disables)
   janitor_interval: 1m
   audit_retention: 0s            # delete dlp_events/download_events older than this (0 = keep forever, e.g. 2160h = 90d)

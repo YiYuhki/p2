@@ -90,3 +90,61 @@ func TestContentAndVerdict(t *testing.T) {
 		t.Fatalf("bad id: %d", code)
 	}
 }
+
+func TestContentFetchRecordsPickedAt(t *testing.T) {
+	srv, id, st := setup(t)
+	if code, _ := do(t, "GET", srv.URL+"/internal/v1/attachments/"+id+"/content", secret, ""); code != 200 {
+		t.Fatal(code)
+	}
+	if a, _ := st.GetAttachment(context.Background(), id); a.PickedAt == nil {
+		t.Fatal("content fetch did not record picked_at")
+	}
+}
+
+func TestReanalyzeAdminEndpoint(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	st := store.NewMemory()
+	obj, _ := storage.NewFS(t.TempDir())
+	q := queue.NewMemory()
+	svc := service.New(st, obj, q, service.Options{LinkTTL: time.Hour, MaxAttempts: 1}, log)
+	links, err := svc.Quarantine(context.Background(), &model.Message{}, []*mimeproc.Extracted{
+		{Filename: "x.doc", ContentType: "application/msword", Data: []byte("DOCDATA")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := links[0].AttachmentID
+	const admin = "fedcba9876543210-admin"
+	api := New(st, obj, svc, secret, log)
+	api.EnableAttachmentAdmin(admin)
+	srv := httptest.NewServer(api.Handler())
+	t.Cleanup(srv.Close)
+	url := srv.URL + "/internal/v1/attachments/" + id + "/reanalyze"
+
+	if code, _ := do(t, "POST", url, secret, ""); code != 401 {
+		t.Fatalf("analyzer token must not reanalyze: %d", code)
+	}
+	if code, _ := do(t, "POST", url, admin, ""); code != 409 {
+		t.Fatalf("PENDING: want 409, got %d", code)
+	}
+	svc.ApplyVerdict(context.Background(), model.Verdict{AttachmentID: id, Status: model.StatusError})
+	if code, body := do(t, "POST", url, admin, `{"by":"sec@example.com"}`); code != 200 {
+		t.Fatalf("reanalyze: %d %s", code, body)
+	}
+	if a, _ := st.GetAttachment(context.Background(), id); a.Status != model.StatusPending || len(q.Snapshot()) != 2 {
+		t.Fatalf("%+v jobs=%d", a, len(q.Snapshot()))
+	}
+	acts, _ := st.ListAdminActions(context.Background(), 10, store.Page{})
+	if len(acts) != 2 || acts[0].Action != "reanalyze" || acts[0].Actor != "sec@example.com" || acts[0].Result != "ok" {
+		t.Fatalf("audit: %+v", acts)
+	}
+	if code, _ := do(t, "POST", srv.URL+"/internal/v1/attachments/00000000-0000-0000-0000-000000000000/reanalyze", admin, ""); code != 404 {
+		t.Fatalf("missing: %d", code)
+	}
+	// Without an admin token the route does not exist.
+	srv2 := httptest.NewServer(New(st, obj, svc, secret, log).Handler())
+	t.Cleanup(srv2.Close)
+	if code, _ := do(t, "POST", srv2.URL+"/internal/v1/attachments/"+id+"/reanalyze", secret, ""); code == 200 {
+		t.Fatal("reanalyze reachable without admin token")
+	}
+}

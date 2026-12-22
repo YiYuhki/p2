@@ -55,7 +55,9 @@ redis:
 queue:
   type: redis
 analysis:
-  timeout: 1m
+  # Measured from queueing (or the analyzer's last content fetch). Too short a
+  # value turns an ordinary backlog into re-queued duplicates and timeout ERRORs.
+  timeout: 10m
   janitor_interval: 10s
 
 # Outgoing mail inspection (DLP). Mail submitted by an internal user to the

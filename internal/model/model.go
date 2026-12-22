@@ -69,6 +69,13 @@ type Attachment struct {
 	ExpiresAt        time.Time
 	DownloadCount    int
 	LastDownloadedAt *time.Time
+	// PickedAt is the last time an analyzer fetched the content through the
+	// internal API; staleness is measured from max(QueuedAt, PickedAt).
+	PickedAt *time.Time
+	// TimedOut marks an ERROR set by the janitor after the analysis timeout
+	// (not an analyzer-reported error). A late CLEAN/MALICIOUS verdict still
+	// replaces it.
+	TimedOut bool
 }
 
 // DownloadEvent is an audit record of a completed download.

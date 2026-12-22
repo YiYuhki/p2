@@ -4,6 +4,10 @@
 //	GET  /internal/v1/attachments/{id}          metadata
 //	GET  /internal/v1/attachments/{id}/content  raw file bytes
 //	POST /internal/v1/attachments/{id}/verdict  {"status":"CLEAN|MALICIOUS|ERROR","threat_name":"...","detail":{...}}
+//
+// With an admin token (EnableAttachmentAdmin), also:
+//
+//	POST /internal/v1/attachments/{id}/reanalyze  {"by":"sec@example.com"}  ERROR -> PENDING, re-queued
 package internalapi
 
 import (
@@ -42,6 +46,18 @@ type API struct {
 	holds      HoldReviewer
 }
 
+// Reanalyzer is implemented by service.Service.
+type Reanalyzer interface {
+	Reanalyze(ctx context.Context, id string) error
+}
+
+// EnableAttachmentAdmin mounts the attachment admin action (re-analysis of an
+// ERROR attachment), authenticated with the admin token. The verdict applier
+// passed to New must implement Reanalyzer.
+func (a *API) EnableAttachmentAdmin(adminToken string) {
+	a.adminToken = []byte(adminToken)
+}
+
 func New(st store.Store, obj storage.Storage, v VerdictApplier, token string, log *slog.Logger) *API {
 	return &API{store: st, storage: obj, verdicts: v, token: []byte(token), log: log}
 }
@@ -51,6 +67,9 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /internal/v1/attachments/{id}", a.auth(a.meta))
 	mux.HandleFunc("GET /internal/v1/attachments/{id}/content", a.auth(a.content))
 	mux.HandleFunc("POST /internal/v1/attachments/{id}/verdict", a.auth(a.verdict))
+	if r, ok := a.verdicts.(Reanalyzer); ok && len(a.adminToken) > 0 {
+		mux.HandleFunc("POST /internal/v1/attachments/{id}/reanalyze", a.admin(a.reanalyze(r)))
+	}
 	a.mountDLP(mux)
 	mux.Handle("GET /metrics", metrics.Handler())
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
@@ -146,6 +165,13 @@ func (a *API) content(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusGone, errBody("expired"))
 		return
 	}
+	if att.Status == model.StatusPending {
+		// Heartbeat: an analyzer is working on it, so the stale-job sweep
+		// measures the timeout from now instead of from queued_at.
+		if err := a.store.MarkPicked(r.Context(), att.ID, time.Now().UTC()); err != nil {
+			a.log.Warn("internalapi: record picked_at", "attachment", att.ID, "err", err)
+		}
+	}
 	obj, err := a.storage.Get(r.Context(), att.StorageKey)
 	if err != nil {
 		a.log.Error("internalapi: open object", "attachment", att.ID, "err", err)
@@ -180,6 +206,30 @@ func (a *API) verdict(w http.ResponseWriter, r *http.Request) {
 	default:
 		a.log.Error("internalapi: apply verdict", "err", err)
 		writeJSON(w, http.StatusInternalServerError, errBody("internal error"))
+	}
+}
+
+func (a *API) reanalyze(rz Reanalyzer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		var body struct{ By string }
+		json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body)
+		err := rz.Reanalyze(r.Context(), id)
+		switch {
+		case err == nil:
+			a.recordAdmin(r.Context(), body.By, "reanalyze", id, "", "ok")
+			writeJSON(w, http.StatusOK, map[string]string{"result": "queued"})
+		case errors.Is(err, store.ErrNotFound):
+			a.recordAdmin(r.Context(), body.By, "reanalyze", id, "", "notfound")
+			writeJSON(w, http.StatusNotFound, errBody("not found"))
+		case errors.Is(err, store.ErrConflict):
+			a.recordAdmin(r.Context(), body.By, "reanalyze", id, "", "conflict")
+			writeJSON(w, http.StatusConflict, errBody("only ERROR attachments can be re-analyzed"))
+		default:
+			a.recordAdmin(r.Context(), body.By, "reanalyze", id, "", "error")
+			a.log.Error("internalapi: reanalyze", "attachment", id, "err", err)
+			writeJSON(w, http.StatusInternalServerError, errBody("internal error"))
+		}
 	}
 }
 

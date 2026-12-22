@@ -87,12 +87,64 @@ func (s *Memory) SetVerdict(_ context.Context, id string, st model.Status, threa
 	if !ok {
 		return ErrNotFound
 	}
-	if a.Status != model.StatusPending {
+	lateOK := a.Status == model.StatusError && a.TimedOut &&
+		(st == model.StatusClean || st == model.StatusMalicious)
+	if a.Status != model.StatusPending && !lateOK {
 		return ErrConflict
 	}
 	a.Status, a.ThreatName, a.VerdictDetail = st, threat, detail
+	a.AnalyzedAt, a.UpdatedAt, a.TimedOut = &at, at, false
+	return nil
+}
+
+func (s *Memory) MarkTimedOut(_ context.Context, id string, detail json.RawMessage, at time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.atts[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if a.Status != model.StatusPending {
+		return ErrConflict
+	}
+	a.Status, a.ThreatName, a.VerdictDetail, a.TimedOut = model.StatusError, TimeoutThreat, detail, true
 	a.AnalyzedAt, a.UpdatedAt = &at, at
 	return nil
+}
+
+func (s *Memory) MarkPicked(_ context.Context, id string, at time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if a, ok := s.atts[id]; ok && a.Status == model.StatusPending && (a.PickedAt == nil || a.PickedAt.Before(at)) {
+		a.PickedAt = &at
+	}
+	return nil
+}
+
+func (s *Memory) Reanalyze(_ context.Context, id string, at time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.atts[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if a.Status != model.StatusError {
+		return ErrConflict
+	}
+	a.Status, a.ThreatName, a.VerdictDetail, a.AnalyzedAt = model.StatusPending, "", nil, nil
+	a.Attempts, a.QueuedAt, a.PickedAt, a.TimedOut, a.UpdatedAt = 1, at, nil, false, at
+	return nil
+}
+
+// isReused reports whether detail marks a reused verdict (a JSON object with
+// a "reused_from" key).
+func isReused(detail json.RawMessage) bool {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(detail, &m) != nil {
+		return false
+	}
+	_, ok := m[ReusedFromKey]
+	return ok
 }
 
 func (s *Memory) FindReusableVerdict(_ context.Context, sha string, since time.Time) (*model.Attachment, error) {
@@ -103,7 +155,7 @@ func (s *Memory) FindReusableVerdict(_ context.Context, sha string, since time.T
 		if a.SHA256 != sha || a.AnalyzedAt == nil || a.AnalyzedAt.Before(since) {
 			continue
 		}
-		if a.Status != model.StatusClean && a.Status != model.StatusMalicious {
+		if a.Status != model.StatusClean && a.Status != model.StatusMalicious || isReused(a.VerdictDetail) {
 			continue
 		}
 		if best == nil || a.AnalyzedAt.After(*best.AnalyzedAt) {
@@ -163,7 +215,8 @@ func (s *Memory) ListStalePending(_ context.Context, olderThan time.Time, limit 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.list(limit, func(a *model.Attachment) bool {
-		return a.Status == model.StatusPending && a.QueuedAt.Before(olderThan)
+		return a.Status == model.StatusPending && a.QueuedAt.Before(olderThan) &&
+			(a.PickedAt == nil || a.PickedAt.Before(olderThan))
 	}), nil
 }
 

@@ -500,6 +500,9 @@ func run(cfgPath, components string, log *slog.Logger) error {
 	// ---- internal API for the analyzer ----
 	if enabled["api"] && cfg.InternalAPI.Listen != "" {
 		api := internalapi.New(st, obj, svc, cfg.InternalAPI.Token, log)
+		if cfg.InternalAPI.AdminToken != "" {
+			api.EnableAttachmentAdmin(cfg.InternalAPI.AdminToken)
+		}
 		if outSvc != nil && cfg.InternalAPI.AdminToken != "" {
 			api.EnableDLPAdmin(cfg.InternalAPI.AdminToken, outSvc)
 		}

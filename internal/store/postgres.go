@@ -223,7 +223,7 @@ func nullJSON(b json.RawMessage) any {
 
 const attachmentCols = `id, message_id, filename, content_type, size, sha256, storage_key, token_hash,
 	status, threat_name, verdict_detail, attempts, created_at, updated_at, queued_at, analyzed_at,
-	expires_at, download_count, last_downloaded_at`
+	expires_at, download_count, last_downloaded_at, picked_at, timed_out`
 
 func scanAttachment(row pgx.Row) (*model.Attachment, error) {
 	var a model.Attachment
@@ -231,7 +231,7 @@ func scanAttachment(row pgx.Row) (*model.Attachment, error) {
 	var detail []byte
 	err := row.Scan(&a.ID, &a.MessageID, &a.Filename, &a.ContentType, &a.Size, &a.SHA256, &a.StorageKey,
 		&a.TokenHash, &status, &a.ThreatName, &detail, &a.Attempts, &a.CreatedAt, &a.UpdatedAt,
-		&a.QueuedAt, &a.AnalyzedAt, &a.ExpiresAt, &a.DownloadCount, &a.LastDownloadedAt)
+		&a.QueuedAt, &a.AnalyzedAt, &a.ExpiresAt, &a.DownloadCount, &a.LastDownloadedAt, &a.PickedAt, &a.TimedOut)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -271,9 +271,14 @@ func (p *Postgres) GetAttachmentByTokenHash(ctx context.Context, h string) (*mod
 }
 
 func (p *Postgres) SetVerdict(ctx context.Context, id string, st model.Status, threat string, detail json.RawMessage, at time.Time) error {
+	// PENDING -> any final status; ERROR(timeout) -> CLEAN/MALICIOUS so that a
+	// verdict arriving after the janitor gave up is not lost. CLEAN/MALICIOUS
+	// and analyzer-reported ERROR stay immutable.
 	tag, err := p.pool.Exec(ctx, `UPDATE attachments
-		SET status=$2, threat_name=$3, verdict_detail=$4, analyzed_at=$5, updated_at=$5
-		WHERE id=$1 AND status='PENDING'`, id, string(st), threat, nullJSON(detail), at)
+		SET status=$2, threat_name=$3, verdict_detail=$4, analyzed_at=$5, updated_at=$5, timed_out=false
+		WHERE id=$1 AND (status='PENDING'
+		     OR (status='ERROR' AND timed_out AND $2 IN ('CLEAN','MALICIOUS')))`,
+		id, string(st), threat, nullJSON(detail), at)
 	if err != nil {
 		return err
 	}
@@ -289,7 +294,48 @@ func (p *Postgres) SetVerdict(ctx context.Context, id string, st model.Status, t
 func (p *Postgres) FindReusableVerdict(ctx context.Context, sha string, since time.Time) (*model.Attachment, error) {
 	return scanAttachment(p.pool.QueryRow(ctx, `SELECT `+attachmentCols+` FROM attachments
 		WHERE sha256=$1 AND analyzed_at >= $2 AND status IN ('CLEAN','MALICIOUS')
+		  AND NOT COALESCE(jsonb_typeof(verdict_detail) = 'object'
+		                   AND verdict_detail ? 'reused_from', false)
 		ORDER BY analyzed_at DESC LIMIT 1`, sha, since))
+}
+
+func (p *Postgres) MarkTimedOut(ctx context.Context, id string, detail json.RawMessage, at time.Time) error {
+	tag, err := p.pool.Exec(ctx, `UPDATE attachments
+		SET status='ERROR', threat_name=$2, verdict_detail=$3, analyzed_at=$4, updated_at=$4, timed_out=true
+		WHERE id=$1 AND status='PENDING'`, id, TimeoutThreat, nullJSON(detail), at)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		if _, err := p.GetAttachment(ctx, id); err != nil {
+			return err
+		}
+		return ErrConflict
+	}
+	return nil
+}
+
+func (p *Postgres) MarkPicked(ctx context.Context, id string, at time.Time) error {
+	_, err := p.pool.Exec(ctx, `UPDATE attachments SET picked_at=$2
+		WHERE id=$1 AND status='PENDING' AND (picked_at IS NULL OR picked_at < $2)`, id, at)
+	return err
+}
+
+func (p *Postgres) Reanalyze(ctx context.Context, id string, at time.Time) error {
+	tag, err := p.pool.Exec(ctx, `UPDATE attachments
+		SET status='PENDING', threat_name='', verdict_detail=NULL, analyzed_at=NULL, attempts=1,
+		    queued_at=$2, picked_at=NULL, timed_out=false, updated_at=$2
+		WHERE id=$1 AND status='ERROR'`, id, at)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		if _, err := p.GetAttachment(ctx, id); err != nil {
+			return err
+		}
+		return ErrConflict
+	}
+	return nil
 }
 
 func (p *Postgres) MarkRequeued(ctx context.Context, id string, queuedAt, at time.Time) error {
@@ -336,7 +382,8 @@ func (p *Postgres) GetMessage(ctx context.Context, id string) (*model.Message, e
 
 func (p *Postgres) ListStalePending(ctx context.Context, olderThan time.Time, limit int) ([]*model.Attachment, error) {
 	return p.queryAttachments(ctx, `SELECT `+attachmentCols+` FROM attachments
-		WHERE status='PENDING' AND queued_at < $1 ORDER BY queued_at LIMIT $2`, olderThan, limit)
+		WHERE status='PENDING' AND queued_at < $1 AND (picked_at IS NULL OR picked_at < $1)
+		ORDER BY queued_at LIMIT $2`, olderThan, limit)
 }
 
 func (p *Postgres) ListExpired(ctx context.Context, now time.Time, limit int) ([]*model.Attachment, error) {

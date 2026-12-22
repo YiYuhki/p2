@@ -23,6 +23,15 @@ secmail ──LPUSH job──▶ Redis  secmail:jobs:high / secmail:jobs:normal
 작업 유실을 막으려면 `BLMOVE ... secmail:jobs:processing` 패턴을 권장합니다
 (유실되더라도 secmail의 janitor가 `analysis.timeout` 후 재큐잉하고, `max_attempts` 초과 시 `ERROR`로 막습니다).
 
+- 타임아웃은 `queued_at` 과 **`picked_at`** 중 늦은 시각부터 잽니다. `picked_at` 은 분석기가
+  `GET /internal/v1/attachments/{id}/content` 로 내용을 받아갈 때 기록되므로(하트비트), 이 API로
+  내용을 받는 분석기는 처리 중인 작업이 재큐잉되지 않습니다. 오래 걸리는 분석이면 같은 요청을 다시 보내
+  하트비트를 갱신할 수 있습니다.
+- 재큐잉된 작업은 `attempt` 가 증가합니다. 같은 첨부에 대한 중복 작업은 최대 `max_attempts` 개로
+  제한되며, 어느 attempt 의 판정이든 먼저 도착한 것이 반영되고 나머지는 409/무시됩니다.
+- 타임아웃으로 `ERROR` 가 된 첨부(threat `analysis timeout`)에 나중에 `CLEAN`/`MALICIOUS` 판정이
+  도착하면 **그대로 반영**됩니다(백로그 때문에 정상 첨부가 영구 차단되지 않도록).
+
 ### Job JSON
 
 ```json
@@ -97,7 +106,17 @@ PENDING ──CLEAN──────▶ 다운로드 허용
         ──ERROR──────▶ 차단 (fail-closed)
         ──timeout × max_attempts──▶ ERROR
 (any)   ──link_ttl 경과──▶ EXPIRED (오브젝트 삭제)
+ERROR(timeout) ──CLEAN/MALICIOUS──▶ 늦게 도착한 판정 반영
+ERROR    ──관리자 재분석──▶ PENDING (attempt 1부터 다시 큐잉)
 ```
 
-판정은 한 번만 반영됩니다 (`PENDING` 에서만 전이). 참고 구현: `cmd/mock-analyzer`(EICAR 대역).
+판정은 한 번만 반영됩니다 (`PENDING` 에서만 전이, 예외: janitor 타임아웃으로 인한 `ERROR` 는
+늦게 온 `CLEAN`/`MALICIOUS` 로 바뀔 수 있음). 분석기가 보고한 `ERROR` 와 `CLEAN`/`MALICIOUS` 는 최종입니다.
+
+관리자 재분석: `internal_api.admin_token` 이 설정되면
+`POST /internal/v1/attachments/{id}/reanalyze` (`Authorization: Bearer <admin_token>`, 본문 선택
+`{"by":"sec@example.com"}`)로 `ERROR` 첨부를 다시 `PENDING` 으로 돌려 재큐잉합니다(200). `ERROR` 가
+아니면 409, 없으면 404. 실행 기록은 관리자 감사 로그(`/internal/v1/dlp/audit`, action `reanalyze`)에 남습니다.
+
+참고 구현: `cmd/mock-analyzer`(EICAR 대역).
 실제 구현: [`analyzer/`](../analyzer/) — malengine(`../../p1`) 엔진을 라이브러리로 임베드한 분석 워커.
