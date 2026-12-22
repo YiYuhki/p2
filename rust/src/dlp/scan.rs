@@ -3020,6 +3020,51 @@ mod r2_tests {
         }
     }
 
+    /// uuencode variants Thunderbird decodes ("rrn 900101-1234567" as
+    /// a.txt): a blank line after "begin", trailing characters on the first
+    /// data line, a zero-length line right after "begin". yEnc without
+    /// line=/size= and BinHex are reported as uninspectable.
+    #[test]
+    fn lenient_uuencode_variants_are_decoded() {
+        const DATA: &str = "2<G)N(#DP,#$P,2TQ,C,T-38W";
+        for (label, block) in [
+            (
+                "blank line",
+                format!("begin 644 a.txt\r\n\r\n{DATA}\r\n`\r\nend\r\n"),
+            ),
+            (
+                "trailing",
+                format!("begin 644 a.txt\r\n{DATA} x\r\n`\r\nend\r\n"),
+            ),
+            (
+                "zero-length",
+                format!("begin 644 a.txt\r\n`\r\n{DATA}\r\n`\r\nend\r\n"),
+            ),
+            ("no end", format!("begin 644 a.txt\r\n\r\n{DATA}\r\n")),
+        ] {
+            let body = format!("Content-Type: text/plain\r\n\r\nsee\r\n{block}");
+            assert_rrn(label, body.as_bytes());
+        }
+        for body in [
+            "=ybegin size=18 name=a.txt\r\nxx\r\n=yend size=18\r\n",
+            "=ybegin line=128 name=a.txt\r\nxx\r\n=yend size=18\r\n",
+            "(This file must be converted with BinHex 4.0)\r\n:abc:\r\n",
+        ] {
+            let raw = format!("Content-Type: text/plain\r\n\r\nsee\r\n{body}");
+            let r = s().scan_message(raw.as_bytes());
+            assert!(
+                r.uninspectable.iter().any(|u| u.contains("yEnc/BinHex")),
+                "{body:?}: {:?}",
+                r.uninspectable
+            );
+        }
+        // Prose: the text is scanned as text.
+        assert_rrn(
+            "prose",
+            b"Content-Type: text/plain\r\n\r\nbegin 644 lines of text\r\nrrn 900101-1234567\r\n",
+        );
+    }
+
     /// Charsets whose decode hides ASCII data: WHATWG "replacement"
     /// labels (one U+FFFD) and UTF-16 declared on ASCII (CJK garbage).
     const HIDING_CHARSETS: &[&str] = &[

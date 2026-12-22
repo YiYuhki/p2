@@ -61,7 +61,7 @@
 
 **format=flowed**: `text/plain; format=flowed` 본문·파트는 RFC 3676에 따라 소프트 줄바꿈을 이은 해석도 검사합니다(`delsp=yes`면 줄 끝 공백 삭제, 인용 깊이별로 결합).
 
-**uuencode / yEnc**: `Content-Transfer-Encoding: x-uuencode`(`x-uue`, `uuencode`)는 디코딩하고 `begin` 줄의 이름을 파일명으로 씁니다. 텍스트 본문·텍스트 첨부 안의 uuencode(`begin MODE 이름` + 데이터 줄) 블록과 yEnc(`=ybegin ... size= name=`) 블록도 디코딩해 그 이름의 첨부 파일처럼 검사합니다. 수신 메일에서는 Thunderbird 등이 이런 블록을 첨부로 보여 주지만 분리할 수 없으므로, 남는 텍스트 파트에 유효한 블록이 있으면 **메일 전체를 격리**합니다("begin"이라는 단어만 있는 평범한 글은 해당 없음).
+**uuencode / yEnc / BinHex**: `Content-Transfer-Encoding: x-uuencode`(`x-uue`, `uuencode`)는 디코딩하고 `begin` 줄의 이름을 파일명으로 씁니다. 텍스트 본문·텍스트 첨부 안의 블록은 Thunderbird와 같이 **시작 줄만으로** 인식합니다: uuencode는 `begin ` + 8진수 3~4자리 + 공백 + 이름, yEnc는 `=ybegin `으로 시작하고 `name=`이 있는 줄(Thunderbird가 요구하는 `line=`/`size=`는 없어도 됨), BinHex는 `(This file must be converted with BinHex`로 시작하는 줄입니다. uuencode 데이터는 Thunderbird 디코더처럼 관대하게 디코딩합니다(빈 줄 건너뜀, 길이 문자가 말하는 바이트만 읽고 뒤의 문자는 무시, 문자 범위 검사 없음, 길이 0 줄도 블록을 끝내지 않음; 블록은 공백·탭·`end`(대소문자 무관)로 시작하는 줄이나 다음 시작 줄에서 끝남). 디코딩한 uuencode/yEnc 파일은 그 이름의 첨부 파일처럼 검사하고, BinHex 블록은 디코딩하지 않고 **검사 불가**로 보고합니다. 수신 메일에서는 Thunderbird 등이 이런 블록을 첨부로 보여 주지만 분리할 수 없으므로, 남는 텍스트 파트에 시작 줄이 있으면 **메일 전체를 격리**하고 배너에 그 이유(본문에 인코딩된 첨부파일 포함)를 적습니다. "begin"이라는 단어만 있는 평범한 글은 해당 없고, `begin 644 lines of text`처럼 이름이 확장자 없는 여러 단어이면 바로 뒤(빈 줄 제외)에 uuencode 데이터 줄이 있을 때만 인식합니다.
 
 다음 파일은 내용을 볼 수 없으므로 **검사 불가**로 보고되고, `actions.uninspectable` 정책이 적용됩니다.
 - 암호화된 zip 항목

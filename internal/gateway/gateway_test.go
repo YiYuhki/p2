@@ -1405,3 +1405,70 @@ func TestUUEncodedBodyFileQuarantinesWhole(t *testing.T) {
 		t.Fatalf("ordinary text: quarantined %d\n%s", len(got), out)
 	}
 }
+
+// relayedText is the decoded text of every leaf of a relayed message.
+func relayedText(t *testing.T, out []byte) string {
+	t.Helper()
+	root, err := mimeproc.Parse(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	var walk func(p *mimeproc.Part)
+	walk = func(p *mimeproc.Part) {
+		if p.IsMultipart() {
+			for _, c := range p.Children {
+				walk(c)
+			}
+			return
+		}
+		b.Write(p.DecodeBody())
+	}
+	walk(root)
+	return b.String()
+}
+
+// The uuencode variants Thunderbird still shows as attachments (blank line
+// after "begin", trailing characters, a zero-length line), yEnc without
+// line=/size= and a BinHex block quarantine the whole message, and the
+// banner says why (not the generic "cannot parse" notice).
+func TestLenientEncodedBodyFileQuarantinesWhole(t *testing.T) {
+	var got []*mimeproc.Extracted
+	proc := NewProcessor(capQ{&got}, ProcessorOptions{Hostname: "gw.example.com", GatewayID: "gw", LinkTTL: time.Hour},
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	env := Envelope{MailFrom: "a@ext.org", RcptTo: []string{"u@example.com"}, RemoteAddr: "192.0.2.1:25"}
+	const data = "13%J0``,````$````__\\``+@`\r\n"
+	for _, body := range []string{
+		"begin 644 invoice.exe\r\n\r\n" + data + "`\r\nend\r\n",
+		"begin 644 invoice.exe\r\n13%J0``,````$````__\\``+@` x\r\n`\r\nend\r\n",
+		"begin 644 invoice.exe\r\n`\r\n" + data + "end\r\n",
+		"=ybegin size=4 name=invoice.exe\r\nwv\x9a\xba\r\n=yend size=4\r\n",
+		"(This file must be converted with BinHex 4.0)\r\n:$f*TEQKPH#jdCA0d,R0TG!:\r\n",
+	} {
+		got = nil
+		raw := "From: a@ext.org\r\nTo: u@example.com\r\nSubject: hi\r\nContent-Type: text/plain\r\n\r\nsee below\r\n\r\n" + body
+		out, err := proc.Process(context.Background(), env, []byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Filename != "original-message.eml" {
+			t.Fatalf("%q: whole message must be quarantined, got %d", body, len(got))
+		}
+		text := relayedText(t, out)
+		if strings.Contains(text, "see below") {
+			t.Errorf("%q: original text relayed", body)
+		}
+		if !strings.Contains(text, noticeEmbeddedFile) || strings.Contains(text, noticeUnparsable) {
+			t.Errorf("%q: wrong notice:\n%s", body, text)
+		}
+	}
+	// An unparsable message keeps the generic notice.
+	got = nil
+	out, err := proc.Process(context.Background(), env, []byte("From: a@ext.org\r\nTo: u@example.com\r\nContent-Type: text/plain\r\nContent-Type: text/html\r\n\r\nhi\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text := relayedText(t, out); len(got) != 1 || !strings.Contains(text, noticeUnparsable) {
+		t.Errorf("generic notice missing (%d):\n%s", len(got), text)
+	}
+}

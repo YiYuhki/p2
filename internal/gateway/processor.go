@@ -135,10 +135,11 @@ func (p *Processor) Process(ctx context.Context, env Envelope, raw []byte) ([]by
 		return p.quarantineWhole(ctx, log, env, queueID, raw, auth)
 	}
 	if errors.Is(err, mimeproc.ErrEmbeddedFile) {
-		// A uuencoded/yEnc block in a text body is shown as an attachment
-		// by clients such as Thunderbird, but cannot be detached here.
-		log.Warn("text part embeds a uuencoded or yEnc file, quarantining entire message")
-		return p.quarantineWhole(ctx, log, env, queueID, raw, auth)
+		// A uuencoded/yEnc/BinHex block in a text body is shown as an
+		// attachment by clients such as Thunderbird, but cannot be
+		// detached here.
+		log.Warn("text part embeds a uuencoded, yEnc or BinHex file, quarantining entire message")
+		return p.quarantineWholeWith(ctx, log, env, queueID, raw, auth, noticeEmbeddedFile)
 	}
 	if err != nil {
 		log.Error("extract failed", "err", err)
@@ -157,16 +158,27 @@ func (p *Processor) Process(ctx context.Context, env Envelope, raw []byte) ([]by
 		len(res.Attachments) > 0 || res.SignatureRemoved)
 }
 
+// Banner notices for whole-message quarantine.
+const (
+	noticeUnparsable   = "원본 메일의 구조를 해석할 수 없어 메일 전체를 첨부파일로 보관했습니다."
+	noticeEmbeddedFile = "본문에 uuencode/yEnc/BinHex로 인코딩된 첨부파일이 포함되어 있어 메일 전체를 첨부파일로 보관했습니다."
+)
+
 // quarantineWhole stores the original message as one attachment and relays
 // a banner-only message in its place.
 func (p *Processor) quarantineWhole(ctx context.Context, log *slog.Logger, env Envelope, queueID string, raw []byte, auth authResult) ([]byte, error) {
+	return p.quarantineWholeWith(ctx, log, env, queueID, raw, auth, noticeUnparsable)
+}
+
+// quarantineWholeWith is quarantineWhole with the banner notice given.
+func (p *Processor) quarantineWholeWith(ctx context.Context, log *slog.Logger, env Envelope, queueID string, raw []byte, auth authResult, notice string) ([]byte, error) {
 	root, err := p.wholeMessageFallback(raw)
 	if err != nil {
 		return nil, errMalformed
 	}
 	return p.finish(ctx, log, env, queueID, root, []*mimeproc.Extracted{{
 		Filename: "original-message.eml", ContentType: "message/rfc822", Data: raw,
-	}}, "원본 메일의 구조를 해석할 수 없어 메일 전체를 첨부파일로 보관했습니다.", auth, true)
+	}}, notice, auth, true)
 }
 
 func (p *Processor) finish(ctx context.Context, log *slog.Logger, env Envelope, queueID string, root *mimeproc.Part,

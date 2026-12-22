@@ -812,6 +812,10 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 					fname := mimeproc.SanitizeFilename(f.Name)
 					s.scanFile(rep, st, prefix+"본문 내장 첨부 "+fname, fname, "", nil, f.Data)
 				}
+				if mimeproc.HasBinHex(body) {
+					// Shown as an attachment by Thunderbird, not decoded here.
+					rep.Uninspectable = append(rep.Uninspectable, prefix+"본문: BinHex로 인코딩된 파일이 포함되어 검사할 수 없음")
+				}
 			}
 		case strings.HasPrefix(mt, "message/") && isMessageData(p.DecodeBody()):
 			if !s.opts.ScanAttachments {

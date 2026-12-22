@@ -1305,11 +1305,17 @@ pub(crate) struct UuBlock {
     pub(crate) data: Vec<u8>,
 }
 
-/// Finds uuencoded blocks ("begin <mode> <name>" … "end") in `data`; returns
-/// the text with the blocks removed, the decoded files (at most `max`) and,
-/// when there are more, the raw remainder of `data` from the first block
-/// beyond `max` onwards (undecoded). A block without its "end" line runs to
-/// the end of the text.
+/// Finds uuencoded blocks in `data` the way Thunderbird does
+/// (mimeunty.cpp, mimeenc.cpp); returns the text with the blocks removed,
+/// the decoded files (at most `max`) and, when there are more, the raw
+/// remainder of `data` from the first block beyond `max` onwards
+/// (undecoded). A block opens at a begin line alone (see [`uu_begin`]):
+/// "begin", three or four octal digits, a space and a name (possibly
+/// empty), whatever follows. A prose-like name ("begin 644 lines of text")
+/// needs a data line after it, and the short modes other decoders accept
+/// a data line and an "end" line. The block runs to an end line (see
+/// [`uu_end_line`]), the next begin line or the end of the text; its lines
+/// are decoded leniently (see [`uu_decode_line`]). A file may be empty.
 pub(crate) fn split_uuencode(data: &[u8], max: usize) -> (Vec<u8>, Vec<UuBlock>, Option<Vec<u8>>) {
     let mut rest: Vec<u8> = Vec::new();
     let mut blocks: Vec<UuBlock> = Vec::new();
@@ -1317,50 +1323,66 @@ pub(crate) fn split_uuencode(data: &[u8], max: usize) -> (Vec<u8>, Vec<UuBlock>,
         return (data.to_vec(), blocks, None);
     }
     let mut cur: Option<UuBlock> = None;
-    let mut done = false; // data lines ended (zero-length line seen)
     let mut off = 0;
     let lines: Vec<&[u8]> = data.split_inclusive(|&b| b == b'\n').collect();
-    // end_after[i]: an "end" line exists at or after line i (one O(n) pass,
-    // so the short-mode check below stays linear).
+    // end_after[i]: an "end" line exists at or after line i; next_text[i]:
+    // the first non-blank line at or after line i (one O(n) pass each, so
+    // the checks below stay linear).
     let mut end_after = vec![false; lines.len() + 1];
+    let mut next_text = vec![lines.len(); lines.len() + 1];
     for i in (0..lines.len()).rev() {
-        end_after[i] = end_after[i + 1] || trim_eol(lines[i]).trim_ascii() == b"end";
+        let t = trim_eol(lines[i]);
+        end_after[i] = end_after[i + 1] || t.trim_ascii() == b"end";
+        next_text[i] = if t.is_empty() { next_text[i + 1] } else { i };
     }
     for (li, &line) in lines.iter().enumerate() {
         let start = off;
         off += line.len();
         let t = trim_eol(line);
-        match cur.as_mut() {
-            None => {
+        let begin = uu_begin(t).filter(|name| {
+            let mode = uu_mode_len(t);
+            if !(3..=6).contains(&mode) {
                 // A short (1-2 digit) mode is only a uuencode header when a
-                // well-formed data line follows, so prose such as
-                // "begin 1 month later" is left alone.
-                let begin = uu_begin(t).filter(|_| {
-                    uu_mode_len(t) >= 3
-                        || (lines
-                            .get(li + 1)
-                            .map(|n| uu_data_line(trim_eol(n)))
-                            .unwrap_or(false)
-                            && end_after[li + 1])
-                });
-                if let Some(name) = begin {
-                    if blocks.len() >= max {
-                        return (rest, blocks, Some(data[start..].to_vec()));
-                    }
-                    cur = Some(UuBlock {
-                        name,
-                        data: Vec::new(),
-                    });
-                    done = false;
-                } else {
-                    rest.extend_from_slice(line);
-                }
+                // well-formed data line follows, so prose such as "begin 1
+                // month later" is left alone.
+                lines
+                    .get(li + 1)
+                    .map(|n| uu_data_line(trim_eol(n)))
+                    .unwrap_or(false)
+                    && end_after[li + 1]
+            } else if uu_prose_name(name) {
+                lines
+                    .get(next_text[li + 1])
+                    .map(|n| uu_plausible_data(trim_eol(n)))
+                    .unwrap_or(false)
+            } else {
+                true
             }
+        });
+        if let Some(name) = begin {
+            if let Some(b) = cur.take() {
+                blocks.push(b);
+            }
+            if blocks.len() >= max {
+                return (rest, blocks, Some(data[start..].to_vec()));
+            }
+            cur = Some(UuBlock {
+                name,
+                data: Vec::new(),
+            });
+            continue;
+        }
+        match cur.as_mut() {
+            None => rest.extend_from_slice(line),
             Some(b) => {
-                if t.trim_ascii() == b"end" {
+                if uu_end_line(t) {
+                    if t != b"end" {
+                        // Thunderbird hands the closing line to the decoder.
+                        uu_decode_line(t, &mut b.data);
+                    }
                     blocks.push(cur.take().unwrap());
-                } else if !done {
-                    done = !uu_line(t, &mut b.data);
+                } else {
+                    uu_decode_line(t, &mut b.data);
                 }
             }
         }
@@ -1400,16 +1422,43 @@ fn uu_data_line(t: &[u8]) -> bool {
     (2..=want + 2).contains(&t.len()) && t.iter().all(|&b| (b' '..=b'`').contains(&b))
 }
 
+/// Looks like uuencoded data, whatever its length: a non-zero length
+/// character and only characters in ' '..='`' (prose has lowercase
+/// letters).
+fn uu_plausible_data(t: &[u8]) -> bool {
+    t.len() >= 2
+        && t[0].wrapping_sub(b' ') & 63 != 0
+        && t.iter().all(|&b| (b' '..=b'`').contains(&b))
+}
+
+/// A begin-line name that reads like prose ("lines of text"): several
+/// words and no file extension.
+fn uu_prose_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.iter().any(|c| c.is_ascii_whitespace())
+        && !b
+            .windows(2)
+            .any(|w| w[0] == b'.' && w[1].is_ascii_alphanumeric())
+}
+
+/// A line that closes a uuencoded attachment in Thunderbird
+/// (MimeUntypedText_uu_end_line_p): one starting with a space, a tab or
+/// "end" in any case.
+fn uu_end_line(t: &[u8]) -> bool {
+    matches!(t.first(), Some(b' ' | b'\t'))
+        || t.get(..3).is_some_and(|p| p.eq_ignore_ascii_case(b"end"))
+}
+
 fn trim_eol(l: &[u8]) -> &[u8] {
     let l = l.strip_suffix(b"\n").unwrap_or(l);
     l.strip_suffix(b"\r").unwrap_or(l)
 }
 
-/// "begin 644 name" → name. Lenient like the decoders clients use: leading
-/// whitespace and an octal mode of three to six digits are accepted.
 /// Embedded binary encodings other than uuencode that mail clients render as
 /// attachments (yEnc, BinHex 4.0). Not decoded here: a text part carrying one
-/// is extracted whole.
+/// is extracted whole. At least as broad as Thunderbird: any "=ybegin " line
+/// with a name= (it also wants line= and size=), any line starting with
+/// "(This file must be converted with BinHex".
 pub(crate) fn has_other_binary_encoding(data: &[u8]) -> bool {
     data.split(|&b| b == b'\n').any(|line| {
         let t = line.trim_ascii_start();
@@ -1418,8 +1467,16 @@ pub(crate) fn has_other_binary_encoding(data: &[u8]) -> bool {
     })
 }
 
+/// "begin 644 name" → name. Thunderbird's form is "begin", three or four
+/// octal digits, a space and the name, which may be empty. Lenient like
+/// the decoders clients use: leading whitespace, tabs and an octal mode of
+/// one to six digits are accepted (see split_uuencode for the extra
+/// conditions on those).
 fn uu_begin(t: &[u8]) -> Option<String> {
-    let r = t.trim_ascii_start().strip_prefix(b"begin ")?;
+    let r = t.trim_ascii_start().strip_prefix(b"begin")?;
+    if !matches!(r.first(), Some(b' ' | b'\t')) {
+        return None;
+    }
     let r = r.trim_ascii_start();
     let sp = r.iter().position(|&b| b == b' ' || b == b'\t')?;
     let (mode, name) = (&r[..sp], &r[sp + 1..]);
@@ -1429,19 +1486,19 @@ fn uu_begin(t: &[u8]) -> Option<String> {
         return None;
     }
     let name = String::from_utf8_lossy(name).trim().to_string();
-    (!name.is_empty()).then_some(name)
+    (!name.is_empty() || (3..=4).contains(&mode.len())).then_some(name)
 }
 
-/// Decodes one uuencoded line into `out`; false at the terminating
-/// zero-length line.
-fn uu_line(t: &[u8], out: &mut Vec<u8>) -> bool {
+/// Decodes one uuencoded line into `out` as Thunderbird's decoder does
+/// (mimeenc.cpp mime_decode_uue_buffer): the length character says how
+/// many bytes (capped at what the line holds), characters beyond them are
+/// ignored, nothing is range-checked, and blank and zero-length lines add
+/// nothing.
+fn uu_decode_line(t: &[u8], out: &mut Vec<u8>) {
     let Some(&first) = t.first() else {
-        return true;
+        return;
     };
-    let n = (first.wrapping_sub(b' ') & 63) as usize;
-    if n == 0 {
-        return false;
-    }
+    let n = ((first.wrapping_sub(b' ') & 63) as usize).min((t.len() - 1) * 3 / 4);
     let v = |c: u8| c.wrapping_sub(b' ') & 63;
     let mut got = 0;
     for ch in t[1..].chunks(4) {
@@ -1459,7 +1516,6 @@ fn uu_line(t: &[u8], out: &mut Vec<u8>) -> bool {
             got += 1;
         }
     }
-    true
 }
 
 pub fn new_boundary() -> String {
@@ -4275,6 +4331,125 @@ mod r3_tests {
         let p = crate::mimeproc::parse(raw.as_bytes()).unwrap();
         assert!(p.attachments.len() <= MAX_ATTACHMENTS + 1);
         assert!(!p.uninspectable.is_empty());
+    }
+
+    /// "MZ\n" uuencoded ("#35H*") as the variants Thunderbird still decodes:
+    /// a blank line after "begin", trailing characters on the first data
+    /// line, a zero-length line right after "begin" (and a few more).
+    const UU_VARIANTS: &[(&str, &str)] = &[
+        (
+            "blank line",
+            "begin 644 invoice.exe\r\n\r\n#35H*\r\n`\r\nend\r\n",
+        ),
+        (
+            "trailing",
+            "begin 644 invoice.exe\r\n#35H* x\r\n`\r\nend\r\n",
+        ),
+        (
+            "zero-length",
+            "begin 644 invoice.exe\r\n`\r\n#35H*\r\nend\r\n",
+        ),
+        (
+            "blank+zero",
+            "begin 644 invoice.exe\r\n\r\n`\r\n\r\n#35H*\r\nend\r\n",
+        ),
+        ("lowercase", "begin 644 invoice.exe\r\n#35H*abc\r\nend\r\n"),
+        ("no end", "begin 0755 invoice.exe\r\n\r\n#35H*\r\n"),
+    ];
+
+    #[test]
+    fn uuencode_thunderbird_variants_are_extracted() {
+        for (label, block) in UU_VARIANTS {
+            let raw = format!(
+                "From: a@b.c\r\nContent-Type: text/plain\r\n\r\nsee below\r\n\r\n{block}bye\r\n"
+            );
+            let mut root = parse(raw.as_bytes());
+            let r = extract_with(&mut root, &Options::default(), &exe).unwrap();
+            assert_eq!(r.attachments.len(), 1, "{label}");
+            assert_eq!(r.attachments[0].filename, "invoice.exe", "{label}");
+            assert!(r.attachments[0].data.starts_with(b"MZ\n"), "{label}");
+            let out = String::from_utf8_lossy(&root.to_bytes()).into_owned();
+            assert!(
+                !out.contains("invoice.exe") && !out.contains("#35H*"),
+                "{label}: {out}"
+            );
+            assert!(out.contains("see below"), "{label}");
+            // A signed message carrying one is not passed through.
+            let sp = Options {
+                signed_passthrough: true,
+                ..Default::default()
+            };
+            let signed = format!("From: a@x\r\nContent-Type: multipart/signed; boundary=B; protocol=\"application/pgp-signature\"\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nsee\r\n{block}--B\r\nContent-Type: application/pgp-signature; name=signature.asc\r\nContent-Disposition: attachment; filename=signature.asc\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\niQEz\r\n-----END PGP SIGNATURE-----\r\n--B--\r\n");
+            let (n, s, _) = run(signed.as_bytes(), &sp);
+            assert!(
+                s.is_empty() && n.contains(&"invoice.exe".to_string()),
+                "{label}: {n:?} {s}"
+            );
+        }
+        // The begin line alone opens an attachment, whatever follows.
+        for body in [
+            "begin 644 invoice.exe\r\n",
+            "begin 644 invoice.exe\r\nhello there\r\n",
+            "begin 644 \r\n#35H*\r\nend\r\n",
+            "begin 644 my invoice.exe\r\n",
+            "begin 644 my invoice\r\n\r\nM35H*\r\n",
+        ] {
+            let raw = format!("From: a@b.c\r\nContent-Type: text/plain\r\n\r\nhi\r\n{body}");
+            let (n, _, _) = run(raw.as_bytes(), &Options::default());
+            assert_eq!(n.len(), 1, "{body:?}");
+        }
+        // Each block closes at its end line; text after it stays.
+        let raw = b"From: a@b.c\r\nContent-Type: text/plain\r\n\r\nbegin 644 a.exe\r\n#35H*\r\nend\r\nmiddle\r\nbegin 644 b.exe\r\n#35H*\r\n  closing line\r\nafter\r\n";
+        let (n, _, out) = run(raw, &Options::default());
+        assert_eq!(n, ["a.exe", "b.exe"]);
+        assert!(out.contains("middle") && out.contains("after") && !out.contains("closing"));
+    }
+
+    #[test]
+    fn yenc_binhex_thunderbird_variants_are_extracted() {
+        for body in [
+            "=ybegin size=2 name=evil.exe\r\nxx\r\n=yend size=2\r\n",
+            "=ybegin line=128 name=evil.exe\r\nxx\r\n=yend size=2\r\n",
+            "=ybegin line=128 size=2 name=\r\nxx\r\n=yend size=2\r\n",
+            "=ybegin part=1 line=128 size=2 name=evil.exe\r\nxx\r\n",
+            "(This file must be converted with BinHex 4.0)\r\n\r\n:abc:\r\n",
+            "(This file must be converted with BinHex 5.0)\r\n:abc:\r\n",
+        ] {
+            let raw = format!("From: a@b.c\r\nContent-Type: text/plain\r\n\r\nhi\r\n{body}");
+            let (n, _, out) = run(raw.as_bytes(), &Options::default());
+            assert_eq!(n.len(), 1, "{body:?}");
+            assert!(!out.contains("xx") && !out.contains(":abc:"), "{body:?}");
+            let dlp = crate::mimeproc::parse(raw.as_bytes()).unwrap();
+            assert!(
+                dlp.uninspectable.iter().any(|u| u.contains("yEnc/BinHex")),
+                "{body:?}: {:?}",
+                dlp.uninspectable
+            );
+        }
+    }
+
+    #[test]
+    fn prose_mentioning_begin_is_not_uuencode() {
+        for body in [
+            "We begin 644 tests tomorrow.\r\nThe end\r\n",
+            "begin 644 lines of text\r\nThis is just prose.\r\nend\r\n",
+            "begin 644 lines of text\r\n\r\nand more prose\r\n",
+            "begin 12 things to do\r\nfirst\r\n",
+            "begin 644\r\n",
+            "beginning 644 x\r\n",
+            "=ybegin of the story\r\n",
+            "Please note: (This file must be converted with BinHex 4.0)\r\n",
+        ] {
+            let raw = format!("From: a@b.c\r\nContent-Type: text/plain\r\n\r\n{body}");
+            let (n, _, out) = run(raw.as_bytes(), &Options::default());
+            assert!(n.is_empty(), "{body:?}: {n:?}");
+            assert_eq!(out.as_bytes(), raw.as_bytes(), "{body:?}");
+            let dlp = crate::mimeproc::parse(raw.as_bytes()).unwrap();
+            assert!(
+                dlp.attachments.is_empty() && dlp.uninspectable.is_empty(),
+                "{body:?}"
+            );
+        }
     }
 }
 

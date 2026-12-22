@@ -187,7 +187,64 @@ func TestUUEncodedFileScanned(t *testing.T) {
 		t.Errorf("uuencode in text attachment: %+v", rep.Findings)
 	}
 	// Ordinary text mentioning "begin" is not a file.
-	rep = scanMsg(t, "From: a@corp.example\r\nContent-Type: text/plain\r\n\r\nWe begin 644 tests now.\r\nbegin 600 x\r\nplain words\r\nend\r\n")
+	rep = scanMsg(t, "From: a@corp.example\r\nContent-Type: text/plain\r\n\r\nWe begin 644 tests now.\r\nbegin 600 lines of text\r\nplain words\r\nend\r\n")
+	if len(rep.Findings) != 0 || len(rep.Uninspectable) != 0 {
+		t.Errorf("ordinary text: %+v %v", rep.Findings, rep.Uninspectable)
+	}
+}
+
+// The uuencode variants Thunderbird decodes (a blank line after "begin",
+// trailing characters on the first data line, a zero-length line right
+// after "begin") are decoded and scanned too; yEnc lines without line= /
+// size= as well. A BinHex block is reported as uninspectable.
+func TestLenientEncodedFilesScanned(t *testing.T) {
+	csv := []byte("name,rrn\r\nkim,900101-1234567\r\n")
+	block := uuencodeForTest("list.csv", csv)
+	lines := strings.SplitAfter(block, "\r\n")
+	rest := strings.Join(lines[1:], "")
+	trailing := append([]string(nil), lines...)
+	trailing[1] = strings.TrimSuffix(trailing[1], "\r\n") + " x\r\n"
+	for name, body := range map[string]string{
+		"blank line":  lines[0] + "\r\n" + rest,
+		"trailing":    strings.Join(trailing, ""),
+		"zero-length": lines[0] + "`\r\n" + rest,
+	} {
+		raw := "From: a@corp.example\r\nContent-Type: text/plain\r\n\r\nsee below\r\n\r\n" + body
+		if rep := scanMsg(t, raw); !hasRRNAt(rep, "본문 내장 첨부 list.csv") {
+			t.Errorf("%s (body): %+v %v", name, rep.Findings, rep.Uninspectable)
+		}
+		if rep := scanMsg(t, attachment("text/plain; name=notes.txt", "", []byte("notes\r\n"+body))); !hasRRNAt(rep, "") {
+			t.Errorf("%s (text attachment): %+v %v", name, rep.Findings, rep.Uninspectable)
+		}
+	}
+	var y strings.Builder
+	for _, c := range csv {
+		e := c + 42
+		switch e {
+		case 0, '\n', '\r', '=':
+			y.WriteByte('=')
+			e += 64
+		}
+		y.WriteByte(e)
+	}
+	for _, begin := range []string{"=ybegin size=30 name=list.csv", "=ybegin line=128 name=list.csv"} {
+		raw := "From: a@corp.example\r\nContent-Type: text/plain\r\n\r\nsee below\r\n" + begin + "\r\n" + y.String() + "\r\n=yend size=30\r\n"
+		if rep := scanMsg(t, raw); !hasRRNAt(rep, "본문 내장 첨부 list.csv") {
+			t.Errorf("yEnc %q: %+v", begin, rep.Findings)
+		}
+	}
+	binhex := "(This file must be converted with BinHex 4.0)\r\n\r\n:$f*TEQKPH#jdCA0d,R0TG!:\r\n"
+	for _, raw := range []string{
+		"From: a@corp.example\r\nContent-Type: text/plain\r\n\r\nsee below\r\n" + binhex,
+		attachment("text/plain; name=notes.txt", "", []byte("notes\r\n"+binhex)),
+	} {
+		rep := scanMsg(t, raw)
+		if !strings.Contains(strings.Join(rep.Uninspectable, " "), "BinHex") {
+			t.Errorf("BinHex not reported: %v", rep.Uninspectable)
+		}
+	}
+	// Prose is left alone.
+	rep := scanMsg(t, "From: a@corp.example\r\nContent-Type: text/plain\r\n\r\nbegin 644 lines of text\r\nWe begin 644 tests.\r\nsee (This file must be converted with BinHex 4.0)\r\n")
 	if len(rep.Findings) != 0 || len(rep.Uninspectable) != 0 {
 		t.Errorf("ordinary text: %+v %v", rep.Findings, rep.Uninspectable)
 	}

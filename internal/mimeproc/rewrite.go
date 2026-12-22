@@ -48,10 +48,10 @@ var (
 	// the caller must quarantine the message as a whole.
 	ErrConflictingHeaders = errors.New("mimeproc: conflicting duplicate Content-* header fields")
 	// ErrEmbeddedFile means a text part that stays in the message embeds a
-	// uuencoded or yEnc file (see HasEncodedFile): clients such as
+	// uuencoded, yEnc or BinHex file (see HasEncodedFile): clients such as
 	// Thunderbird show it as an attachment the rewriter cannot detach, so
 	// the caller must quarantine the message as a whole.
-	ErrEmbeddedFile = errors.New("mimeproc: text part embeds a uuencoded or yEnc file")
+	ErrEmbeddedFile = errors.New("mimeproc: text part embeds a uuencoded, yEnc or BinHex file")
 )
 
 // Extracted is an attachment removed from the tree.
@@ -124,8 +124,8 @@ func Extract(root *Part, opts Options) (*Result, error) {
 }
 
 // embedsEncodedFile reports a text leaf that is not an attachment (it
-// stays in the message) whose decoded body embeds a uuencoded or yEnc
-// file. Attached messages are attachments themselves and not descended.
+// stays in the message) whose decoded body embeds a uuencoded, yEnc or
+// BinHex file. Attached messages are attachments themselves and not descended.
 func embedsEncodedFile(p *Part, opts Options) bool {
 	if p.IsMultipart() {
 		for _, c := range p.Children {

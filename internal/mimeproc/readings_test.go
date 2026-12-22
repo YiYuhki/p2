@@ -165,7 +165,7 @@ func TestEncodedFiles(t *testing.T) {
 	}
 	for _, s := range []string{
 		"We begin 644 tests tomorrow.\nThe end\n",
-		"begin 644 notes.txt\nThis is just prose that follows, nothing encoded.\nend\n",
+		"begin 644 lines of text\nThis is just prose that follows, nothing encoded.\nend\n",
 		"begin\nend\n",
 		"=ybegin of the story\n",
 	} {
@@ -199,5 +199,138 @@ func TestExtractEmbeddedEncodedFile(t *testing.T) {
 		strings.ReplaceAll(uuencode("evil.exe", exe), "\n", "\r\n")))
 	if p.Filename() != "evil.exe" || !hasExt(p.Filenames(), ".exe") || string(p.DecodeBody()) != string(exe) {
 		t.Errorf("x-uuencode: %q %q %q", p.Filename(), p.Filenames(), p.DecodeBody())
+	}
+}
+
+// uuVariants returns uuencode(name, data) as the three Thunderbird-lenient
+// variants a strict check missed: a blank line after "begin", trailing
+// characters on the first data line, and a zero-length line right after
+// "begin". Thunderbird decodes each to data.
+func uuVariants(name string, data []byte) map[string]string {
+	lines := strings.SplitAfter(uuencode(name, data), "\n")
+	with := func(i int, l string) string {
+		return strings.Join(lines[:i], "") + l + strings.Join(lines[i:], "")
+	}
+	trailing := append([]string(nil), lines...)
+	trailing[1] = strings.TrimSuffix(trailing[1], "\n") + " x\n"
+	return map[string]string{
+		"blank line":    with(1, "\n"),
+		"trailing":      strings.Join(trailing, ""),
+		"zero-length":   with(1, "`\n"),
+		"blank+zero":    with(1, "\n`\n\n"),
+		"no end line":   strings.TrimSuffix(with(1, "\n"), "`\nend\n"),
+		"END cut here":  strings.Replace(with(1, "\n"), "`\nend\n", "END------- Cut Here-----\n", 1),
+		"lowercase pad": strings.ReplaceAll(with(1, "\n"), "`", " "),
+	}
+}
+
+// A uuencode block is recognised by its begin line alone and decoded
+// leniently, as Thunderbird does (mimeunty.cpp / mimeenc.cpp).
+func TestUUEncodeThunderbirdLeniency(t *testing.T) {
+	exe := []byte("MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00\xb8" + strings.Repeat("payload ", 12))
+	for name, body := range uuVariants("invoice.exe", exe) {
+		fs := EncodedFiles([]byte("Hello,\n\n" + body + "\nbye\n"))
+		if len(fs) != 1 || fs[0].Name != "invoice.exe" || !strings.HasPrefix(string(fs[0].Data), string(exe)) {
+			t.Errorf("%s: %+v", name, fs)
+		}
+		raw := "From: a@b.c\r\nContent-Type: text/plain\r\n\r\nsee below\r\n\r\n" + strings.ReplaceAll(body, "\n", "\r\n")
+		if _, err := Extract(mustParse(t, []byte(raw)), Options{}); !errors.Is(err, ErrEmbeddedFile) {
+			t.Errorf("%s: want ErrEmbeddedFile, got %v", name, err)
+		}
+	}
+	// The begin line alone opens an attachment, whatever follows.
+	for _, s := range []string{
+		"begin 644 invoice.exe\n",
+		"begin 644 invoice.exe\nhello there\n",
+		"begin 0755 invoice.exe\r\n\r\n",
+		"begin 644 \n",                  // empty name
+		"begin 644 my invoice.exe\n",    // a name with spaces and an extension
+		"begin 644 my invoice\nM35H*\n", // prose-like name, but data follows
+	} {
+		if !HasEncodedFile([]byte(s)) {
+			t.Errorf("begin line not detected: %q", s)
+		}
+	}
+	// Data lines: the length character rules, trailing characters are
+	// ignored, out-of-range characters decode too.
+	if fs := EncodedFiles([]byte("begin 644 a\n#35H*trailing junk\n\n`\nend\n")); len(fs) != 1 || string(fs[0].Data) != "MZ\n" {
+		t.Errorf("trailing: %+v", fs)
+	}
+	if fs := EncodedFiles([]byte("begin 644 a\n#35h*\nend\n")); len(fs) != 1 || len(fs[0].Data) != 3 {
+		t.Errorf("no range check: %+v", fs)
+	}
+	// Several blocks, each closed by its end line.
+	if fs := EncodedFiles([]byte("begin 644 a.exe\n#35H*\nend\ntext\nbegin 644 b.exe\n\n#35H*\nend\n")); len(fs) != 2 || fs[1].Name != "b.exe" || string(fs[1].Data) != "MZ\n" {
+		t.Errorf("two blocks: %+v", fs)
+	}
+}
+
+// yEnc and BinHex blocks are recognised at least as broadly as Thunderbird
+// does.
+func TestYEncBinHexThunderbirdLeniency(t *testing.T) {
+	exe := []byte("MZ\x90\x00\x03\x00")
+	enc := strings.TrimPrefix(yencode("evil.exe", exe), "=ybegin line=128 size=9 name=evil.exe\n")
+	for _, begin := range []string{
+		"=ybegin line=128 size=6 name=evil.exe",
+		"=ybegin line=128 size=6 name=",
+		"=ybegin size=6 name=evil.exe",
+		"=ybegin line=128 name=evil.exe",
+		"=ybegin part=1 line=128 size=6 name=evil.exe",
+	} {
+		body := "see below\n" + begin + "\n" + enc
+		if !HasEncodedFile([]byte(body)) {
+			t.Errorf("yEnc not detected: %q", begin)
+		}
+		fs := EncodedFiles([]byte(body))
+		if len(fs) != 1 || string(fs[0].Data) != string(exe) {
+			t.Errorf("yEnc %q: %+v", begin, fs)
+		}
+		raw := "From: a@b.c\r\nContent-Type: text/plain\r\n\r\n" + strings.ReplaceAll(body, "\n", "\r\n")
+		if _, err := Extract(mustParse(t, []byte(raw)), Options{}); !errors.Is(err, ErrEmbeddedFile) {
+			t.Errorf("yEnc %q: want ErrEmbeddedFile, got %v", begin, err)
+		}
+	}
+	for _, body := range []string{
+		"(This file must be converted with BinHex 4.0)\r\n\r\n:$f*TEQKPH#jdCA0d,R0TG!\"6593e8dP8)3#3\"!%!N!-\r\n",
+		"hello\r\n(This file must be converted with BinHex 5.0)\r\n:abc:\r\n",
+	} {
+		if !HasBinHex([]byte(body)) || !HasEncodedFile([]byte(body)) {
+			t.Errorf("BinHex not detected: %q", body)
+		}
+		if fs := EncodedFiles([]byte(body)); len(fs) != 0 {
+			t.Errorf("BinHex decoded: %+v", fs)
+		}
+		raw := "From: a@b.c\r\nContent-Type: text/plain\r\n\r\n" + body
+		if _, err := Extract(mustParse(t, []byte(raw)), Options{}); !errors.Is(err, ErrEmbeddedFile) {
+			t.Errorf("BinHex: want ErrEmbeddedFile, got %v", err)
+		}
+	}
+}
+
+// Ordinary text mentioning "begin" (or BinHex) is not an encoded file.
+func TestBeginInProseIsNotEncodedFile(t *testing.T) {
+	for _, s := range []string{
+		"We begin 644 tests tomorrow.\nThe end\n",
+		"begin 644 lines of text\nThis is just prose that follows.\nend\n",
+		"begin 644 lines of text\n\nand more prose\n",
+		"begin 12 things to do\nfirst\n",
+		"begin 64 x\n",
+		"begin 77777 x\n",
+		"begin 644\n",
+		"begin 6448 x\n",
+		"beginning 644 x\n",
+		"  begin 644 x\n",
+		"=ybegin of the story\n",
+		"=ybegin line=128 size=6\n",
+		"Please note: (This file must be converted with BinHex 4.0)\n",
+		"This file must be converted with BinHex 4.0\n",
+	} {
+		if HasEncodedFile([]byte(s)) || len(EncodedFiles([]byte(s))) != 0 {
+			t.Errorf("ordinary text detected as an encoded file: %q", s)
+		}
+		raw := "From: a@b.c\r\nContent-Type: text/plain\r\n\r\n" + strings.ReplaceAll(s, "\n", "\r\n")
+		if _, err := Extract(mustParse(t, []byte(raw)), Options{}); err != nil {
+			t.Errorf("ordinary text %q: %v", s, err)
+		}
 	}
 }
