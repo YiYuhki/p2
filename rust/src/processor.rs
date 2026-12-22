@@ -251,7 +251,7 @@ impl MessageProcessor for InboundProcessor {
         let stripped = tokio::task::spawn_blocking(move || {
             strip_header_fields_opt(&shared, |name, value| {
                 name.starts_with("x-secmail-")
-                    || (name == "authentication-results" && auth_results_id(value) == id)
+                    || (name == "authentication-results" && claims_authserv_id(value, &id))
             })
         })
         .await
@@ -383,13 +383,71 @@ fn host_ip(remote: &str) -> Option<IpAddr> {
     r.trim_matches(|c| c == '[' || c == ']').parse().ok()
 }
 
-/// The authserv-id of an Authentication-Results value (first token, before
-/// any version number or ';'), lowercased.
+/// The authserv-id of an Authentication-Results value, lowercased. RFC 8601:
+/// `[CFWS] authserv-id [CFWS [version]] ";" ...`, where authserv-id is a token
+/// or a quoted-string and comments may nest.
 fn auth_results_id(v: &str) -> String {
-    let v = v.trim();
-    let v = v.split(';').next().unwrap_or("");
-    let v = v.split([' ', '\t']).next().unwrap_or("");
-    v.trim().to_ascii_lowercase()
+    let b = v.as_bytes();
+    let mut i = skip_cfws(b, 0);
+    if i < b.len() && b[i] == b'"' {
+        let mut out = Vec::new();
+        i += 1;
+        while i < b.len() && b[i] != b'"' {
+            if b[i] == b'\\' && i + 1 < b.len() {
+                i += 1;
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+        return String::from_utf8_lossy(&out).trim().to_ascii_lowercase();
+    }
+    let j = b[i..]
+        .iter()
+        .position(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n' | b'(' | b';'))
+        .map_or(b.len(), |p| i + p);
+    String::from_utf8_lossy(&b[i..j]).to_ascii_lowercase()
+}
+
+/// Skips folding white space and (nested) comments from `i`.
+fn skip_cfws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() {
+        match b[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'(' => {
+                let mut depth = 0usize;
+                while i < b.len() {
+                    match b[i] {
+                        b'\\' if i + 1 < b.len() => i += 1,
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            _ => return i,
+        }
+    }
+    i
+}
+
+/// Whether an Authentication-Results value claims to come from `id`: its
+/// parsed authserv-id is `id`, or (defensively, for downstream parsers that
+/// read comments or quotes differently) `id` appears anywhere before the
+/// first ';'.
+fn claims_authserv_id(v: &str, id: &str) -> bool {
+    auth_results_id(v) == id
+        || v.split(';')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains(id)
 }
 
 fn sanitize_header_value(s: &str) -> String {
@@ -542,6 +600,28 @@ fn structured_from_domains(value: &str) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn spoofed_authserv_id_behind_cfws_is_ours() {
+        for (v, want) in [
+            ("gw.corp.test; dkim=pass", "gw.corp.test"),
+            ("(c) gw.corp.test; dkim=pass", "gw.corp.test"),
+            ("\"gw.corp.test\"; dkim=pass", "gw.corp.test"),
+            ("gw.corp.test(c); dkim=pass", "gw.corp.test"),
+            ("(a (nested)) GW.corp.test 1 ; x", "gw.corp.test"),
+            ("other.host; dkim=fail", "other.host"),
+        ] {
+            assert_eq!(super::auth_results_id(v), want, "{v:?}");
+        }
+        assert!(super::claims_authserv_id(
+            "foo (gw.corp.test); dkim=pass",
+            "gw.corp.test"
+        ));
+        assert!(!super::claims_authserv_id(
+            "mx.other.example; dkim=pass header.d=gw.corp.test",
+            "gw.corp.test"
+        ));
+    }
     use super::*;
     use crate::dns::Static;
     use std::time::Duration;

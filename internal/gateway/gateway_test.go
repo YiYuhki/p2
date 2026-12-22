@@ -340,11 +340,15 @@ func TestSpoofedAuthResultsStripped(t *testing.T) {
 
 func TestAuthResultsID(t *testing.T) {
 	cases := map[string]string{
-		"gw.example.com; dkim=pass":  "gw.example.com",
-		"  GW.Example.com ; x":       "gw.example.com",
-		"gw.example.com 1; spf=pass": "gw.example.com",
-		"other.host; dkim=fail":      "other.host",
-		"gw.example.com":             "gw.example.com",
+		"gw.example.com; dkim=pass":       "gw.example.com",
+		"  GW.Example.com ; x":            "gw.example.com",
+		"gw.example.com 1; spf=pass":      "gw.example.com",
+		"other.host; dkim=fail":           "other.host",
+		"gw.example.com":                  "gw.example.com",
+		"(c) gw.example.com; dkim=pass":   "gw.example.com",
+		"\"gw.example.com\"; dkim=pass":   "gw.example.com",
+		"gw.example.com(c); dkim=pass":    "gw.example.com",
+		"(a (nested)) GW.example.com ; x": "gw.example.com",
 	}
 	for in, want := range cases {
 		if got := authResultsID(in); got != want {
@@ -1309,5 +1313,21 @@ func TestHeadersOnlyMessageBounded(t *testing.T) {
 		if !errors.As(err, &se) || se.Code != 550 {
 			t.Errorf("%s: enforce: %v, want 550", name, err)
 		}
+	}
+}
+
+// Spoofed results naming the gateway behind comments, quotes or trailing CFWS
+// are still claims of our authserv-id and must be stripped.
+func TestClaimsAuthservID(t *testing.T) {
+	for _, v := range []string{
+		"(x) gw.example.com; dkim=pass", "\"gw.example.com\"; dmarc=pass",
+		"gw.example.com(c); spf=pass", "foo (gw.example.com); dkim=pass",
+	} {
+		if !claimsAuthservID(v, "gw.example.com") {
+			t.Errorf("%q not treated as ours", v)
+		}
+	}
+	if claimsAuthservID("mx.other.example; dkim=pass header.d=gw.example.com", "gw.example.com") {
+		t.Error("a result that only mentions us after ';' is not ours")
 	}
 }

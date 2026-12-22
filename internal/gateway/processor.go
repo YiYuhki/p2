@@ -529,7 +529,7 @@ func stripSpoofedAuthResults(h *textproto.Header, authservID string) {
 	}
 	fields := h.Fields()
 	for fields.Next() {
-		if strings.EqualFold(fields.Key(), "Authentication-Results") && authResultsID(fields.Value()) == id {
+		if strings.EqualFold(fields.Key(), "Authentication-Results") && claimsAuthservID(fields.Value(), id) {
 			fields.Del()
 		}
 	}
@@ -538,14 +538,69 @@ func stripSpoofedAuthResults(h *textproto.Header, authservID string) {
 // authResultsID returns the lower-cased authserv-id of an Authentication-Results
 // value: the first token, before any version number or the first ';'.
 func authResultsID(v string) string {
-	v = strings.TrimSpace(v)
-	if i := strings.IndexByte(v, ';'); i >= 0 {
-		v = v[:i]
+	// RFC 8601: [CFWS] authserv-id [CFWS [version]] ";" ...; authserv-id is a
+	// token or a quoted-string. Comments may nest.
+	i := skipCFWS(v, 0)
+	if i < len(v) && v[i] == '"' {
+		var b strings.Builder
+		for i++; i < len(v) && v[i] != '"'; i++ {
+			if v[i] == '\\' && i+1 < len(v) {
+				i++
+			}
+			b.WriteByte(v[i])
+		}
+		return strings.ToLower(strings.TrimSpace(b.String()))
 	}
-	if i := strings.IndexAny(v, " \t"); i >= 0 { // drop optional version token
-		v = v[:i]
+	j := i
+	for j < len(v) && !strings.ContainsRune(" \t\r\n(;", rune(v[j])) {
+		j++
 	}
-	return strings.ToLower(strings.TrimSpace(v))
+	return strings.ToLower(v[i:j])
+}
+
+// skipCFWS skips folding white space and (nested) comments from i.
+func skipCFWS(v string, i int) int {
+	for i < len(v) {
+		switch c := v[i]; {
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n':
+			i++
+		case c == '(':
+			depth := 0
+			for ; i < len(v); i++ {
+				if v[i] == '\\' && i+1 < len(v) {
+					i++
+					continue
+				}
+				if v[i] == '(' {
+					depth++
+				} else if v[i] == ')' {
+					depth--
+					if depth == 0 {
+						i++
+						break
+					}
+				}
+			}
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// claimsAuthservID reports whether an Authentication-Results value claims to
+// come from id: its parsed authserv-id is id, or (defensively, for parsers
+// that read comments or quotes differently) id appears anywhere before the
+// first ';'.
+func claimsAuthservID(v, id string) bool {
+	if authResultsID(v) == id {
+		return true
+	}
+	head := v
+	if k := strings.IndexByte(head, ';'); k >= 0 {
+		head = head[:k]
+	}
+	return strings.Contains(strings.ToLower(head), id)
 }
 
 func renameHeader(h *textproto.Header, from, to string) {
