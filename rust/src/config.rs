@@ -364,6 +364,11 @@ pub struct Outbound {
 #[serde(default)]
 pub struct Dlp {
     pub scan_attachments: bool,
+    /// Longest one outbound message's DLP scan may take (default 60s; 0 =
+    /// the default). Past it the rest is unscanned and the message is
+    /// treated as incomplete (strictest configured action).
+    #[serde(deserialize_with = "dur::de_opt")]
+    pub scan_timeout: Duration,
     pub actions: DlpActions,
     pub notify_sender: bool,
     pub admins: Vec<String>,
@@ -424,6 +429,11 @@ impl Dlp {
                 })
                 .collect(),
             scan_attachments: self.scan_attachments,
+            scan_timeout: if self.scan_timeout.is_zero() {
+                crate::dlp::scan::DEFAULT_SCAN_TIMEOUT
+            } else {
+                self.scan_timeout
+            },
             combine_pii: self.combine_pii.unwrap_or(true),
             combine_min_pii: self.combine_min_pii,
             combine_bulk: self.combine_bulk,
@@ -720,6 +730,7 @@ impl Default for Dlp {
     fn default() -> Self {
         Dlp {
             scan_attachments: true,
+            scan_timeout: crate::dlp::scan::DEFAULT_SCAN_TIMEOUT,
             actions: DlpActions::default(),
             notify_sender: true,
             admins: vec![],
@@ -1347,13 +1358,14 @@ mod tests {
         let ob =
             "outbound: {enabled: true, allowed_clients: [10.0.0.1], next_hop: {addr: 'n:25'}}\n";
         let cfg = load_str(&format!(
-            "{BASE}{ob}dlp:\n  notify_from: d@a.com\n  admins: [s@a.com]\n  scan_attachments: false\n  disabled: [jwt]\n\
+            "{BASE}{ob}dlp:\n  notify_from: d@a.com\n  admins: [s@a.com]\n  scan_attachments: false\n  scan_timeout: 15s\n  disabled: [jwt]\n\
              \x20 min_counts: {{kr_mobile: 3}}\n  combine_pii: false\n  combine_min_pii: 3\n  combine_bulk: 50\n\
              \x20 rules:\n    - id: codename\n      name: 프로젝트 코드명\n      pattern: 'PRJ-(ORION-\\d{{3}})'\n      severity: high\n"
         ))
         .unwrap();
         let o = cfg.dlp.scanner_options();
         assert!(!o.scan_attachments && !o.combine_pii);
+        assert_eq!(o.scan_timeout, Duration::from_secs(15));
         assert_eq!((o.combine_min_pii, o.combine_bulk), (3, 50));
         assert_eq!(o.disabled, vec!["jwt".to_string()]);
         assert_eq!(o.min_counts["kr_mobile"], 3);
@@ -1367,6 +1379,7 @@ mod tests {
         // Defaults: combine on, attachments scanned.
         let d = Dlp::default().scanner_options();
         assert!(d.scan_attachments && d.combine_pii);
+        assert_eq!(d.scan_timeout, Duration::from_secs(60));
         // Bad rules are configuration errors.
         for bad in [
             "rules: [{id: r, pattern: '(', severity: high}]",

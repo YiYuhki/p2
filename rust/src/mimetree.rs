@@ -27,7 +27,7 @@
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
-use mailparse::{parse_content_disposition, parse_content_type, DispositionType};
+use mailparse::{parse_content_disposition, parse_content_type};
 
 /// Maximum multipart nesting the tree descends into. A multipart nested deeper
 /// stays an opaque leaf ([`Part::is_truncated`]) and is treated as an
@@ -652,13 +652,14 @@ impl Part {
             params.insert("charset".into(), "us-ascii".into());
             return ("text/plain".into(), params);
         }
-        let ct = parse_content_type(&raw);
-        let mut params: BTreeMap<String, String> = ct.params.into_iter().collect();
-        let mt = ct.mimetype.trim().to_ascii_lowercase();
+        let (mt, mut params) = parse_params(&raw);
+        let mt = mt.to_ascii_lowercase();
         if !valid_media_type(&mt) {
             return ("application/octet-stream".into(), params);
         }
-        params.entry("charset".into()).or_insert(ct.charset);
+        params
+            .entry("charset".into())
+            .or_insert_with(|| "us-ascii".into());
         (mt, params)
     }
 
@@ -667,14 +668,8 @@ impl Part {
         match self.header("content-disposition") {
             None => (String::new(), BTreeMap::new()),
             Some(v) => {
-                let d = parse_content_disposition(&v);
-                let kind = match d.disposition {
-                    DispositionType::Inline => "inline".to_string(),
-                    DispositionType::Attachment => "attachment".to_string(),
-                    DispositionType::FormData => "form-data".to_string(),
-                    DispositionType::Extension(e) => e.to_ascii_lowercase(),
-                };
-                (kind, d.params.into_iter().collect())
+                let (kind, params) = parse_params(&v);
+                (kind.to_ascii_lowercase(), params)
             }
         }
     }
@@ -726,8 +721,47 @@ impl Part {
                 }
             }
         }
+        // What a naive (non-quote-aware) parameter parser reads, as some
+        // clients and filters do: `name="logo.gif;.js"` is `logo.gif` there.
+        for n in self.naive_names() {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
         out.retain(|n| !n.is_empty());
         out
+    }
+
+    /// The Content-Disposition filename and Content-Type name as mailparse
+    /// reads them (it splits parameters on every `;`, quoted or not).
+    fn naive_names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(v) = self.header("content-disposition") {
+            out.extend(parse_content_disposition(&v).params.remove("filename"));
+        }
+        if let Some(v) = self.header("content-type") {
+            out.extend(parse_content_type(&v).params.remove("name"));
+        }
+        out.iter()
+            .map(|n| crate::mimeproc::decode_header(tail_str(n, MAX_RAW_NAME)))
+            .collect()
+    }
+
+    /// The quote-aware reading of the entity's names differs from the naive
+    /// one ([`Part::naive_names`]): what a recipient sees depends on its
+    /// parser.
+    fn names_disagree(&self) -> bool {
+        let ours = [
+            self.disposition().1.remove("filename"),
+            self.media_type().1.remove("name"),
+        ];
+        let naive = [
+            self.header("content-disposition")
+                .and_then(|v| parse_content_disposition(&v).params.remove("filename")),
+            self.header("content-type")
+                .and_then(|v| parse_content_type(&v).params.remove("name")),
+        ];
+        ours != naive
     }
 
     /// Sanitized [`Part::names`] (non-empty only).
@@ -788,10 +822,13 @@ impl Part {
     /// non-multipart Content-Type plus the first Content-Transfer-Encoding.
     /// None for multiparts, so `mailparse`'s multipart recursion is unreachable.
     fn leaf_bytes(&self) -> Option<Vec<u8>> {
-        let (mt, params) = self.media_type();
+        let (mt, mut params) = self.media_type();
         if self.opaque.is_some() || self.is_multipart() || mt.starts_with("multipart/") {
             return None;
         }
+        // Only the charset steers decoding; other parameters (names with
+        // quoted ';') could be split differently by mailparse.
+        params.retain(|k, _| k == "charset");
         let mut out = Vec::with_capacity(self.body.len() + 128);
         if mt != "message/rfc822" || self.header("content-type").is_some() {
             out.extend_from_slice(
@@ -860,93 +897,178 @@ fn name_ext(n: &str) -> String {
 /// `x*N[*]=`), the (decoded plain, decoded starred) values. Parsed from the
 /// raw header value (case and quotes preserved).
 fn rfc2231_pairs(raw: &str) -> Vec<(String, String)> {
-    let raw = tail_str(raw, MAX_RAW_NAME * 4);
-    // Quote-aware split on ';'.
-    let mut params: Vec<(String, String)> = Vec::new();
-    let mut cur = String::new();
-    let mut inq = false;
-    let mut esc = false;
-    let mut segs: Vec<String> = Vec::new();
-    for c in raw.chars() {
+    let (_, params) = split_params(tail_str(raw, MAX_RAW_NAME * 4));
+    let mut out = Vec::new();
+    for (k, plain) in params.iter().filter(|(k, _)| !k.contains('*')) {
+        if let Some(starred) = rfc2231_value(&params, k) {
+            out.push((crate::mimeproc::decode_header(plain), starred));
+        }
+    }
+    out
+}
+
+/// Most `;`-separated segments [`split_params`] reads (more is already
+/// ambiguous, see [`MAX_PARAMS`]).
+const MAX_PARAM_SEGMENTS: usize = 4 * MAX_PARAMS;
+
+/// Splits a Content-Type / Content-Disposition value (RFC 2045 §5.1, RFC
+/// 2183) into its leading token and its `key=value` parameters, in order:
+/// keys lowercased, values with quoted-string quoting removed (backslash
+/// escapes honoured). `;` and `=` inside a quoted string are part of the
+/// value, so `name="logo.gif;.js"` is one parameter whose value is
+/// `logo.gif;.js` (unlike a naive split, which reads `logo.gif`). Segments
+/// without `=` are dropped.
+fn split_params(raw: &str) -> (String, Vec<(String, String)>) {
+    // Segments split on ';' outside quoted strings (raw text kept).
+    let mut segs: Vec<&str> = Vec::new();
+    let (mut inq, mut esc, mut start) = (false, false, 0);
+    for (i, c) in raw.char_indices() {
         if esc {
-            cur.push(c);
             esc = false;
             continue;
         }
         match c {
             '\\' if inq => esc = true,
             '"' => inq = !inq,
-            ';' if !inq => segs.push(std::mem::take(&mut cur)),
-            _ => cur.push(c),
-        }
-        if segs.len() > MAX_PARAMS + 1 {
-            return Vec::new();
-        }
-    }
-    segs.push(cur);
-    for seg in segs.into_iter().skip(1) {
-        if let Some((k, v)) = seg.split_once('=') {
-            params.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
-        }
-    }
-    let mut out = Vec::new();
-    for (k, plain) in params.iter().filter(|(k, _)| !k.contains('*')) {
-        let prefix = format!("{k}*");
-        let mut parts: Vec<(u32, bool, &str)> = params
-            .iter()
-            .filter_map(|(pk, pv)| {
-                let rest = pk.strip_prefix(&prefix)?;
-                if rest.is_empty() {
-                    return Some((0, true, pv.as_str()));
+            ';' if !inq => {
+                segs.push(&raw[start..i]);
+                start = i + 1;
+                if segs.len() > MAX_PARAM_SEGMENTS {
+                    break;
                 }
-                let (num, enc) = match rest.strip_suffix('*') {
-                    Some(n) => (n, true),
-                    None => (rest, false),
-                };
-                num.parse::<u32>().ok().map(|n| (n, enc, pv.as_str()))
-            })
-            .collect();
-        if parts.is_empty() {
+            }
+            _ => {}
+        }
+    }
+    if segs.len() <= MAX_PARAM_SEGMENTS {
+        segs.push(&raw[start..]);
+    }
+    let head = segs
+        .first()
+        .map(|h| h.trim().to_string())
+        .unwrap_or_default();
+    let params = segs
+        .iter()
+        .skip(1)
+        .filter_map(|seg| {
+            let (k, v) = seg.split_once('=')?;
+            Some((k.trim().to_ascii_lowercase(), unquote(v.trim())))
+        })
+        .collect();
+    (head, params)
+}
+
+/// Removes quoted-string quoting (RFC 822 §3.4.1): quotes dropped,
+/// backslash-escaped characters inside them taken literally.
+fn unquote(v: &str) -> String {
+    if !v.contains('"') {
+        return v.to_string();
+    }
+    let mut out = String::with_capacity(v.len());
+    let (mut inq, mut esc) = (false, false);
+    for c in v.chars() {
+        if esc {
+            out.push(c);
+            esc = false;
             continue;
         }
-        parts.sort_by_key(|p| p.0);
-        let mut charset = String::from("us-ascii");
-        let mut bytes: Vec<u8> = Vec::new();
-        for (i, (_, enc, v)) in parts.iter().enumerate() {
-            if *enc {
-                let mut v = *v;
-                if i == 0 {
-                    // charset'language'value
-                    let mut it = v.splitn(3, '\'');
-                    if let (Some(cs), Some(_), Some(rest)) = (it.next(), it.next(), it.next()) {
-                        if !cs.is_empty() {
-                            charset = cs.to_string();
-                        }
-                        v = rest;
-                    }
-                }
-                let b = v.as_bytes();
-                let mut j = 0;
-                while j < b.len() {
-                    if b[j] == b'%' && j + 2 < b.len() {
-                        let h = std::str::from_utf8(&b[j + 1..j + 3]).ok();
-                        if let Some(x) = h.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                            bytes.push(x);
-                            j += 3;
-                            continue;
-                        }
-                    }
-                    bytes.push(b[j]);
-                    j += 1;
-                }
-            } else {
-                bytes.extend_from_slice(v.as_bytes());
-            }
+        match c {
+            '\\' if inq => esc = true,
+            '"' => inq = !inq,
+            _ => out.push(c),
         }
-        let starred = crate::mimeproc::decode_charset(&charset, &bytes);
-        out.push((crate::mimeproc::decode_header(plain), starred));
     }
     out
+}
+
+/// The RFC 2231 value of parameter `base` (`base*=`, or the continuations
+/// `base*0[*]=`, `base*1[*]=`, ...) from `params` (as [`split_params`]
+/// returns them): segments in index order, percent-decoded where marked
+/// `*`, in the charset named by the first one. None without such a form.
+fn rfc2231_value(params: &[(String, String)], base: &str) -> Option<String> {
+    let prefix = format!("{base}*");
+    let mut parts: Vec<(u32, bool, &str)> = params
+        .iter()
+        .filter_map(|(pk, pv)| {
+            let rest = pk.strip_prefix(&prefix)?;
+            if rest.is_empty() {
+                return Some((0, true, pv.as_str()));
+            }
+            let (num, enc) = match rest.strip_suffix('*') {
+                Some(n) => (n, true),
+                None => (rest, false),
+            };
+            num.parse::<u32>().ok().map(|n| (n, enc, pv.as_str()))
+        })
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    parts.sort_by_key(|p| p.0);
+    parts.dedup_by_key(|p| p.0);
+    let mut charset = String::from("us-ascii");
+    let mut bytes: Vec<u8> = Vec::new();
+    for (i, (_, enc, v)) in parts.iter().enumerate() {
+        if !*enc {
+            bytes.extend_from_slice(v.as_bytes());
+            continue;
+        }
+        let mut v = *v;
+        if i == 0 {
+            // charset'language'value
+            let mut it = v.splitn(3, '\'');
+            if let (Some(cs), Some(_), Some(rest)) = (it.next(), it.next(), it.next()) {
+                if !cs.is_empty() {
+                    charset = cs.to_string();
+                }
+                v = rest;
+            }
+        }
+        let b = v.as_bytes();
+        let mut j = 0;
+        while j < b.len() {
+            if b[j] == b'%' && j + 2 < b.len() {
+                let h = std::str::from_utf8(&b[j + 1..j + 3]).ok();
+                if let Some(x) = h.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    bytes.push(x);
+                    j += 3;
+                    continue;
+                }
+            }
+            bytes.push(b[j]);
+            j += 1;
+        }
+    }
+    Some(crate::mimeproc::decode_charset(&charset, &bytes))
+}
+
+/// Parses a Content-Type / Content-Disposition value: its leading token
+/// (trimmed, case kept) and its parameters, quote-aware ([`split_params`]),
+/// with RFC 2231 extended values and continuations decoded. A plain
+/// parameter wins over its RFC 2231 form (both readings are kept by
+/// [`Part::names`]); of repeated parameters the last wins (repeats are
+/// ambiguous, see [`Part::ambiguous_content_headers`]).
+pub fn parse_params(raw: &str) -> (String, BTreeMap<String, String>) {
+    let (head, params) = split_params(raw);
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in &params {
+        if !k.contains('*') {
+            map.insert(k.clone(), v.clone());
+        }
+    }
+    let bases: std::collections::BTreeSet<&str> = params
+        .iter()
+        .filter_map(|(k, _)| k.split_once('*').map(|(b, _)| b))
+        .filter(|b| !b.is_empty())
+        .collect();
+    for b in bases {
+        if !map.contains_key(b) {
+            if let Some(v) = rfc2231_value(&params, b) {
+                map.insert(b.to_string(), v);
+            }
+        }
+    }
+    (head, map)
 }
 
 fn tail_str(s: &str, max: usize) -> &str {
@@ -2016,16 +2138,141 @@ fn is_raster_image(mt: &str) -> bool {
     )
 }
 
-/// The decoded content starts with the magic bytes of the declared raster
-/// type.
-fn raster_magic_ok(mt: &str, data: &[u8]) -> bool {
+/// The decoded content is structurally a picture of the declared raster
+/// type, beyond its magic bytes: a valid header with non-zero dimensions
+/// and, where the format has one, its end marker (PNG IHDR + IEND, JPEG
+/// SOFn + EOI, GIF logical screen descriptor + trailer, BMP DIB header,
+/// WebP VP8/VP8L/VP8X chunk).
+fn raster_image_ok(mt: &str, d: &[u8]) -> bool {
+    let be16 = |i: usize| u32::from(d[i]) << 8 | u32::from(d[i + 1]);
+    let be32 = |i: usize| u32::from_be_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+    let le16 = |i: usize| u32::from(d[i]) | u32::from(d[i + 1]) << 8;
+    let le32 = |i: usize| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+    let tail = |m: &[u8], within: usize| {
+        let t = &d[d.len().saturating_sub(within)..];
+        t.windows(m.len()).any(|w| w == m)
+    };
     match mt {
-        "image/png" => data.starts_with(b"\x89PNG"),
-        "image/jpeg" | "image/jpg" | "image/pjpeg" => data.starts_with(b"\xFF\xD8\xFF"),
-        "image/gif" => data.starts_with(b"GIF8"),
-        "image/webp" => data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP",
-        "image/bmp" | "image/x-ms-bmp" => data.starts_with(b"BM"),
+        "image/png" => {
+            d.len() >= 8 + 25 + 12
+                && d.starts_with(b"\x89PNG\r\n\x1a\n")
+                && be32(8) == 13
+                && &d[12..16] == b"IHDR"
+                && be32(16) > 0
+                && be32(20) > 0
+                && tail(b"IEND", 64)
+        }
+        "image/jpeg" | "image/jpg" | "image/pjpeg" => {
+            if d.len() < 4 || !d.starts_with(b"\xFF\xD8\xFF") || !tail(b"\xFF\xD9", 64) {
+                return false;
+            }
+            // Walk the marker segments up to the first frame header.
+            let mut i = 2;
+            while i + 4 <= d.len() && d[i] == 0xFF {
+                let m = d[i + 1];
+                if m == 0xFF {
+                    i += 1; // fill byte
+                    continue;
+                }
+                let len = be16(i + 2) as usize;
+                if len < 2 {
+                    return false;
+                }
+                if matches!(m, 0xC0..=0xCF) && !matches!(m, 0xC4 | 0xC8 | 0xCC) {
+                    return i + 9 <= d.len() && be16(i + 5) > 0 && be16(i + 7) > 0;
+                }
+                if m == 0xDA || m == 0xD9 {
+                    return false; // scan data / end before any frame header
+                }
+                i += 2 + len;
+            }
+            false
+        }
+        "image/gif" => {
+            d.len() > 6 + 7
+                && (d.starts_with(b"GIF87a") || d.starts_with(b"GIF89a"))
+                && le16(6) > 0
+                && le16(8) > 0
+                && gif_blocks_ok(d)
+        }
+        "image/webp" => {
+            d.len() >= 30
+                && &d[..4] == b"RIFF"
+                && &d[8..12] == b"WEBP"
+                && le32(4) >= 22
+                && match &d[12..16] {
+                    b"VP8 " => {
+                        d[23..26] == [0x9D, 0x01, 0x2A]
+                            && le16(26) & 0x3FFF > 0
+                            && le16(28) & 0x3FFF > 0
+                    }
+                    b"VP8L" => d[20] == 0x2F,
+                    b"VP8X" => true,
+                    _ => false,
+                }
+        }
+        "image/bmp" | "image/x-ms-bmp" => {
+            if d.len() < 26 || !d.starts_with(b"BM") {
+                return false;
+            }
+            match le32(14) {
+                12 => le16(18) > 0 && le16(20) > 0,
+                40 | 52 | 56 | 108 | 124 => {
+                    d.len() >= 30 && le32(18) as i32 != 0 && le32(22) as i32 != 0
+                }
+                _ => false,
+            }
+        }
         _ => false,
+    }
+}
+
+/// The GIF's block stream after the logical screen descriptor is well
+/// formed: (global colour table,) extensions and images made of
+/// length-prefixed sub-blocks, at least one image, then the trailer
+/// (only padding after it).
+fn gif_blocks_ok(d: &[u8]) -> bool {
+    let table = |flags: u8| {
+        if flags & 0x80 != 0 {
+            3usize << ((flags & 7) + 1)
+        } else {
+            0
+        }
+    };
+    // Skips data sub-blocks starting at `i`; the index after the terminator.
+    let sub_blocks = |mut i: usize| -> Option<usize> {
+        loop {
+            let n = *d.get(i)? as usize;
+            i += 1 + n;
+            if n == 0 {
+                return Some(i);
+            }
+        }
+    };
+    let mut i = 13 + table(d[10]);
+    let mut images = 0;
+    loop {
+        match d.get(i) {
+            Some(0x21) => match d.get(i + 1).and_then(|_| sub_blocks(i + 2)) {
+                Some(j) => i = j,
+                None => return false,
+            },
+            Some(0x2C) => {
+                let Some(&flags) = d.get(i + 9) else {
+                    return false;
+                };
+                // Descriptor, local colour table, LZW minimum code size.
+                match sub_blocks(i + 10 + table(flags) + 1) {
+                    Some(j) => {
+                        i = j;
+                        images += 1;
+                    }
+                    None => return false,
+                }
+            }
+            Some(0x3B) => return images > 0 && d[i + 1..].iter().all(|&b| b == 0),
+            _ => return false,
+        }
     }
 }
 
@@ -2081,11 +2328,14 @@ fn is_attachment(p: &Part, ctx: &Ctx) -> bool {
     }
     let name = p.filename();
     if ctx.opts.keep_inline_images && is_raster_image(&mt) && p.header("content-id").is_some() {
-        // Every name (CD filename and CT name) must be a raster name.
-        if p.safe_names()
-            .iter()
-            .all(|n| has_raster_ext(n) && !(ctx.blocked)(n))
-            && raster_magic_ok(&mt, &p.decode_body())
+        // Every name (CD filename and CT name, each as both a quote-aware
+        // and a naive parser reads it) must be a raster name, the readings
+        // must agree, and the body must really be such a picture.
+        if !p.names_disagree()
+            && p.safe_names()
+                .iter()
+                .all(|n| has_raster_ext(n) && !(ctx.blocked)(n))
+            && raster_image_ok(&mt, &p.decode_body())
         {
             return false;
         }
@@ -2250,6 +2500,8 @@ fn format_media_type(mt: &str, params: &BTreeMap<String, String>) -> String {
         if v.is_empty() {
             continue;
         }
+        // Decoded RFC 2231 values may hold control characters (CR/LF).
+        let v: String = v.chars().filter(|c| !c.is_control()).collect();
         let esc = v.replace('\\', "\\\\").replace('"', "\\\"");
         s.push_str(&format!("; {k}=\"{esc}\""));
     }
@@ -2352,7 +2604,11 @@ fn add_banner_part(root: &mut Part, b: &Banner) {
 pub(crate) mod tests {
     use super::*;
 
-    const MIXED: &str = "From: a@example.com\r\nTo: b@example.com\r\nSubject: hi\r\nDate: Mon, 1 Jan 2024 00:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"XX\"\r\n\r\npreamble\r\n--XX\r\nContent-Type: multipart/alternative; boundary=\"YY\"\r\n\r\n--YY\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nCaf=E9 menu\r\n--YY\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><p>Hello</p></body></html>\r\n--YY--\r\n--XX\r\nContent-Type: application/pdf; name=\"report.pdf\"\r\nContent-Disposition: attachment; filename=\"report.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--XX\r\nContent-Type: image/png\r\nContent-ID: <logo>\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0K\r\n--XX--\r\n";
+    /// Smallest valid pictures (base64), for the inline-image keep path.
+    pub(crate) const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    pub(crate) const GIF_1X1: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+
+    const MIXED: &str = "From: a@example.com\r\nTo: b@example.com\r\nSubject: hi\r\nDate: Mon, 1 Jan 2024 00:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"XX\"\r\n\r\npreamble\r\n--XX\r\nContent-Type: multipart/alternative; boundary=\"YY\"\r\n\r\n--YY\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nCaf=E9 menu\r\n--YY\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><p>Hello</p></body></html>\r\n--YY--\r\n--XX\r\nContent-Type: application/pdf; name=\"report.pdf\"\r\nContent-Disposition: attachment; filename=\"report.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--XX\r\nContent-Type: image/png\r\nContent-ID: <logo>\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==\r\n--XX--\r\n";
 
     fn banner() -> Banner {
         Banner {
@@ -2553,9 +2809,9 @@ pub(crate) mod tests {
         // Real magic bytes for the declared type.
         let mk = |ct: &str, cd: &str| {
             let b64 = if ct.starts_with("image/gif") {
-                "R0lGODlh"
+                GIF_1X1
             } else if ct.starts_with("image/png") {
-                "iVBORw0K"
+                PNG_1X1
             } else {
                 "TVo="
             };
@@ -2583,6 +2839,107 @@ pub(crate) mod tests {
         let mut p = parse(mk("image/png; name=\"logo.png\"", "inline").as_bytes());
         let r = extract_with(&mut p, &keep, &|n: &str| n.ends_with(".png")).unwrap();
         assert_eq!(r.attachments.len(), 1);
+    }
+
+    #[test]
+    fn params_are_parsed_quote_aware_with_rfc2231() {
+        let (t, p) = parse_params(r#"image/gif; name="logo.gif;.js"; x=1"#);
+        assert_eq!(t, "image/gif");
+        assert_eq!(p["name"], "logo.gif;.js");
+        assert_eq!(p["x"], "1");
+        let (_, p) = parse_params(r#"inline; filename="a\"b;c=d.gif" ; size = 3"#);
+        assert_eq!(p["filename"], "a\"b;c=d.gif");
+        assert_eq!(p["size"], "3");
+        assert!(!p.contains_key("c"));
+        // RFC 2231 continuations with charset, and an extended value.
+        let (_, p) =
+            parse_params("attachment; filename*0*=utf-8''%EB%B3%B4; filename*1*=%EA%B3%A0.txt");
+        assert_eq!(p["filename"], "보고.txt");
+        let (_, p) = parse_params("attachment; filename*0=\"a;b\"; filename*1=\".txt\"");
+        assert_eq!(p["filename"], "a;b.txt");
+        let (_, p) = parse_params("attachment; filename*=iso-8859-1'en'caf%E9.pdf");
+        assert_eq!(p["filename"], "café.pdf");
+        // A quoted boundary with ';' is used whole.
+        let raw = b"From: a@x\r\nContent-Type: multipart/mixed; boundary=\"a;b\"\r\n\r\n--a;b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--a;b--\r\n";
+        assert_eq!(parse(raw).children().len(), 1);
+    }
+
+    #[test]
+    fn polyglot_inline_image_with_quoted_semicolon_name_is_extracted() {
+        use base64::Engine;
+        let keep = Options {
+            keep_inline_images: true,
+            ..Default::default()
+        };
+        let js = |n: &str| n.to_ascii_lowercase().ends_with(".js");
+        let mk = |name: &str, b64: &str| {
+            format!("From: a@x\r\nTo: b@y\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=B\r\n\r\n--B\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:x\">\r\n--B\r\nContent-Type: image/gif; name=\"{name}\"\r\nContent-Disposition: inline; filename=\"{name}\"\r\nContent-ID: <x>\r\nContent-Transfer-Encoding: base64\r\n\r\n{b64}\r\n--B--\r\n")
+        };
+        // A valid GIF whose quoted name hides ".js" after a ';', and a
+        // GIF/JS polyglot that only has the magic bytes.
+        let poly = base64::engine::general_purpose::STANDARD
+            .encode(b"GIF89a=1;new ActiveXObject('WScript.Shell').Run('calc');");
+        for (name, body) in [
+            ("logo.gif;.js", GIF_1X1),
+            ("logo.gif;.js", poly.as_str()),
+            ("logo.gif\\\";.js", GIF_1X1),
+            ("logo.gif", poly.as_str()),
+        ] {
+            let mut p = parse(mk(name, body).as_bytes());
+            let r = extract_with(&mut p, &keep, &js).unwrap();
+            let out = String::from_utf8_lossy(&p.to_bytes()).into_owned();
+            assert_eq!(r.attachments.len(), 1, "{name}");
+            assert!(!out.contains(body), "{name}: relayed untouched");
+            if name.contains(".js") {
+                assert!(
+                    js(&r.attachments[0].filename),
+                    "{:?}",
+                    r.attachments[0].filename
+                );
+            }
+        }
+        // Ordinary inline logos stay inline.
+        for (ct, name, body) in [
+            ("image/gif", "logo.gif", GIF_1X1),
+            ("image/png", "logo.png", PNG_1X1),
+        ] {
+            let raw = mk(name, body).replace("image/gif", ct);
+            let mut p = parse(raw.as_bytes());
+            let r = extract_with(&mut p, &keep, &js).unwrap();
+            assert!(r.attachments.is_empty(), "{name}");
+            assert!(String::from_utf8_lossy(&p.to_bytes()).contains(body));
+        }
+    }
+
+    #[test]
+    fn raster_images_must_decode_structurally() {
+        use base64::Engine;
+        let d = |b: &str| base64::engine::general_purpose::STANDARD.decode(b).unwrap();
+        assert!(raster_image_ok("image/png", &d(PNG_1X1)));
+        assert!(raster_image_ok("image/gif", &d(GIF_1X1)));
+        assert!(!raster_image_ok("image/png", b"\x89PNG\r\n\x1a\n"));
+        assert!(!raster_image_ok("image/gif", b"GIF89a=1;alert(1);//"));
+        let mut gif = d(GIF_1X1);
+        gif.pop(); // no trailer
+        assert!(!raster_image_ok("image/gif", &gif));
+        // JPEG: SOI, APP0, SOF0 (1x1), EOI.
+        let jpg = [
+            0xFF, 0xD8, 0xFF, 0xE0, 0, 4, 0, 0, 0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0,
+            0xFF, 0xD9,
+        ];
+        assert!(raster_image_ok("image/jpeg", &jpg));
+        assert!(!raster_image_ok("image/jpeg", b"\xFF\xD8\xFF\xE0;alert(1)"));
+        let mut bmp = b"BM".to_vec();
+        bmp.extend_from_slice(&[0; 12]);
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&1i32.to_le_bytes());
+        bmp.extend_from_slice(&1i32.to_le_bytes());
+        bmp.extend_from_slice(&[0; 30]);
+        assert!(raster_image_ok("image/bmp", &bmp));
+        assert!(!raster_image_ok(
+            "image/bmp",
+            b"BM;alert(1);/*......................*/"
+        ));
     }
 
     #[test]

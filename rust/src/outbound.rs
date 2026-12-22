@@ -259,60 +259,6 @@ impl Service {
             .await;
     }
 
-    /// Stores the message and the hold; returns the hold and its review
-    /// token (plaintext, only its hash is stored). `None` when a live hold
-    /// with the same idempotency key exists (a client retry of a message
-    /// already held): nothing new is stored.
-    async fn create_hold(
-        &self,
-        env: &Envelope,
-        subject: &str,
-        report: &Report,
-        raw: &[u8],
-        key: &str,
-    ) -> Result<Option<(Hold, String)>, ProcessError> {
-        let id = uuid::Uuid::new_v4().to_string();
-        let key_path = format!("holds/{id}");
-        self.storage
-            .put(&key_path, raw)
-            .await
-            .map_err(|_| ProcessError::TempFail)?;
-        let token = random_token();
-        let now = Utc::now();
-        let hold = Hold {
-            id,
-            token_hash: sha256_hex(token.as_bytes()),
-            mail_from: env.mail_from.clone(),
-            rcpt_to: env.rcpt_to.clone(),
-            subject: subject.to_string(),
-            storage_key: key_path,
-            size: raw.len() as i64,
-            findings: serde_json::to_value(report).ok(),
-            status: HoldStatus::Held,
-            created_at: now,
-            expires_at: now + self.hold_ttl,
-            decided_at: None,
-            decided_by: String::new(),
-            reason: String::new(),
-        };
-        match self.store.create_hold_once(&hold, key).await {
-            Ok(None) => Ok(Some((hold, token))),
-            Ok(Some(existing)) => {
-                // Lost a race with a concurrent delivery of the same message.
-                let _ = self.storage.delete(&hold.storage_key).await;
-                eprintln!(
-                    "dlp: duplicate delivery of held message (hold {})",
-                    existing.id
-                );
-                Ok(None)
-            }
-            Err(_) => {
-                let _ = self.storage.delete(&hold.storage_key).await;
-                Err(ProcessError::TempFail)
-            }
-        }
-    }
-
     /// Queues the notices for a flagged message (never blocks the SMTP reply).
     fn notify(
         &self,
@@ -466,6 +412,90 @@ pub fn idempotency_key(env: &Envelope, raw: &[u8]) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Stores the message and the hold; returns the hold and its review token
+/// (plaintext, only its hash is stored). `None` when a live hold with the
+/// same idempotency key exists (a client retry of a message already held):
+/// nothing new is stored. Takes owned arguments: it runs in its own task
+/// ([`POST_SCAN_TIMEOUT`]).
+#[allow(clippy::too_many_arguments)]
+async fn create_hold(
+    store: Arc<dyn Store>,
+    storage: Arc<dyn Storage>,
+    hold_ttl: chrono::Duration,
+    env: Envelope,
+    subject: String,
+    findings: Option<serde_json::Value>,
+    raw: Bytes,
+    key: String,
+) -> Result<Option<(Hold, String)>, ProcessError> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let key_path = format!("holds/{id}");
+    storage
+        .put(&key_path, &raw)
+        .await
+        .map_err(|_| ProcessError::TempFail)?;
+    let token = random_token();
+    let now = Utc::now();
+    let hold = Hold {
+        id,
+        token_hash: sha256_hex(token.as_bytes()),
+        mail_from: env.mail_from.clone(),
+        rcpt_to: env.rcpt_to.clone(),
+        subject,
+        storage_key: key_path,
+        size: raw.len() as i64,
+        findings,
+        status: HoldStatus::Held,
+        created_at: now,
+        expires_at: now + hold_ttl,
+        decided_at: None,
+        decided_by: String::new(),
+        reason: String::new(),
+    };
+    match store.create_hold_once(&hold, &key).await {
+        Ok(None) => Ok(Some((hold, token))),
+        Ok(Some(existing)) => {
+            // Lost a race with a concurrent delivery of the same message.
+            let _ = storage.delete(&hold.storage_key).await;
+            eprintln!(
+                "dlp: duplicate delivery of held message (hold {})",
+                existing.id
+            );
+            Ok(None)
+        }
+        Err(_) => {
+            let _ = storage.delete(&hold.storage_key).await;
+            Err(ProcessError::TempFail)
+        }
+    }
+}
+
+/// Added to [`Scanner::scan_timeout`] before the scan is given up on from
+/// outside (the scanner stops itself at its deadline; this covers a stage
+/// that does not check it).
+const SCAN_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+/// Longest wait for one scan, whatever the configured timeout: the gateway
+/// waits 5 minutes for processing, and the decision must still be applied.
+const MAX_SCAN_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+/// Bound on applying a hold after the scan. The hold is created in its own
+/// task: past this the client gets a temporary failure while the task
+/// finishes, and the retry finds the hold (idempotency key).
+const POST_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The report of a scan given up on after `wait`: incomplete, so the
+/// policy escalates.
+fn timed_out_report(wait: std::time::Duration) -> Report {
+    let why = format!(
+        "DLP 검사 시간 한도 초과 ({}초): 검사 미완료",
+        wait.as_secs()
+    );
+    Report {
+        uninspectable: vec![why.clone()],
+        incomplete: vec![why],
+        ..Default::default()
+    }
+}
+
 #[async_trait]
 impl MessageProcessor for Service {
     async fn process(&self, env: &Envelope, raw: &[u8]) -> Result<Vec<u8>, ProcessError> {
@@ -501,11 +531,23 @@ impl MessageProcessor for Service {
         }
         // MIME parsing + regex scanning of up to max_message_bytes is
         // CPU-bound: run it on the blocking pool.
+        // The scanner stops at its own deadline; the wait here is a
+        // backstop (the blocking thread cannot be cancelled), after which
+        // the message is treated as incomplete.
         let scanner = self.scanner.clone();
         let shared = raw.clone();
-        let report = tokio::task::spawn_blocking(move || scanner.scan_message(&shared))
-            .await
-            .map_err(|_| ProcessError::TempFail)?;
+        let wait = match self.scanner.scan_timeout() {
+            t if t.is_zero() => MAX_SCAN_WAIT,
+            t => (t + SCAN_GRACE).min(MAX_SCAN_WAIT),
+        };
+        let scan = tokio::task::spawn_blocking(move || scanner.scan_message(&shared));
+        let report = match tokio::time::timeout(wait, scan).await {
+            Ok(r) => r.map_err(|_| ProcessError::TempFail)?,
+            Err(_) => {
+                eprintln!("dlp: scan exceeded {wait:?}; treating the message as incomplete");
+                timed_out_report(wait)
+            }
+        };
         let action = decide(&report, &self.policy);
         let subject = hdr.subject;
 
@@ -527,9 +569,24 @@ impl MessageProcessor for Service {
                 )))
             }
             ACTION_HOLD => {
-                let Some((hold, token)) =
-                    self.create_hold(env, &subject, &report, &raw, &key).await?
-                else {
+                let task = tokio::spawn(create_hold(
+                    self.store.clone(),
+                    self.storage.clone(),
+                    self.hold_ttl,
+                    env.clone(),
+                    subject.clone(),
+                    serde_json::to_value(&report).ok(),
+                    raw.clone(),
+                    key.clone(),
+                ));
+                let created = match tokio::time::timeout(POST_SCAN_TIMEOUT, task).await {
+                    Ok(r) => r.map_err(|_| ProcessError::TempFail)??,
+                    Err(_) => {
+                        eprintln!("dlp: storing the hold exceeded {POST_SCAN_TIMEOUT:?}");
+                        return Err(ProcessError::TempFail);
+                    }
+                };
+                let Some((hold, token)) = created else {
                     return Err(ProcessError::Held);
                 };
                 drop(raw);
@@ -604,6 +661,43 @@ mod tests {
 
     const RRN_MSG: &[u8] =
         b"Subject: x\r\nContent-Type: text/plain\r\n\r\n\xEC\xA3\xBC\xEB\xAF\xBC 900101-1234567\r\n";
+
+    #[tokio::test]
+    async fn scan_past_its_deadline_is_held_as_incomplete() {
+        // Findings would only notify; the scan running out of time makes the
+        // message incomplete, so the strictest configured action (hold) is
+        // applied, and the hold is still created.
+        let scanner = Arc::new(
+            Scanner::new(DlpOptions {
+                scan_timeout: std::time::Duration::from_nanos(1),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let store: Arc<Memory> = Arc::new(Memory::new());
+        let dir = std::env::temp_dir().join(format!("secmail-out-{}", uuid::Uuid::new_v4()));
+        let storage: Arc<dyn Storage> = Arc::new(Fs::new(dir.to_str().unwrap()).await.unwrap());
+        let svc = Service::new(
+            scanner,
+            store.clone() as Arc<dyn Store>,
+            storage,
+            policy(ACTION_NOTIFY),
+            std::time::Duration::from_secs(3600),
+        );
+        let r = svc.process(&env(), RRN_MSG).await;
+        assert!(matches!(r, Err(ProcessError::Held)), "{r:?}");
+        let holds = store
+            .list_holds(Some(HoldStatus::Held), 10, Page::default())
+            .await
+            .unwrap();
+        assert_eq!(holds.len(), 1);
+        let f = holds[0].findings.as_ref().unwrap().to_string();
+        assert!(f.contains("검사 시간 한도"), "{f}");
+        let _ = std::fs::remove_dir_all(dir);
+        // A report given up on from outside is incomplete too.
+        let rep = timed_out_report(std::time::Duration::from_secs(75));
+        assert_eq!(decide(&rep, &policy(ACTION_NOTIFY)), ACTION_HOLD);
+    }
 
     #[tokio::test]
     async fn high_finding_holds() {

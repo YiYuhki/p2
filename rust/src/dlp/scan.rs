@@ -108,6 +108,10 @@ pub struct Options {
     pub scan_attachments: bool,
     /// Archive extraction bounds.
     pub limits: super::extract::Limits,
+    /// Longest one message's [`Scanner::scan_message`] may take (zero: no
+    /// limit). Past it the scan stops and the message is reported
+    /// incomplete (escalated to the strictest action). Default 60 s.
+    pub scan_timeout: std::time::Duration,
     pub combine_pii: bool,
     pub combine_min_pii: usize,
     pub combine_bulk: usize,
@@ -121,12 +125,16 @@ impl Default for Options {
             rules: Vec::new(),
             scan_attachments: true,
             limits: super::extract::Limits::default(),
+            scan_timeout: DEFAULT_SCAN_TIMEOUT,
             combine_pii: false,
             combine_min_pii: 0,
             combine_bulk: 0,
         }
     }
 }
+
+/// Default [`Options::scan_timeout`].
+pub const DEFAULT_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub struct Scanner {
     detectors: Vec<Detector>,
@@ -164,11 +172,13 @@ pub struct Report {
     pub uninspectable: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub encrypted: Vec<String>,
-    /// Parts the scan could not fully cover because a limit was hit
-    /// (ambiguity / interpretation budget, MIME or archive depth, entry
-    /// counts, inflate budget or ratio caps); also listed in
-    /// `uninspectable`. The policy
-    /// escalates these to its strictest configured action.
+    /// Parts the scan could not fully cover for reasons that suggest
+    /// evasion (ambiguous headers beyond the interpretation budget, the
+    /// message inflate budget or an archive ratio cap exhausted, the scan
+    /// deadline passed); also listed in `uninspectable`. The policy
+    /// escalates these to its strictest configured action. Ordinary limits
+    /// (archive entry count, nesting depth, one entry's ratio) are only
+    /// `uninspectable`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub incomplete: Vec<String>,
 }
@@ -230,6 +240,8 @@ struct DetAcc {
 /// with matches de-duplicated across windows. Nothing is truncated.
 pub struct TextScan<'a> {
     s: &'a Scanner,
+    /// Windows are only matched while this has not passed.
+    deadline: Option<&'a super::extract::Deadline>,
     acc: Vec<DetAcc>,
     /// Text not yet matched (after a flush: the overlap, already matched).
     buf: String,
@@ -247,21 +259,55 @@ impl TextScan<'_> {
             text = &text[take..];
             self.fresh |= take > 0;
             if self.buf.len() + 4 > FULL {
+                if self.expired() {
+                    self.buf.clear();
+                    self.fresh = false;
+                    return;
+                }
                 self.s.scan_window(&self.buf, &mut self.acc);
-                let keep = snap_down(&self.buf, self.buf.len() - SCAN_OVERLAP);
+                let keep = token_boundary(
+                    &self.buf,
+                    snap_down(&self.buf, self.buf.len() - SCAN_OVERLAP),
+                );
                 self.buf.drain(..keep);
                 self.fresh = false;
             }
         }
     }
 
+    fn expired(&self) -> bool {
+        self.deadline.is_some_and(|d| d.expired())
+    }
+
     /// Matches what is left and returns the findings for `loc`.
     pub fn finish(mut self, loc: &str) -> Vec<Finding> {
-        if self.fresh {
+        if self.fresh && !self.expired() {
             self.s.scan_window(&self.buf, &mut self.acc);
         }
         self.s.findings(loc, self.acc)
     }
+}
+
+/// How far [`token_boundary`] looks back for a boundary.
+const MAX_TOKEN_BACKUP: usize = 4 << 10;
+
+/// The start of the next window at or before byte `i` of `s`: a whitespace
+/// or ASCII punctuation character that is not a separator inside a number
+/// (digits on both sides), so the window never starts in the middle of a
+/// token (a truncated number counted again, or a keyword cut off). `i` when
+/// there is none within [`MAX_TOKEN_BACKUP`] bytes.
+fn token_boundary(s: &str, i: usize) -> usize {
+    let b = s.as_bytes();
+    let digit = |k: usize| b.get(k).is_some_and(u8::is_ascii_digit);
+    let lo = i.saturating_sub(MAX_TOKEN_BACKUP);
+    (lo..=i.min(b.len().saturating_sub(1)))
+        .rev()
+        .find(|&j| {
+            let c = b[j];
+            (c.is_ascii_whitespace() || c.is_ascii_punctuation())
+                && !(j > 0 && digit(j - 1) && digit(j + 1))
+        })
+        .unwrap_or(i)
 }
 
 impl Scanner {
@@ -323,6 +369,11 @@ impl Scanner {
         })
     }
 
+    /// [`Options::scan_timeout`].
+    pub fn scan_timeout(&self) -> std::time::Duration {
+        self.opts.scan_timeout
+    }
+
     /// Runs every detector over one piece of text. Number detectors with a
     /// checksum or fixed shape (RRN, card, business/corporate registration,
     /// mobile, driver licence) also run over two separator-normalized views
@@ -342,8 +393,17 @@ impl Scanner {
 
     /// A streaming scan of one location's text.
     pub fn text_scan(&self) -> TextScan<'_> {
+        self.text_scan_until(None)
+    }
+
+    /// A streaming scan that stops matching once `deadline` has passed.
+    fn text_scan_until<'a>(
+        &'a self,
+        deadline: Option<&'a super::extract::Deadline>,
+    ) -> TextScan<'a> {
         TextScan {
             s: self,
+            deadline,
             acc: self.detectors.iter().map(|_| DetAcc::default()).collect(),
             buf: String::new(),
             fresh: false,
@@ -422,7 +482,15 @@ impl Scanner {
                         let v = m.as_str();
                         let abs_start = m.start() + ws;
                         let abs_end = m.end() + ws;
-                        let key = if tolerant {
+                        // Space-grouped card numbers must be the whole run
+                        // ("1234 5678 9012 3456 7890" is a list of numbers).
+                        if d.id == "credit_card"
+                            && v.contains(' ')
+                            && card_run_extends(src, abs_start, abs_end)
+                        {
+                            continue;
+                        }
+                        let key = if tolerant || d.id == "credit_card" {
                             super::detectors::digits(v)
                         } else {
                             v.to_string()
@@ -651,11 +719,20 @@ impl Scanner {
                 return rep;
             }
         };
+        let dl = super::extract::Deadline::after(self.opts.scan_timeout);
+        let scan = |loc: &str, text: &str| {
+            let mut t = self.text_scan_until(Some(&dl));
+            t.push(text);
+            t.finish(loc)
+        };
         if !parsed.subject.is_empty() {
             rep.findings
-                .extend(self.scan_text("제목", &normalize_text(&parsed.subject, false)));
+                .extend(scan("제목", &normalize_text(&parsed.subject, false)));
         }
         for tp in &parsed.text_parts {
+            if dl.expired() {
+                break;
+            }
             // Inline PGP: the ciphertext is encrypted; the text around it is
             // still scanned.
             if tp.text.contains(PGP_ARMOR) {
@@ -663,7 +740,7 @@ impl Scanner {
                     .push(format!("{}: PGP 암호화 메시지", tp.location));
             }
             rep.findings
-                .extend(self.scan_text(&tp.location, &normalize_text(&tp.text, tp.html)));
+                .extend(scan(&tp.location, &normalize_text(&tp.text, tp.html)));
         }
         // One inflate budget for the whole message, scaled with the size of
         // its archives: many (or many readings of the same) archives do not
@@ -676,7 +753,7 @@ impl Scanner {
             .sum();
         let mut inflate = self.opts.limits.message_budget(compressed);
         for att in &parsed.attachments {
-            if !self.opts.scan_attachments {
+            if !self.opts.scan_attachments || dl.expired() {
                 break;
             }
             let loc = format!("첨부 {}", att.filename);
@@ -693,6 +770,7 @@ impl Scanner {
                 // ZIP archives and OOXML documents (docx/xlsx/pptx, ...).
                 let mut sink = ScanSink {
                     s: self,
+                    deadline: &dl,
                     open: Vec::new(),
                     findings: &mut rep.findings,
                 };
@@ -701,6 +779,7 @@ impl Scanner {
                     &att.data,
                     &self.opts.limits,
                     &mut inflate,
+                    &dl,
                     &mut sink,
                 );
                 rep.uninspectable.extend(x.problems);
@@ -727,7 +806,7 @@ impl Scanner {
                 Some(text) => {
                     let html = att.content_type == "text/html" || ext == "html" || ext == "htm";
                     rep.findings
-                        .extend(self.scan_text(&loc, &normalize_text(&text, html)))
+                        .extend(scan(&loc, &normalize_text(&text, html)))
                 }
                 None => rep
                     .uninspectable
@@ -737,6 +816,17 @@ impl Scanner {
         rep.uninspectable.extend(parsed.uninspectable);
         rep.encrypted.extend(parsed.encrypted);
         rep.incomplete.extend(parsed.incomplete);
+        if dl.hit() {
+            // Ran out of time (a huge or deliberately slow message): what
+            // was left is unscanned, so the policy escalates.
+            let why = format!(
+                "DLP {} ({}초)",
+                super::extract::DEADLINE_MSG,
+                self.opts.scan_timeout.as_secs()
+            );
+            rep.uninspectable.push(why.clone());
+            rep.incomplete.push(why);
+        }
         self.escalate(&mut rep);
         rep.findings.sort_by_key(|f| std::cmp::Reverse(f.sev()));
         rep
@@ -747,13 +837,15 @@ impl Scanner {
 /// [`super::extract::TextSink`]).
 struct ScanSink<'a, 'f> {
     s: &'a Scanner,
+    deadline: &'a super::extract::Deadline,
     open: Vec<(String, TextScan<'a>)>,
     findings: &'f mut Vec<Finding>,
 }
 
 impl super::extract::TextSink for ScanSink<'_, '_> {
     fn begin(&mut self, loc: &str) {
-        self.open.push((loc.to_string(), self.s.text_scan()));
+        self.open
+            .push((loc.to_string(), self.s.text_scan_until(Some(self.deadline))));
     }
     fn text(&mut self, t: &str) {
         if let Some((_, scan)) = self.open.last_mut() {
@@ -1278,11 +1370,23 @@ fn number_tokens(text: &str) -> Vec<(usize, usize)> {
 
 /// Number detectors that also run over the separator-normalized views (each
 /// has a checksum or a fixed group shape, keeping false positives down).
+/// Card numbers do not: only their literal forms count (a Luhn check alone
+/// passes one in ten random digit strings, so joining numbers across
+/// separators produces cards out of numeric tables).
 fn is_separator_tolerant(id: &str) -> bool {
     matches!(
         id,
-        "kr_rrn" | "credit_card" | "kr_biz_reg" | "kr_corp_reg" | "kr_mobile" | "kr_driver_license"
+        "kr_rrn" | "kr_biz_reg" | "kr_corp_reg" | "kr_mobile" | "kr_driver_license"
     )
+}
+
+/// The digit groups at `[start, end)` continue, across a single space, into
+/// more digits on either side.
+fn card_run_extends(src: &str, start: usize, end: usize) -> bool {
+    let b = src.as_bytes();
+    let digit = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_digit());
+    (start >= 2 && b[start - 1] == b' ' && digit(start - 2))
+        || (b.get(end) == Some(&b' ') && digit(end + 1))
 }
 
 /// Longest separator (in bytes) joining two digit groups in the normalized
@@ -1290,9 +1394,11 @@ fn is_separator_tolerant(id: &str) -> bool {
 const MAX_SEP: usize = 6;
 
 /// A copy of `text` where, between two digit groups, a separator made of at
-/// most one of [-./] plus whitespace (at most one line break, at most
+/// most one of [-./] plus spaces (at most one line break, at most
 /// [`MAX_SEP`] bytes) becomes '-' — or, when whitespace only, ' ' (dropped
-/// entirely when `drop_ws` and at most 3 bytes long). With `dash_only`, only
+/// entirely when `drop_ws` and at most 3 bytes long). A tab is never
+/// bridged: extracted documents separate table cells with one, so numbers
+/// from different cells are never joined. With `dash_only`, only
 /// a literal '-' becomes '-' ('.' and '/' become ' ', never dropped), so a
 /// dash in the view always stands for a dash in the text.
 fn collapse_numbers(text: &str, drop_ws: bool, dash_only: bool) -> String {
@@ -1324,7 +1430,7 @@ fn collapse_numbers(text: &str, drop_ws: bool, dash_only: bool) -> String {
                     }
                     b'.' | b'/' => punct += 1,
                     b'\n' => nl += 1,
-                    b' ' | b'\t' | b'\r' => {}
+                    b' ' | b'\r' => {}
                     _ => break,
                 }
                 k += 1;
@@ -2032,6 +2138,60 @@ name,ssn\r\nkim,900101-1234567\r\n--B--\r\n";
     }
 
     #[test]
+    fn scan_deadline_makes_the_report_incomplete() {
+        let raw =
+            "From: a@x\r\nSubject: s\r\nContent-Type: text/plain\r\n\r\n주민 900101-1234568\r\n";
+        let rep = scanner().scan_message(raw.as_bytes());
+        assert!(rep.incomplete.is_empty(), "{rep:?}");
+        assert!(rep.findings.iter().any(|f| f.detector == "kr_rrn"));
+        let s = Scanner::new(Options {
+            scan_timeout: std::time::Duration::from_nanos(1),
+            ..Default::default()
+        })
+        .unwrap();
+        let rep = s.scan_message(raw.as_bytes());
+        assert_eq!(rep.incomplete.len(), 1, "{rep:?}");
+        assert!(rep.incomplete[0].contains("검사 시간 한도"), "{rep:?}");
+        assert!(!rep.uninspectable.is_empty());
+        // Long text stops at the next window once the deadline has passed.
+        let dl = super::super::extract::Deadline::after(std::time::Duration::from_nanos(1));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let sc = scanner();
+        let mut t = sc.text_scan_until(Some(&dl));
+        t.push(&format!("주민 900101-1234568 {}", "x ".repeat(SCAN_WINDOW)));
+        assert!(t.finish("x").is_empty());
+        assert!(dl.hit());
+    }
+
+    #[test]
+    fn windows_never_start_mid_token() {
+        let s = scanner();
+        assert_eq!(token_boundary("abc def", 5), 3);
+        assert_eq!(token_boundary("x 12 34", 5), 1); // "12 34": one number
+        assert_eq!(token_boundary("abcdef", 4), 4); // none: unchanged
+        let rrn = |t: &str| {
+            s.scan_text("x", t)
+                .iter()
+                .filter(|f| f.detector == "kr_rrn")
+                .map(|f| f.count)
+                .sum::<usize>()
+        };
+        assert_eq!(rrn("주민 900101-1234568"), 1);
+        // A longer number whose tail looks like an RRN is not one ...
+        let tok = "55900101-1234568";
+        assert_eq!(rrn(&format!("주민 {tok} ")), 0);
+        // ... also when the second window's start would fall right inside
+        // it (after "55").
+        let text = format!(
+            "주민: {}{tok} {}",
+            "a ".repeat((SCAN_WINDOW - "주민: ".len() - 2) / 2),
+            "b ".repeat(SCAN_OVERLAP)
+        );
+        assert_eq!(&text[SCAN_WINDOW..SCAN_WINDOW + 6], "900101");
+        assert_eq!(rrn(&text), 0);
+    }
+
+    #[test]
     fn long_text_is_scanned_in_windows_without_losing_boundary_matches() {
         let s = scanner();
         // Put a match across every window boundary position around the
@@ -2160,8 +2320,12 @@ mod r2_tests {
             &normalize_text("card ４１１１－１１１１－１１１１－１１１１", false),
         );
         assert!(r.iter().any(|f| f.detector == "credit_card"));
-        let r = s().scan_text("x", "card 4 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1");
+        // Card separators are a single space or '-' in the printed
+        // grouping only (Luhn alone passes one random number in ten).
+        let r = s().scan_text("x", "card 4111 1111 1111 1111");
         assert!(r.iter().any(|f| f.detector == "credit_card"));
+        let r = s().scan_text("x", "card 4 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1");
+        assert!(!r.iter().any(|f| f.detector == "credit_card"));
         // The same number written several ways is counted once.
         let r = s().scan_text(
             "x",
@@ -2500,7 +2664,9 @@ mod r2_tests {
                 .iter()
                 .any(|f| f.detector == "kr_rrn")
         };
-        for sep in [" ", "\t", "\n", " / ", ".", "\u{a0}", "\u{3000}"] {
+        // A tab separates table cells in extracted documents: never bridged.
+        assert!(!rrn("주민번호: 900101\t1234568"));
+        for sep in [" ", "\n", " / ", ".", "\u{a0}", "\u{3000}"] {
             assert!(rrn(&format!("주민번호: 900101{sep}1234568")), "{sep:?}");
             assert!(
                 rrn(&format!("Resident Registration No 900101{sep}1234568")),

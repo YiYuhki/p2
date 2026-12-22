@@ -411,8 +411,12 @@ pub fn builtin() -> Vec<Detector> {
                 "pan",
             ]),
             needs_context: Some(|v| v == digits(v)),
+            // Contiguous, dashed, or grouped by single spaces exactly as
+            // printed on cards (4-4-4-4, Amex 4-6-5). Separators never span
+            // a tab or line break (spreadsheet cells, table columns); see
+            // also `card_run_extends` in the scanner.
             re: re(&format!(
-                r"{ND}(\d{{4}}[- ]?\d{{4}}[- ]?\d{{4}}[- ]?\d{{2,7}}|3[47]\d{{2}}[- ]?\d{{6}}[- ]?\d{{5}}){NDE}"
+                r"{ND}(\d{{4}}-\d{{4}}-\d{{4}}-\d{{2,7}}|3[47]\d{{2}}-\d{{6}}-\d{{5}}|\d{{4}} \d{{4}} \d{{4}} \d{{4}}|3[47]\d{{2}} \d{{6}} \d{{5}}|\d{{14,19}}){NDE}"
             )),
             validate: Some(valid_card),
             mask: Box::new(mask_card),

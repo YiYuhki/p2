@@ -285,12 +285,13 @@ impl Service {
                 .filter(|a| a.status == Status::Malicious && reused.contains(&a.id))
             {
                 let key = reuse_key(&a.sha256, &env.rcpt_to, &msg, &env.mail_from);
-                // Recorded only once the event was actually queued, so a
-                // dropped event is posted again on the client's retry.
-                if !self.reuse_announced_recently(&key)
-                    && h.announce_reused_malicious(&a.id, &a.threat_name).await
+                // Claimed atomically (concurrent deliveries of the same
+                // message post one event) and released when the event could
+                // not be queued, so the client's retry posts it.
+                if self.claim_reuse_announcement(&key)
+                    && !h.announce_reused_malicious(&a.id, &a.threat_name).await
                 {
-                    self.record_reuse_announcement(key);
+                    self.release_reuse_announcement(&key);
                 }
             }
         }
@@ -327,28 +328,23 @@ impl Service {
             .unwrap_or_default()
     }
 
-    /// Whether the reused MALICIOUS verdict `key` was already announced
-    /// within the reuse window.
-    fn reuse_announced_recently(&self, key: &ReuseKey) -> bool {
-        let window = self.reuse_window_std();
-        let now = std::time::Instant::now();
-        let m = self
-            .reuse_announced
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        m.get(key)
-            .is_some_and(|&at| now.duration_since(at) < window)
-    }
-
-    /// Records that the reused MALICIOUS verdict `key` was announced now.
-    fn record_reuse_announcement(&self, key: ReuseKey) {
+    /// Claims the announcement of the reused MALICIOUS verdict `key`: false
+    /// when it was already announced (or is being announced) within the
+    /// reuse window; otherwise records it as announced now, in the same
+    /// critical section, and returns true.
+    fn claim_reuse_announcement(&self, key: &ReuseKey) -> bool {
         let window = self.reuse_window_std();
         let now = std::time::Instant::now();
         let mut m = self
             .reuse_announced
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if m.len() >= MAX_REUSE_ANNOUNCED && !m.contains_key(&key) {
+        if m.get(key)
+            .is_some_and(|&at| now.duration_since(at) < window)
+        {
+            return false;
+        }
+        if m.len() >= MAX_REUSE_ANNOUNCED && !m.contains_key(key) {
             m.retain(|_, at| now.duration_since(*at) < window);
             if m.len() >= MAX_REUSE_ANNOUNCED {
                 if let Some(oldest) = m.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone()) {
@@ -356,7 +352,17 @@ impl Service {
                 }
             }
         }
-        m.insert(key, now);
+        m.insert(key.clone(), now);
+        true
+    }
+
+    /// Undoes [`Service::claim_reuse_announcement`] (the event was not
+    /// queued).
+    fn release_reuse_announcement(&self, key: &ReuseKey) {
+        self.reuse_announced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
     }
 
     /// A verdict for identical content within the reuse window, if any.
@@ -802,6 +808,49 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--B--\r\n";
         prior.id
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_deliveries_announce_a_reused_verdict_once() {
+        let (s, store, _q) = svc(&[]).await;
+        let cap = Arc::new(crate::webhook::Capture::default());
+        let h = crate::janitor::VerdictHandler::new(store.clone(), Arc::new(Metrics::new()))
+            .with_webhook(Some(cap.notifier()));
+        let s = s
+            .with_verdict_reuse(std::time::Duration::from_secs(3600))
+            .with_verdict_handler(Arc::new(h));
+        seed_verdict(
+            &store,
+            b"%PDF-1.4\n",
+            Status::Malicious,
+            "Eicar",
+            Utc::now() - chrono::Duration::minutes(10),
+        )
+        .await;
+        let env = Envelope {
+            mail_from: "a@ext.org".into(),
+            rcpt_to: vec!["b@example.com".into()],
+            ..Default::default()
+        };
+        let s = Arc::new(s);
+        for _ in 0..5 {
+            let runs: Vec<_> = (0..16)
+                .map(|_| {
+                    let (s, env) = (s.clone(), env.clone());
+                    tokio::spawn(async move { s.quarantine(&env, MSG).await.map(|_| ()) })
+                })
+                .collect();
+            for r in futures_util::future::join_all(runs).await {
+                r.unwrap().unwrap();
+            }
+        }
+        assert_eq!(cap.wait(2).await.len(), 1);
+        // The claim is atomic, and released when the event was not queued.
+        let key: ReuseKey = ("x".into(), vec![], "m".into());
+        assert!(s.claim_reuse_announcement(&key));
+        assert!(!s.claim_reuse_announcement(&key));
+        s.release_reuse_announcement(&key);
+        assert!(s.claim_reuse_announcement(&key));
+    }
+
     #[tokio::test]
     async fn reused_malicious_verdict_is_announced_once_per_recipient() {
         let env = |rcpt: &str| Envelope {
@@ -999,7 +1048,7 @@ Content-Disposition: attachment; filename=\"evil.exe.\"\r\n\r\nMZ\r\n--B--\r\n";
         let raw = b"From: a@ext.org\r\nSubject: x\r\nMIME-Version: 1.0\r\n\
 Content-Type: multipart/related; boundary=\"B\"\r\n\r\n\
 --B\r\nContent-Type: text/html\r\n\r\n<img src=cid:a>\r\n\
---B\r\nContent-Type: image/png\r\nContent-ID: <a>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0K\r\n\
+--B\r\nContent-Type: image/png\r\nContent-ID: <a>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==\r\n\
 --B\r\nContent-Type: image/gif; name=\"x.gif\"\r\nContent-ID: <b>\r\n\r\nGIF89a\r\n--B--\r\n";
         let out = s.quarantine(&Envelope::default(), raw).await.unwrap();
         let o = String::from_utf8_lossy(&out);
