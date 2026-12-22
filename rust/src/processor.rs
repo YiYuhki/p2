@@ -25,7 +25,7 @@ use crate::arc::{ChainStatus, Cv, Sealer};
 use crate::dns::Resolver;
 use crate::gateway::{Envelope, MessageProcessor, ProcessError, SmtpError};
 use crate::metrics::Metrics;
-use crate::mimetree::{scan_header_fields, HeaderField};
+use crate::mimetree::{scan_header_fields, FieldReader, FieldSpans, HeaderField};
 use crate::service::Service;
 
 /// Inbound authentication settings.
@@ -152,36 +152,40 @@ impl InboundProcessor {
                 // From listing several domains must not dodge the policy of
                 // any of them.
                 //
-                // The From fields are read with no field limit; a header
-                // block larger than the MIME tree's field limit is refused
-                // outright (other readers might stop early and see a
-                // different author), as is a From listing absurdly many
-                // domains. Both count as a DMARC failure: rejected under
-                // enforcement and never re-signed.
-                let (fields, _) = scan_header_fields(raw);
-                let domains = from_field_domains(&fields);
-                if fields.len() > crate::mimetree::MAX_FIELDS {
-                    methods.push("dmarc=permerror (too many header fields)".into());
-                    rejects = a.enforce_dmarc;
-                } else if domains.len() > MAX_FROM_DOMAINS {
-                    methods.push("dmarc=permerror (too many From domains)".into());
-                    rejects = a.enforce_dmarc;
-                } else {
-                    dmarc_pass = !domains.is_empty();
-                    let targets = if domains.is_empty() {
-                        vec![String::new()]
-                    } else {
-                        domains
-                    };
-                    for from in targets {
-                        let res = ev.evaluate(&from, sv, sd, &sigs).await;
-                        methods.push(res.auth_results.clone());
-                        // Only an unambiguous fail under p=reject is enforced, so
-                        // a temperror or quarantine policy never bounces
-                        // legitimate mail.
-                        rejects |=
-                            a.enforce_dmarc && res.verdict == "fail" && res.policy == "reject";
-                        dmarc_pass &= res.verdict == "pass";
+                // A header block the scanner does not read to its end (more
+                // fields than the MIME tree's field limit or more than
+                // MAX_HEADER_BYTES: other readers might stop elsewhere and
+                // see a different author), a From listing absurdly many
+                // domains and an absurdly long From all count as a DMARC
+                // failure: rejected under enforcement and never re-signed.
+                // The scan is CPU-bound (up to the message size): it runs on
+                // the blocking pool, only the policy lookups are async.
+                let owned = raw.clone();
+                let domains = tokio::task::spawn_blocking(move || dmarc_from_domains(&owned))
+                    .await
+                    .unwrap_or(Err("internal error"));
+                match domains {
+                    Err(why) => {
+                        methods.push(format!("dmarc=permerror ({why})"));
+                        rejects = a.enforce_dmarc;
+                    }
+                    Ok(domains) => {
+                        dmarc_pass = !domains.is_empty();
+                        let targets = if domains.is_empty() {
+                            vec![String::new()]
+                        } else {
+                            domains
+                        };
+                        for from in targets {
+                            let res = ev.evaluate(&from, sv, sd, &sigs).await;
+                            methods.push(res.auth_results.clone());
+                            // Only an unambiguous fail under p=reject is enforced, so
+                            // a temperror or quarantine policy never bounces
+                            // legitimate mail.
+                            rejects |=
+                                a.enforce_dmarc && res.verdict == "fail" && res.policy == "reject";
+                            dmarc_pass &= res.verdict == "pass";
+                        }
                     }
                 }
             }
@@ -405,29 +409,49 @@ fn strip_header_fields(raw: &[u8], drop: impl Fn(&str, &str) -> bool) -> Vec<u8>
     strip_header_fields_opt(raw, drop).unwrap_or_else(|| raw.to_vec())
 }
 
-/// [`strip_header_fields`]: None when nothing is dropped (no copy).
+/// [`strip_header_fields`]: None when nothing is dropped (no copy). The
+/// whole header block is walked with the allocation-free span scanner (the
+/// buffers reading each field are reused), so memory stays bounded by the
+/// largest field and time is linear even for a message that is all header.
 fn strip_header_fields_opt(raw: &[u8], drop: impl Fn(&str, &str) -> bool) -> Option<Vec<u8>> {
-    let dropped: Vec<(usize, usize)> = scan_header_fields(raw)
-        .0
-        .into_iter()
-        .filter(|f| !f.name.is_empty() && drop(&f.name, &f.value))
-        .map(|f| f.span)
-        .collect();
-    if dropped.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(raw.len());
+    let mut reader = FieldReader::default();
+    let mut out: Option<Vec<u8>> = None;
     let mut at = 0;
-    for (fs, fe) in dropped {
-        out.extend_from_slice(&raw[at..fs]);
-        at = fe;
+    for span in FieldSpans::new(raw) {
+        let (name, value) = reader.read(raw, span);
+        if name.is_empty() || !drop(name, value) {
+            continue;
+        }
+        let o = out.get_or_insert_with(|| Vec::with_capacity(raw.len()));
+        o.extend_from_slice(&raw[at..span.0]);
+        at = span.1;
     }
-    out.extend_from_slice(&raw[at..]);
-    Some(out)
+    let mut o = out?;
+    o.extend_from_slice(&raw[at..]);
+    Some(o)
 }
 
 /// Most distinct From domains evaluated; more is treated as a DMARC failure.
 const MAX_FROM_DOMAINS: usize = 5;
+
+/// Longest From value (unfolded) parsed; longer is treated as a DMARC
+/// failure. Bounds the address parsing done per field.
+const MAX_FROM_VALUE: usize = 16 << 10;
+
+/// The distinct From domains DMARC evaluates ([`from_field_domains`] over
+/// [`scan_header_fields`]), or why the header block fails DMARC closed.
+fn dmarc_from_domains(raw: &[u8]) -> Result<Vec<String>, &'static str> {
+    let scan = scan_header_fields(raw);
+    if scan.truncated {
+        return Err("too many header fields");
+    }
+    from_field_domains(&scan.fields)
+}
+
+#[cfg(test)]
+fn from_header_domains(raw: &[u8]) -> Vec<String> {
+    dmarc_from_domains(raw).expect("From domains")
+}
 
 /// Distinct domains (lowercased, in order) of every address in every From
 /// header (DMARC then evaluates all of them; the worst verdict wins). Each
@@ -437,25 +461,32 @@ const MAX_FROM_DOMAINS: usize = 5;
 /// display name ("bob@yahoo.com via Contact Form" <noreply@site.net>) is
 /// not the author. Only when a value does not parse into clean addr-specs
 /// is every "@domain" in its raw (and decoded) text taken instead, so
-/// malformed headers fail closed. Only the header block is read, with no
-/// field limit ([`scan_header_fields`]). An empty vector when no domain
-/// could be found.
-#[cfg(test)]
-fn from_header_domains(raw: &[u8]) -> Vec<String> {
-    from_field_domains(&scan_header_fields(raw).0)
-}
-
-/// [`from_header_domains`] over already scanned header fields.
-fn from_field_domains(fields: &[HeaderField]) -> Vec<String> {
+/// malformed headers fail closed. An empty vector when no domain could be
+/// found. Err as soon as more than [`MAX_FROM_DOMAINS`] distinct domains
+/// are seen or a value is longer than [`MAX_FROM_VALUE`], so the work is
+/// linear in the header block whatever it holds.
+fn from_field_domains(fields: &[HeaderField]) -> Result<Vec<String>, &'static str> {
+    const TOO_MANY: &str = "too many From domains";
     let mut out: Vec<String> = Vec::new();
+    // Adds a domain; false once there are too many.
     let mut push = |d: String| {
         if !d.is_empty() && !out.contains(&d) {
             out.push(d);
         }
+        out.len() <= MAX_FROM_DOMAINS
     };
     for value in fields.iter().filter(|f| f.name == "from").map(|f| &f.value) {
+        if value.len() > MAX_FROM_VALUE {
+            return Err("From field too long");
+        }
         match structured_from_domains(value) {
-            Some(ds) => ds.into_iter().for_each(&mut push),
+            Some(ds) => {
+                for d in ds {
+                    if !push(d) {
+                        return Err(TOO_MANY);
+                    }
+                }
+            }
             None => {
                 let decoded = crate::mimeproc::decode_header(value);
                 for text in [value.as_str(), decoded.as_str()] {
@@ -465,13 +496,15 @@ fn from_field_domains(fields: &[HeaderField]) -> Vec<String> {
                             .chars()
                             .take_while(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
                             .collect();
-                        push(d.trim_matches('.').to_ascii_lowercase());
+                        if !push(d.trim_matches('.').to_ascii_lowercase()) {
+                            return Err(TOO_MANY);
+                        }
                     }
                 }
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// The domains of a raw From value that parses into one or more clean
@@ -840,15 +873,15 @@ mod tests {
         m
     }
 
-    /// A From hidden after more fields than the MIME tree parses is still
-    /// found, and such a header block fails DMARC closed: rejected under
+    /// A From hidden after more fields than the MIME tree parses is never
+    /// trusted: such a header block fails DMARC closed: rejected under
     /// enforcement (even though the sender's own SPF passes) and recorded
     /// as permerror otherwise.
     #[tokio::test]
     async fn from_hidden_beyond_field_limit_fails_dmarc() {
         let mut msg = junk(crate::mimetree::MAX_FIELDS + 5);
         msg.extend_from_slice(b"From: CEO <ceo@corp.test>\r\nSubject: wire\r\n\r\nhi\r\n");
-        assert_eq!(from_header_domains(&msg), vec!["corp.test"]);
+        assert_eq!(dmarc_from_domains(&msg), Err("too many header fields"));
         assert!(crate::mimetree::parse(&msg).header("from").is_none());
         let (_, txt) = gw_key();
         let r = signing_world(&txt);
@@ -903,10 +936,7 @@ mod tests {
             b"From: Alice <alice@example.com>\r\nX-SecMail-Processed: forged\r\n".to_vec();
         hidden.extend_from_slice(&junk(crate::mimetree::MAX_FIELDS));
         hidden.extend_from_slice(b"From: CEO <ceo@corp.test>\r\nSubject: wire\r\n\r\nhi\r\n");
-        assert_eq!(
-            from_header_domains(&hidden),
-            vec!["example.com", "corp.test"]
-        );
+        assert_eq!(dmarc_from_domains(&hidden), Err("too many header fields"));
         let mut few =
             b"From: Alice <alice@example.com>\r\nX-SecMail-Processed: forged\r\n".to_vec();
         few.extend_from_slice(&junk(10));
@@ -1312,5 +1342,230 @@ mod r3_tests {
         );
         let raw = b"X-SecMail-A: 1";
         assert_eq!(strip_header_fields(raw, drop), b"");
+    }
+}
+
+/// Round-4 review regressions: bounded From / header scans.
+#[cfg(test)]
+mod r4_tests {
+    use super::*;
+    use crate::dns::Static;
+    use std::time::{Duration, Instant};
+
+    /// Generous wall-clock bound for work that must stay linear (the
+    /// quadratic versions took seconds to hours on these inputs).
+    fn bound(release_ms: u64) -> Duration {
+        Duration::from_millis(if cfg!(debug_assertions) {
+            release_ms * 20
+        } else {
+            release_ms
+        })
+    }
+
+    fn processor(enforce: bool) -> InboundProcessor {
+        let r: Arc<dyn Resolver> = Arc::new(
+            Static::default()
+                .with_txt("site.net", &["v=spf1 ip4:192.0.2.0/24 -all"])
+                .with_txt("_dmarc.site.net", &["v=DMARC1; p=reject"]),
+        );
+        InboundProcessor::with_options(
+            None,
+            None,
+            Options {
+                hostname: "gw.corp.test".into(),
+                auth: AuthOptions {
+                    spf: Some(Arc::new(crate::spf::Checker::new(
+                        r.clone(),
+                        Duration::from_secs(2),
+                    ))),
+                    dkim: None,
+                    arc: None,
+                    dmarc: Some(Arc::new(crate::dmarc::Evaluator::new(
+                        r,
+                        Duration::from_secs(2),
+                    ))),
+                    enforce_dmarc: enforce,
+                },
+                ..Default::default()
+            },
+        )
+    }
+
+    fn env() -> Envelope {
+        Envelope {
+            mail_from: "bounce@site.net".into(),
+            rcpt_to: vec!["bob@corp.test".into()],
+            remote_addr: "192.0.2.10:5".into(),
+            helo: "mx.site.net".into(),
+            tls: true,
+        }
+    }
+
+    fn from_field(value: String) -> HeaderField {
+        HeaderField {
+            name: "from".into(),
+            value,
+        }
+    }
+
+    /// The From domain extraction stops at the first domain over the
+    /// limit and refuses absurdly long values, on both the structured and
+    /// the raw "@domain" fallback path, so 150k domains cost nothing.
+    #[test]
+    fn huge_from_domain_lists_fail_fast() {
+        let list = |n: usize, sep: &str| {
+            (0..n)
+                .map(|i| format!("a@d{i}.example"))
+                .collect::<Vec<_>>()
+                .join(sep)
+        };
+        let t = Instant::now();
+        // 150k domains (~2.1 MB) in one value: too long.
+        assert_eq!(
+            from_field_domains(&[from_field(list(150_000, ", "))]),
+            Err("From field too long")
+        );
+        // Within the length limit: stops at the sixth distinct domain, both
+        // structured (comma list) and unparsable (space list: fallback).
+        for sep in [", ", " "] {
+            let v = list(1000, sep);
+            assert!(v.len() <= MAX_FROM_VALUE);
+            assert_eq!(
+                from_field_domains(&[from_field(v)]),
+                Err("too many From domains")
+            );
+        }
+        // Spread over many From fields.
+        let fields: Vec<HeaderField> = (0..900)
+            .map(|i| from_field(format!("a@d{i}.example")))
+            .collect();
+        assert_eq!(from_field_domains(&fields), Err("too many From domains"));
+        // Many repeats of the same domains are fine.
+        let v = (0..1000)
+            .map(|i| format!("a@d{}.example", i % 5))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert_eq!(from_field_domains(&[from_field(v)]).unwrap().len(), 5);
+        assert!(t.elapsed() < bound(100), "{:?}", t.elapsed());
+    }
+
+    /// A 2.1 MB From with 150k domains through the whole processor: DMARC
+    /// permerror (rejected under enforcement), quickly.
+    #[tokio::test]
+    async fn huge_from_is_permerror_quickly() {
+        let mut msg = b"From: ".to_vec();
+        for i in 0..150_000 {
+            msg.extend_from_slice(format!("a@d{i}.example, ").as_bytes());
+        }
+        msg.extend_from_slice(b"x@site.net\r\nSubject: s\r\n\r\nhi\r\n");
+        let t = Instant::now();
+        assert!(matches!(
+            processor(true).process(&env(), &msg).await,
+            Err(ProcessError::Reject(_))
+        ));
+        let out = processor(false).process(&env(), &msg).await.unwrap();
+        assert!(t.elapsed() < bound(100), "{:?}", t.elapsed());
+        let head = String::from_utf8_lossy(&out[..400]);
+        assert!(head.contains("dmarc=permerror"), "{head}");
+        assert!(!head.contains("dmarc=pass"), "{head}");
+    }
+
+    /// The bounded scan reads at most MAX_FIELDS fields and
+    /// MAX_HEADER_BYTES bytes; beyond either it reports truncation.
+    #[test]
+    fn header_scan_is_bounded() {
+        let mut m = Vec::new();
+        for _ in 0..crate::mimetree::MAX_FIELDS * 50 {
+            m.extend_from_slice(b"X-A: b\r\n");
+        }
+        let s = scan_header_fields(&m);
+        assert!(s.truncated);
+        assert_eq!(s.fields.len(), crate::mimetree::MAX_FIELDS);
+        // Few fields but a huge (folded) one.
+        let mut m = b"Subject: a\r\n".to_vec();
+        while m.len() <= crate::mimetree::MAX_HEADER_BYTES {
+            m.extend_from_slice(b" continued\r\n");
+        }
+        m.extend_from_slice(b"From: x@site.net\r\n\r\nbody\r\n");
+        let s = scan_header_fields(&m);
+        assert!(s.truncated);
+        assert!(s.fields.is_empty());
+        assert_eq!(dmarc_from_domains(&m), Err("too many header fields"));
+        // Exactly MAX_FIELDS fields is read completely.
+        let mut m = Vec::new();
+        for _ in 0..crate::mimetree::MAX_FIELDS {
+            m.extend_from_slice(b"X-A: b\r\n");
+        }
+        m.extend_from_slice(b"\r\n");
+        let s = scan_header_fields(&m);
+        assert!(!s.truncated);
+        assert_eq!(s.fields.len(), crate::mimetree::MAX_FIELDS);
+    }
+
+    /// A 50 MB message with no blank line is all header: the DMARC scan
+    /// stops early and fails closed, the strip pass still walks the whole
+    /// block (a forged marker at its very end is removed), all in linear
+    /// time and without a per-line allocation.
+    #[tokio::test]
+    async fn fifty_mb_header_block_is_bounded_and_fails_closed() {
+        let mut msg = b"From: x@site.net\r\n".to_vec();
+        while msg.len() < 50 << 20 {
+            msg.extend_from_slice(b"X-Junk: a\r\n");
+        }
+        msg.extend_from_slice(b"X-SecMail-Processed: forged\r\nX-Tail: z");
+        let t = Instant::now();
+        assert_eq!(dmarc_from_domains(&msg), Err("too many header fields"));
+        let scan = scan_header_fields(&msg);
+        assert!(scan.truncated && scan.fields.len() <= crate::mimetree::MAX_FIELDS);
+        assert!(t.elapsed() < bound(50), "scan {:?}", t.elapsed());
+
+        let t = Instant::now();
+        let out = strip_header_fields_opt(&msg, |n, _| n.starts_with("x-secmail-"))
+            .expect("forged marker stripped");
+        assert!(t.elapsed() < bound(1500), "strip {:?}", t.elapsed());
+        assert!(out.ends_with(b"X-Junk: a\r\nX-Tail: z"));
+        assert_eq!(
+            out.len(),
+            msg.len() - b"X-SecMail-Processed: forged\r\n".len()
+        );
+        drop(out);
+
+        // Through the processor: rejected under enforcement (before any
+        // rewriting), permerror and the marker stripped otherwise.
+        assert!(matches!(
+            processor(true)
+                .process_shared(&env(), Bytes::from(msg.clone()))
+                .await,
+            Err(ProcessError::Reject(_))
+        ));
+        let out = processor(false)
+            .process_shared(&env(), Bytes::from(msg))
+            .await
+            .unwrap();
+        let head = String::from_utf8_lossy(&out[..400]);
+        assert!(
+            head.contains("dmarc=permerror (too many header fields)"),
+            "{head}"
+        );
+        assert!(!out.ends_with(b"X-SecMail-Processed: forged\r\nX-Tail: z"));
+    }
+
+    /// The span-based strip matches the field-based reading on every line
+    /// break style and on colons on continuation lines.
+    #[test]
+    fn span_strip_agrees_with_scan() {
+        let raw: &[u8] = b"A: 1\r\nX-SecMail-A\r\n : 2\rB: 3\n x\nX-SECMAIL-B: 4\r\nnocolon\r\n\r\nX-SecMail-C: body\r\n";
+        let names: Vec<String> = scan_header_fields(raw)
+            .fields
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(names, ["a", "x-secmail-a", "b", "x-secmail-b", ""]);
+        assert_eq!(
+            strip_header_fields(raw, |n, _| n.starts_with("x-secmail-")),
+            b"A: 1\r\nB: 3\n x\nnocolon\r\n\r\nX-SecMail-C: body\r\n"
+        );
+        let mut r = FieldReader::default();
+        assert_eq!(r.read(b"B: 3\n x\n", (0, 8)), ("b", "3 x"));
     }
 }

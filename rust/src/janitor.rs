@@ -504,19 +504,17 @@ impl Janitor {
         let mut st = SweepStats::default();
         let timeout = chrono::Duration::from_std(self.analysis_timeout)
             .unwrap_or(chrono::Duration::minutes(10));
-        // Absolute deadline: twice the time all attempts may take. It bounds
-        // an attachment whose analyzer keeps fetching the content (crash
-        // loop) without ever answering, which never goes stale. It applies
-        // only to attachments picked at least once: one never picked never
-        // reached an analyzer (e.g. a long queue outage), so no late verdict
-        // could rescue it; it keeps being retried up to `max_attempts`.
-        let deadline = timeout
-            .checked_mul(self.max_attempts.clamp(1, 1 << 20) * 2)
-            .and_then(|d| now.checked_sub_signed(d))
-            .unwrap_or(DateTime::<Utc>::MIN_UTC);
+        // Crash-loop bound: an analyzer that keeps fetching the content
+        // without ever answering keeps the attachment fresh (never stale).
+        // Each fetch is counted; once there are more fetches than attempts
+        // allowed the attachment is listed whatever its activity, and given
+        // up on (as is a stale one fetched `max_attempts` times). Counting
+        // fetches rather than time since creation means a backlog (one early
+        // pick, then hours in the queue) does not end in ERROR.
+        let max_attempts = self.max_attempts.max(1);
         let stale = self
             .store
-            .list_stale_pending(now - timeout, deadline, 500)
+            .list_stale_pending(now - timeout, max_attempts, 500)
             .await
             .unwrap_or_else(|e| {
                 eprintln!("janitor: list stale pending: {e}");
@@ -524,14 +522,14 @@ impl Janitor {
                 Vec::new()
             });
         for mut a in stale {
-            if a.attempts >= self.max_attempts || (a.created_at < deadline && a.picked_at.is_some())
-            {
+            if a.attempts >= self.max_attempts || a.picked_count >= max_attempts {
                 // Marked as a timeout: a late CLEAN/MALICIOUS verdict from
                 // a backlogged analyzer still replaces it.
                 let detail = serde_json::json!({
                     "reason": "analysis timeout",
                     (crate::store::TIMED_OUT): true,
                     "attempts": a.attempts,
+                    "picks": a.picked_count,
                 });
                 match self
                     .store
@@ -822,6 +820,7 @@ mod tests {
             updated_at: created,
             queued_at: created,
             picked_at: None,
+            picked_count: 0,
             analyzed_at: None,
             expires_at: expires,
             download_count: 0,
@@ -1164,6 +1163,7 @@ mod tests {
         let far = now + chrono::Duration::days(1);
         let picked = |id: &str, at: DateTime<Utc>| Attachment {
             picked_at: Some(at),
+            picked_count: 0,
             ..att(id, old, 2, far)
         };
         let gave_up = uuid::Uuid::new_v4().to_string();
@@ -1289,7 +1289,7 @@ mod tests {
         );
         let now = Utc::now();
         let pending = store
-            .list_stale_pending(now + chrono::Duration::days(1), now, 10)
+            .list_stale_pending(now + chrono::Duration::days(1), i32::MAX, 10)
             .await
             .unwrap();
         assert_eq!(pending.len(), 1);
@@ -1352,19 +1352,23 @@ mod tests {
     }
 
     /// An analyzer that keeps fetching the content without ever answering
-    /// (crash loop) keeps the attachment fresh, but not forever: past the
-    /// absolute deadline (timeout x max_attempts x 2 since creation) it is
-    /// a timeout ERROR, and a late verdict still applies.
+    /// (crash loop) keeps the attachment fresh, but not forever: once it was
+    /// fetched more than `max_attempts` times it is a timeout ERROR, and a
+    /// late verdict still applies.
     #[tokio::test]
     async fn crash_looping_analyzer_cannot_keep_pending_forever() {
         let (store, storage, queue) = deps().await;
         let now = Utc::now();
-        let created = now - chrono::Duration::minutes(59);
         let id = uuid::Uuid::new_v4().to_string();
         store
             .create_message(
                 &msg(),
-                &[att(&id, created, 2, now + chrono::Duration::days(1))],
+                &[att(
+                    &id,
+                    now - chrono::Duration::minutes(5),
+                    2,
+                    now + chrono::Duration::days(1),
+                )],
             )
             .await
             .unwrap();
@@ -1380,18 +1384,19 @@ mod tests {
             metrics: None,
         };
         // Fetched 30 s before every sweep: never stale.
-        for t in [now, now + chrono::Duration::minutes(2)] {
+        for k in 0..4 {
+            let t = now + chrono::Duration::minutes(k);
             store
                 .mark_picked(&id, t - chrono::Duration::seconds(30))
                 .await
                 .unwrap();
             let st = j.sweep_once(t).await;
-            if t == now {
-                assert_eq!(st, SweepStats::default(), "within the deadline");
+            if k < 3 {
+                assert_eq!(st, SweepStats::default(), "{} picks", k + 1);
                 let a = store.get_attachment(&id).await.unwrap();
                 assert_eq!(a.status, Status::Pending);
             } else {
-                assert_eq!(st.gave_up, 1, "past the deadline: {st:?}");
+                assert_eq!(st.gave_up, 1, "more picks than attempts: {st:?}");
             }
         }
         let a = store.get_attachment(&id).await.unwrap();
@@ -1410,6 +1415,66 @@ mod tests {
             store.get_attachment(&id).await.unwrap().status,
             Status::Malicious
         );
+    }
+
+    /// A single early pick followed by a long backlog (created hours ago,
+    /// far beyond timeout x max_attempts x 2) is not given up on while
+    /// attempts remain: only the pick count and the attempts bound it.
+    #[tokio::test]
+    async fn backlog_after_one_early_pick_is_not_an_error() {
+        let (store, storage, queue) = deps().await;
+        let now = Utc::now();
+        let created = now - chrono::Duration::hours(6);
+        let id = uuid::Uuid::new_v4().to_string();
+        store
+            .create_message(
+                &msg(),
+                &[att(&id, created, 1, now + chrono::Duration::days(1))],
+            )
+            .await
+            .unwrap();
+        store
+            .mark_picked(&id, created + chrono::Duration::minutes(1))
+            .await
+            .unwrap();
+        // Re-queued (the pick was before the job was queued again) and
+        // waiting in the backlog ever since, then picked a minute ago.
+        store
+            .mark_requeued(&id, now - chrono::Duration::hours(5))
+            .await
+            .unwrap();
+        store
+            .mark_picked(&id, now - chrono::Duration::minutes(1))
+            .await
+            .unwrap();
+        let j = Janitor {
+            store: store.clone(),
+            storage,
+            queue: queue.clone(),
+            analysis_timeout: Duration::from_secs(600),
+            max_attempts: 3,
+            audit_retention: None,
+            advertise_url: String::new(),
+            hold_notifier: None,
+            metrics: None,
+        };
+        assert_eq!(j.sweep_once(now).await, SweepStats::default());
+        let a = store.get_attachment(&id).await.unwrap();
+        assert_eq!(
+            (a.status, a.attempts, a.picked_count),
+            (Status::Pending, 2, 2)
+        );
+        // Stale again with the attempts left: re-queued, not an ERROR.
+        let later = now + chrono::Duration::minutes(15);
+        let st = j.sweep_once(later).await;
+        assert_eq!((st.requeued, st.gave_up), (1, 0), "{st:?}");
+        // Picked a third time (max_attempts) and stale once more: given up.
+        store.mark_picked(&id, later).await.unwrap();
+        let st = j.sweep_once(later + chrono::Duration::minutes(15)).await;
+        assert_eq!(st.gave_up, 1, "{st:?}");
+        assert!(crate::store::is_timeout_error(
+            &store.get_attachment(&id).await.unwrap()
+        ));
     }
 
     #[tokio::test]

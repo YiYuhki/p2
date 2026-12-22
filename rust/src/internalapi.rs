@@ -3,13 +3,23 @@
 //!
 //! ```text
 //! GET  /internal/v1/attachments/{id}          metadata
-//! GET  /internal/v1/attachments/{id}/content  decrypted bytes (X-SHA256)
+//! GET  /internal/v1/attachments/{id}/content  decrypted bytes (X-SHA256);
+//!                                             409 once no verdict is wanted
+//!                                             any more, 410 when expired
 //! POST /internal/v1/attachments/{id}/verdict  {"status":"CLEAN|MALICIOUS|ERROR","threat_name":"...","detail":{...}}
 //! POST /internal/v1/verdicts                  same, with "attachment_id" in the body
 //! ```
 //!
 //! and the DLP admin endpoints — holds list/release/reject, events, audit
 //! log, rule test — guarded by the admin token.
+//!
+//! Analyzer contract for the content endpoint: 200 while the attachment is
+//! PENDING (or a janitor timeout ERROR, which a late CLEAN/MALICIOUS still
+//! replaces); 409 when it already has a final verdict (a stale duplicate job,
+//! e.g. one the janitor queued again for a final attempt): the analyzer
+//! should drop the job without scanning (a verdict posted for it would be
+//! answered 409 as well); 410 once expired. A served fetch while PENDING
+//! counts as a pick (stale detection and the janitor's crash-loop bound).
 //!
 //! Verdicts go through [`VerdictHandler::apply`] (the same validation and
 //! notification path as the queue consumer). Hold decisions go through the
@@ -354,6 +364,11 @@ async fn attachment_content(
     };
     if a.status == Status::Expired {
         return err(StatusCode::GONE, "expired").into_response();
+    }
+    // Already decided: a stale duplicate job is skipped without reading the
+    // object. A timeout ERROR still accepts a late verdict, so it is served.
+    if a.status != Status::Pending && !crate::store::is_timeout_error(&a) {
+        return err(StatusCode::CONFLICT, "verdict already recorded").into_response();
     }
     // The analyzer is working on it now: stale-analysis detection runs
     // from here, not from when the job was queued (best effort).
@@ -753,6 +768,7 @@ mod tests {
             updated_at: Utc::now(),
             queued_at: Utc::now(),
             picked_at: None,
+            picked_count: 0,
             analyzed_at: None,
             expires_at: Utc::now() + chrono::Duration::hours(1),
             download_count: 0,
@@ -1203,6 +1219,10 @@ Content-Transfer-Encoding: base64\r\n\r\n{b64}\r\n--B--\r\n"
         // Duplicate: 409 (the analyzer treats it as success).
         let (code, _, _) = http(&addr, "POST", &verdict_path, ANALYZER, &body).await;
         assert_eq!(code, 409);
+        // A stale duplicate job's content fetch: 409, nothing served.
+        let (code, _, body) = raw_req(&addr, &content_path, ANALYZER).await;
+        assert_eq!(code, 409);
+        assert!(!body.starts_with(payload));
         // Mismatched id / bad JSON / bad status: 400.
         let other = format!(
             r#"{{"attachment_id":"{}","status":"CLEAN"}}"#,
@@ -1221,6 +1241,72 @@ Content-Transfer-Encoding: base64\r\n\r\n{b64}\r\n--B--\r\n"
 
     async fn raw_req(addr: &str, path: &str, token: &str) -> (u16, String, Vec<u8>) {
         http(addr, "GET", path, token, "").await
+    }
+
+    /// Content is served only while a verdict is still wanted: PENDING (the
+    /// fetch counts as a pick) or a timeout ERROR (a late verdict applies);
+    /// decided attachments answer 409 and expired ones 410.
+    #[tokio::test]
+    async fn content_only_while_a_verdict_is_wanted() {
+        let store: Arc<Memory> = Arc::new(Memory::new());
+        let dir = std::env::temp_dir().join(format!("secmail-content-{}", uuid::Uuid::new_v4()));
+        let storage: Arc<dyn Storage> = Arc::new(
+            crate::storage::Fs::new(dir.to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        storage.put("k", b"x").await.unwrap();
+        let addr = serve_api(base(&store).with_storage(storage)).await;
+        let ids: Vec<String> = (0..5).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        let refs: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
+        seed_pending(&store, &refs).await;
+        let (pending, timed_out, analyzer_error, clean, expired) =
+            (&ids[0], &ids[1], &ids[2], &ids[3], &ids[4]);
+        let now = Utc::now();
+        let timeout = json!({"reason": "analysis timeout", "timed_out": true});
+        store
+            .set_verdict(timed_out, Status::Error, "", Some(timeout), now)
+            .await
+            .unwrap();
+        store
+            .set_verdict(
+                analyzer_error,
+                Status::Error,
+                "",
+                Some(json!({"e": 1})),
+                now,
+            )
+            .await
+            .unwrap();
+        store
+            .set_verdict(clean, Status::Clean, "", None, now)
+            .await
+            .unwrap();
+        store.mark_expired(expired, now).await.unwrap();
+        let get = |id: &str| {
+            let (addr, path) = (
+                addr.clone(),
+                format!("/internal/v1/attachments/{id}/content"),
+            );
+            async move { raw_req(&addr, &path, ANALYZER).await }
+        };
+        for (id, want) in [
+            (pending, 200),
+            (timed_out, 200),
+            (analyzer_error, 409),
+            (clean, 409),
+            (expired, 410),
+        ] {
+            let (code, _, body) = get(id).await;
+            assert_eq!(code, want, "{id}");
+            assert_eq!(code == 200, body == b"x", "{id}");
+        }
+        assert_eq!(store.get_attachment(pending).await.unwrap().picked_count, 1);
+        assert_eq!(
+            store.get_attachment(timed_out).await.unwrap().picked_count,
+            0
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]

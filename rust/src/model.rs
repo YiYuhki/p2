@@ -71,6 +71,10 @@ pub struct Attachment {
     pub queued_at: DateTime<Utc>,
     /// When the analyzer last fetched the content (None: not since stored).
     pub picked_at: Option<DateTime<Utc>>,
+    /// How often the analyzer fetched the content while PENDING (every
+    /// fetch, across attempts): more than `max_attempts` fetches without a
+    /// verdict is a crash-looping analyzer, which the janitor gives up on.
+    pub picked_count: i32,
     pub analyzed_at: Option<DateTime<Utc>>,
     pub expires_at: DateTime<Utc>,
     pub download_count: i32,

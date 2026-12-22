@@ -86,20 +86,19 @@ pub trait Store: Send + Sync {
     /// a verdict landed meanwhile (the caller must not enqueue it again).
     async fn mark_requeued(&self, id: &str, at: DateTime<Utc>) -> Result<()>;
     /// Records that the analyzer fetched a PENDING attachment's content
-    /// (no-op otherwise). `NotFound` for an unknown id.
+    /// (sets `picked_at`, increments `picked_count`; no-op otherwise).
+    /// `NotFound` for an unknown id.
     async fn mark_picked(&self, id: &str, at: DateTime<Utc>) -> Result<()>;
     async fn record_download(&self, ev: DownloadEvent) -> Result<()>;
     /// PENDING attachments whose last activity, the later of `queued_at` and
-    /// `picked_at`, is before `older_than`, or that were picked at least
-    /// once and created before `created_before` whatever their activity (the
-    /// janitor's absolute deadline, so an analyzer that keeps fetching the
-    /// content without ever answering cannot keep one PENDING forever; one
-    /// never picked never reached an analyzer and is not subject to it);
-    /// oldest `queued_at` first.
+    /// `picked_at`, is before `older_than`, or whose content was fetched
+    /// more than `max_picks` times whatever their activity (an analyzer that
+    /// keeps fetching the content without ever answering cannot keep one
+    /// PENDING forever); oldest `queued_at` first.
     async fn list_stale_pending(
         &self,
         older_than: DateTime<Utc>,
-        created_before: DateTime<Utc>,
+        max_picks: i32,
         limit: usize,
     ) -> Result<Vec<Attachment>>;
     /// Non-EXPIRED attachments past `expires_at`, oldest `expires_at` first.
@@ -290,6 +289,7 @@ pub(crate) mod conformance {
             updated_at: queued,
             queued_at: queued,
             picked_at: None,
+            picked_count: 0,
             analyzed_at: None,
             expires_at: now + Duration::days(1),
             download_count: 0,
@@ -301,22 +301,27 @@ pub(crate) mod conformance {
             .unwrap();
         let cutoff = now - Duration::minutes(10);
         let stale = |v: Vec<Attachment>| -> Vec<String> { v.into_iter().map(|a| a.id).collect() };
-        let never = now - Duration::days(365);
+        let never = i32::MAX;
         assert!(stale(s.list_stale_pending(cutoff, never, 10).await.unwrap()).contains(&p));
         // Picked a minute ago: queued long ago, but not stale.
         s.mark_picked(&p, now - Duration::minutes(1)).await.unwrap();
         let a = s.get_attachment(&p).await.unwrap();
         assert!(a.picked_at.is_some());
+        assert_eq!(a.picked_count, 1);
         let listed = stale(s.list_stale_pending(cutoff, never, 10).await.unwrap());
         assert!(!listed.contains(&p) && listed.contains(&t));
         assert!(stale(s.list_stale_pending(now, never, 10).await.unwrap()).contains(&p));
-        // Past the absolute deadline it is listed although just picked.
-        let listed = stale(s.list_stale_pending(cutoff, now, 10).await.unwrap());
+        // Fetched more than `max_picks` times: listed although just picked.
+        let listed = stale(s.list_stale_pending(cutoff, 1, 10).await.unwrap());
+        assert!(!listed.contains(&p));
+        s.mark_picked(&p, now - Duration::minutes(1)).await.unwrap();
+        assert_eq!(s.get_attachment(&p).await.unwrap().picked_count, 2);
+        let listed = stale(s.list_stale_pending(cutoff, 1, 10).await.unwrap());
         assert!(listed.contains(&p) && listed.contains(&t));
-        // The deadline only applies to picked attachments: one never picked
+        // The pick count only lists picked attachments: one never picked
         // (just re-queued) is not listed by it.
         s.mark_requeued(&t, now).await.unwrap();
-        let listed = stale(s.list_stale_pending(cutoff, now, 10).await.unwrap());
+        let listed = stale(s.list_stale_pending(cutoff, 1, 10).await.unwrap());
         assert!(listed.contains(&p) && !listed.contains(&t));
         assert_eq!(s.mark_picked(&id(), now).await, Err(StoreError::NotFound));
 
@@ -338,7 +343,8 @@ pub(crate) mod conformance {
         assert!(!is_timeout_error(&s.get_attachment(&e).await.unwrap()));
         // Picks of a final attachment are ignored.
         s.mark_picked(&t, now).await.unwrap();
-        assert!(s.get_attachment(&t).await.unwrap().picked_at.is_none());
+        let a = s.get_attachment(&t).await.unwrap();
+        assert!(a.picked_at.is_none() && a.picked_count == 0);
         assert_eq!(
             s.set_verdict(&t, Status::Error, "", None, now).await,
             Err(StoreError::Conflict)
@@ -386,6 +392,7 @@ pub(crate) mod conformance {
             updated_at: now,
             queued_at: now,
             picked_at: None,
+            picked_count: 0,
             analyzed_at: Some(now),
             expires_at: now + Duration::days(1),
             download_count: 0,

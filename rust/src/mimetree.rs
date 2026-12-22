@@ -186,74 +186,141 @@ pub(crate) struct HeaderField {
     pub(crate) name: String,
     /// Unfolded value (line breaks removed), lossily decoded and trimmed.
     pub(crate) value: String,
-    /// Byte range of the whole field (all of its lines) in the input.
-    pub(crate) span: (usize, usize),
 }
 
-/// Every top-level header field of `raw` (through the first empty line), in
-/// order, with no field limit. Lines are split the way the MIME parser
-/// splits them (CRLF, bare LF or bare CR), continuation lines (SP/HT) are
-/// unfolded before the name is read, so the colon may sit on a continuation
-/// line ("Name\r\n : value", which unfold-then-parse readers accept). A line
-/// without a colon counts as a field with an empty name (as in the MIME
-/// tree). The flag tells whether the empty separator line was found.
-/// Security-relevant header lookups go through this instead of the MIME
-/// tree, which stops at [`MAX_FIELDS`], so a field cannot hide behind
-/// thousands of others.
-pub(crate) fn scan_header_fields(raw: &[u8]) -> (Vec<HeaderField>, bool) {
+/// Most header-block bytes [`scan_header_fields`] reads.
+pub(crate) const MAX_HEADER_BYTES: usize = 1 << 20;
+
+/// Result of [`scan_header_fields`].
+pub(crate) struct HeaderScan {
+    /// The fields read, in order.
+    pub(crate) fields: Vec<HeaderField>,
+    /// The scan stopped early: the header block has more than
+    /// [`MAX_FIELDS`] fields or more than [`MAX_HEADER_BYTES`] bytes, so
+    /// later fields (possibly a second From) were not read. Callers that
+    /// need every field must fail closed.
+    pub(crate) truncated: bool,
+}
+
+/// The end of the line starting at `i` before its line break (`j`) and
+/// after it (CRLF, bare LF or bare CR, as the MIME parser splits lines).
+fn line_end(raw: &[u8], i: usize) -> (usize, usize) {
     let n = raw.len();
-    let mut out: Vec<HeaderField> = Vec::new();
-    // (field start, unfolded bytes) of the field being collected.
-    let mut cur: Option<(usize, Vec<u8>)> = None;
-    let finish = |cur: Option<(usize, Vec<u8>)>, end: usize, out: &mut Vec<HeaderField>| {
-        if let Some((fs, unfolded)) = cur {
-            let (name, value) = match unfolded.iter().position(|&x| x == b':') {
-                Some(c) => (
-                    String::from_utf8_lossy(&unfolded[..c])
-                        .trim()
-                        .to_ascii_lowercase(),
-                    String::from_utf8_lossy(&unfolded[c + 1..])
-                        .trim()
-                        .to_string(),
-                ),
-                None => (String::new(), String::new()),
-            };
-            out.push(HeaderField {
-                name,
-                value,
-                span: (fs, end),
-            });
-        }
+    let j = raw[i..]
+        .iter()
+        .position(|&b| b == b'\n' || b == b'\r')
+        .map_or(n, |p| i + p);
+    let end = if j >= n {
+        n
+    } else if raw[j] == b'\r' && raw.get(j + 1) == Some(&b'\n') {
+        j + 2
+    } else {
+        j + 1
     };
-    let mut i = 0;
-    let mut terminated = false;
-    while i < n {
-        let mut j = i;
-        while j < n && raw[j] != b'\n' && raw[j] != b'\r' {
-            j += 1;
+    (j, end)
+}
+
+/// Byte ranges of the top-level header fields of `raw` (through the first
+/// empty line), each including its continuation lines (SP/HT) and line
+/// breaks. Allocation-free and linear in the header block.
+pub(crate) struct FieldSpans<'a> {
+    raw: &'a [u8],
+    pos: usize,
+    /// The empty separator line was reached.
+    pub(crate) terminated: bool,
+}
+
+impl<'a> FieldSpans<'a> {
+    pub(crate) fn new(raw: &'a [u8]) -> Self {
+        FieldSpans {
+            raw,
+            pos: 0,
+            terminated: false,
         }
-        let end = if j >= n {
-            n
-        } else if raw[j] == b'\r' && raw.get(j + 1) == Some(&b'\n') {
-            j + 2
-        } else {
-            j + 1
-        };
-        if j == i && j < n {
-            terminated = true;
-            break; // the empty separator line
-        }
-        match cur.as_mut() {
-            Some((_, u)) if matches!(raw[i], b' ' | b'\t') => u.extend_from_slice(&raw[i..j]),
-            _ => {
-                finish(cur.take(), i, &mut out);
-                cur = Some((i, raw[i..j].to_vec()));
-            }
-        }
-        i = end;
     }
-    finish(cur, i, &mut out);
-    (out, terminated)
+}
+
+impl Iterator for FieldSpans<'_> {
+    type Item = (usize, usize);
+
+    fn next(&mut self) -> Option<(usize, usize)> {
+        let raw = self.raw;
+        if self.terminated || self.pos >= raw.len() {
+            return None;
+        }
+        let start = self.pos;
+        let (j, end) = line_end(raw, start);
+        if j == start {
+            self.terminated = true; // the empty separator line
+            return None;
+        }
+        self.pos = end;
+        while self.pos < raw.len() && matches!(raw[self.pos], b' ' | b'\t') {
+            self.pos = line_end(raw, self.pos).1;
+        }
+        Some((start, self.pos))
+    }
+}
+
+/// Reads the name and value of a field span, reusing its buffers (no
+/// allocation per field once they are large enough).
+#[derive(Default)]
+pub(crate) struct FieldReader {
+    unfolded: Vec<u8>,
+    text: String,
+}
+
+impl FieldReader {
+    /// The lowercased, trimmed name (empty for a field without a colon) and
+    /// the unfolded, lossily decoded, trimmed value of `raw[span]`. The
+    /// line breaks are removed before the name is read, so the colon may
+    /// sit on a continuation line ("Name\r\n : value", which
+    /// unfold-then-parse readers accept).
+    pub(crate) fn read(&mut self, raw: &[u8], span: (usize, usize)) -> (&str, &str) {
+        self.unfolded.clear();
+        let mut i = span.0;
+        while i < span.1 {
+            let (j, end) = line_end(raw, i);
+            self.unfolded.extend_from_slice(&raw[i..j.min(span.1)]);
+            i = end;
+        }
+        self.text.clear();
+        self.text.push_str(&String::from_utf8_lossy(&self.unfolded));
+        match self.text.find(':') {
+            Some(c) => {
+                self.text[..c].make_ascii_lowercase();
+                let (name, value) = self.text.split_at(c);
+                (name.trim(), value[1..].trim())
+            }
+            None => ("", ""),
+        }
+    }
+}
+
+/// The top-level header fields of `raw` (through the first empty line), in
+/// order, read with [`FieldSpans`] / [`FieldReader`]. A line without a colon
+/// counts as a field with an empty name (as in the MIME tree). The scan
+/// stops (`truncated`) at field [`MAX_FIELDS`] + 1 or once the fields
+/// extend past [`MAX_HEADER_BYTES`], so its memory and time are bounded
+/// whatever the input. Security-relevant header lookups go through this
+/// instead of the MIME tree and fail closed when it is truncated, so a field
+/// cannot hide behind thousands of others.
+pub(crate) fn scan_header_fields(raw: &[u8]) -> HeaderScan {
+    let mut reader = FieldReader::default();
+    let mut fields = Vec::new();
+    let mut truncated = false;
+    for span in FieldSpans::new(raw) {
+        if fields.len() >= MAX_FIELDS || span.1 > MAX_HEADER_BYTES {
+            truncated = true;
+            break;
+        }
+        let (name, value) = reader.read(raw, span);
+        fields.push(HeaderField {
+            name: name.to_string(),
+            value: value.to_string(),
+        });
+    }
+    HeaderScan { fields, truncated }
 }
 
 /// An opaque entity holding `raw` verbatim.

@@ -351,29 +351,35 @@ struct Headers {
 }
 
 /// Parses the top-level header block (unfolded) without parsing the body.
-/// Fields are read like the inbound processor reads them (no field limit,
-/// CRLF / bare LF / bare CR line breaks, colon possibly on a continuation
-/// line). Only the first [`MAX_HEADER_BYTES`] are read: when the header
-/// block does not end within them a later From could be hidden, so no From
-/// is trusted (the exempt-sender rule fails closed).
+/// Fields are read like the inbound processor reads them (span scanner, no
+/// field limit, CRLF / bare LF / bare CR line breaks, colon possibly on a
+/// continuation line), without allocating per field. Only the first
+/// [`MAX_HEADER_BYTES`] are read: when the header block does not end within
+/// them a later From could be hidden, so no From is trusted (the
+/// exempt-sender rule fails closed).
 fn top_headers(raw: &[u8]) -> Headers {
     let head = &raw[..raw.len().min(MAX_HEADER_BYTES)];
-    let (fields, terminated) = crate::mimetree::scan_header_fields(head);
-    let complete = terminated || head.len() == raw.len();
+    let mut spans = crate::mimetree::FieldSpans::new(head);
+    let mut reader = crate::mimetree::FieldReader::default();
     let mut out = Headers::default();
-    if let Some(f) = fields.iter().find(|f| f.name == "subject") {
-        out.subject = clean_subject(&mimeproc::decode_header(mimeproc::head_str(
-            &f.value,
-            mimeproc::MAX_RAW_SUBJECT,
-        )));
+    let (mut subject, mut from, mut froms) = (None, None, 0usize);
+    for span in spans.by_ref() {
+        let (name, value) = reader.read(head, span);
+        if name == "subject" && subject.is_none() {
+            subject = Some(mimeproc::head_str(value, mimeproc::MAX_RAW_SUBJECT).to_string());
+        } else if name == "from" {
+            froms += 1;
+            if froms == 1 {
+                from = Some(value.to_string());
+            }
+        }
     }
-    let froms: Vec<&String> = fields
-        .iter()
-        .filter(|f| f.name == "from")
-        .map(|f| &f.value)
-        .collect();
-    if froms.len() == 1 && complete {
-        out.from_addr = single_mailbox(froms[0]);
+    let complete = spans.terminated || head.len() == raw.len();
+    if let Some(s) = subject {
+        out.subject = clean_subject(&mimeproc::decode_header(&s));
+    }
+    if froms == 1 && complete {
+        out.from_addr = from.as_deref().and_then(single_mailbox);
     }
     out
 }

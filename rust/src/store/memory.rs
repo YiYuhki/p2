@@ -176,6 +176,7 @@ impl Store for Memory {
         let a = g.atts.get_mut(id).ok_or(StoreError::NotFound)?;
         if a.status == Status::Pending {
             a.picked_at = Some(at);
+            a.picked_count += 1;
         }
         Ok(())
     }
@@ -195,7 +196,7 @@ impl Store for Memory {
     async fn list_stale_pending(
         &self,
         older_than: DateTime<Utc>,
-        created_before: DateTime<Utc>,
+        max_picks: i32,
         limit: usize,
     ) -> Result<Vec<Attachment>> {
         let g = self.inner.lock().unwrap();
@@ -205,7 +206,7 @@ impl Store for Memory {
             |a| {
                 a.status == Status::Pending
                     && ((a.queued_at < older_than && a.picked_at.map_or(true, |p| p < older_than))
-                        || (a.created_at < created_before && a.picked_at.is_some()))
+                        || a.picked_count > max_picks)
             },
             |a| a.queued_at,
         ))
@@ -463,6 +464,7 @@ mod tests {
             updated_at: now,
             queued_at: now,
             picked_at: None,
+            picked_count: 0,
             analyzed_at: None,
             expires_at: now + Duration::hours(1),
             download_count: 0,
@@ -561,10 +563,7 @@ mod tests {
             ..Default::default()
         };
         s.create_message(&m3, &[y, x]).await.unwrap();
-        let stale = s
-            .list_stale_pending(now, now - Duration::days(365), 10)
-            .await
-            .unwrap();
+        let stale = s.list_stale_pending(now, i32::MAX, 10).await.unwrap();
         assert_eq!(
             stale.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
             ["x", "y"]

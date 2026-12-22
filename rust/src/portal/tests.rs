@@ -235,6 +235,7 @@ fn attachment(id: &str, msg: &str, token: &str, status: Status, ttl_hours: i64) 
         updated_at: now,
         queued_at: now,
         picked_at: None,
+        picked_count: 0,
         analyzed_at: None,
         expires_at: now + chrono::Duration::hours(ttl_hours),
         download_count: 0,

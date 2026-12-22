@@ -53,6 +53,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "migrations/007_analysis_pick.sql",
         include_str!("../../migrations/007_analysis_pick.sql"),
     ),
+    (
+        "migrations/008_pick_count.sql",
+        include_str!("../../migrations/008_pick_count.sql"),
+    ),
 ];
 
 /// Advisory lock id serialising migrations (matches the Go service).
@@ -61,7 +65,7 @@ const MIGRATION_LOCK_ID: i64 = 0x5ec3a11;
 const ATTACHMENT_COLS: &str = "id::text, message_id::text, filename, content_type, size, \
      sha256::text, storage_key, token_hash::text, status, threat_name, verdict_detail, attempts, \
      created_at, updated_at, queued_at, analyzed_at, expires_at, download_count, last_downloaded_at, \
-     picked_at";
+     picked_at, picked_count";
 
 const HOLD_COLS: &str = "id::text, token_hash::text, mail_from, rcpt_to, subject, storage_key, \
      size, NULLIF(findings, 'null'::jsonb), status, created_at, expires_at, decided_at, \
@@ -404,6 +408,7 @@ fn scan_attachment(r: &Row) -> Result<Attachment> {
         updated_at: r.try_get(13).map_err(other)?,
         queued_at: r.try_get(14).map_err(other)?,
         picked_at: r.try_get(19).map_err(other)?,
+        picked_count: r.try_get(20).map_err(other)?,
         analyzed_at: r.try_get(15).map_err(other)?,
         expires_at: r.try_get(16).map_err(other)?,
         download_count: r.try_get(17).map_err(other)?,
@@ -431,6 +436,7 @@ fn expiry_stub(id: String, storage_key: String, now: DateTime<Utc>) -> Attachmen
         updated_at: now,
         queued_at: now,
         picked_at: None,
+        picked_count: 0,
         analyzed_at: None,
         expires_at: now,
         download_count: 0,
@@ -730,7 +736,7 @@ impl Store for Postgres {
         }
         let n = self
             .execute(
-                "UPDATE attachments SET picked_at = $2
+                "UPDATE attachments SET picked_at = $2, picked_count = picked_count + 1
                  WHERE id = $1::text::uuid AND status = 'PENDING'",
                 &[&id, &at],
             )
@@ -777,17 +783,17 @@ impl Store for Postgres {
     async fn list_stale_pending(
         &self,
         older_than: DateTime<Utc>,
-        created_before: DateTime<Utc>,
+        max_picks: i32,
         limit: usize,
     ) -> Result<Vec<Attachment>> {
         let sql = format!(
             "SELECT {ATTACHMENT_COLS} FROM attachments
              WHERE status = 'PENDING'
                AND ((queued_at < $1 AND (picked_at IS NULL OR picked_at < $1))
-                    OR (created_at < $3 AND picked_at IS NOT NULL))
+                    OR picked_count > $3)
              ORDER BY queued_at LIMIT $2"
         );
-        self.attachments(&sql, &[&older_than, &limit_param(limit), &created_before])
+        self.attachments(&sql, &[&older_than, &limit_param(limit), &max_picks])
             .await
     }
 
@@ -1227,6 +1233,7 @@ mod tests {
             updated_at: now,
             queued_at: now,
             picked_at: None,
+            picked_count: 0,
             analyzed_at: None,
             expires_at: now + Duration::hours(1),
             download_count: 0,
@@ -1430,11 +1437,7 @@ mod tests {
         );
 
         let stale = s
-            .list_stale_pending(
-                Utc::now() + Duration::minutes(1),
-                Utc::now() - Duration::days(365),
-                10,
-            )
+            .list_stale_pending(Utc::now() + Duration::minutes(1), i32::MAX, 10)
             .await
             .unwrap();
         assert_eq!(stale.len(), 1);
