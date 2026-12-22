@@ -97,6 +97,7 @@ fn scan_subject(p: &Part) -> String {
     let mut s = decode_header(raw);
     if raw.contains("=?") {
         add_reading(&mut s, decode_header_with(raw, |_, b| charset_free(b)));
+        add_reading(&mut s, decode_header_plain(raw));
     }
     s
 }
@@ -488,8 +489,13 @@ fn walk(
         .filter(|c| !c.is_empty());
     // A part with a filename (or an "attachment" disposition) is an attachment.
     let (disp, _) = part.disposition();
-    let raw_name = part.filename();
-    if disp == "attachment" || !raw_name.is_empty() {
+    let mut raw_name = part.filename();
+    if raw_name.trim().is_empty() {
+        // uuencode as the transfer encoding: the begin line names the file
+        // (and clients show it as one).
+        raw_name = part.uu_names().into_iter().next().unwrap_or_default();
+    }
+    if disp == "attachment" || !raw_name.is_empty() || part.is_uuencoded_cte() {
         let mut name = sanitize_filename(&raw_name);
         if name.is_empty() {
             name = "attachment".into();
@@ -565,8 +571,15 @@ fn walk(
             Decoded::UnknownCharset(t) | Decoded::Lossy(t) if stripped => t,
             Decoded::UnknownCharset(t) | Decoded::Lossy(t) => part.text().unwrap_or(t),
         };
-        if charset.is_some() {
-            add_reading(&mut text, charset_free(&body));
+        text = all_readings(text, &body, charset.as_deref());
+        if mt == "text/plain" && is_flowed(&params) {
+            // RFC 3676: clients join soft-broken lines (and with delsp=yes
+            // drop the space), so a value split across lines is one there.
+            let delsp = params
+                .get("delsp")
+                .is_some_and(|d| d.trim().eq_ignore_ascii_case("yes"));
+            let joined = unflow(&text, delsp);
+            add_reading(&mut text, joined);
         }
         out.text_parts.push(TextPart {
             location: format!("{prefix}본문"),
@@ -591,6 +604,44 @@ fn walk(
         expanded,
         in_raw,
     });
+}
+
+/// The parameters declare RFC 3676 `format=flowed`.
+fn is_flowed(params: &std::collections::BTreeMap<String, String>) -> bool {
+    params
+        .get("format")
+        .is_some_and(|f| f.trim().trim_matches('"').eq_ignore_ascii_case("flowed"))
+}
+
+/// The RFC 3676 reading of format=flowed text: space-stuffing removed and
+/// each flowed line (ending in a space, other than the "-- " signature
+/// separator) joined with the next one of the same quote depth, its
+/// trailing space dropped when `delsp`. Quote markers are dropped. Linear.
+pub fn unflow(text: &str, delsp: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    // Quote depth of the paragraph being joined (None: none open).
+    let mut open: Option<usize> = None;
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let depth = line.bytes().take_while(|&c| c == b'>').count();
+        let mut l = &line[depth..];
+        l = l.strip_prefix(' ').unwrap_or(l);
+        if let Some(d) = open {
+            if d != depth {
+                out.push('\n'); // a quote-depth change ends the paragraph
+            }
+        }
+        let flowed = l.ends_with(' ') && l != "-- ";
+        if flowed {
+            out.push_str(if delsp { &l[..l.len() - 1] } else { l });
+            open = Some(depth);
+        } else {
+            out.push_str(l);
+            out.push('\n');
+            open = None;
+        }
+    }
+    out
 }
 
 /// An embedded message (message/rfc822 body, or a file that is one): its
@@ -734,12 +785,23 @@ impl Decoded {
 /// any data to one U+FFFD) are treated as unknown, UTF-16LE/BE declared on
 /// valid UTF-8 (ASCII) data without a BOM or UTF-16 NUL pattern is
 /// ignored, and a declared decode that is mostly U+FFFD
-/// ([`mostly_replacement`]) falls back to the heuristics. Inspection also
-/// reads the charset-independent text ([`charset_free`], [`add_reading`]).
+/// ([`mostly_replacement`]) falls back to the heuristics. Declared UTF-8
+/// that is valid UTF-8 is taken as such, whatever NULs pad it. Inspection
+/// also reads the charset-independent and plain texts ([`decode_text_all`]).
 pub fn decode_text(data: &[u8], charset: Option<&str>) -> Decoded {
+    decode_text_with(data, charset, true)
+}
+
+/// [`decode_text`]; `bom`: whether a byte-order mark overrides the declared
+/// charset (bodies and files). Header values (encoded words, RFC 2231
+/// parameters) are decoded with `bom` false: per their declared charset, an
+/// unknown one heuristically, never steered by leading bytes.
+fn decode_text_with(data: &[u8], charset: Option<&str>, bom: bool) -> Decoded {
     use encoding_rs::{Encoding, REPLACEMENT, UTF_16BE, UTF_16LE, UTF_8};
-    if let Some((enc, bom)) = Encoding::for_bom(data) {
-        return Decoded::Text(enc.decode_without_bom_handling(&data[bom..]).0.into_owned());
+    if bom {
+        if let Some((enc, n)) = Encoding::for_bom(data) {
+            return Decoded::Text(enc.decode_without_bom_handling(&data[n..]).0.into_owned());
+        }
     }
     let mut unknown = false;
     if let Some(cs) = charset {
@@ -754,8 +816,14 @@ pub fn decode_text(data: &[u8], charset: Option<&str>) -> Decoded {
             }
         } else if !ascii {
             match Encoding::for_label(cs.as_bytes()) {
-                // Declared UTF-8 that is not: fall through to the heuristics.
-                Some(enc) if enc == UTF_8 => {}
+                // Declared UTF-8 that is: NULs (UTF-16-like padding) do not
+                // turn it into UTF-16.
+                Some(enc) if enc == UTF_8 => {
+                    if let Ok(s) = std::str::from_utf8(data) {
+                        return Decoded::Text(s.to_string());
+                    }
+                    // Declared UTF-8 that is not: the heuristics.
+                }
                 // Any data decodes to one U+FFFD: the charset says nothing.
                 Some(enc) if enc == REPLACEMENT => unknown = true,
                 // ASCII/UTF-8 text declared UTF-16 (CJK garbage when
@@ -801,6 +869,42 @@ pub fn charset_free(data: &[u8]) -> String {
     decode_text(data, None).into_string()
 }
 
+/// The plain reading of text bytes, steered by nothing in them (no BOM, no
+/// declared charset, no UTF-16 guess): lossy UTF-8 of the bytes with NUL
+/// bytes removed. What a viewer showing the bytes as they are displays,
+/// so leading BOM bytes or NUL padding cannot turn the text into UTF-16
+/// garbage for inspection. Linear.
+pub fn plain_text(data: &[u8]) -> String {
+    plain_bytes(data).0
+}
+
+/// [`plain_text`] and the NUL-stripped bytes it was read from (borrowed when
+/// there is no NUL).
+fn plain_bytes(data: &[u8]) -> (String, std::borrow::Cow<'_, [u8]>) {
+    let b: std::borrow::Cow<[u8]> = if data.contains(&0) {
+        std::borrow::Cow::Owned(data.iter().copied().filter(|&c| c != 0).collect())
+    } else {
+        std::borrow::Cow::Borrowed(data)
+    };
+    (String::from_utf8_lossy(&b).into_owned(), b)
+}
+
+/// Adds the plain readings of `data` to `text` ([`add_reading`]): its
+/// [`plain_text`] and, when the NUL-stripped bytes are not valid UTF-8, their
+/// CP949 (EUC-KR) reading, so Korean keywords next to a value survive a
+/// hiding BOM, charset or NUL padding too.
+pub fn add_plain_readings(text: &mut String, data: &[u8]) {
+    let (plain, b) = plain_bytes(data);
+    let utf8 = std::str::from_utf8(&b).is_ok();
+    if !utf8 {
+        let cp949 = encoding_rs::EUC_KR.decode_without_bom_handling(&b).0;
+        if cp949 != plain {
+            add_reading(text, cp949.into_owned());
+        }
+    }
+    add_reading(text, plain);
+}
+
 /// Appends `other` (another reading of the same bytes, e.g. its
 /// [`charset_free`] text) to `text` on a new line when it differs, so
 /// inspection covers both. Both readings stay in one location, where a
@@ -812,18 +916,22 @@ pub fn add_reading(text: &mut String, other: String) {
     }
 }
 
-/// [`decode_text`] for inspection: the declared reading plus, when it
-/// differs, the [`charset_free`] one (see [`add_reading`]).
-pub fn decode_text_all(data: &[u8], charset: Option<&str>) -> Decoded {
-    let d = decode_text(data, charset);
-    if charset.is_none() {
-        return d;
+/// Every reading of text bytes the DLP inspects, in one string: the declared
+/// reading (`primary`), the [`charset_free`] one when a charset is declared,
+/// and the plain ones ([`add_plain_readings`]).
+pub fn all_readings(mut primary: String, data: &[u8], charset: Option<&str>) -> String {
+    if charset.is_some() {
+        add_reading(&mut primary, charset_free(data));
     }
-    let add = |mut t: String| {
-        add_reading(&mut t, charset_free(data));
-        t
-    };
-    match d {
+    add_plain_readings(&mut primary, data);
+    primary
+}
+
+/// [`decode_text`] for inspection: every reading of the bytes
+/// ([`all_readings`]); the variant is that of the declared reading.
+pub fn decode_text_all(data: &[u8], charset: Option<&str>) -> Decoded {
+    let add = |t: String| all_readings(t, data, charset);
+    match decode_text(data, charset) {
         Decoded::Text(t) => Decoded::Text(add(t)),
         Decoded::UnknownCharset(t) => Decoded::UnknownCharset(add(t)),
         Decoded::Lossy(t) => Decoded::Lossy(add(t)),
@@ -886,6 +994,13 @@ fn utf16_guess(data: &[u8]) -> Option<&'static encoding_rs::Encoding> {
 /// words are kept verbatim.
 pub fn decode_header(v: &str) -> String {
     decode_header_with(v, decode_charset)
+}
+
+/// [`decode_header`] with every encoded word read as plain text
+/// ([`plain_text`]), whatever its charset: what a client showing the bytes
+/// displays. Used for inspection and for the blocked-extension gate.
+pub fn decode_header_plain(v: &str) -> String {
+    decode_header_with(v, |_, b| plain_text(b))
 }
 
 /// [`decode_header`] with the charset decoder `dec` (charset, bytes).
@@ -1006,13 +1121,16 @@ fn hex(c: u8) -> Option<u8> {
     (c as char).to_digit(16).map(|d| d as u8)
 }
 
-/// Decodes bytes in a named charset (UTF-7 included) as [`decode_text`]
-/// does: an unknown or untrustworthy charset decodes heuristically.
+/// Decodes header bytes (an encoded word, an RFC 2231 value) in a named
+/// charset (UTF-7 included) as [`decode_text`] does, except that a BOM is
+/// never honoured: the declared charset decides (`=?iso-8859-1?Q?=FF=FE...`
+/// is Latin-1, not UTF-16); an unknown or untrustworthy charset decodes
+/// heuristically.
 pub fn decode_charset(cs: &str, bytes: &[u8]) -> String {
     if is_utf7_label(cs) {
         return decode_utf7(bytes);
     }
-    decode_text(bytes, Some(cs)).into_string()
+    decode_text_with(bytes, Some(cs), false).into_string()
 }
 fn is_utf7_label(cs: &str) -> bool {
     matches!(

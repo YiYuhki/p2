@@ -827,7 +827,11 @@ impl Scanner {
             };
             match text {
                 Some(text) => {
-                    let html = att.content_type == "text/html" || ext == "html" || ext == "htm";
+                    let html = att.content_type == "text/html"
+                        || att.content_type == "application/xhtml+xml"
+                        || ext == "html"
+                        || ext == "htm"
+                        || ext == "xhtml";
                     rep.findings
                         .extend(scan(&loc, &normalize_text(&text, html)))
                 }
@@ -1044,19 +1048,36 @@ fn is_block_tag(name: &str) -> bool {
     )
 }
 
-/// Strips tags and comments (inline tags vanish so "1234<b></b>567" joins;
-/// block tags become line breaks), moves the content of hidden elements
-/// (style display:none / visibility:hidden, or the `hidden` attribute) out of
-/// the rendered text onto their own lines (so a hidden digit cannot break a
-/// number, yet hidden data is still scanned), appends quoted attribute values
-/// on their own lines, and decodes character references.
+/// Reduces HTML to what a browser renders, tokenized as HTML5 does: tags
+/// vanish ("1234<b></b>567" joins; block tags become line breaks), and a
+/// `<` not followed by a letter, `/`, `!` or `?` is text. Comments end as
+/// in HTML5 (`<!-->`, `<!--->`, `-->`, `--!>`), and `<!...>`, `<?...>` and
+/// `</` + non-letter are bogus comments ending at the first `>`. The content
+/// of hidden elements (style display:none / visibility:hidden, or the
+/// `hidden` attribute) is moved out of the rendered text onto its own lines
+/// (so a hidden digit cannot break a number, yet hidden data is still
+/// scanned); attribute values (quoted or not) and comment contents (an HTML
+/// file opened as source shows them) follow, each on its own lines.
+/// Character references are decoded in all of it. Linear.
 fn html_to_text(html: &str) -> String {
     let b = html.as_bytes();
     let mut text = String::with_capacity(html.len());
     let mut hidden_text = String::new();
     let mut attrs = String::new();
+    let mut comments = String::new();
     // The hidden element being skipped: (tag name, nesting depth).
     let mut hidden: Option<(String, usize)> = None;
+    fn dst<'a>(
+        hidden: &Option<(String, usize)>,
+        text: &'a mut String,
+        hidden_text: &'a mut String,
+    ) -> &'a mut String {
+        if hidden.is_some() {
+            hidden_text
+        } else {
+            text
+        }
+    }
     let mut i = 0;
     let mut lit = 0; // start of the pending literal run
     while i < b.len() {
@@ -1064,119 +1085,229 @@ fn html_to_text(html: &str) -> String {
             i += 1;
             continue;
         }
-        if html[i..].starts_with("<!--") {
-            let dst = if hidden.is_some() {
-                &mut hidden_text
-            } else {
-                &mut text
-            };
-            dst.push_str(&html[lit..i]);
-            i = match html[i + 4..].find("-->") {
-                Some(j) => i + 4 + j + 3,
-                None => b.len(),
-            };
+        if b[i + 1..].starts_with(b"!--") {
+            dst(&hidden, &mut text, &mut hidden_text).push_str(&html[lit..i]);
+            let (cs, ce, end) = comment_bounds(b, i + 4);
+            comments.push_str(&html[cs..ce]);
+            comments.push('\n');
+            i = end;
             lit = i;
             continue;
         }
-        let next = b.get(i + 1).copied().unwrap_or(b' ');
-        if !(next.is_ascii_alphabetic() || next == b'/' || next == b'!' || next == b'?') {
-            i += 1;
+        let bogus = match b.get(i + 1) {
+            Some(b'!' | b'?') => true,
+            Some(b'/') => match b.get(i + 2) {
+                Some(c) if c.is_ascii_alphabetic() => false,
+                Some(b'>') => {
+                    // "</>" is dropped.
+                    dst(&hidden, &mut text, &mut hidden_text).push_str(&html[lit..i]);
+                    i += 3;
+                    lit = i;
+                    continue;
+                }
+                Some(_) => true,
+                None => {
+                    i += 1;
+                    continue;
+                }
+            },
+            Some(c) if c.is_ascii_alphabetic() => false,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if bogus {
+            dst(&hidden, &mut text, &mut hidden_text).push_str(&html[lit..i]);
+            let s = i + 2;
+            let e = b[s..]
+                .iter()
+                .position(|&c| c == b'>')
+                .map_or(b.len(), |k| s + k);
+            comments.push_str(&html[s..e]);
+            comments.push('\n');
+            i = (e + 1).min(b.len());
+            lit = i;
             continue;
         }
-        // Find the closing '>' outside quotes.
-        let mut j = i + 1;
-        let mut quote: Option<u8> = None;
-        let mut val_start = 0;
-        let mut vals: Vec<(usize, usize)> = Vec::new();
-        while j < b.len() {
-            let c = b[j];
-            match quote {
-                Some(q) if c == q => {
-                    vals.push((val_start, j));
-                    quote = None;
-                }
-                Some(_) => {}
-                None if c == b'"' || c == b'\'' => {
-                    quote = Some(c);
-                    val_start = j + 1;
-                }
-                None if c == b'>' => break,
-                None => {}
-            }
-            j += 1;
-        }
-        if j >= b.len() {
+        let Some(tag) = parse_tag(html, i) else {
             break; // unterminated tag: keep the rest as literal text
-        }
-        {
-            let dst = if hidden.is_some() {
-                &mut hidden_text
-            } else {
-                &mut text
-            };
-            dst.push_str(&html[lit..i]);
-        }
-        let raw_inner = &html[i + 1..j];
-        let closing = raw_inner.starts_with('/');
-        let self_closing = raw_inner.ends_with('/');
-        let inner = raw_inner.trim_start_matches('/');
-        let name: String = inner
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric())
-            .collect::<String>()
-            .to_ascii_lowercase();
+        };
+        dst(&hidden, &mut text, &mut hidden_text).push_str(&html[lit..i]);
         match hidden.as_mut() {
             Some((hn, depth)) => {
-                if *hn == name {
-                    if closing {
+                if *hn == tag.name {
+                    if tag.closing {
                         *depth -= 1;
                         if *depth == 0 {
                             hidden = None;
                             hidden_text.push('\n');
                         }
-                    } else if !self_closing {
+                    } else if !tag.self_closing {
                         *depth += 1;
                     }
                 }
             }
             None => {
-                if !closing && !self_closing && !is_void_tag(&name) && is_hidden_tag(inner) {
-                    hidden = Some((name.clone(), 1));
+                if !tag.closing && !tag.self_closing && !is_void_tag(&tag.name) && tag.hidden {
+                    hidden = Some((tag.name.clone(), 1));
                 }
             }
         }
-        if is_block_tag(&name) {
-            let dst = if hidden.is_some() {
-                &mut hidden_text
-            } else {
-                &mut text
-            };
-            dst.push('\n');
+        if is_block_tag(&tag.name) {
+            dst(&hidden, &mut text, &mut hidden_text).push('\n');
         }
-        for (s, e) in vals {
+        for (s, e) in tag.values {
             attrs.push_str(&html[s..e]);
             attrs.push('\n');
         }
-        i = j + 1;
+        i = tag.end;
         lit = i;
     }
-    {
-        let dst = if hidden.is_some() {
-            &mut hidden_text
-        } else {
-            &mut text
-        };
-        dst.push_str(&html[lit..]);
-    }
-    if !hidden_text.is_empty() {
-        text.push('\n');
-        text.push_str(&hidden_text);
-    }
-    if !attrs.is_empty() {
-        text.push('\n');
-        text.push_str(&attrs);
+    dst(&hidden, &mut text, &mut hidden_text).push_str(&html[lit..]);
+    for extra in [hidden_text, attrs, comments] {
+        if !extra.is_empty() {
+            text.push('\n');
+            text.push_str(&extra);
+        }
     }
     decode_entities(&text)
+}
+
+/// An HTML5 comment whose content starts at `s` (just after `<!--`): the
+/// content's [start, end) and the index after the comment. `<!-->` and
+/// `<!--->` are empty comments; otherwise it ends at the first `-->` or
+/// `--!>`, or at the end of the document.
+fn comment_bounds(b: &[u8], s: usize) -> (usize, usize, usize) {
+    if b.get(s) == Some(&b'>') {
+        return (s, s, s + 1);
+    }
+    if b[s..].starts_with(b"->") {
+        return (s, s, s + 2);
+    }
+    let mut k = s;
+    while k + 2 < b.len() {
+        if b[k] == b'-' && b[k + 1] == b'-' {
+            if b[k + 2] == b'>' {
+                return (s, k, k + 3);
+            }
+            if b[k + 2] == b'!' && b.get(k + 3) == Some(&b'>') {
+                return (s, k, k + 4);
+            }
+        }
+        k += 1;
+    }
+    (s, b.len(), b.len())
+}
+
+/// A start or end tag (see [`parse_tag`]).
+struct Tag {
+    /// Lowercase tag name.
+    name: String,
+    closing: bool,
+    self_closing: bool,
+    /// A `hidden` attribute, or a style hiding the content.
+    hidden: bool,
+    /// Byte ranges of the attribute values (quoted or not).
+    values: Vec<(usize, usize)>,
+    /// Index just after the closing `>`.
+    end: usize,
+}
+
+/// HTML whitespace.
+fn html_ws(c: u8) -> bool {
+    matches!(c, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
+}
+
+/// Tokenizes the tag at `start` (`<` + letter, or `</` + letter) as HTML5
+/// does: quotes only delimit attribute values (a `"` elsewhere is part of a
+/// name), unquoted values end at whitespace or `>`. None when the document
+/// ends inside the tag.
+fn parse_tag(html: &str, start: usize) -> Option<Tag> {
+    let b = html.as_bytes();
+    let mut j = start + 1;
+    let closing = b[j] == b'/';
+    if closing {
+        j += 1;
+    }
+    let ns = j;
+    while j < b.len() && !html_ws(b[j]) && b[j] != b'/' && b[j] != b'>' {
+        j += 1;
+    }
+    let name = html[ns..j].to_ascii_lowercase();
+    let mut values = Vec::new();
+    let mut hidden = false;
+    loop {
+        let mut solidus = false;
+        while j < b.len() && (html_ws(b[j]) || b[j] == b'/') {
+            solidus = b[j] == b'/';
+            j += 1;
+        }
+        if j >= b.len() {
+            return None;
+        }
+        if b[j] == b'>' {
+            return Some(Tag {
+                name,
+                closing,
+                self_closing: solidus,
+                hidden,
+                values,
+                end: j + 1,
+            });
+        }
+        // Attribute name (a leading '=' belongs to it).
+        let an = j;
+        j += 1;
+        while j < b.len() && !html_ws(b[j]) && !matches!(b[j], b'/' | b'>' | b'=') {
+            j += 1;
+        }
+        let aname = html[an..j].to_ascii_lowercase();
+        let mut k = j;
+        while k < b.len() && html_ws(b[k]) {
+            k += 1;
+        }
+        let mut value = None;
+        if k < b.len() && b[k] == b'=' {
+            k += 1;
+            while k < b.len() && html_ws(b[k]) {
+                k += 1;
+            }
+            match *b.get(k)? {
+                q @ (b'"' | b'\'') => {
+                    let vs = k + 1;
+                    let ve = vs + b[vs..].iter().position(|&c| c == q)?;
+                    value = Some((vs, ve));
+                    j = ve + 1;
+                }
+                b'>' => j = k,
+                _ => {
+                    let vs = k;
+                    while k < b.len() && !html_ws(b[k]) && b[k] != b'>' {
+                        k += 1;
+                    }
+                    value = Some((vs, k));
+                    j = k;
+                }
+            }
+        } else {
+            j = k;
+        }
+        if aname == "hidden" {
+            hidden = true;
+        }
+        if let Some((s, e)) = value {
+            if aname == "style" {
+                let v: String = decode_entities(&html[s..e])
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                hidden |= v.contains("display:none") || v.contains("visibility:hidden");
+            }
+            values.push((s, e));
+        }
+    }
 }
 
 /// Elements without content (no closing tag).
@@ -1197,19 +1328,6 @@ fn is_void_tag(name: &str) -> bool {
             | "track"
             | "wbr"
     )
-}
-
-/// The tag hides its content: style display:none / visibility:hidden, or a
-/// `hidden` attribute.
-fn is_hidden_tag(inner: &str) -> bool {
-    let l = inner.to_ascii_lowercase();
-    let compact: String = l.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.contains("display:none") || compact.contains("visibility:hidden") {
-        return true;
-    }
-    l.split(|c: char| c.is_whitespace() || c == '/')
-        .skip(1)
-        .any(|t| t == "hidden" || t.starts_with("hidden="))
 }
 
 /// Decodes numeric character references (with or without the final ';') and
@@ -1247,7 +1365,11 @@ pub(crate) fn decode_entities(s: &str) -> String {
                 } else {
                     u32::from_str_radix(d, if hex { 16 } else { 10 }).ok()
                 };
-                out.push(v.and_then(char::from_u32).unwrap_or('\u{FFFD}'));
+                out.push(
+                    v.map(c1_remap)
+                        .and_then(char::from_u32)
+                        .unwrap_or('\u{FFFD}'),
+                );
                 let used = (num.len() - digits.len()) + n;
                 let mut after = &num[used..];
                 if let Some(a) = after.strip_prefix(';') {
@@ -1258,10 +1380,10 @@ pub(crate) fn decode_entities(s: &str) -> String {
             }
         } else if let Some(semi) = tail.find(';').filter(|&k| k > 0 && k <= 32) {
             let rep = match &tail[..semi] {
-                "amp" => Some("&"),
-                "lt" => Some("<"),
-                "gt" => Some(">"),
-                "quot" => Some("\""),
+                "amp" | "AMP" => Some("&"),
+                "lt" | "LT" => Some("<"),
+                "gt" | "GT" => Some(">"),
+                "quot" | "QUOT" => Some("\""),
                 "apos" => Some("'"),
                 "nbsp" | "ensp" | "emsp" | "thinsp" => Some(" "),
                 "shy" | "ZeroWidthSpace" | "zwnj" | "zwj" | "lrm" | "rlm" | "NoBreak"
@@ -1278,11 +1400,48 @@ pub(crate) fn decode_entities(s: &str) -> String {
                 continue;
             }
         }
+        // Legacy references browsers also decode without the ';'
+        // ("900101&shy-1234567" renders as one number).
+        if let Some((n, r)) = LEGACY_REFS.iter().find(|(n, _)| tail.starts_with(n)) {
+            out.push_str(r);
+            rest = &tail[n.len()..];
+            continue;
+        }
         out.push('&');
         rest = tail;
     }
     out.push_str(rest);
     out
+}
+
+/// Named references HTML5 decodes without a trailing ';' (the ones that
+/// matter for matching), longest first where one prefixes another.
+const LEGACY_REFS: &[(&str, &str)] = &[
+    ("amp", "&"),
+    ("AMP", "&"),
+    ("lt", "<"),
+    ("LT", "<"),
+    ("gt", ">"),
+    ("GT", ">"),
+    ("quot", "\""),
+    ("QUOT", "\""),
+    ("nbsp", " "),
+    ("shy", ""),
+];
+
+/// Numeric references to C1 controls are read as windows-1252 by HTML5
+/// (`&#150;` is an en dash).
+fn c1_remap(v: u32) -> u32 {
+    const T: [u32; 32] = [
+        0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
+        0x2039, 0x0152, 0x8D, 0x017D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013,
+        0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178,
+    ];
+    if (0x80..=0x9F).contains(&v) {
+        T[(v - 0x80) as usize]
+    } else {
+        v
+    }
 }
 
 fn is_identity_detector(id: &str) -> bool {
@@ -2956,7 +3115,10 @@ Content-Transfer-Encoding: {cte}\r\n\r\n{body}\r\n--B--\r\n"
         let expect = s().scan_text("x", body);
         for (cs, data) in cases {
             use crate::mimeproc::decode_text_all;
-            assert_eq!(decode_text_all(&data, Some(cs)).into_string(), body, "{cs}");
+            // The declared reading first; the plain readings that follow
+            // (lossy UTF-8 / CP949 of the bytes) add no value of their own.
+            let all = decode_text_all(&data, Some(cs)).into_string();
+            assert!(all.starts_with(body), "{cs}: {all:?}");
             let raw = [
                 format!("Subject: =?{cs}?B?").as_bytes(),
                 base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body.trim_end())
@@ -3381,5 +3543,350 @@ caf\xe9 \xe0 r\xe9sum\xe9 rrn 900101-1234567 010-1234-5678 900101-1234567\r\n";
             decode_text(b"\xff\xff\x00\x01\xff\xff\x02\x03", None),
             Decoded::Lossy(_)
         ));
+    }
+}
+
+/// Plain readings (BOM / NUL padding), HTML5 tokenization, format=flowed
+/// and uuencoded transfer encodings.
+#[cfg(test)]
+mod r3_tests {
+    use super::*;
+    use base64::Engine;
+
+    fn s() -> Scanner {
+        Scanner::new(Options {
+            combine_pii: true,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    fn b64(d: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(d)
+    }
+
+    fn has_rrn(raw: &[u8], loc: Option<&str>) -> bool {
+        let r = s().scan_message(raw);
+        r.findings
+            .iter()
+            .any(|f| f.detector == "kr_rrn" && loc.is_none_or(|l| f.location == l))
+    }
+
+    fn assert_rrn(label: &str, raw: &[u8], loc: Option<&str>) {
+        let r = s().scan_message(raw);
+        assert!(
+            r.findings
+                .iter()
+                .any(|f| f.detector == "kr_rrn" && loc.is_none_or(|l| f.location == l)),
+            "{label}: findings={:?} unins={:?}",
+            r.findings
+                .iter()
+                .map(|f| (&f.detector, &f.location))
+                .collect::<Vec<_>>(),
+            r.uninspectable
+        );
+    }
+
+    /// A multipart/mixed with a text body and one attachment part.
+    fn with_attachment(head: &str, body: &str) -> Vec<u8> {
+        format!(
+            "Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\
+Content-Type: text/plain\r\n\r\nhi\r\n--B\r\n{head}\r\n\r\n{body}\r\n--B--\r\n"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn bom_prefix_does_not_defeat_declared_charset() {
+        let data = b"\xff\xferrn 900101-1234567\r\n";
+        for cs in ["utf-8", "us-ascii", "euc-kr", "iso-8859-1"] {
+            // 8bit and base64 bodies.
+            let mut raw = format!("Content-Type: text/plain; charset={cs}\r\n\r\n").into_bytes();
+            raw.extend_from_slice(data);
+            assert_rrn(&format!("body 8bit {cs}"), &raw, Some("본문"));
+            let raw = format!(
+                "Content-Type: text/plain; charset={cs}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+                b64(data)
+            );
+            assert_rrn(&format!("body b64 {cs}"), raw.as_bytes(), Some("본문"));
+            // csv attachment.
+            let raw = with_attachment(
+                &format!(
+                    "Content-Type: text/csv; charset={cs}; name=a.csv\r\n\
+Content-Disposition: attachment; filename=a.csv\r\nContent-Transfer-Encoding: base64"
+                ),
+                &b64(data),
+            );
+            assert_rrn(&format!("csv {cs}"), &raw, Some("첨부 a.csv"));
+        }
+        // UTF-16BE BOM bytes in front of ASCII, no charset.
+        let raw = with_attachment(
+            "Content-Type: application/octet-stream; name=a.txt\r\nContent-Transfer-Encoding: base64",
+            &b64(b"\xfe\xffrrn 900101-1234567\r\n"),
+        );
+        assert_rrn("txt BE BOM", &raw, Some("첨부 a.txt"));
+    }
+
+    #[test]
+    fn subject_bom_bytes_follow_the_declared_charset() {
+        use crate::mimeproc::decode_header;
+        assert_eq!(decode_header("=?iso-8859-1?Q?=FF=FEabc?="), "ÿþabc");
+        assert_eq!(decode_header("=?utf-8?B?77u/YWJj?="), "\u{feff}abc");
+        let raw = b"Subject: =?iso-8859-1?Q?=FF=FErrn_900101-1234567?=\r\n\
+Content-Type: text/plain\r\n\r\nhi\r\n";
+        assert_rrn("subject latin1", raw, Some("제목"));
+        // A charset that does not fit (UTF-8 with UTF-16 BOM bytes) still
+        // has its plain reading.
+        let raw = b"Subject: =?utf-8?Q?=FF=FErrn_900101-1234567?=\r\n\
+Content-Type: text/plain\r\n\r\nhi\r\n";
+        assert_rrn("subject utf-8", raw, Some("제목"));
+    }
+
+    #[test]
+    fn nul_padding_does_not_force_utf16() {
+        let mut data = b"rrn 900101-1234567 see the list below\r\n".to_vec();
+        for _ in 0..40 {
+            data.extend_from_slice(b" \0");
+        }
+        for ct in [
+            "",
+            "Content-Type: text/plain\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "Content-Type: text/plain; charset=us-ascii\r\n",
+        ] {
+            let mut raw = format!("{ct}\r\n").into_bytes();
+            raw.extend_from_slice(&data);
+            assert_rrn(&format!("body {ct:?}"), &raw, Some("본문"));
+        }
+        // Declared UTF-8 that is valid UTF-8 (NULs aside) is read as such.
+        use crate::mimeproc::{decode_text, Decoded};
+        match decode_text(&data, Some("utf-8")) {
+            Decoded::Text(t) => assert!(t.starts_with("rrn 900101-1234567"), "{t:?}"),
+            d => panic!("{d:?}"),
+        }
+        // A csv whose head is UTF-16-like NUL padding.
+        let mut csv = b"a\0".repeat(40_000);
+        csv.extend_from_slice(b"\r\nname,rrn\r\nkim,900101-1234567\r\n");
+        for cs in ["", "; charset=utf-8", "; charset=us-ascii"] {
+            let raw = with_attachment(
+                &format!(
+                    "Content-Type: text/csv{cs}; name=a.csv\r\n\
+Content-Disposition: attachment; filename=a.csv\r\nContent-Transfer-Encoding: base64"
+                ),
+                &b64(&csv),
+            );
+            assert_rrn(&format!("csv {cs:?}"), &raw, Some("첨부 a.csv"));
+        }
+    }
+
+    #[test]
+    fn utf16le_without_bom_declared_is_read() {
+        let csv = "name,rrn\r\nkim,900101-1234567\r\n";
+        let le: Vec<u8> = csv.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let raw = with_attachment(
+            "Content-Type: text/csv; charset=utf-16le; name=a.csv\r\n\
+Content-Disposition: attachment; filename=a.csv\r\nContent-Transfer-Encoding: base64",
+            &b64(&le),
+        );
+        assert_rrn("utf-16le csv", &raw, Some("첨부 a.csv"));
+        let raw = format!(
+            "Content-Type: text/plain; charset=utf-16le\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+            b64(&le)
+        );
+        assert_rrn("utf-16le body", raw.as_bytes(), Some("본문"));
+    }
+
+    #[test]
+    fn plain_readings_add_no_findings_to_ordinary_text() {
+        // Korean EUC-KR text: the lossy reading repeats the same values.
+        let body = "주민등록번호 900101-1234567, 연락처 010-1234-5678\r\n";
+        let euc = encoding_rs::EUC_KR.encode(body).0.into_owned();
+        let mut raw = b"Content-Type: text/plain; charset=euc-kr\r\n\r\n".to_vec();
+        raw.extend_from_slice(&euc);
+        let key = |fs: &[Finding]| {
+            let mut v: Vec<(String, usize)> =
+                fs.iter().map(|f| (f.detector.clone(), f.count)).collect();
+            v.sort();
+            v
+        };
+        let r = s().scan_message(&raw);
+        let expect = s().scan_text_report("본문", body);
+        assert!(!expect.findings.is_empty());
+        assert_eq!(key(&r.findings), key(&expect.findings));
+    }
+
+    #[test]
+    fn html5_comment_ends_are_honoured() {
+        for (l, h) in [
+            ("abrupt", "<!-->rrn 900101-1234567"),
+            ("abrupt-dash", "<!--->rrn 900101-1234567"),
+            ("bang", "<!-- x --!>rrn 900101-1234567"),
+            ("bogus", "<!x \"> rrn 900101-1234567 <\"y>"),
+            ("pi", "<?x \"> rrn 900101-1234567 <\"?>"),
+            ("end-bogus", "</ x \"> rrn 900101-1234567 <\">"),
+            ("quote-in-name", "<p x\"> rrn 900101-1234567 <a\">"),
+        ] {
+            let t = html_to_text(h);
+            let first = t.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            assert!(first.contains("rrn 900101-1234567"), "{l}: {t:?}");
+            let raw = format!("Content-Type: text/html\r\n\r\n{h}\r\n");
+            assert_rrn(l, raw.as_bytes(), Some("본문"));
+        }
+        // Ordinary comments still hide nothing from the rendered text, and
+        // their contents are read too.
+        assert_eq!(html_to_text("a<!-- b -->c").lines().next(), Some("ac"));
+        assert!(html_to_text("a<!-- b -->c").contains(" b "));
+        assert_rrn(
+            "comment content",
+            b"Content-Type: text/html\r\n\r\n<p>hi<!-- rrn 900101-1234567 --></p>\r\n",
+            Some("본문"),
+        );
+        // Unterminated comment: its content is still read.
+        assert_rrn(
+            "comment eof",
+            b"Content-Type: text/html\r\n\r\n<p>hi<!-- rrn 900101-1234567\r\n",
+            Some("본문"),
+        );
+    }
+
+    #[test]
+    fn html_unquoted_attributes_and_text_lt() {
+        for (l, h) in [
+            ("input", "주민등록번호 <input value=900101-1234567>"),
+            ("title", "주민등록번호 <span title=900101-1234567>x</span>"),
+            ("alt", "주민등록번호 <img alt=900101-1234567 src=x>"),
+            ("ws-eq", "주민등록번호 <img alt = 900101-1234567>"),
+            ("lt-text", "1 <2 rrn 900101-1234567"),
+            ("lt-digit", "a <9 rrn 900101-1234567 >"),
+        ] {
+            let raw = format!("Content-Type: text/html\r\n\r\n{h}\r\n");
+            assert_rrn(l, raw.as_bytes(), Some("본문"));
+        }
+        let t = html_to_text("<input value=abc title='x y' alt=\"q\">");
+        for v in ["abc", "x y", "q"] {
+            assert!(t.lines().any(|l| l == v), "{v}: {t:?}");
+        }
+        assert_eq!(html_to_text("a<b>c</b>d"), "acd");
+        assert_eq!(html_to_text("a</>b"), "ab");
+    }
+
+    #[test]
+    fn html_character_references() {
+        for (l, h) in [
+            ("dec", "rrn 900101&#45;1234567"),
+            ("hex", "rrn 900101&#x2d;1234567"),
+            ("hex-upper", "rrn 900101&#X2D;1234567"),
+            ("named", "rrn 900101&minus;1234567"),
+            ("c1-endash", "rrn 900101&#150;1234567"),
+            ("shy-legacy", "rrn 900101&shy-1234567"),
+            ("digits", "rrn &#57;&#48;0101-1234567"),
+            ("attr", "주민등록번호 <input value=900101&#45;1234567>"),
+        ] {
+            let raw = format!("Content-Type: text/html\r\n\r\n{h}\r\n");
+            assert_rrn(l, raw.as_bytes(), Some("본문"));
+        }
+        assert_eq!(decode_entities("&#150;&AMP;&ltx"), "\u{2013}&<x");
+    }
+
+    #[test]
+    fn html_rules_apply_to_attachments_and_nested_messages() {
+        let h = "<html><!-->rrn 900101-1234567</html>";
+        for head in [
+            "Content-Type: text/html; name=a.html",
+            "Content-Type: application/octet-stream; name=a.htm",
+            "Content-Type: text/plain; name=a.html",
+        ] {
+            let raw = with_attachment(&format!("{head}\r\nContent-Disposition: attachment"), h);
+            assert!(has_rrn(&raw, None), "{head}");
+        }
+        let inner = String::from(
+            "From: a@b.c\r\nSubject: fwd\r\nMIME-Version: 1.0\r\n\
+Content-Type: text/html\r\n\r\n<p>hi</p><input value=900101-1234567> 주민등록번호\r\n",
+        );
+        for (head, cte, body) in [
+            ("Content-Type: message/rfc822", "7bit", inner.clone()),
+            (
+                "Content-Type: application/octet-stream; name=fwd.eml",
+                "base64",
+                b64(inner.as_bytes()),
+            ),
+        ] {
+            let raw = with_attachment(
+                &format!("{head}\r\nContent-Transfer-Encoding: {cte}"),
+                &body,
+            );
+            assert!(has_rrn(&raw, None), "{head}");
+        }
+        // An .html member of a zip.
+        let z = super::super::extract::tests::build_zip(&[("x/a.html", h.as_bytes())]);
+        let raw = with_attachment(
+            "Content-Type: application/zip; name=a.zip\r\nContent-Transfer-Encoding: base64",
+            &b64(&z),
+        );
+        assert!(has_rrn(&raw, None), "zip html");
+    }
+
+    #[test]
+    fn format_flowed_delsp_is_unwrapped() {
+        let raw = b"Content-Type: text/plain; charset=utf-8; format=flowed; delsp=yes\r\n\r\n\
+rrn 900101-123 \r\n4567\r\n";
+        assert_rrn("delsp", raw, Some("본문"));
+        let raw = b"Content-Type: text/plain; format=\"Flowed\"; DelSp=\"yes\"\r\n\r\n\
+> rrn 900101- \r\n> 1234 \r\n>567\r\n";
+        assert_rrn("delsp quoted", raw, Some("본문"));
+        // Without format=flowed quoted lines stay apart.
+        let raw = b"Content-Type: text/plain; charset=utf-8; delsp=yes\r\n\r\n\
+> rrn 900101- \r\n> 1234 \r\n>567\r\n";
+        assert!(!has_rrn(raw, None));
+        use crate::mimeproc::unflow;
+        assert_eq!(unflow("a \r\nb\r\n-- \r\nsig", false), "a b\n-- \nsig\n");
+        assert_eq!(unflow("a \r\nb\r\n", true), "ab\n\n");
+        assert_eq!(unflow(">a \r\n>>b\r\n", true), "a\nb\n\n");
+        assert_eq!(unflow(" From x", false), "From x\n");
+    }
+
+    #[test]
+    fn uuencode_transfer_encoding_is_a_named_file() {
+        // "rrn 900101-1234567" uuencoded, saved as a.csv.
+        let uu = "begin 644 a.csv\r\n2<G)N(#DP,#$P,2TQ,C,T-38W\r\n`\r\nend\r\n";
+        for ct in ["application/octet-stream", "text/plain"] {
+            let raw = format!(
+                "Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\
+Content-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: {ct}\r\n\
+Content-Transfer-Encoding: x-uuencode\r\n\r\n{uu}--B--\r\n"
+            );
+            assert_rrn(ct, raw.as_bytes(), Some("첨부 a.csv"));
+        }
+        // A zip inside: unpacked like any attachment.
+        let z = super::super::extract::tests::build_zip(&[("a.txt", b"rrn 900101-1234567")]);
+        let mut uu = String::from("begin 644 a.zip\r\n");
+        for c in z.chunks(45) {
+            let mut line = vec![b' ' + c.len() as u8];
+            for t in c.chunks(3) {
+                let t = [t[0], *t.get(1).unwrap_or(&0), *t.get(2).unwrap_or(&0)];
+                for v in [
+                    t[0] >> 2,
+                    (t[0] << 4 | t[1] >> 4) & 63,
+                    (t[1] << 2 | t[2] >> 6) & 63,
+                    t[2] & 63,
+                ] {
+                    line.push(if v == 0 { b'`' } else { b' ' + v });
+                }
+            }
+            uu.push_str(&String::from_utf8(line).unwrap());
+            uu.push_str("\r\n");
+        }
+        uu.push_str("`\r\nend\r\n");
+        let raw = format!(
+            "Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: x-uue\r\n\r\n{uu}"
+        );
+        let r = s().scan_message(raw.as_bytes());
+        assert!(
+            r.findings
+                .iter()
+                .any(|f| f.detector == "kr_rrn" && f.location.contains("a.zip")),
+            "{:?}",
+            r.findings
+        );
     }
 }

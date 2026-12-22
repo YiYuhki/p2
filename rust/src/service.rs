@@ -1059,6 +1059,47 @@ Content-Disposition: attachment; filename=\"evil.exe.\"\r\n\r\nMZ\r\n--B--\r\n";
         );
     }
 
+    /// A name whose header charset bytes start with a UTF-16 BOM
+    /// (`=?iso-8859-1?Q?=FF=FE...?=`, RFC 2231 `%FF%FE`) is still blocked by
+    /// its extension, under the rewrite policy and signed passthrough.
+    #[tokio::test]
+    async fn bom_prefixed_name_gets_blocked_extension_verdict() {
+        let env = Envelope {
+            mail_from: "a@ext.org".into(),
+            rcpt_to: vec!["b@example.com".into()],
+            ..Default::default()
+        };
+        for name in [
+            "filename=\"=?iso-8859-1?Q?=FF=FEinvoice.exe?=\"",
+            "filename*=iso-8859-1''%FF%FEinvoice.exe",
+        ] {
+            let mixed = format!(
+                "Content-Type: multipart/mixed; boundary=\"C\"\r\n\r\n\
+--C\r\nContent-Type: text/plain\r\n\r\nhi\r\n\
+--C\r\nContent-Type: application/octet-stream\r\n\
+Content-Disposition: attachment; {name}\r\n\r\nMZ\r\n--C--\r\n"
+            );
+            let plain = format!("From: a@ext.org\r\nSubject: x\r\nMIME-Version: 1.0\r\n{mixed}");
+            let signed = format!(
+                "From: a@ext.org\r\nSubject: x\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/signed; boundary=B; protocol=\"application/pgp-signature\"\r\n\r\n\
+--B\r\n{mixed}--B\r\nContent-Type: application/pgp-signature\r\n\r\n\
+-----BEGIN PGP SIGNATURE-----\r\niQEz\r\n-----END PGP SIGNATURE-----\r\n--B--\r\n"
+            );
+            for (label, raw, passthrough) in [("rewrite", &plain, false), ("signed", &signed, true)]
+            {
+                let (s, _store, queue) = svc(&["exe".into()]).await;
+                let s = s.with_rewrite(crate::mimetree::Options {
+                    signed_passthrough: passthrough,
+                    ..Default::default()
+                });
+                let out = s.quarantine(&env, raw.as_bytes()).await.unwrap();
+                assert!(bodies(&out).contains("[차단됨]"), "{label} {name}");
+                assert!(queue.snapshot().is_empty(), "{label} {name}: not analyzed");
+            }
+        }
+    }
+
     /// The same bytes first blocked as x.exe, then sent as report.pdf: the
     /// pdf is analyzed (queued, PENDING), not reused as MALICIOUS.
     #[tokio::test]

@@ -873,8 +873,38 @@ impl Part {
                 out.push(n);
             }
         }
+        // The plain readings of every name (the bytes, whatever charset an
+        // encoded word or RFC 2231 value declares).
+        for name in ["content-disposition", "content-type"] {
+            if let Some(raw) = self.header(name) {
+                for n in plain_param_names(&raw) {
+                    if !out.contains(&n) {
+                        out.push(n);
+                    }
+                }
+            }
+        }
+        // A uuencoded transfer encoding names the file on its begin line.
+        for n in self.uu_names() {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
         out.retain(|n| !n.is_empty());
         out
+    }
+
+    /// The names on the "begin <mode> <name>" lines of a leaf whose transfer
+    /// encoding is uuencode (clients save the file under that name).
+    pub(crate) fn uu_names(&self) -> Vec<String> {
+        if !self.is_uuencoded_cte() || self.opaque.is_some() || self.is_multipart() {
+            return Vec::new();
+        }
+        self.body
+            .split(|&c| c == b'\n')
+            .filter_map(|l| uu_begin(trim_eol(l)))
+            .take(MAX_ATTACHMENTS)
+            .collect()
     }
 
     /// The Content-Disposition filename and Content-Type name as mailparse
@@ -928,7 +958,7 @@ impl Part {
 
     /// uuencode used as a transfer encoding (not a registered CTE, but
     /// decoded by common clients).
-    fn is_uuencoded_cte(&self) -> bool {
+    pub(crate) fn is_uuencoded_cte(&self) -> bool {
         matches!(
             self.cte().as_str(),
             "x-uuencode" | "uuencode" | "x-uue" | "uue"
@@ -1131,6 +1161,13 @@ fn unquote(v: &str) -> String {
 /// returns them): segments in index order, percent-decoded where marked
 /// `*`, in the charset named by the first one. None without such a form.
 fn rfc2231_value(params: &[(String, String)], base: &str) -> Option<String> {
+    let (charset, bytes) = rfc2231_bytes(params, base)?;
+    Some(crate::mimeproc::decode_charset(&charset, &bytes))
+}
+
+/// The declared charset and the percent-decoded bytes of the RFC 2231 value
+/// of `base` (see [`rfc2231_value`]).
+fn rfc2231_bytes(params: &[(String, String)], base: &str) -> Option<(String, Vec<u8>)> {
     let prefix = format!("{base}*");
     let mut parts: Vec<(u32, bool, &str)> = params
         .iter()
@@ -1184,7 +1221,29 @@ fn rfc2231_value(params: &[(String, String)], base: &str) -> Option<String> {
             j += 1;
         }
     }
-    Some(crate::mimeproc::decode_charset(&charset, &bytes))
+    Some((charset, bytes))
+}
+
+/// The plain readings ([`crate::mimeproc::plain_text`]) of the `filename` /
+/// `name` parameters of a raw Content-Disposition / Content-Type value:
+/// encoded words and RFC 2231 values read as the bytes they carry, whatever
+/// charset they declare, so a charset (or leading BOM bytes) cannot hide
+/// the extension from the blocked-extension gate.
+fn plain_param_names(raw: &str) -> Vec<String> {
+    let (_, params) = split_params(tail_str(raw, MAX_RAW_NAME * 4));
+    let mut out = Vec::new();
+    for base in ["filename", "name"] {
+        for (_, v) in params.iter().filter(|(k, _)| k == base) {
+            out.push(crate::mimeproc::decode_header_plain(tail_str(
+                v,
+                MAX_RAW_NAME,
+            )));
+        }
+        if let Some((_, bytes)) = rfc2231_bytes(&params, base) {
+            out.push(crate::mimeproc::plain_text(&bytes));
+        }
+    }
+    out
 }
 
 /// Parses a Content-Type / Content-Disposition value: its leading token
@@ -4216,5 +4275,108 @@ mod r3_tests {
         let p = crate::mimeproc::parse(raw.as_bytes()).unwrap();
         assert!(p.attachments.len() <= MAX_ATTACHMENTS + 1);
         assert!(!p.uninspectable.is_empty());
+    }
+}
+
+/// Header charsets and leading BOM bytes in names; uuencode transfer
+/// encodings naming their file.
+#[cfg(test)]
+mod r4_tests {
+    use super::*;
+
+    fn exe(n: &str) -> bool {
+        n.to_ascii_lowercase().ends_with(".exe")
+    }
+
+    fn run(raw: &[u8], o: &Options) -> (Vec<String>, String) {
+        let mut root = parse(raw);
+        let r = extract_with(&mut root, o, &exe).unwrap();
+        (
+            r.attachments.iter().map(|a| a.filename.clone()).collect(),
+            r.skipped,
+        )
+    }
+
+    const BOM_NAMES: &[&str] = &[
+        "filename=\"=?iso-8859-1?Q?=FF=FEinvoice.exe?=\"",
+        "filename*=iso-8859-1''%FF%FEinvoice.exe",
+        "filename*=utf-8''%FF%FEinvoice.exe",
+        "filename*=x-unknown''%FF%FEinvoice.exe",
+        "filename*=iso-2022-kr''%FF%FEinvoice.exe",
+        "filename=\"=?utf-16le?Q?=FF=FEinvoice.exe?=\"",
+        "filename*0*=iso-8859-1''%FF%FEinv; filename*1=oice.exe",
+    ];
+
+    #[test]
+    fn bom_bytes_in_names_do_not_hide_the_extension() {
+        assert_eq!(
+            crate::mimeproc::decode_header("=?iso-8859-1?Q?=FF=FEinvoice.exe?="),
+            "ÿþinvoice.exe"
+        );
+        for n in BOM_NAMES {
+            let raw = format!(
+                "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; {n}\r\n\r\nMZ\r\n"
+            );
+            let p = parse(raw.as_bytes());
+            assert!(
+                p.safe_names().iter().any(|s| exe(s)),
+                "{n}: {:?}",
+                p.names()
+            );
+            // Also as the Content-Type name.
+            let raw = format!(
+                "Content-Type: application/octet-stream; {}\r\n\r\nMZ\r\n",
+                n.replace("filename", "name")
+            );
+            let p = parse(raw.as_bytes());
+            assert!(
+                p.safe_names().iter().any(|s| exe(s)),
+                "ct {n}: {:?}",
+                p.names()
+            );
+        }
+    }
+
+    #[test]
+    fn signed_passthrough_with_bom_named_exe_is_extracted() {
+        let sp = Options {
+            signed_passthrough: true,
+            ..Default::default()
+        };
+        for n in BOM_NAMES {
+            let raw = format!(
+                "From: a@x\r\nContent-Type: multipart/signed; boundary=B; protocol=\"application/pgp-signature\"\r\n\r\n\
+--B\r\nContent-Type: multipart/mixed; boundary=C\r\n\r\n--C\r\nContent-Type: text/plain\r\n\r\nhi\r\n\
+--C\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; {n}\r\n\r\nMZ\r\n--C--\r\n\
+--B\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\niQEz\r\n-----END PGP SIGNATURE-----\r\n--B--\r\n"
+            );
+            let (names, skipped) = run(raw.as_bytes(), &sp);
+            assert_ne!(skipped, "signed", "{n}");
+            assert!(names.iter().any(|s| exe(s)), "{n}: {names:?}");
+        }
+    }
+
+    #[test]
+    fn uuencode_transfer_encoding_names_the_file() {
+        let sp = Options {
+            signed_passthrough: true,
+            ..Default::default()
+        };
+        let part = "Content-Type: text/plain\r\nContent-Transfer-Encoding: x-uuencode\r\n\r\n\
+begin 644 evil.exe\r\n#35H*\r\n`\r\nend\r\n";
+        let p = parse(part.as_bytes());
+        assert_eq!(p.uu_names(), vec!["evil.exe".to_string()]);
+        let (names, _) = run(
+            format!("From: a@x\r\n{part}").as_bytes(),
+            &Options::default(),
+        );
+        assert_eq!(names, vec!["evil.exe".to_string()]);
+        let signed = format!(
+            "From: a@x\r\nContent-Type: multipart/signed; boundary=B; protocol=\"application/pgp-signature\"\r\n\r\n\
+--B\r\n{part}--B\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\niQEz\r\n-----END PGP SIGNATURE-----\r\n--B--\r\n"
+        );
+        let (names, skipped) = run(signed.as_bytes(), &sp);
+        assert_ne!(skipped, "signed");
+        assert!(names.iter().any(|s| exe(s)), "{names:?}");
     }
 }

@@ -252,10 +252,10 @@ impl Extractor<'_> {
         self.budget == 0 || self.archive_left == 0 || self.deadline.expired()
     }
 
-    /// One whole document's text.
-    fn add(&mut self, loc: &str, text: &str) {
+    /// One whole document's text (HTML markup when `html`).
+    fn add_as(&mut self, loc: &str, text: &str, html: bool) {
         self.sink.begin(loc);
-        self.sink.text(&super::scan::normalize_text(text, false));
+        self.sink.text(&super::scan::normalize_text(text, html));
         self.sink.end();
     }
 
@@ -384,9 +384,14 @@ impl Extractor<'_> {
         }
         let lname = name.to_ascii_lowercase();
         let ext = lname.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-        match crate::mimeproc::decode_text(data, None) {
-            crate::mimeproc::Decoded::Text(t) => self.add(loc, &t),
-            other if is_msg || TEXT_EXTS.contains(&ext) => self.add(loc, &other.into_string()),
+        // Every reading of the bytes (declared none: the heuristic and the
+        // plain ones); an HTML file as the browser renders it and its source.
+        let html = ext == "html" || ext == "htm" || ext == "xhtml";
+        match crate::mimeproc::decode_text_all(data, None) {
+            crate::mimeproc::Decoded::Text(t) => self.add_as(loc, &t, html),
+            other if is_msg || TEXT_EXTS.contains(&ext) => {
+                self.add_as(loc, &other.into_string(), html)
+            }
             _ => self.problem(loc, "텍스트로 해석할 수 없는 파일"),
         }
     }
