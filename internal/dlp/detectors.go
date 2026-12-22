@@ -340,6 +340,9 @@ func cardsInRun(text string, gs [][2]int, emit func(int, int, bool)) {
 			if !validCard(d) {
 				continue
 			}
+			if k > 1 && i > 0 && ibanCheckGroup(text, gs[i-1]) {
+				continue // the account part of a printed IBAN ("DE87 2253 ...")
+			}
 			switch {
 			case k == 3 && pat[2] == 5 && d[:2] != "34" && d[:2] != "37":
 				continue // 4-6-5 is Amex only
@@ -382,6 +385,16 @@ func cardsInRun(text string, gs [][2]int, emit func(int, int, bool)) {
 		}
 		i += adv
 	}
+}
+
+// ibanCheckGroup reports whether digit group g is the check digits of a
+// printed IBAN: exactly two digits right after a two-letter country code
+// ("DE87", "AT23"). The groups that follow are an account number, not a
+// card, even when they pass the issuer and Luhn checks.
+func ibanCheckGroup(text string, g [2]int) bool {
+	a := g[0]
+	isUpper := func(c byte) bool { return c >= 'A' && c <= 'Z' }
+	return g[1]-a == 2 && a >= 2 && isUpper(text[a-2]) && isUpper(text[a-1])
 }
 
 // entropy returns the Shannon entropy in bits per character.

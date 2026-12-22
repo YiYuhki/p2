@@ -144,3 +144,53 @@ func TestCreditCardFreeTextForms(t *testing.T) {
 		t.Error("TSV columns joined into a card number")
 	}
 }
+
+// LOW: the card keyword "pan" matched inside words ("company", "japan",
+// "panel"), so any contiguous Luhn-valid number near them was a card.
+// ASCII keywords match as words; Hangul keywords still match anywhere.
+func TestCardKeywordWordBoundary(t *testing.T) {
+	s := newScanner(t)
+	for text, want := range map[string]bool{
+		"Shipment ref 4532015112830366 for ACME Company Ltd.": false,
+		"Order 4532015112830366 shipped to Japan":             false,
+		"Panel id 4532015112830366":                           false,
+		"PAN: 4532015112830366":                               true,
+		"pan=4532015112830366":                                true,
+		"Card 4532015112830366":                               true,
+		"카드번호4532015112830366":                                true, // Hangul keyword as a substring
+		"신용카드로 4532015112830366":                              true,
+	} {
+		_, got := ids(s.ScanText("t", text))["credit_card"]
+		if got != want {
+			t.Errorf("%q: credit_card = %v, want %v", text, got, want)
+		}
+	}
+}
+
+// Parity with the Rust review: the account part of a printed German or
+// Austrian IBAN is a 4-4-4-4 group run after the 2-digit check group, and
+// some pass the issuer and Luhn checks. A grouped candidate right after
+// "CC00" (two uppercase letters, two digits) is not a card, keyword or not.
+func TestIBANNotCreditCard(t *testing.T) {
+	// The review's AT example fails Luhn; AT61 4532 ... models one that
+	// passes.
+	for _, d := range []string{"2253191126287215", "4532015112830366"} {
+		if !validCard(d) {
+			t.Fatalf("%s no longer models the case (not a valid card number)", d)
+		}
+	}
+	s := newScanner(t)
+	for text, want := range map[string]bool{
+		"IBAN: DE87 2253 1911 2628 7215 50":          false,
+		"IBAN AT23 3427 3174 8622 9229":              false,
+		"카드 결제 계좌 IBAN: DE87 2253 1911 2628 7215 50": false,
+		"card refund to AT23 3427 3174 8622 9229":    false,
+		"카드번호 2253 1911 2628 7215":                   true, // the same digits alone are a card
+		"카드번호 87 2253 1911 2628 7215":                true, // no country code
+	} {
+		_, got := ids(s.ScanText("t", text))["credit_card"]
+		if got != want {
+			t.Errorf("%q: credit_card = %v, want %v", text, got, want)
+		}
+	}
+}

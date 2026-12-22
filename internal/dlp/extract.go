@@ -40,16 +40,60 @@ type Limits struct {
 	// (0: DefaultMaxMessageInflate), so many attachments cannot multiply
 	// MaxInflate.
 	MaxMessageInflate int64
-	MaxTextPerFile    int // extracted text is scanned in chunks of this size
+	// MaxImageInflate bounds the bytes decompressed to decode the images of
+	// the PDFs of one attachment for OCR (0: DefaultMaxImageInflate). It is separate from
+	// MaxInflate: running out only leaves the remaining images unread
+	// (reported, not escalated) and never takes from the text budget.
+	MaxImageInflate int64
+	MaxTextPerFile  int // extracted text is scanned in chunks of this size
 }
 
 // DefaultMaxMessageInflate is the default Limits.MaxMessageInflate.
 const DefaultMaxMessageInflate = 512 << 20
 
+// DefaultMaxImageInflate is the default Limits.MaxImageInflate.
+const DefaultMaxImageInflate = 256 << 20
+
 func DefaultLimits() Limits {
 	return Limits{MaxDepth: 5, MaxEntries: 10000, MaxInflate: 200 << 20,
-		MaxMessageInflate: DefaultMaxMessageInflate, MaxTextPerFile: 10 << 20}
+		MaxMessageInflate: DefaultMaxMessageInflate, MaxImageInflate: DefaultMaxImageInflate,
+		MaxTextPerFile: 10 << 20}
 }
+
+// inflateRatio scales an attachment's inflate budget with its compressed
+// size: ordinary data (logs, documents) compresses far below it, so a large
+// attachment is read in full; see attachmentBudget.
+const inflateRatio = 40
+
+// attachmentBudget is the inflate budget of one attachment of size bytes
+// when left bytes remain of the message's: at least MaxInflate, more for
+// large attachments (inflateRatio times their size), never more than left.
+// Running out of it with content unread escalates, so padding cannot hide
+// what follows it: to get past the budget, padding must exceed the
+// message's cap (MaxMessageInflate), which escalates as well.
+func attachmentBudget(lim Limits, size int, left int64) int64 {
+	return min(left, max(lim.MaxInflate, inflateRatio*int64(size)))
+}
+
+// pdfImageOpts says how PDF images are decoded for OCR.
+type pdfImageOpts struct {
+	// ocr decodes images (the OCR stage reads them); without it images are
+	// only counted from their dictionaries and reported as uninspected.
+	ocr bool
+	// max is the number of text-sized images decoded per attachment (the OCR
+	// stage reads at most OCROptions.MaxImages per message anyway).
+	max int
+	// minPixels is the size (width*height) below which an image is an
+	// icon or spacer: not counted against max, not reported.
+	minPixels int
+}
+
+// extractImageOpts are the PDF image options of Extract (no OCR settings:
+// images are decoded as for OCR, up to the hard image cap).
+var extractImageOpts = pdfImageOpts{ocr: true, max: maxImages}
+
+// maxImages is the hard cap on images kept per attachment.
+const maxImages = 200
 
 // bombRatio is the decompressed-to-compressed ratio past which running out
 // of the inflate budget is reported as a suspected decompression bomb
@@ -69,10 +113,15 @@ type extractor struct {
 	overlap int
 	budget  int64
 	start   int64 // the initial budget
-	size    int   // bytes of the top-level attachment
-	over    bool  // the budget ran out (reported once)
-	stopped bool  // ctx ended the extraction
-	images  []Image
+	img     pdfImageOpts
+	// imgLeft is what remains of the PDF image budget (MaxImageInflate)
+	// and imgDecoded the text-sized PDF images decoded (see pdfImages).
+	imgLeft    int64
+	imgDecoded int
+	size       int  // bytes of the top-level attachment
+	over       bool // the budget ran out (reported once)
+	stopped    bool // ctx ended the extraction
+	images     []Image
 	// problems are parts left unread (formats, parse errors, limits);
 	// truncated is set on top of that when a limit left content unread or
 	// the context ended the extraction (see Extracted.Truncated).
@@ -118,17 +167,27 @@ func Extract(location, filename string, data []byte, lim Limits) Extracted {
 	sink := func(loc string) func(string, int, int, bool) {
 		return func(text string, _, _ int, _ bool) { texts = append(texts, Text{Location: loc, Content: text}) }
 	}
-	ex := extract(context.Background(), location, filename, data, lim, lim.MaxInflate, builtinOverlap, sink)
+	left := lim.MaxMessageInflate
+	if left <= 0 {
+		left = DefaultMaxMessageInflate
+	}
+	ex := extract(context.Background(), location, filename, data, lim, attachmentBudget(lim, len(data), left),
+		builtinOverlap, extractImageOpts, sink)
 	ex.Texts = texts
 	return ex
 }
 
 // extract walks an attachment within budget inflated bytes, handing its text
 // to sink as it is produced, and stops when ctx ends.
+// PDF images are decoded as img says, within their own budget
+// (Limits.MaxImageInflate per attachment).
 func extract(ctx context.Context, location, filename string, data []byte, lim Limits, budget int64,
-	overlap int, sink textSink) Extracted {
+	overlap int, img pdfImageOpts, sink textSink) Extracted {
 	x := &extractor{ctx: ctx, lim: lim, sink: sink, overlap: max(overlap, minChunkOverlap),
-		budget: budget, start: budget, size: len(data)}
+		budget: budget, start: budget, size: len(data), img: img, imgLeft: lim.MaxImageInflate}
+	if x.imgLeft <= 0 {
+		x.imgLeft = DefaultMaxImageInflate
+	}
 	x.file(location, filename, data, 0)
 	used := min(max(x.start-x.budget, 0), x.start)
 	return Extracted{Images: x.images, Problems: x.problems, Encrypted: x.encrypted,
@@ -143,7 +202,7 @@ func ExtractText(location, filename string, data []byte, lim Limits) ([]Text, []
 }
 
 func (x *extractor) addImage(loc string, b []byte) {
-	if len(x.images) < 200 { // hard cap; the scanner applies MaxImages
+	if len(x.images) < maxImages { // hard cap; the scanner applies MaxImages
 		x.images = append(x.images, Image{Location: loc, Data: b})
 	}
 }
@@ -300,8 +359,9 @@ func (x *extractor) charge(loc string, n int64) bool {
 
 // overBudget records that the budget ran out at loc with content still
 // unread (want more bytes were asked for on top of what was used). The
-// limits are far above what ordinary mail needs (200 MiB per attachment,
-// 512 MiB per message), so running out is escalated whatever the
+// limits are far above what ordinary mail needs (200 MiB per attachment or
+// 40 times its size, 512 MiB per message; see attachmentBudget), so
+// running out is escalated whatever the
 // compression ratio: padding an attachment with ordinary-looking content
 // must not hide what follows it.
 func (x *extractor) overBudget(loc string, want int64) {

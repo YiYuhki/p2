@@ -81,41 +81,76 @@ func TestNestingLimitEscalates(t *testing.T) {
 }
 
 // H1: running out of the inflate budget with content unread escalates
-// whatever the compression ratio: 201 MiB of ordinary-looking log padding
-// in front of list.csv must not end as a mere "uninspectable".
+// whatever the compression ratio: padding of ordinary-looking log lines in
+// front of list.csv must not end as a mere "uninspectable". The budget of
+// an attachment grows with its size (40x, see attachmentBudget), so the
+// padding has to exceed the message's cap (512 MiB by default), which
+// escalates as well. Modelled here with small limits.
 func TestInflatePaddingEscalates(t *testing.T) {
-	// Small limits: 1 MiB budget, 1.1 MiB of padding.
+	// 1 MiB per attachment and per message, 1.1 MiB of padding.
 	lim := smallLimits()
+	lim.MaxMessageInflate = 1 << 20
 	z := paddedZip(t, 1<<20+100<<10, zip.Deflate)
 	rep := scanWith(t, lim, attachmentsMail(map[string][]byte{"logs.zip": z}))
 	if !rep.Escalated || hasRRN(rep) {
 		t.Fatalf("padding past the budget: escalated=%v rrn=%v %v", rep.Escalated, hasRRN(rep), rep.Uninspectable)
 	}
-	if testing.Short() {
-		t.Skip("201 MiB padding skipped in -short")
-	}
-	// Default limits (200 MiB per attachment): 201 MiB of padding, stored
-	// uncompressed (no bomb-like ratio at all). The extraction is checked
-	// directly (the scanner escalates a truncated extraction, as above) so
-	// the padding is not run through every detector.
-	z = paddedZip(t, 201<<20, zip.Store)
-	lim = DefaultLimits()
-	ex := extract(context.Background(), "첨부 logs.zip", "logs.zip", z, lim, lim.MaxInflate, builtinOverlap,
-		func(string) func(string, int, int, bool) { return func(string, int, int, bool) {} })
+	// Stored padding (ratio 1, no bomb-like expansion at all) past the
+	// message cap: 1 MiB floor, 8 MiB message cap, 9 MiB of padding. The
+	// extraction is checked directly (the scanner escalates a truncated
+	// extraction, as above) so the padding is not run through every
+	// detector.
+	lim.MaxMessageInflate = 8 << 20
+	none := func(string) func(string, int, int, bool) { return func(string, int, int, bool) {} }
+	z = paddedZip(t, 9<<20, zip.Store)
+	ex := extract(context.Background(), "첨부 logs.zip", "logs.zip", z, lim,
+		attachmentBudget(lim, len(z), lim.MaxMessageInflate), builtinOverlap, extractImageOpts, none)
 	if !ex.Truncated || !ex.OverBudget || !strings.Contains(strings.Join(ex.Problems, " "), "압축 해제 한도") {
-		t.Fatalf("201 MiB padding: truncated=%v %v", ex.Truncated, ex.Problems)
+		t.Fatalf("padding past the message cap: truncated=%v %v", ex.Truncated, ex.Problems)
 	}
-	// The same padding just under the budget reaches list.csv.
-	z = paddedZip(t, 199<<20, zip.Store)
+	// The same padding just under the cap reaches list.csv, although it is
+	// far past the 1 MiB floor.
+	z = paddedZip(t, 7<<20, zip.Store)
 	var found bool
-	ex = extract(context.Background(), "첨부 logs.zip", "logs.zip", z, lim, lim.MaxInflate, builtinOverlap,
+	ex = extract(context.Background(), "첨부 logs.zip", "logs.zip", z, lim,
+		attachmentBudget(lim, len(z), lim.MaxMessageInflate), builtinOverlap, extractImageOpts,
 		func(loc string) func(string, int, int, bool) {
 			return func(text string, _, _ int, _ bool) {
 				found = found || strings.Contains(loc, "list.csv") && strings.Contains(text, "900101-1234567")
 			}
 		})
 	if ex.Truncated || !found {
-		t.Fatalf("199 MiB padding: truncated=%v found=%v %v", ex.Truncated, found, ex.Problems)
+		t.Fatalf("padding under the message cap: truncated=%v found=%v %v", ex.Truncated, found, ex.Problems)
+	}
+	// Highly compressible padding gets no more than the floor: a bomb.
+	bomb := zipOrdered(t, []zipEntry{{"pad.txt", bytes.Repeat([]byte("0"), 2<<20)},
+		{"list.csv", []byte("이름,주민번호\n김철수,900101-1234567\n")}})
+	rep = scanWith(t, lim, attachmentsMail(map[string][]byte{"pad.zip": bomb}))
+	if !rep.Escalated || hasRRN(rep) {
+		t.Fatalf("compressible padding past the floor: escalated=%v rrn=%v %v", rep.Escalated, hasRRN(rep), rep.Uninspectable)
+	}
+}
+
+// MEDIUM: a large ordinary attachment (a 38 MB app.log.gz inflating to
+// 250 MB, 6.5x) ran out of the fixed 200 MiB budget and was escalated. The
+// budget grows with the compressed size, so it is read in full. Modelled
+// at 1/64 scale: a 1 MiB floor (200 MiB) and an 8 MiB message cap
+// (512 MiB), a log gzip inflating to about 4 MiB (250 MB).
+func TestLargeLogGzipNotEscalated(t *testing.T) {
+	lim := smallLimits()
+	lim.MaxMessageInflate = 8 << 20
+	log := logBlock(4 << 20)
+	log = append(log, []byte("고객 주민번호 900101-1234567\n")...)
+	var b bytes.Buffer
+	zw, _ := gzip.NewWriterLevel(&b, gzip.BestSpeed)
+	zw.Write(log)
+	zw.Close()
+	if r := float64(len(log)) / float64(b.Len()); r > inflateRatio || len(log) <= int(lim.MaxInflate) {
+		t.Fatalf("test data does not model the case: ratio %.1f, %d bytes", r, len(log))
+	}
+	rep := scanWith(t, lim, attachmentsMail(map[string][]byte{"app.log.gz": b.Bytes()}))
+	if rep.Escalated || !hasRRN(rep) || len(rep.Uninspectable) != 0 {
+		t.Fatalf("large log gzip: escalated=%v rrn=%v %v", rep.Escalated, hasRRN(rep), rep.Uninspectable)
 	}
 }
 

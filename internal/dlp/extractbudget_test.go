@@ -240,7 +240,7 @@ func TestExtractStopsOnContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	data := zipFiles(t, map[string][]byte{"a.txt": []byte(testRRN)})
-	ex := extract(ctx, "첨부 a.zip", "a.zip", data, DefaultLimits(), 1<<20, builtinOverlap,
+	ex := extract(ctx, "첨부 a.zip", "a.zip", data, DefaultLimits(), 1<<20, builtinOverlap, extractImageOpts,
 		func(string) func(string, int, int, bool) { return func(string, int, int, bool) {} })
 	if !ex.Truncated || len(ex.Problems) == 0 {
 		t.Fatalf("cancelled extraction not truncated: %+v", ex)
@@ -273,5 +273,64 @@ func TestChunkOverlapAndAdditiveCounts(t *testing.T) {
 	rep := scanWith(t, lim, attachmentsMail(map[string][]byte{"p.txt": []byte(b.String())}))
 	if f, ok := ids(rep.Findings)["kr_mobile"]; !ok || f.Count != 12 {
 		t.Fatalf("bulk count across chunks: %+v", rep.Findings)
+	}
+}
+
+// imagePDF builds a one-page PDF with text and n w x h grey Flate images
+// (raw pixels inflate to w*h bytes each from a few hundred bytes).
+func imagePDF(t *testing.T, n, w, h int, text string) []byte {
+	t.Helper()
+	objs := []string{"<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+		"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+		pdfStream("", "BT /F1 12 Tf ("+text+") Tj ET"), helvetica}
+	for i := 0; i < n; i++ {
+		var z bytes.Buffer // a distinct shade each (OCR skips duplicates)
+		zw := zlib.NewWriter(&z)
+		zw.Write(bytes.Repeat([]byte{byte(i)}, w*h))
+		zw.Close()
+		objs = append(objs, pdfStream(fmt.Sprintf("/Type /XObject /Subtype /Image /Width %d /Height %d "+
+			"/ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode", w, h), z.String()))
+	}
+	return buildPDF(objs, false)
+}
+
+// MEDIUM: the raw pixels of PDF images were inflated and charged to the
+// attachment's text budget even with OCR off, so an image-heavy PDF ran
+// out of it and was escalated. With OCR off images are not decoded; with
+// OCR on at most MaxImages are, within their own budget, and running out
+// of that only leaves images unread. Modelled with a 1 MiB text budget and
+// 50 images of 1 MB of pixels each.
+func TestImageHeavyPDFNotEscalated(t *testing.T) {
+	lim := smallLimits()
+	data := imagePDF(t, 50, 1000, 1000, "주민번호 900101-1234567")
+	mail := attachmentsMail(map[string][]byte{"scan.pdf": data})
+	rep := scanWith(t, lim, mail)
+	if rep.Escalated || !hasRRN(rep) || len(rep.Uninspectable) != 1 ||
+		!strings.Contains(rep.Uninspectable[0], "이미지 50개 (OCR 비활성화") {
+		t.Fatalf("OCR off: escalated=%v rrn=%v %v", rep.Escalated, hasRRN(rep), rep.Uninspectable)
+	}
+
+	scan := func(o OCROptions, lim Limits) (*Report, int32) {
+		eng := &fakeOCR{text: "x"}
+		o.Engine = eng
+		s, err := NewScanner(Options{ScanAttachments: true, Limits: lim, OCR: o})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.ScanMessage(context.Background(), []byte(mail)), eng.calls.Load()
+	}
+	// OCR on: only MaxImages images are decoded; the rest is reported.
+	rep, calls := scan(OCROptions{MaxImages: 3}, lim)
+	if rep.Escalated || !hasRRN(rep) || calls != 3 ||
+		!strings.Contains(strings.Join(rep.Uninspectable, " "), "이미지 일부 미검사") {
+		t.Fatalf("OCR on: escalated=%v rrn=%v calls=%d %v", rep.Escalated, hasRRN(rep), calls, rep.Uninspectable)
+	}
+	// The image budget running out leaves the remaining images unread
+	// without touching the text or escalating.
+	lim.MaxImageInflate = 2<<20 + 1<<19
+	rep, calls = scan(OCROptions{MaxImages: 20}, lim)
+	if rep.Escalated || !hasRRN(rep) || calls != 2 ||
+		!strings.Contains(strings.Join(rep.Uninspectable, " "), "이미지 일부 미검사 (이미지 압축 해제 한도") {
+		t.Fatalf("image budget: escalated=%v rrn=%v calls=%d %v", rep.Escalated, hasRRN(rep), calls, rep.Uninspectable)
 	}
 }

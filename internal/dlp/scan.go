@@ -107,6 +107,9 @@ func NewScanner(opts Options) (*Scanner, error) {
 	if opts.Limits.MaxMessageInflate <= 0 {
 		opts.Limits.MaxMessageInflate = DefaultMaxMessageInflate
 	}
+	if opts.Limits.MaxImageInflate <= 0 {
+		opts.Limits.MaxImageInflate = DefaultMaxImageInflate
+	}
 	opts.OCR.defaults()
 	return &Scanner{detectors: ds, opts: opts, overlap: chunkOverlapFor(ds)}, nil
 }
@@ -434,16 +437,48 @@ func numberTokens(text string) [][2]int {
 	return out
 }
 
+// hasContext reports whether a keyword occurs near lower[start:end]. An
+// ASCII keyword must stand as a word (no ASCII letter right before or
+// after it: "pan" is not in "company", "japan" or "panel"); other keywords
+// (Hangul) match anywhere, as Korean attaches particles to words.
 func hasContext(lower string, start, end int, kws []string) bool {
 	lo, hi := max(0, start-contextWindow), min(len(lower), end+contextWindow)
 	win := lower[lo:hi]
 	for _, k := range kws {
-		if strings.Contains(win, k) {
+		if containsKeyword(win, k) {
 			return true
 		}
 	}
 	return false
 }
+
+func containsKeyword(s, k string) bool {
+	if k == "" || !isASCII(k) {
+		return strings.Contains(s, k)
+	}
+	for i := 0; ; {
+		j := strings.Index(s[i:], k)
+		if j < 0 {
+			return false
+		}
+		a, b := i+j, i+j+len(k)
+		if (a == 0 || !isASCIILetter(s[a-1])) && (b == len(s) || !isASCIILetter(s[b])) {
+			return true
+		}
+		i = a + 1
+	}
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIILetter(c byte) bool { return c|0x20 >= 'a' && c|0x20 <= 'z' }
 
 // ScanMessage scans subject, bodies and (optionally) attachments and images.
 func (s *Scanner) ScanMessage(ctx context.Context, raw []byte) *Report {
@@ -821,8 +856,9 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 					}
 				}
 			}
-			budget := min(s.opts.Limits.MaxInflate, st.inflateLeft)
-			ex := extract(st.ctx, loc, name, data, s.opts.Limits, budget, s.overlap, sink)
+			budget := attachmentBudget(s.opts.Limits, len(data), st.inflateLeft)
+			img := pdfImageOpts{ocr: s.opts.OCR.Engine != nil, max: s.opts.OCR.MaxImages, minPixels: s.opts.OCR.MinPixels}
+			ex := extract(st.ctx, loc, name, data, s.opts.Limits, budget, s.overlap, img, sink)
 			st.inflateLeft -= ex.Inflated
 			rep.Uninspectable = append(rep.Uninspectable, ex.Problems...)
 			// A cancelled extraction is reported as stopped by done(). Every

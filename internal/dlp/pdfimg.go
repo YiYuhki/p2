@@ -24,15 +24,76 @@ import (
 // If any image uses another codec (JBIG2, JPEG2000, CCITT 2-D, ...), the
 // whole PDF is additionally queued for page rendering with poppler; the OCR
 // stage then drops the individually extracted images of that PDF.
+//
+// Images are only decoded for OCR (x.img.ocr), at most x.img.max
+// text-sized ones per attachment, within their own budget per attachment
+// (Limits.MaxImageInflate): image
+// pixels never take from the text budget, and running out of either limit
+// only leaves the remaining images unread (reported, not escalated). With
+// OCR off nothing is decoded: text-sized images are counted from their
+// dictionaries and reported as uninspected.
 func (x *extractor) pdfImages(loc string, data []byte) {
-	n, unsupported := 0, 0
+	o := x.img
+	n, counted, unsupported := 0, 0, 0
 	for i := 0; ; {
-		if x.exhausted(loc) {
+		if x.cancelled(loc) {
 			break
 		}
+		dict, raw, next, ok := nextPDFImage(data, i)
+		if !ok {
+			break
+		}
+		i = next
+		n++
+		if !o.ocr {
+			w, h := pdfInt(dict, reWidth, -1), pdfInt(dict, reHeight, -1)
+			if w < 0 || h < 0 || !iconSized(w, h, o.minPixels) {
+				counted++
+			}
+			continue
+		}
+		if x.imgDecoded >= o.max || len(x.images) >= maxImages {
+			x.problem(loc, fmt.Sprintf("이미지 일부 미검사 (첨부당 OCR 이미지 한도 %d개)", o.max))
+			break
+		}
+		label := fmt.Sprintf("%s > 이미지 %d", loc, n)
+		img, inflated, err := decodePDFImage(dict, raw, max(x.imgLeft, 0))
+		x.imgLeft -= inflated
+		if err == errPDFStop || x.imgLeft < 0 {
+			x.problem(loc, "이미지 일부 미검사 (이미지 압축 해제 한도 초과)")
+			break
+		}
+		if err != nil {
+			unsupported++
+			continue
+		}
+		if w, h, err := imageSize(img); err != nil || !iconSized(w, h, o.minPixels) {
+			x.imgDecoded++
+		}
+		x.addImage(label, img)
+	}
+	if counted > 0 && !o.ocr {
+		x.problem(loc, fmt.Sprintf("이미지 %d개 (OCR 비활성화로 검사 불가)", counted))
+	}
+	if unsupported > 0 {
+		x.addPDFRender(loc, data,
+			fmt.Sprintf("이미지 %d개가 JBIG2/JPEG2000 등 형식 (렌더링 도구 없음, 검사 불가)", unsupported), false)
+	}
+}
+
+// iconSized reports whether a w x h image is an icon, bullet or spacer
+// (the OCR stage skips those; see Scanner.ocrImages).
+func iconSized(w, h, minPixels int) bool {
+	return w*h < minPixels || w < 40 || h < 16
+}
+
+// nextPDFImage finds the first image XObject stream at or after data[i:]:
+// its dictionary, its raw (still encoded) bytes and where to continue.
+func nextPDFImage(data []byte, i int) (dict, raw []byte, next int, ok bool) {
+	for {
 		k := bytes.Index(data[i:], []byte("stream"))
 		if k < 0 {
-			break
+			return nil, nil, 0, false
 		}
 		pos := i + k
 		i = pos + 6
@@ -65,26 +126,7 @@ func (x *extractor) pdfImages(loc string, data []byte) {
 			}
 			end = body + e
 		}
-		raw := data[body:end]
-		i = end
-		n++
-		label := fmt.Sprintf("%s > 이미지 %d", loc, n)
-		img, inflated, err := decodePDFImage(dict, raw, x.budget)
-		if !x.charge(label, inflated) {
-			break
-		}
-		if err != nil {
-			unsupported++
-			continue
-		}
-		x.addImage(label, img)
-		if len(x.images) >= 200 {
-			break
-		}
-	}
-	if unsupported > 0 {
-		x.addPDFRender(loc, data,
-			fmt.Sprintf("이미지 %d개가 JBIG2/JPEG2000 등 형식 (렌더링 도구 없음, 검사 불가)", unsupported), false)
+		return dict, data[body:end], end, true
 	}
 }
 
