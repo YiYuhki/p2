@@ -1895,6 +1895,7 @@ dependencies = [
  "tokio-postgres",
  "tokio-rustls",
  "tower-service",
+ "tracing",
  "uuid",
  "webpki-roots",
  "zip",

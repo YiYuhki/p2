@@ -29,6 +29,7 @@ fn main() {
     }
 
     let cfg_path = flag(&args, "-config").unwrap_or_else(|| "config.yaml".to_string());
+    secmail::logging::init();
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     if let Err(e) = rt.block_on(run(&cfg_path)) {
         eprintln!("fatal: {e}");

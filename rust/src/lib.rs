@@ -6,6 +6,7 @@
 
 pub mod arc;
 pub mod authres;
+pub mod cacerts;
 pub mod config;
 pub mod dkim;
 pub mod dlp;
@@ -17,6 +18,7 @@ pub mod greylist;
 pub mod http;
 pub mod internalapi;
 pub mod janitor;
+pub mod logging;
 pub mod mailbox;
 pub mod metrics;
 pub mod mimeproc;
@@ -32,7 +34,6 @@ pub mod ratelimit;
 pub mod redisq;
 pub mod service;
 pub mod shutdown;
-pub mod slog;
 pub mod smtpclient;
 pub mod spf;
 pub mod storage;

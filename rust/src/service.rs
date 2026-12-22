@@ -16,7 +16,7 @@ use chrono::Utc;
 use crate::gateway::{Envelope, MessageProcessor, ProcessError};
 use crate::metrics::Metrics;
 use crate::model::{Attachment, Job, Message, Status};
-use crate::queue::{Priority, Queue};
+use crate::queue::Queue;
 use crate::storage::{Batch, Storage};
 use crate::store::Store;
 
@@ -300,7 +300,7 @@ impl Service {
             links.push(Link {
                 filename: att.filename.clone(),
                 size: att.size,
-                url: format!("{}/dl/{}", self.public_base_url, token),
+                url: format!("{}/d/{}", self.public_base_url, token),
                 status,
             });
             if status == Status::Pending {
@@ -346,18 +346,18 @@ impl Service {
             }
             return Err(ProcessError::TempFail);
         }
-        // A job that cannot be queued (queue outage) is not lost: the
-        // record stays PENDING with attempts = 1 and the janitor queues it
-        // once it is stale (its "first attempt" rule).
+        // A job that cannot be queued (queue outage) is not lost: the record
+        // stays PENDING and the janitor queues it at its next sweep.
         for job in jobs {
-            let id = job.attachment_id.clone();
-            if let Err(e) = self.queue.enqueue(job, Priority::High).await {
-                eprintln!("enqueue analysis {id}: {e}");
-                self.metrics
-                    .enqueue_failures
-                    .with_label_values(&["ingest"])
-                    .inc();
-            }
+            crate::janitor::enqueue_initial(
+                self.store.as_ref(),
+                self.queue.as_ref(),
+                &self.metrics,
+                job,
+                now,
+                "ingest",
+            )
+            .await;
         }
         if let Some(h) = &self.verdicts {
             for a in atts
@@ -508,7 +508,7 @@ fn file_ext(name: &str) -> Option<String> {
 }
 
 fn random_token() -> String {
-    let mut b = [0u8; 24];
+    let mut b = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut b);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
 }
@@ -773,7 +773,7 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--B--\r\n";
         assert!(raw.contains("X-SecMail-Processed: test-gw; attachments=1"));
         assert!(!raw.contains("JVBERi0xLjQK"), "attachment removed");
         assert!(
-            text.contains("https://sec.example.com/dl/"),
+            text.contains("https://sec.example.com/d/"),
             "banner link present:\n{text}"
         );
         assert!(text.contains("invoice.pdf"));
@@ -1359,7 +1359,7 @@ Content-Type: multipart/related; boundary=\"B\"\r\n\r\n\
         let b = bodies(&out);
         assert!(b.contains(DEFANG_SIG_NOTICE), "{b}");
         assert!(
-            b.contains(" begin 0600 Monday.") && !b.contains("/dl/"),
+            b.contains(" begin 0600 Monday.") && !b.contains("/d/"),
             "{b}"
         );
         assert!(queue.snapshot().is_empty());
@@ -1385,7 +1385,7 @@ Content-Type: multipart/related; boundary=\"B\"\r\n\r\n\
         let out = s.quarantine(&env, MSG).await.unwrap();
         let text = bodies(&out);
         let token = text
-            .split("/dl/")
+            .split("/d/")
             .nth(1)
             .unwrap()
             .split_whitespace()
@@ -1516,7 +1516,7 @@ Content-Type: multipart/related; boundary=\"B\"\r\n\r\n\
             assert!(out.len() < 600 << 10, "{} bytes", out.len());
             let text = bodies(&out);
             assert_eq!(
-                text.matches("/dl/").count(),
+                text.matches("/d/").count(),
                 want * if n > 100 { 2 } else { 3 }
             );
             if n == 100 {

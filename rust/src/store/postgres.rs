@@ -59,6 +59,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "migrations/008_pick_count.sql",
         include_str!("../../migrations/008_pick_count.sql"),
     ),
+    (
+        "migrations/009_timed_out.sql",
+        include_str!("../../migrations/009_timed_out.sql"),
+    ),
 ];
 
 /// Advisory lock id serialising migrations (matches the Go service).
@@ -67,7 +71,7 @@ const MIGRATION_LOCK_ID: i64 = 0x5ec3a11;
 const ATTACHMENT_COLS: &str = "id::text, message_id::text, filename, content_type, size, \
      sha256::text, storage_key, token_hash::text, status, threat_name, verdict_detail, attempts, \
      created_at, updated_at, queued_at, analyzed_at, expires_at, download_count, last_downloaded_at, \
-     picked_at, picked_count";
+     picked_at, picked_count, timed_out";
 
 const HOLD_COLS: &str = "id::text, token_hash::text, mail_from, rcpt_to, subject, storage_key, \
      size, NULLIF(findings, 'null'::jsonb), status, created_at, expires_at, decided_at, \
@@ -164,7 +168,7 @@ async fn warm(pool: &Pool, min: usize) {
         match pool.get().await {
             Ok(c) => held.push(c),
             Err(e) => {
-                eprintln!("postgres: warming the pool: {e}");
+                tracing::warn!(err = %e, "postgres: warming the pool");
                 break;
             }
         }
@@ -353,7 +357,7 @@ impl Postgres {
         r.unwrap_or_else(|_| {
             drop(Client::take(client));
             let e = format!("no answer within {:?}", self.op_timeout);
-            eprintln!("postgres: {e}, connection closed");
+            tracing::warn!(err = %e, "postgres: connection closed");
             Err(StoreError::Unknown(e))
         })
     }
@@ -576,7 +580,7 @@ fn scan_attachment(r: &Row) -> Result<Attachment> {
         token_hash: r.try_get(7).map_err(other)?,
         status: parse_status(&status)?,
         threat_name: r.try_get(9).map_err(other)?,
-        verdict_detail: verdict_detail(r)?,
+        verdict_detail: timed_out(verdict_detail(r)?, r.try_get(21).map_err(other)?),
         attempts: r.try_get(11).map_err(other)?,
         created_at: r.try_get(12).map_err(other)?,
         updated_at: r.try_get(13).map_err(other)?,
@@ -588,6 +592,19 @@ fn scan_attachment(r: &Row) -> Result<Attachment> {
         download_count: r.try_get(17).map_err(other)?,
         last_downloaded_at: r.try_get(18).map_err(other)?,
     })
+}
+
+/// The detail, with [`super::TIMED_OUT`] when the row is marked so: the Go
+/// version marks only the column.
+fn timed_out(detail: Option<Json>, timed_out: bool) -> Option<Json> {
+    if !timed_out {
+        return detail;
+    }
+    let mut d = detail.unwrap_or_else(|| Json::Object(Default::default()));
+    if let Json::Object(m) = &mut d {
+        m.insert(super::TIMED_OUT.into(), true.into());
+    }
+    Some(d)
 }
 
 /// An attachment row that cannot be decoded, reduced to what expiry uses
@@ -627,7 +644,7 @@ fn verdict_detail(r: &Row) -> Result<Option<Json>> {
         Ok(d) => Ok(d),
         Err(e) => {
             let id: String = r.try_get(0).unwrap_or_default();
-            eprintln!("store: attachment {id}: unreadable verdict_detail ignored: {e}");
+            tracing::warn!(attachment = %id, err = %e, "store: unreadable verdict_detail ignored");
             Ok(None)
         }
     }
@@ -1021,24 +1038,31 @@ impl Store for Postgres {
         if !valid_uuid(id) {
             return Err(StoreError::NotFound);
         }
+        let gave_up = status == Status::Error
+            && detail
+                .as_ref()
+                .and_then(|d| d.get(super::TIMED_OUT))
+                .and_then(|v| v.as_bool())
+                == Some(true);
         let n = self
             .execute_once(
                 // PENDING, or a CLEAN/MALICIOUS verdict arriving late for an
                 // attachment the janitor gave up on (timeout ERROR).
                 "UPDATE attachments
                  SET status = $2, threat_name = $3, verdict_detail = $4,
-                     analyzed_at = $5, updated_at = $5
+                     analyzed_at = $5, updated_at = $5, timed_out = $6
                  WHERE id = $1::text::uuid
                    AND (status = 'PENDING'
                         OR ($2 IN ('CLEAN', 'MALICIOUS') AND status = 'ERROR'
-                            AND COALESCE(jsonb_typeof(verdict_detail) = 'object'
-                                         AND verdict_detail->>'timed_out' = 'true', false)))",
+                            AND (timed_out OR COALESCE(jsonb_typeof(verdict_detail) = 'object'
+                                         AND verdict_detail->>'timed_out' = 'true', false))))",
                 &[
                     &id,
                     &status.as_str(),
                     &pg_text(threat),
                     &pg_json(&detail),
                     &at,
+                    &gave_up,
                 ],
                 "SELECT 1 FROM attachments
                  WHERE id = $1::text::uuid AND status = $2 AND analyzed_at = $3",
@@ -1077,7 +1101,32 @@ impl Store for Postgres {
             .await
     }
 
-    async fn mark_requeued(&self, id: &str, at: DateTime<Utc>) -> Result<()> {
+    async fn mark_not_queued(&self, id: &str, queued_at: DateTime<Utc>) -> Result<()> {
+        if !valid_uuid(id) {
+            return Err(StoreError::NotFound);
+        }
+        let n = self
+            .execute(
+                "UPDATE attachments SET attempts = 0
+                 WHERE id = $1::text::uuid AND status = 'PENDING' AND queued_at = $2",
+                &[&id, &queued_at],
+            )
+            .await?;
+        if n == 0 {
+            if !self.exists("attachments", id).await? {
+                return Err(StoreError::NotFound);
+            }
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
+    }
+
+    async fn mark_requeued(
+        &self,
+        id: &str,
+        queued_at: DateTime<Utc>,
+        at: DateTime<Utc>,
+    ) -> Result<()> {
         if !valid_uuid(id) {
             return Err(StoreError::NotFound);
         }
@@ -1086,8 +1135,8 @@ impl Store for Postgres {
         let n = self
             .execute(
                 "UPDATE attachments SET attempts = attempts + 1, queued_at = $2, updated_at = $2
-                 WHERE id = $1::text::uuid AND status = 'PENDING'",
-                &[&id, &at],
+                 WHERE id = $1::text::uuid AND status = 'PENDING' AND queued_at = $3",
+                &[&id, &at, &queued_at],
             )
             .await?;
         if n == 0 {
@@ -1107,7 +1156,7 @@ impl Store for Postgres {
             .execute(
                 "UPDATE attachments SET status = 'PENDING', threat_name = '',
                  verdict_detail = NULL, analyzed_at = NULL, attempts = 1, queued_at = $2,
-                 picked_at = NULL, picked_count = 0, updated_at = $2
+                 picked_at = NULL, picked_count = 0, timed_out = false, updated_at = $2
                  WHERE id = $1::text::uuid AND status = 'ERROR'",
                 &[&id, &at],
             )
@@ -1156,7 +1205,8 @@ impl Store for Postgres {
         let sql = format!(
             "SELECT {ATTACHMENT_COLS} FROM attachments
              WHERE status = 'PENDING'
-               AND ((queued_at < $1 AND (picked_at IS NULL OR picked_at < $1))
+               AND (attempts = 0
+                    OR (queued_at < $1 AND (picked_at IS NULL OR picked_at < $1))
                     OR picked_count > $3)
              ORDER BY queued_at LIMIT $2"
         );
@@ -1182,12 +1232,12 @@ impl Store for Postgres {
                 Ok(a) => out.push(a),
                 Err(e) => {
                     let id: String = r.try_get(0).unwrap_or_default();
-                    eprintln!("store: list_expired: unreadable attachment {id}: {e}");
+                    tracing::warn!(attachment = %id, err = %e, "store: unreadable attachment");
                     match r.try_get::<_, String>(6) {
                         Ok(key) if !key.is_empty() => out.push(expiry_stub(id, key, now)),
                         _ => {
                             if let Err(e) = self.mark_expired(&id, now).await {
-                                eprintln!("store: list_expired: expire {id}: {e}");
+                                tracing::error!(attachment = %id, err = %e, "store: expire attachment");
                             }
                         }
                     }
@@ -1350,6 +1400,30 @@ impl Store for Postgres {
             return Err(StoreError::Conflict);
         }
         Ok(())
+    }
+
+    async fn recover_stale_releases(
+        &self,
+        decided_before: DateTime<Utc>,
+        unknown_reason: &str,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        // The markers are inlined (constants without quotes), so that the
+        // planner can use dlp_holds_relaying_idx.
+        let ids = |rows: Vec<Row>| rows.iter().map(|r| r.get(0)).collect::<Vec<String>>();
+        let sql = format!(
+            "UPDATE dlp_holds SET status = 'HELD', decided_by = '', reason = '', decided_at = NULL
+             WHERE status = 'RELEASED' AND reason = '{}' AND decided_at < $1 RETURNING id::text",
+            super::HOLD_RELAY_PENDING
+        );
+        let reopened = ids(self.query(&sql, &[&decided_before]).await?);
+        let sql = format!(
+            "UPDATE dlp_holds SET reason = $2
+             WHERE status = 'RELEASED' AND reason = '{}' AND decided_at < $1 RETURNING id::text",
+            super::HOLD_RELAYING
+        );
+        let unknown = pg_text(unknown_reason);
+        let flagged = ids(self.query(&sql, &[&decided_before, &unknown]).await?);
+        Ok((reopened, flagged))
     }
 
     async fn reopen_hold(&self, id: &str) -> Result<()> {
@@ -1792,7 +1866,8 @@ mod tests {
         );
 
         // requeue bumps attempts while pending
-        s.mark_requeued(&aid, Utc::now()).await.unwrap();
+        let queued = s.get_attachment(&aid).await.unwrap().queued_at;
+        s.mark_requeued(&aid, queued, Utc::now()).await.unwrap();
         assert_eq!(s.get_attachment(&aid).await.unwrap().attempts, 2);
 
         // set verdict
@@ -1805,7 +1880,7 @@ mod tests {
         assert_eq!(a.verdict_detail, Some(detail));
         // A verdict landed: requeue is a conflict and leaves attempts alone.
         assert_eq!(
-            s.mark_requeued(&aid, Utc::now()).await,
+            s.mark_requeued(&aid, queued, Utc::now()).await,
             Err(StoreError::Conflict)
         );
         assert_eq!(s.get_attachment(&aid).await.unwrap().attempts, 2);
@@ -2138,6 +2213,21 @@ mod tests {
             .unwrap();
         assert_eq!(n, 2);
         db.drop().await;
+    }
+
+    #[tokio::test]
+    async fn attempts_and_releases_conformance() {
+        let Some(db) = TestDb::new().await else {
+            return;
+        };
+        let TestDb { store, dsn, schema } = db;
+        let shared: std::sync::Arc<dyn Store> = std::sync::Arc::new(Postgres {
+            pool: store.pool.clone(),
+            op_timeout: store.op_timeout,
+        });
+        crate::store::conformance::attempts(shared.clone()).await;
+        crate::store::conformance::stale_releases(shared).await;
+        TestDb { store, dsn, schema }.drop().await;
     }
 
     #[tokio::test]

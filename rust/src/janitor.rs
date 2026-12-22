@@ -468,17 +468,41 @@ impl Reanalyzer {
     pub async fn reanalyze(&self, id: &str) -> Result<(), StoreError> {
         self.store.reanalyze(id, Utc::now()).await?;
         let a = self.store.get_attachment(id).await?;
-        eprintln!("attachment {id}: re-analysis requested");
+        tracing::info!(attachment = %id, "attachment re-analysis requested");
         let job = job_for(&a, self.storage.as_ref(), &self.advertise_url);
-        if let Err(e) = self.queue.enqueue(job, Priority::High).await {
-            // It stays PENDING: the janitor queues it once it is stale.
-            eprintln!("enqueue analysis {id}: {e}");
-            self.metrics
-                .enqueue_failures
-                .with_label_values(&["reanalyze"])
-                .inc();
-        }
+        enqueue_initial(
+            self.store.as_ref(),
+            self.queue.as_ref(),
+            &self.metrics,
+            job,
+            a.queued_at,
+            "reanalyze",
+        )
+        .await;
         Ok(())
+    }
+}
+
+/// Queues the first job of an attachment recorded as PENDING with one attempt.
+/// When the queue refuses it the attempt is given back, so the next sweep
+/// queues it instead of waiting for it to look stale.
+pub async fn enqueue_initial(
+    store: &dyn Store,
+    queue: &dyn Queue,
+    metrics: &Metrics,
+    job: Job,
+    queued_at: DateTime<Utc>,
+    source: &str,
+) {
+    let id = job.attachment_id.clone();
+    let Err(e) = queue.enqueue(job, Priority::High).await else {
+        return;
+    };
+    metrics.enqueue_failures.with_label_values(&[source]).inc();
+    tracing::error!(attachment = %id, err = %e, source, "enqueue failed; janitor will retry");
+    match store.mark_not_queued(&id, queued_at).await {
+        Ok(()) | Err(StoreError::Conflict) => {}
+        Err(e) => tracing::error!(attachment = %id, err = %e, "mark not queued"),
     }
 }
 
@@ -555,7 +579,7 @@ impl Janitor {
             .list_stale_pending(now - timeout, max_attempts, 500)
             .await
             .unwrap_or_else(|e| {
-                eprintln!("janitor: list stale pending: {e}");
+                tracing::error!(err = %e, "janitor: list stale");
                 st.errors += 1;
                 Vec::new()
             });
@@ -571,7 +595,7 @@ impl Janitor {
                 });
                 match self
                     .store
-                    .set_verdict(&a.id, Status::Error, "", Some(detail), now)
+                    .set_verdict(&a.id, Status::Error, "analysis timeout", Some(detail), now)
                     .await
                 {
                     Ok(()) => {
@@ -579,9 +603,12 @@ impl Janitor {
                         if let Some(m) = &self.metrics {
                             m.verdicts.with_label_values(&["error"]).inc();
                         }
+                        tracing::warn!(attachment = %a.id, attempts = a.attempts, "janitor: analysis gave up");
                     }
                     Err(StoreError::Conflict) => {} // a verdict arrived
-                    Err(e) => eprintln!("janitor: mark error {}: {e}", a.id),
+                    Err(e) => {
+                        tracing::error!(attachment = %a.id, err = %e, "janitor: mark error")
+                    }
                 }
                 continue;
             }
@@ -596,10 +623,10 @@ impl Janitor {
             let first = a.attempts <= 1;
             let last = a.attempts + 1 >= self.max_attempts;
             if !picked && !first && !last {
-                match self.store.mark_requeued(&a.id, now).await {
+                match self.store.mark_requeued(&a.id, a.queued_at, now).await {
                     Ok(()) => st.waiting += 1,
                     Err(StoreError::Conflict) => {}
-                    Err(e) => eprintln!("janitor: requeue {}: {e}", a.id),
+                    Err(e) => tracing::error!(attachment = %a.id, err = %e, "janitor: requeue"),
                 }
                 continue;
             }
@@ -614,29 +641,29 @@ impl Janitor {
                 )
                 .await
             {
-                eprintln!("janitor: enqueue {}: {e}", a.id);
+                tracing::error!(attachment = %a.id, err = %e, "janitor: enqueue failed; retrying next sweep");
                 st.enqueue_failed += 1;
                 if let Some(m) = &self.metrics {
                     m.enqueue_failures.with_label_values(&["janitor"]).inc();
                 }
                 continue;
             }
-            match self.store.mark_requeued(&a.id, now).await {
+            match self.store.mark_requeued(&a.id, a.queued_at, now).await {
                 Ok(()) => st.requeued += 1,
                 // A verdict landed since the listing: the extra job's result
                 // is ignored.
                 Err(StoreError::Conflict) => {}
-                Err(e) => eprintln!("janitor: requeue {}: {e}", a.id),
+                Err(e) => tracing::error!(attachment = %a.id, err = %e, "janitor: requeue"),
             }
         }
         let expired = self.store.list_expired(now, 500).await.unwrap_or_else(|e| {
-            eprintln!("janitor: list expired attachments: {e}");
+            tracing::error!(err = %e, "janitor: list expired");
             st.errors += 1;
             Vec::new()
         });
         for a in expired {
             if let Err(e) = self.storage.delete(&a.storage_key).await {
-                eprintln!("janitor: delete object {}: {e}", a.id);
+                tracing::error!(attachment = %a.id, err = %e, "janitor: delete object");
                 continue;
             }
             if self.store.mark_expired(&a.id, now).await.is_ok() {
@@ -1493,12 +1520,14 @@ mod tests {
         }
     }
 
-    /// A queue outage at ingest and during the next sweeps: no attempt is
-    /// consumed while jobs cannot be queued, the failures are counted, and
-    /// once the queue is back the attachment is queued and its verdict
-    /// applies (instead of a timeout ERROR without ever being queued).
+    /// A queue outage at ingest and during the next sweeps: every sweep tries
+    /// again (not only once the attachment is stale), no attempt is consumed
+    /// while jobs cannot be queued, the failures are counted, and once the
+    /// queue is back the attachment is queued and its verdict applies. The
+    /// same for an outage when a stale analysis is queued again.
     #[tokio::test]
     async fn queue_outage_does_not_consume_attempts() {
+        crate::logging::capture::start();
         let (store, storage, _) = deps().await;
         let queue = Arc::new(FlakyQueue {
             inner: crate::queue::Memory::new(),
@@ -1546,48 +1575,65 @@ mod tests {
             .unwrap();
         assert_eq!(pending.len(), 1);
         let id = pending[0].id.clone();
-        assert_eq!(pending[0].attempts, 1);
+        assert_eq!(pending[0].attempts, 0);
+        let logged = crate::logging::capture::matching(&id);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert_eq!(logged[0]["level"], "ERROR");
+        assert_eq!(logged[0]["msg"], "enqueue failed; janitor will retry");
+        assert_eq!(logged[0]["source"], "ingest");
+        assert_eq!(logged[0]["err"], "queue down");
 
         let j = Janitor {
             store: store.clone(),
             storage,
             queue: queue.clone(),
             analysis_timeout: Duration::from_secs(600),
-            max_attempts: 3,
+            max_attempts: 2,
             audit_retention: None,
             advertise_url: String::new(),
             hold_notifier: None,
             metrics: Some(metrics.clone()),
         };
-        // Still down for hours (far past timeout x max_attempts x 2): nothing
-        // consumed, nothing given up, since it never reached an analyzer.
+        let at = |s: i64| now + chrono::Duration::seconds(s);
         for k in 1..=16 {
-            let st = j.sweep_once(now + chrono::Duration::minutes(11 * k)).await;
+            let st = j.sweep_once(at(10 * k)).await;
             assert_eq!(
                 (st.enqueue_failed, st.requeued, st.gave_up),
                 (1, 0, 0),
                 "{st:?}"
             );
             let a = store.get_attachment(&id).await.unwrap();
-            assert_eq!((a.status, a.attempts), (Status::Pending, 1));
+            assert_eq!((a.status, a.attempts), (Status::Pending, 0));
         }
-        assert_eq!(
-            metrics
-                .enqueue_failures
-                .with_label_values(&["janitor"])
-                .get(),
-            16
-        );
-        // Back up: queued at the next sweep and analyzed.
+        let failures = || {
+            let m = &metrics.enqueue_failures;
+            m.with_label_values(&["janitor"]).get()
+        };
+        assert_eq!(failures(), 16);
+        // Back up: queued at the next sweep, as the first attempt.
         queue.down.store(false, std::sync::atomic::Ordering::SeqCst);
-        let st = j.sweep_once(now + chrono::Duration::minutes(190)).await;
+        let st = j.sweep_once(at(170)).await;
         assert_eq!((st.enqueue_failed, st.requeued), (0, 1), "{st:?}");
         let jobs = queue.inner.snapshot();
         assert_eq!(jobs.len(), 1);
         assert_eq!(
             (jobs[0].attachment_id.as_str(), jobs[0].attempt),
-            (id.as_str(), 2)
+            (id.as_str(), 1)
         );
+        assert_eq!(store.get_attachment(&id).await.unwrap().attempts, 1);
+        assert_eq!(j.sweep_once(at(180)).await, SweepStats::default());
+        // Down again when it is stale: the last attempt is not burnt.
+        queue.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        for k in [800, 900] {
+            assert_eq!(j.sweep_once(at(k)).await.enqueue_failed, 1);
+            let a = store.get_attachment(&id).await.unwrap();
+            assert_eq!((a.status, a.attempts), (Status::Pending, 1));
+        }
+        queue.down.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(j.sweep_once(at(910)).await.requeued, 1);
+        let jobs = queue.inner.snapshot();
+        assert_eq!((jobs.len(), jobs[1].attempt), (2, 2));
+        assert_eq!(failures(), 18);
         let h = VerdictHandler::new(store.clone(), metrics.clone());
         h.apply(&Verdict {
             attachment_id: id.clone(),
@@ -1692,7 +1738,11 @@ mod tests {
         // Re-queued (the pick was before the job was queued again) and
         // waiting in the backlog ever since, then picked a minute ago.
         store
-            .mark_requeued(&id, now - chrono::Duration::hours(5))
+            .mark_requeued(
+                &id,
+                store.get_attachment(&id).await.unwrap().queued_at,
+                now - chrono::Duration::hours(5),
+            )
             .await
             .unwrap();
         store
@@ -1746,7 +1796,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            store.mark_requeued("r1", now).await,
+            store.mark_requeued("r1", old, now).await,
             Err(StoreError::Conflict)
         );
         let j = Janitor {
