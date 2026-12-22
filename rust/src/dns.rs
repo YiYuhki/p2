@@ -37,6 +37,8 @@ pub trait Resolver: Send + Sync {
     async fn ip(&self, name: &str) -> Result<Vec<IpAddr>>;
     /// MX exchange host names (preference order).
     async fn mx(&self, name: &str) -> Result<Vec<String>>;
+    /// Names of an address (PTR records).
+    async fn ptr(&self, ip: IpAddr) -> Result<Vec<String>>;
 }
 
 #[async_trait]
@@ -49,6 +51,9 @@ impl<T: Resolver + ?Sized> Resolver for std::sync::Arc<T> {
     }
     async fn mx(&self, name: &str) -> Result<Vec<String>> {
         (**self).mx(name).await
+    }
+    async fn ptr(&self, ip: IpAddr) -> Result<Vec<String>> {
+        (**self).ptr(ip).await
     }
 }
 
@@ -145,6 +150,23 @@ impl Resolver for Hickory {
         v.sort();
         Ok(v.into_iter().map(|(_, h)| h).collect())
     }
+
+    async fn ptr(&self, ip: IpAddr) -> Result<Vec<String>> {
+        use hickory_resolver::proto::rr::RData;
+        let l = self.inner.reverse_lookup(ip).await.map_err(classify)?;
+        let out: Vec<String> = l
+            .answers()
+            .iter()
+            .filter_map(|r| match &r.data {
+                RData::PTR(p) => Some(p.0.to_utf8()),
+                _ => None,
+            })
+            .collect();
+        if out.is_empty() {
+            return Err(DnsError::NotFound);
+        }
+        Ok(out)
+    }
 }
 
 /// In-memory resolver for tests and static configurations. Names are matched
@@ -155,6 +177,7 @@ pub struct Static {
     pub txt: HashMap<String, Vec<String>>,
     pub ip: HashMap<String, Vec<IpAddr>>,
     pub mx: HashMap<String, Vec<String>>,
+    pub ptr: HashMap<IpAddr, Vec<String>>,
     pub temp: Vec<String>,
 }
 
@@ -189,6 +212,13 @@ impl Static {
         );
         self
     }
+    pub fn with_ptr(mut self, ip: &str, names: &[&str]) -> Self {
+        self.ptr.insert(
+            ip.parse().expect("ip"),
+            names.iter().map(|s| s.to_string()).collect(),
+        );
+        self
+    }
     pub fn with_temp(mut self, name: &str) -> Self {
         self.temp.push(name.to_string());
         self
@@ -218,6 +248,13 @@ impl Resolver for Static {
         let k = Self::key(name);
         self.check_temp(&k)?;
         found(&self.mx, &k)
+    }
+    async fn ptr(&self, ip: IpAddr) -> Result<Vec<String>> {
+        self.check_temp(&ip.to_string())?;
+        match self.ptr.get(&ip) {
+            Some(v) if !v.is_empty() => Ok(v.clone()),
+            _ => Err(DnsError::NotFound),
+        }
     }
 }
 

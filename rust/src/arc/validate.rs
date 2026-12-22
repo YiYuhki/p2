@@ -362,6 +362,9 @@ mod r3_tests {
         async fn mx(&self, name: &str) -> DnsResult<Vec<String>> {
             self.0.mx(name).await
         }
+        async fn ptr(&self, _: std::net::IpAddr) -> crate::dns::Result<Vec<String>> {
+            Err(crate::dns::DnsError::NotFound)
+        }
     }
 
     /// A message carrying a valid 4-set chain, each set under its own key.

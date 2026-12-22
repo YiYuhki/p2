@@ -1,6 +1,6 @@
 //! SPF (RFC 7208) evaluation with an injectable async resolver. Port of the Go
 //! `internal/spfutil` wrapper plus a native `check_host()` implementation
-//! (ip4/ip6/a/mx/ptr-as-neutral/include/exists/redirect/all, macros, the
+//! (ip4/ip6/a/mx/ptr/include/exists/redirect/all, macros, the
 //! 10-DNS-mechanism limit and the 2-void-lookup limit).
 
 use std::net::IpAddr;
@@ -80,6 +80,8 @@ struct Ctx<'a> {
     helo: &'a str,
     lookups: u32,
     voids: u32,
+    /// The client's names that resolve back to it, once looked up (`ptr`).
+    names: Option<Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -140,6 +142,7 @@ impl<R: Resolver> Checker<R> {
             helo,
             lookups: 0,
             voids: 0,
+            names: None,
         };
         match self.eval(&mut cx, domain, 0).await {
             Ok(v) => v,
@@ -288,9 +291,40 @@ impl<R: Resolver> Checker<R> {
                 Ok(false)
             }
             "ptr" => {
-                // Deprecated (RFC 7208 §5.5); counted but never matches.
+                // Deprecated (RFC 7208 section 5.5), still in use.
+                let target = match arg.strip_prefix(':') {
+                    Some(s) if !s.contains('/') => self.expand(cx, s, domain)?,
+                    None if arg.is_empty() => domain.to_string(),
+                    _ => return Err(Abort::Perm),
+                };
+                if target.is_empty() {
+                    return Err(Abort::Perm);
+                }
                 bump(cx)?;
-                Ok(false)
+                if cx.names.is_none() {
+                    cx.names = Some(Vec::new());
+                    let names = match self.resolver.ptr(cx.ip).await {
+                        Ok(n) => n,
+                        Err(DnsError::NotFound) => {
+                            void(cx)?;
+                            Vec::new()
+                        }
+                        // The reverse zone is run by whoever runs the client,
+                        // not by the domain checked: an error in it is no
+                        // match rather than a temperror.
+                        Err(DnsError::Temp(_)) => Vec::new(),
+                    };
+                    let mut valid = Vec::new();
+                    for n in names.into_iter().take(MAX_MX_PTR) {
+                        let ips = self.resolver.ip(&n).await.unwrap_or_default();
+                        let me = cx.ip.to_canonical();
+                        if ips.iter().any(|i| i.to_canonical() == me) {
+                            valid.push(n);
+                        }
+                    }
+                    cx.names = Some(valid);
+                }
+                Ok(cx.names.iter().flatten().any(|n| is_subdomain(n, &target)))
             }
             "exists" => {
                 bump(cx)?;
@@ -457,6 +491,17 @@ fn void(cx: &mut Ctx<'_>) -> Eval<()> {
     }
 }
 
+/// Whether `name` is `domain` or below it (whole labels, ASCII case folded, as
+/// DNS compares names).
+fn is_subdomain(name: &str, domain: &str) -> bool {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    match name.strip_suffix(&domain) {
+        Some(rest) => rest.is_empty() || rest.ends_with('.'),
+        None => false,
+    }
+}
+
 fn is_spf(t: &str) -> bool {
     let l = t.trim().to_ascii_lowercase();
     l == "v=spf1" || l.starts_with("v=spf1 ")
@@ -568,6 +613,42 @@ mod tests {
         assert_eq!(host(&c, "100.64.0.1", "example.com").await, Value::Pass);
         assert_eq!(host(&c, "9.9.9.9", "example.com").await, Value::Fail);
         assert_eq!(host(&c, "100.64.0.1", "sub.example.com").await, Value::Pass);
+    }
+
+    /// The client's names count when they resolve back to it and are the
+    /// domain or below it.
+    #[tokio::test]
+    async fn ptr() {
+        let c = ck(Static::default()
+            .with_txt("example.com", &["v=spf1 ptr -all"])
+            .with_txt("other.org", &["v=spf1 ptr:Example.COM ~all"])
+            .with_txt("bad.org", &["v=spf1 ptr/24 -all"])
+            .with_txt("empty.org", &["v=spf1 ptr: -all"])
+            .with_ptr("192.0.2.1", &["mail.example.com."])
+            .with_ip("mail.example.com", &["198.51.100.1", "192.0.2.1"])
+            // Claims a name that is not its own.
+            .with_ptr("192.0.2.2", &["mail.example.com."])
+            // Not below example.com.
+            .with_ptr("192.0.2.3", &["mail.notexample.com."])
+            .with_ip("mail.notexample.com", &["192.0.2.3"])
+            .with_ptr("2001:db8::1", &["gone.example.com.", "example.com."])
+            .with_ip("example.com", &["2001:db8::1"])
+            .with_temp("192.0.2.5"));
+        for (ip, domain, want) in [
+            ("192.0.2.1", "example.com", Value::Pass),
+            ("192.0.2.2", "example.com", Value::Fail),
+            ("192.0.2.3", "example.com", Value::Fail),
+            ("192.0.2.4", "example.com", Value::Fail),
+            // An error in the client's reverse zone is no temperror.
+            ("192.0.2.5", "example.com", Value::Fail),
+            ("2001:db8::1", "example.com", Value::Pass),
+            ("192.0.2.1", "other.org", Value::Pass),
+            ("192.0.2.3", "other.org", Value::SoftFail),
+            ("192.0.2.1", "bad.org", Value::PermError),
+            ("192.0.2.1", "empty.org", Value::PermError),
+        ] {
+            assert_eq!(host(&c, ip, domain).await, want, "{ip} {domain}");
+        }
     }
 
     #[tokio::test]
