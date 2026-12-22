@@ -424,6 +424,139 @@ func TestBannerWrapsRefusedAlternativeBody(t *testing.T) {
 	}
 }
 
+// A refused text/html body that is the root of a multipart/related (the
+// first child, or the one start names, through a chain of relateds) is
+// not wrapped alone, which would leave the related without its root:
+// the outermost such related is wrapped whole, as mixed[related as it
+// was, banner]. start still names a direct child of the related, that
+// child is of the related's type, the cid reference resolves and the HTML
+// is byte-identical.
+func TestBannerWrapKeepsRelatedRoot(t *testing.T) {
+	const html = "<html><body><p>caf\xff</p><img src=\"cid:i@x\"></body></html>\r\n"
+	htmlPart := "Content-Type: text/html; charset=utf-8\r\nContent-ID: <h@x>\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" + html
+	png := "Content-Type: image/png\r\nContent-ID: <i@x>\r\nContent-Transfer-Encoding: base64\r\n\r\n" + pngB64 + "\r\n"
+	related := func(params, b string, parts ...string) string {
+		s := "Content-Type: multipart/related; boundary=" + b + params + "\r\n\r\n"
+		for _, p := range parts {
+			s += "--" + b + "\r\n" + p
+		}
+		return s + "--" + b + "--\r\n"
+	}
+	for what, rel := range map[string]string{
+		"start":           related(`; type="text/html"; start="<h@x>"`, "R", htmlPart, png),
+		"first child":     related(`; type="text/html"`, "R", htmlPart, png),
+		"start not first": related(`; type="text/html"; start="<h@x>"`, "R", png, htmlPart),
+		"nested":          related(`; type="multipart/related"`, "Q", related(`; type="text/html"; start="<h@x>"`, "R", htmlPart, png)),
+	} {
+		raw := "From: a@b.c\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n--M\r\n" +
+			"Content-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\n" +
+			"Content-Type: text/plain; charset=utf-8\r\n\r\nplain body\r\n--A\r\n" + rel + "--A--\r\n--M\r\n" +
+			"Content-Type: application/pdf; name=a.pdf\r\nContent-Disposition: attachment; filename=a.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n" + pdfB64 + "\r\n--M--\r\n"
+		res, out := rewrite(t, []byte(raw), Options{KeepInlineImages: true})
+		if len(res.Attachments) != 1 {
+			t.Fatalf("%s: attachments %d", what, len(res.Attachments))
+		}
+		p := mustParse(t, []byte(out))
+		alt := p.Children[0]
+		if mt, _ := alt.MediaType(); mt != "multipart/alternative" || len(alt.Children) != 2 {
+			t.Fatalf("%s: alternative changed:\n%s", what, out)
+		}
+		if !strings.Contains(string(alt.Children[0].DecodeBody()), banner.Text) {
+			t.Errorf("%s: no plain banner:\n%s", what, out)
+		}
+		view := alt.Children[1]
+		if mt, _ := view.MediaType(); mt != "multipart/mixed" || len(view.Children) != 2 {
+			t.Fatalf("%s: html view not wrapped:\n%s", what, out)
+		}
+		if mt, params := view.Children[1].MediaType(); mt != "text/html" || params["charset"] != "utf-8" ||
+			!strings.Contains(string(view.Children[1].DecodeBody()), banner.HTML) {
+			t.Errorf("%s: banner leaf:\n%s", what, out)
+		}
+		// Every related on the way down keeps start and type for its root.
+		r := view.Children[0]
+		for {
+			mt, params := r.MediaType()
+			if mt != "multipart/related" {
+				t.Fatalf("%s: related not kept whole (%s):\n%s", what, mt, out)
+			}
+			i := relatedRootIndex(r)
+			if s := params["start"]; s != "" && trimContentID(r.Children[i].Header.Get("Content-ID")) != trimContentID(s) {
+				t.Fatalf("%s: start %s names no direct child:\n%s", what, s, out)
+			}
+			if rt, _ := r.Children[i].MediaType(); rt != params["type"] {
+				t.Fatalf("%s: root %s, type %s:\n%s", what, rt, params["type"], out)
+			}
+			if rt, _ := r.Children[i].MediaType(); rt == "text/html" {
+				if string(r.Children[i].Body)+"\r\n" != html {
+					t.Errorf("%s: html changed: %q", what, r.Children[i].Body)
+				}
+				found := false
+				for _, c := range r.Children {
+					found = found || trimContentID(c.Header.Get("Content-ID")) == "i@x"
+				}
+				if !found {
+					t.Errorf("%s: cid:i@x does not resolve:\n%s", what, out)
+				}
+				break
+			}
+			r = r.Children[i]
+		}
+	}
+}
+
+// Only a text part a view displays is wrapped: an inline text/html beside
+// the plain body, which takes the banner, stays as it is, so the banner
+// shows once. A refused top-level body is still wrapped.
+func TestBannerWrapsOnlyDisplayedBodies(t *testing.T) {
+	const okPlain = "Content-Type: text/plain; charset=us-ascii\r\n\r\nplain body\r\n"
+	const odd = "Content-Type: text/html; charset=unknown-8bit\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: 8bit\r\n\r\n<p>caf\xe9</p>\r\n"
+	const badHTML = "Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n<html><body><p>caf\xe9</p></body></html>\r\n"
+	const inlinePlain = "Content-Type: text/plain; charset=us-ascii\r\nContent-Disposition: inline\r\n\r\nnote\r\n"
+	for what, c := range map[string]struct {
+		parts      []string
+		wrapped    int // index of the wrapped child of the root, or -1
+		htmlBanner bool
+	}{
+		"inline html beside the body":        {[]string{okPlain, odd}, -1, false},
+		"inline html in an inner mixed":      {[]string{okPlain, "Content-Type: multipart/mixed; boundary=N\r\n\r\n--N\r\n" + odd + "--N--\r\n"}, -1, false},
+		"refused top-level html body":        {[]string{badHTML, inlinePlain}, 0, true},
+		"inline html in another alternative": {[]string{okPlain, "Content-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\n" + odd + "--A--\r\n"}, -1, false},
+	} {
+		raw := "From: a@b.c\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n"
+		for _, p := range c.parts {
+			raw += "--M\r\n" + p
+		}
+		raw += "--M\r\nContent-Type: application/pdf; name=a.pdf\r\nContent-Disposition: attachment; filename=a.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n" + pdfB64 + "\r\n--M--\r\n"
+		orig := mustParse(t, []byte(raw))
+		_, out := rewrite(t, []byte(raw), Options{})
+		p := mustParse(t, []byte(out))
+		if len(p.Children) != len(c.parts) {
+			t.Fatalf("%s: banner part added:\n%s", what, out)
+		}
+		if n := strings.Count(decodedText(t, out), banner.Text); n != 1 {
+			t.Errorf("%s: %d text banners:\n%s", what, n, out)
+		}
+		if got := strings.Contains(decodedText(t, out), banner.HTML); got != c.htmlBanner {
+			t.Errorf("%s: html banner %v:\n%s", what, got, out)
+		}
+		for i := range c.parts {
+			got, o := p.Children[i], orig.Children[i]
+			if i == c.wrapped {
+				if mt, _ := got.MediaType(); mt != "multipart/mixed" || len(got.Children) != 2 || !bytes.Equal(got.Children[0].Body, o.Body) {
+					t.Errorf("%s: body %d not wrapped:\n%s", what, i, out)
+				}
+				continue
+			}
+			if o.IsMultipart() {
+				got, o = findLeaf(got, "text/html"), findLeaf(o, "text/html")
+			}
+			if mt, _ := o.MediaType(); mt == "text/html" && (got == nil || got.IsMultipart() || !bytes.Equal(got.Body, o.Body)) {
+				t.Errorf("%s: html part %d changed:\n%s", what, i, out)
+			}
+		}
+	}
+}
+
 // HTML rewritten to UTF-8 for the banner names utf-8 in its <meta>, not
 // the charset it was in (Outlook's ks_c_5601-1987 here).
 func TestBannerRewritesMetaCharset(t *testing.T) {
@@ -474,6 +607,34 @@ func TestCharsetVendorAliases(t *testing.T) {
 		}
 		if got := CharsetReading(label, []byte(c.in)); string(got) != c.want {
 			t.Errorf("CharsetReading %s: %q", label, got)
+		}
+	}
+}
+
+// No raw line of a banner part the gateway writes starts with a uuencode
+// begin line, wherever the soft line breaks fall (a long attachment name
+// in the banner).
+func TestBannerLeavesHaveNoBeginLines(t *testing.T) {
+	const okPlain = "Content-Type: text/plain; charset=us-ascii\r\n\r\nplain body\r\n"
+	const okHTML = "Content-Type: text/html; charset=us-ascii\r\n\r\n<html><body><p>html body</p></body></html>\r\n"
+	const badPlain = "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\ncaf\xe9\r\n"
+	const badHTML = "Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n<p>caf\xe9</p>\r\n"
+	for n := 0; n < 100; n++ {
+		evil := strings.Repeat("A", n) + "begin 644 evil.exe"
+		b := Banner{Text: evil, HTML: evil}
+		for _, c := range [][2]string{{okPlain, badHTML}, {badPlain, okHTML}, {badPlain, badHTML}} {
+			raw := "From: a@b.c\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\n" + c[0] + "--A\r\n" + c[1] + "--A--\r\n"
+			root := mustParse(t, []byte(raw))
+			InsertBanner(root, b)
+			out, err := root.Bytes()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, line := range strings.Split(string(out), "\n") {
+				if strings.HasPrefix(strings.ToLower(line), "begin") {
+					t.Fatalf("%d: begin line:\n%s", n, out)
+				}
+			}
 		}
 	}
 }

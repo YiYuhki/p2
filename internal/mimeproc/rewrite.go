@@ -14,6 +14,7 @@ import (
 	"mime"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -1157,24 +1158,103 @@ type Banner struct {
 // text/html body parts. A body it cannot be appended to without changing
 // its text (see bannerText) while the other one takes it is wrapped in
 // place (wrapWithBanner), so both views of a multipart/alternative show
-// the banner. If no body is found, or none can be modified, a new banner
-// part is added.
+// the banner, but only when it is a body a view displays (see
+// bannerWrapTarget); otherwise the other body carries the banner alone.
+// If no body is found, or none can be modified, a new banner part is
+// added.
 func InsertBanner(root *Part, b Banner) {
-	var plain, html *Part
-	findBodies(root, &plain, &html)
+	var plain, html []int
+	findBodies(root, nil, &plain, &html)
 
-	okPlain := plain != nil && appendToText(plain, b.Text, false)
-	okHTML := html != nil && appendToText(html, b.HTML, true)
+	okPlain := plain != nil && appendToText(nodeAt(root, plain), b.Text, false)
+	okHTML := html != nil && appendToText(nodeAt(root, html), b.HTML, true)
 	if !okPlain && !okHTML {
 		addBannerPart(root, b)
 		return
 	}
+	// At most one of the two is refused here, so the paths stay valid.
 	if plain != nil && !okPlain {
-		wrapWithBanner(plain, bannerLeaf(b, false))
+		if t, ok := bannerWrapTarget(root, plain, html); ok {
+			wrapWithBanner(nodeAt(root, t), bannerLeaf(b, false))
+		}
 	}
 	if html != nil && !okHTML {
-		wrapWithBanner(html, bannerLeaf(b, true))
+		if t, ok := bannerWrapTarget(root, html, plain); ok {
+			wrapWithBanner(nodeAt(root, t), bannerLeaf(b, true))
+		}
 	}
+}
+
+func nodeAt(root *Part, path []int) *Part {
+	n := root
+	for _, i := range path {
+		n = n.Children[i]
+	}
+	return n
+}
+
+// relatedRootIndex is the index of the root of multipart/related p (RFC
+// 2387): the child whose Content-ID the start parameter names, else the
+// first one.
+func relatedRootIndex(p *Part) int {
+	_, params := p.MediaType()
+	if start := trimContentID(params["start"]); start != "" {
+		for i, c := range p.Children {
+			if trimContentID(c.Header.Get("Content-ID")) == start {
+				return i
+			}
+		}
+	}
+	return 0
+}
+
+func trimContentID(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimPrefix(s, "<")
+	s = strings.TrimSuffix(s, ">")
+	return strings.TrimSpace(s)
+}
+
+// displayedNode lifts the path of a body through every multipart/related
+// it is the root of: that related is what its parent displays.
+func displayedNode(root *Part, path []int) []int {
+	for len(path) > 0 {
+		parent := nodeAt(root, path[:len(path)-1])
+		if mt, _ := parent.MediaType(); mt != "multipart/related" || relatedRootIndex(parent) != path[len(path)-1] {
+			break
+		}
+		path = path[:len(path)-1]
+	}
+	return path
+}
+
+// bannerWrapTarget is the node to wrap with a banner of its own for the
+// refused body at path body, the other body (at other) having taken the
+// banner: the body lifted through the multipart/related it is the root of
+// (so the related keeps its root, start and type), when it is a view a
+// client displays. That is when both bodies, so lifted, are alternatives
+// of the same multipart/alternative, or the body is the top-level one
+// (the root, or reached from it through first children of
+// multipart/mixed). Any other text part (an inline text/html beside the
+// body, say) is not a view: it would show the banner a second time.
+func bannerWrapTarget(root *Part, body, other []int) ([]int, bool) {
+	t := displayedNode(root, body)
+	if other != nil {
+		o := displayedNode(root, other)
+		if len(t) > 0 && len(o) == len(t) && !slices.Equal(t, o) && slices.Equal(t[:len(t)-1], o[:len(o)-1]) {
+			if mt, _ := nodeAt(root, t[:len(t)-1]).MediaType(); mt == "multipart/alternative" {
+				return t, true
+			}
+		}
+	}
+	n := root
+	for _, i := range t {
+		if mt, _ := n.MediaType(); mt != "multipart/mixed" || i != 0 {
+			return nil, false
+		}
+		n = n.Children[i]
+	}
+	return t, true
 }
 
 // bannerLeaf is a banner body of its own: text/plain or text/html, UTF-8.
@@ -1191,11 +1271,12 @@ func bannerLeaf(b Banner, isHTML bool) *Part {
 	return txt
 }
 
-// wrapWithBanner turns leaf p, in place, into a multipart/mixed of the
-// original leaf (its content headers and body byte-identical) and banner;
-// p keeps its non-content headers (p may be the message root).
+// wrapWithBanner turns p (a leaf, or a multipart/related whose root is the
+// body), in place, into a multipart/mixed of the original entity (its
+// content headers, body or children byte-identical) and banner; p keeps
+// its non-content headers (p may be the message root).
 func wrapWithBanner(p *Part, banner *Part) {
-	inner := &Part{Body: p.Body}
+	inner := &Part{Body: p.Body, Children: p.Children, Preamble: p.Preamble, Raw: p.Raw, Boundary: p.Boundary}
 	fields := p.Header.Fields()
 	for fields.Next() {
 		if isContentHeader(fields.Key()) {
@@ -1204,32 +1285,36 @@ func wrapWithBanner(p *Part, banner *Part) {
 	}
 	clearContentHeaders(p)
 	p.Header.Set("Content-Type", mime.FormatMediaType("multipart/mixed", map[string]string{"boundary": NewBoundary()}))
-	p.Body, p.Preamble = nil, nil
+	p.Body, p.Preamble, p.Raw, p.Boundary = nil, nil, nil, ""
 	p.Children = []*Part{inner, banner}
 }
 
-func findBodies(p *Part, plain, html **Part) {
+// findBodies sets the paths of the first text/plain and first text/html
+// leaves that are not attachments, outside multipart/signed and encrypted
+// content.
+func findBodies(p *Part, path []int, plain, html *[]int) {
 	if p.IsMultipart() {
 		mt, params := p.MediaType()
 		if mt == "multipart/signed" || isEncrypted(mt, params) {
 			return
 		}
-		for _, c := range p.Children {
-			findBodies(c, plain, html)
+		for i, c := range p.Children {
+			findBodies(c, append(path[:len(path):len(path)], i), plain, html)
 		}
 		return
 	}
 	if p.Disposition() == "attachment" {
 		return
 	}
+	cp := append([]int{}, path...)
 	switch mt, _ := p.MediaType(); mt {
 	case "text/plain":
 		if *plain == nil {
-			*plain = p
+			*plain = cp
 		}
 	case "text/html":
 		if *html == nil {
-			*html = p
+			*html = cp
 		}
 	}
 }

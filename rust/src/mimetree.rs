@@ -3214,8 +3214,10 @@ pub struct Banner {
 /// parts. A body that cannot be rewritten without loss (see
 /// [`banner_target_text`]) while the other one could is wrapped in place as
 /// multipart/mixed [the body unchanged, a banner part of its type in
-/// UTF-8], so both views of a multipart/alternative show the banner. With
-/// no body, or no body that could be rewritten, a new banner part is added
+/// UTF-8], so both views of a multipart/alternative show the banner, but
+/// only when it is a body a view displays (see [`banner_wrap_target`]);
+/// otherwise the other body carries the banner alone. With no body, or no
+/// body that could be rewritten, a new banner part is added
 /// ([`add_banner_part`]).
 pub fn insert_banner(root: &mut Part, b: &Banner) {
     let mut plain: Option<Vec<usize>> = None;
@@ -3230,17 +3232,21 @@ pub fn insert_banner(root: &mut Part, b: &Banner) {
     if !(ok_plain || ok_html) {
         add_banner_part(root, b);
     } else {
-        // Only paths into the tree, never the root (two bodies were found).
+        // At most one of the two is refused here, so the paths stay valid.
         if let (Some(path), false) = (&plain, ok_plain) {
-            let banner = leaf("text/plain; charset=utf-8", &format!("{}\r\n", b.text));
-            wrap_with(node_mut(root, path), banner);
+            if let Some(t) = banner_wrap_target(root, path, html.as_deref()) {
+                let banner = leaf("text/plain; charset=utf-8", &format!("{}\r\n", b.text));
+                wrap_with(node_mut(root, &t), banner, t.is_empty());
+            }
         }
         if let (Some(path), false) = (&html, ok_html) {
-            let banner = leaf(
-                "text/html; charset=utf-8",
-                &format!("<html><body>{}</body></html>\r\n", b.html),
-            );
-            wrap_with(node_mut(root, path), banner);
+            if let Some(t) = banner_wrap_target(root, path, plain.as_deref()) {
+                let banner = leaf(
+                    "text/html; charset=utf-8",
+                    &format!("<html><body>{}</body></html>\r\n", b.html),
+                );
+                wrap_with(node_mut(root, &t), banner, t.is_empty());
+            }
         }
     }
     // The banner changes no part inside a multipart/signed (find_bodies
@@ -3248,6 +3254,75 @@ pub fn insert_banner(root: &mut Part, b: &Banner) {
     // so no signature is removed here in practice (the notice is already in
     // the banner).
     fix_boundary_collisions(root);
+}
+
+fn node<'a>(root: &'a Part, path: &[usize]) -> &'a Part {
+    path.iter().fold(root, |n, &i| &n.children[i])
+}
+
+fn trim_content_id(s: &str) -> &str {
+    let s = s.trim();
+    let s = s.strip_prefix('<').unwrap_or(s);
+    s.strip_suffix('>').unwrap_or(s).trim()
+}
+
+/// Index of the root of multipart/related `p` (RFC 2387): the child whose
+/// Content-ID the start parameter names, else the first one.
+fn related_root_index(p: &Part) -> usize {
+    let (_, params) = p.media_type();
+    let start = params.get("start").map_or("", |s| trim_content_id(s));
+    if !start.is_empty() {
+        if let Some(i) = p.children.iter().position(|c| {
+            c.header("content-id")
+                .is_some_and(|id| trim_content_id(&id) == start)
+        }) {
+            return i;
+        }
+    }
+    0
+}
+
+/// `path` lifted through every multipart/related it is the root of: that
+/// related is what its parent displays.
+fn displayed_node<'a>(root: &Part, mut path: &'a [usize]) -> &'a [usize] {
+    while let Some((&last, up)) = path.split_last() {
+        let parent = node(root, up);
+        if parent.media_type().0 != "multipart/related" || related_root_index(parent) != last {
+            break;
+        }
+        path = up;
+    }
+    path
+}
+
+/// The node to wrap with a banner of its own for the refused body at
+/// `body`, the `other` body having taken the banner: the body lifted
+/// through the multipart/related it is the root of (so the related keeps
+/// its root, start and type), when it is a view a client displays. That is
+/// when both bodies, so lifted, are alternatives of the same
+/// multipart/alternative, or the body is the top-level one (the root, or
+/// reached from it through first children of multipart/mixed). Any other
+/// text part (an inline text/html beside the body, say) is not a view: it
+/// would show the banner a second time.
+fn banner_wrap_target(root: &Part, body: &[usize], other: Option<&[usize]>) -> Option<Vec<usize>> {
+    let t = displayed_node(root, body);
+    if let (Some(o), Some((_, up))) = (other.map(|o| displayed_node(root, o)), t.split_last()) {
+        if o.len() == t.len()
+            && o != t
+            && &o[..o.len() - 1] == up
+            && node(root, up).media_type().0 == "multipart/alternative"
+        {
+            return Some(t.to_vec());
+        }
+    }
+    let mut n = root;
+    for &i in t {
+        if n.media_type().0 != "multipart/mixed" || i != 0 {
+            return None;
+        }
+        n = &n.children[i];
+    }
+    Some(t.to_vec())
 }
 
 /// Invariant of a rewritten tree: no leaf body line starts with
@@ -3651,7 +3726,7 @@ fn leaf(ct: &str, body: &str) -> Part {
     let mut p = Part::default();
     p.add_header("Content-Type", ct);
     p.add_header("Content-Transfer-Encoding", "quoted-printable");
-    p.body = encode_qp(body.as_bytes());
+    p.body = encode_qp_safe(body.as_bytes());
     p
 }
 
@@ -3681,12 +3756,15 @@ fn add_banner_part(root: &mut Part, b: &Banner) {
     root.children = vec![alt, inner];
 }
 
-/// Turns the body part `n` (not the root) into multipart/mixed [`n`'s
-/// content unchanged, `extra`]; `n` keeps its place and its other headers.
-fn wrap_with(n: &mut Part, extra: Part) {
+/// Turns the body part `n` (a leaf, or a multipart/related whose root is
+/// the body) into multipart/mixed [`n`'s content unchanged, `extra`]; `n`
+/// keeps its place and its other headers.
+fn wrap_with(n: &mut Part, extra: Part, is_root: bool) {
     let inner = take_content(n);
     n.make_multipart_mixed();
-    n.epilogue.clear(); // the parent writes the CRLF after its child
+    if !is_root {
+        n.epilogue.clear(); // the parent writes the CRLF after its child
+    }
     n.children = vec![inner, extra];
 }
 
@@ -6374,6 +6452,231 @@ Content-Type: text/plain\r\n\r\nsigned\r\n\
             ls.iter().any(|l| l.text().is_some_and(|t| t.contains(DL))),
             "{o}"
         );
+    }
+
+    const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    const PDF_PART: &str = "Content-Type: application/pdf; name=a.pdf\r\nContent-Disposition: attachment; filename=a.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n";
+
+    fn related(params: &str, b: &str, parts: &[&str]) -> String {
+        let mut s = format!("Content-Type: multipart/related; boundary={b}{params}\r\n\r\n");
+        for p in parts {
+            s.push_str(&format!("--{b}\r\n{p}"));
+        }
+        s + &format!("--{b}--\r\n")
+    }
+
+    /// A refused text/html body that is the root of a multipart/related
+    /// (the first child, or the one start names, through a chain of
+    /// relateds) is not wrapped alone, which would leave the related
+    /// without its root: the outermost such related is wrapped whole, as
+    /// mixed[related as it was, banner]. start still names a direct child,
+    /// that child is of the related's type, the cid reference resolves and
+    /// the HTML is byte-identical.
+    #[test]
+    fn wrap_keeps_related_root() {
+        let html: &[u8] = b"<html><body><p>caf\xff</p><img src=\"cid:i@x\"></body></html>";
+        let mut html_part = b"Content-Type: text/html; charset=utf-8\r\nContent-ID: <h@x>\r\nContent-Transfer-Encoding: 8bit\r\n\r\n".to_vec();
+        html_part.extend_from_slice(html);
+        html_part.extend_from_slice(b"\r\n");
+        // Latin-1 keeps the 0xFF byte through the String plumbing below.
+        let hp: String = html_part.iter().map(|&c| c as char).collect();
+        let png = format!("Content-Type: image/png\r\nContent-ID: <i@x>\r\nContent-Transfer-Encoding: base64\r\n\r\n{PNG_B64}\r\n");
+        let inner = related("; type=\"text/html\"; start=\"<h@x>\"", "R", &[&hp, &png]);
+        for (what, rel) in [
+            ("start", inner.clone()),
+            (
+                "first child",
+                related("; type=\"text/html\"", "R", &[&hp, &png]),
+            ),
+            (
+                "start not first",
+                related("; type=\"text/html\"; start=\"<h@x>\"", "R", &[&png, &hp]),
+            ),
+            (
+                "nested",
+                related("; type=\"multipart/related\"", "Q", &[&inner]),
+            ),
+        ] {
+            let s = format!(
+                "From: a@x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n--M\r\nContent-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nplain body\r\n--A\r\n{rel}--A--\r\n--M\r\n{PDF_PART}--M--\r\n"
+            );
+            let raw: Vec<u8> = s.chars().map(|c| c as u32 as u8).collect();
+            let mut p = parse(&raw);
+            let opts = Options {
+                keep_inline_images: true,
+                ..Default::default()
+            };
+            let r = extract(&mut p, &opts).unwrap();
+            assert_eq!(r.attachments.len(), 1, "{what}");
+            insert_banner(&mut p, &ban());
+            let out = parse(&p.to_bytes());
+            let o = String::from_utf8_lossy(&out.to_bytes()).into_owned();
+            assert_eq!(alt_views(&out), (true, true), "{what}: {o}");
+            let alt = &out.children[0];
+            let view = &alt.children[1];
+            assert_eq!(view.media_type().0, "multipart/mixed", "{what}: {o}");
+            assert_eq!(view.children.len(), 2, "{what}: {o}");
+            let (bt, bp) = view.children[1].media_type();
+            assert_eq!(
+                (bt.as_str(), bp["charset"].as_str()),
+                ("text/html", "utf-8")
+            );
+            let mut r = &view.children[0];
+            loop {
+                let (mt, params) = r.media_type();
+                assert_eq!(mt, "multipart/related", "{what}: {o}");
+                let i = related_root_index(r);
+                if let Some(s) = params.get("start") {
+                    let id = r.children[i].header("content-id").unwrap_or_default();
+                    assert_eq!(trim_content_id(&id), trim_content_id(s), "{what}: {o}");
+                }
+                let rt = r.children[i].media_type().0;
+                assert_eq!(Some(&rt), params.get("type"), "{what}: {o}");
+                if rt == "text/html" {
+                    assert_eq!(r.children[i].raw_body(), html, "{what}");
+                    assert!(
+                        r.children.iter().any(|c| c
+                            .header("content-id")
+                            .is_some_and(|id| trim_content_id(&id) == "i@x")),
+                        "{what}: {o}"
+                    );
+                    break;
+                }
+                r = &r.children[i];
+            }
+        }
+    }
+
+    /// Only a text part a view displays is wrapped: an inline text/html
+    /// beside the plain body, which takes the banner, stays as it is, so
+    /// the banner shows once. A refused top-level body is still wrapped.
+    #[test]
+    fn wrap_only_displayed_bodies() {
+        let ok_plain = "Content-Type: text/plain; charset=us-ascii\r\n\r\nplain body\r\n";
+        let odd = "Content-Type: text/html; charset=unknown-8bit\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: 8bit\r\n\r\n<p>caf\u{e9}</p>\r\n";
+        let bad_html = "Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n<html><body><p>caf\u{e9}</p></body></html>\r\n";
+        let inline_plain = "Content-Type: text/plain; charset=us-ascii\r\nContent-Disposition: inline\r\n\r\nnote\r\n";
+        let inner_mixed =
+            format!("Content-Type: multipart/mixed; boundary=N\r\n\r\n--N\r\n{odd}--N--\r\n");
+        let other_alt =
+            format!("Content-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\n{odd}--A--\r\n");
+        for (what, parts, wrapped, html_banner) in [
+            (
+                "inline html beside the body",
+                vec![ok_plain, odd],
+                None,
+                false,
+            ),
+            (
+                "inline html in an inner mixed",
+                vec![ok_plain, &inner_mixed],
+                None,
+                false,
+            ),
+            (
+                "refused top-level html body",
+                vec![bad_html, inline_plain],
+                Some(0),
+                true,
+            ),
+            (
+                "inline html in another alternative",
+                vec![ok_plain, &other_alt],
+                None,
+                false,
+            ),
+        ] {
+            let mut s = "From: a@x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n".to_string();
+            for p in &parts {
+                s.push_str(&format!("--M\r\n{p}"));
+            }
+            s.push_str(&format!("--M\r\n{PDF_PART}--M--\r\n"));
+            let raw: Vec<u8> = s.chars().map(|c| c as u32 as u8).collect();
+            let orig = parse(&raw);
+            let mut p = parse(&raw);
+            // A text/html after the first part of a multipart/mixed is
+            // quarantined (HTML smuggling): the part is then gone.
+            let r = extract(&mut p, &Options::default()).unwrap();
+            let smuggled = r.attachments.iter().any(|a| a.content_type == "text/html");
+            assert_eq!(r.attachments.len(), 1 + usize::from(smuggled), "{what}");
+            insert_banner(&mut p, &ban());
+            let out = parse(&p.to_bytes());
+            let o = String::from_utf8_lossy(&out.to_bytes()).into_owned();
+            assert!(
+                !out.children
+                    .iter()
+                    .any(|c| c.media_type().0 == "multipart/alternative"
+                        && all_leaves(c)
+                            .iter()
+                            .any(|l| l.text().is_some_and(|t| t.contains(DL)))),
+                "{what}: banner part added: {o}"
+            );
+            let texts: Vec<String> = all_leaves(&out).iter().filter_map(|l| l.text()).collect();
+            let n = texts.iter().filter(|t| t.contains(DL)).count();
+            assert_eq!(n, 1, "{what}: {o}");
+            let h = texts.iter().any(|t| t.contains("<p>download</p>"));
+            assert_eq!(h, html_banner, "{what}: {o}");
+            for i in 0..out.children.len().min(parts.len()) {
+                let (got, was) = (&out.children[i], &orig.children[i]);
+                if wrapped == Some(i) {
+                    assert_eq!(got.media_type().0, "multipart/mixed", "{what}: {o}");
+                    assert_eq!(got.children.len(), 2, "{what}: {o}");
+                    assert_eq!(got.children[0].raw_body(), was.raw_body(), "{what}");
+                    continue;
+                }
+                let find = |p: &Part| {
+                    all_leaves(p)
+                        .into_iter()
+                        .find(|l| l.media_type().0 == "text/html")
+                };
+                if smuggled {
+                    continue;
+                }
+                if let Some(w) = find(was) {
+                    let g = find(got).expect("html kept");
+                    assert_eq!(g.raw_body(), w.raw_body(), "{what}: {o}");
+                    assert_eq!(all_leaves(got).len(), all_leaves(was).len(), "{what}: {o}");
+                }
+            }
+        }
+    }
+
+    /// No raw line of a banner part the gateway writes starts with a
+    /// uuencode begin line, wherever the soft line breaks fall (a long
+    /// attachment name in the banner).
+    #[test]
+    fn banner_leaves_have_no_begin_lines() {
+        for n in 0..100 {
+            let evil = format!("{}begin 644 evil.exe", "A".repeat(n));
+            let b = Banner {
+                text: evil.clone(),
+                html: evil.clone(),
+            };
+            for (plain, html) in [
+                (PLAIN_OK, HTML_BAD),
+                (PLAIN_BAD, HTML_OK),
+                (PLAIN_BAD, HTML_BAD),
+            ] {
+                let mut raw = b"From: a@x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\n".to_vec();
+                for v in [plain, html] {
+                    raw.extend_from_slice(v.0.as_bytes());
+                    raw.extend_from_slice(b"\r\n\r\n");
+                    raw.extend_from_slice(v.1);
+                    raw.extend_from_slice(b"\r\n--A");
+                }
+                raw.extend_from_slice(b"--\r\n");
+                let mut p = parse(&raw);
+                insert_banner(&mut p, &b);
+                let out = p.to_bytes();
+                for line in out.split(|&c| c == b'\n') {
+                    assert!(
+                        !line.to_ascii_lowercase().starts_with(b"begin"),
+                        "{n}: {}",
+                        String::from_utf8_lossy(&out)
+                    );
+                }
+            }
+        }
     }
 
     fn utf16(be: bool, bom: bool, s: &str) -> Vec<u8> {
