@@ -134,13 +134,6 @@ func (p *Processor) Process(ctx context.Context, env Envelope, raw []byte) ([]by
 		log.Warn("conflicting duplicate Content-* headers, quarantining entire message")
 		return p.quarantineWhole(ctx, log, env, queueID, raw, auth)
 	}
-	if errors.Is(err, mimeproc.ErrEmbeddedFile) {
-		// A uuencoded/yEnc/BinHex block in a text body is shown as an
-		// attachment by clients such as Thunderbird, but cannot be
-		// detached here.
-		log.Warn("text part embeds a uuencoded, yEnc or BinHex file, quarantining entire message")
-		return p.quarantineWholeWith(ctx, log, env, queueID, raw, auth, noticeEmbeddedFile)
-	}
 	if err != nil {
 		log.Error("extract failed", "err", err)
 		return nil, errTempFail
@@ -149,19 +142,24 @@ func (p *Processor) Process(ctx context.Context, env Envelope, raw []byte) ([]by
 		log.Info("message passed through without inspection", "reason", res.Skipped)
 		root.Header.Add("X-SecMail-Notice", "not-inspected; reason="+res.Skipped)
 	}
+	if res.Defanged > 0 {
+		// uuencode/yEnc/BinHex begin lines in the text were indented so
+		// clients no longer open them as attachments; decoded copies are
+		// among the quarantined attachments.
+		log.Info("defanged embedded-file begin lines", "lines", res.Defanged)
+	}
 	notice := ""
 	if res.SignatureRemoved {
 		notice = "첨부파일 분리로 인해 원본 메일의 전자서명(S/MIME/PGP)이 제거되었습니다."
 		root.Header.Add("X-SecMail-Notice", "signature-removed")
 	}
 	return p.finish(ctx, log, env, queueID, root, res.Attachments, notice, auth,
-		len(res.Attachments) > 0 || res.SignatureRemoved)
+		len(res.Attachments) > 0 || res.SignatureRemoved || res.Defanged > 0)
 }
 
 // Banner notices for whole-message quarantine.
 const (
-	noticeUnparsable   = "원본 메일의 구조를 해석할 수 없어 메일 전체를 첨부파일로 보관했습니다."
-	noticeEmbeddedFile = "본문에 uuencode/yEnc/BinHex로 인코딩된 첨부파일이 포함되어 있어 메일 전체를 첨부파일로 보관했습니다."
+	noticeUnparsable = "원본 메일의 구조를 해석할 수 없어 메일 전체를 첨부파일로 보관했습니다."
 )
 
 // quarantineWhole stores the original message as one attachment and relays

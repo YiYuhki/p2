@@ -1105,6 +1105,8 @@ func TestInboundDKIMSigningGate(t *testing.T) {
 		{"authenticated, unmodified", "sender@ext.org", plain("sender@ext.org"), false},
 		// Authenticated and rewritten: re-signed, and the signature verifies.
 		{"authenticated, rewritten", "sender@ext.org", withAtt("sender@ext.org"), true},
+		// Only a begin line defanged, nothing extracted: still rewritten.
+		{"authenticated, defanged only", "sender@ext.org", "From: sender@ext.org\r\nTo: user@example.com\r\nSubject: hi\r\n\r\nbegin 0600 Monday.\r\n", true},
 		// Rewritten, SPF pass for ext.org but From unaligned → DMARC fail.
 		{"unaligned From, rewritten", "sender@ext.org", withAtt("ceo@example.com"), false},
 	} {
@@ -1371,28 +1373,46 @@ func TestClaimsAuthservID(t *testing.T) {
 	}
 }
 
-// Thunderbird shows a uuencoded (or yEnc) block in a text/plain body as an
-// attachment, which the rewriter cannot detach: the whole message is
-// quarantined. Ordinary text that mentions "begin" is relayed as usual.
-func TestUUEncodedBodyFileQuarantinesWhole(t *testing.T) {
+// A uuencode / yEnc / BinHex begin line in a text/plain body is defanged
+// (indented, so Thunderbird shows text, not an attachment) instead of
+// quarantining the whole message; the rest of the text is relayed as it
+// is, a decoded copy is quarantined and the message counts as modified
+// (original DKIM renamed). Ordinary text is relayed untouched.
+func TestEncodedBodyFileDefanged(t *testing.T) {
 	var got []*mimeproc.Extracted
-	proc := NewProcessor(capQ{&got}, ProcessorOptions{Hostname: "gw.example.com", GatewayID: "gw", LinkTTL: time.Hour},
+	proc := NewProcessor(capQ{&got}, ProcessorOptions{Hostname: "gw.example.com", GatewayID: "gw", LinkTTL: time.Hour, StripOrigDKIM: true},
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	env := Envelope{MailFrom: "a@ext.org", RcptTo: []string{"u@example.com"}, RemoteAddr: "192.0.2.1:25"}
 	// uuencode of "MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00\xb8" (evil.exe).
-	block := "begin 755 evil.exe\r\n13%J0``,````$````__\\``+@`\r\n`\r\nend\r\n"
-	for _, body := range []string{block, "=ybegin line=128 size=4 name=evil.exe\r\nwv\x9a\xba\r\n=yend size=4\r\n"} {
+	const data = "13%J0``,````$````__\\``+@`\r\n"
+	for _, c := range []struct{ body, begin, name string }{
+		{"begin 755 evil.exe\r\n" + data + "`\r\nend\r\n", "begin 755 evil.exe", "evil.exe"},
+		{"begin 644 invoice.exe .\r\n\r\n" + data + "`\r\nend\r\n", "begin 644 invoice.exe .", "invoice.exe"},
+		{"begin 644 x.library-ms\r\n13%J0``,````$````__\\``+@` x\r\n`\r\nend\r\n", "begin 644 x.library-ms", "x.library-ms"},
+		{"begin 644 Q4 report.url\r\n`\r\n" + data + "end\r\n", "begin 644 Q4 report.url", "Q4 report.url"},
+		{"=ybegin size=4 name=invoice.exe\r\nwv\x9a\xba\r\n=yend size=4\r\n", "=ybegin size=4", "invoice.exe"},
+		{"(This file must be converted with BinHex 4.0)\r\n:$f*TEQKPH#jdCA0d,R0TG!:\r\n", "(This file", "attachment.hqx"},
+		{"begin 0600 Monday.\r\n", "begin 0600 Monday.", ""},
+	} {
 		got = nil
-		raw := "From: a@ext.org\r\nTo: u@example.com\r\nSubject: hi\r\nContent-Type: text/plain\r\n\r\nsee below\r\n\r\n" + body
+		raw := "From: a@ext.org\r\nTo: u@example.com\r\nSubject: hi\r\nDKIM-Signature: v=1; d=ext.org; s=s; b=x\r\nContent-Type: text/plain\r\n\r\nsee below\r\n\r\n" + c.body + "thanks\r\n"
 		out, err := proc.Process(context.Background(), env, []byte(raw))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(string(out), "evil.exe") && strings.Contains(string(out), "see below") {
-			t.Fatalf("embedded file relayed:\n%s", out)
+		text := relayedText(t, out)
+		if want := "see below\r\n\r\n" + strings.Replace(c.body, c.begin, " "+c.begin, 1) + "thanks\r\n"; !strings.HasPrefix(text, want) {
+			t.Errorf("%q: relayed text\n%q\nwant prefix\n%q", c.begin, text, want)
 		}
-		if len(got) != 1 || got[0].Filename != "original-message.eml" {
-			t.Fatalf("whole message must be quarantined, got %d", len(got))
+		switch {
+		case c.name == "" && len(got) > 0 && got[0].Filename != "Monday":
+			// Prose: a harmless junk copy at most, never the whole message.
+			t.Errorf("%q: quarantined %+v", c.begin, got[0])
+		case c.name != "" && (len(got) != 1 || got[0].Filename != c.name):
+			t.Errorf("%q: quarantined %d, want a copy named %q", c.begin, len(got), c.name)
+		}
+		if parsed, _ := mimeproc.Parse(out); parsed.Header.Get("DKIM-Signature") != "" || parsed.Header.Get("X-SecMail-Original-DKIM-Signature") == "" {
+			t.Errorf("%q: not treated as modified", c.begin)
 		}
 	}
 	got = nil
@@ -1401,8 +1421,51 @@ func TestUUEncodedBodyFileQuarantinesWhole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 0 || !strings.Contains(string(out), "We begin 644 tests tomorrow.") {
+	if len(got) != 0 || !strings.Contains(string(out), "\r\n\r\nWe begin 644 tests tomorrow.\r\nend\r\n") {
 		t.Fatalf("ordinary text: quarantined %d\n%s", len(got), out)
+	}
+}
+
+// linkRecorder quarantines through a real service and keeps the links.
+type linkRecorder struct {
+	svc   *service.Service
+	links *[]service.Link
+}
+
+func (r linkRecorder) Quarantine(ctx context.Context, m *model.Message, ex []*mimeproc.Extracted) ([]service.Link, error) {
+	l, err := r.svc.Quarantine(ctx, m, ex)
+	*r.links = append(*r.links, l...)
+	return l, err
+}
+
+// The decoded copy of an embedded file gets the blocked-extension verdict
+// of the configured list, by its cleaned name.
+func TestEncodedCopyBlockedExtension(t *testing.T) {
+	obj, err := storage.NewFS(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := service.New(store.NewMemory(), obj, queue.NewMemory(), service.Options{
+		PublicBaseURL: "https://sec-mail.example.com", LinkTTL: time.Hour, AnalysisTimeout: time.Minute, MaxAttempts: 3,
+		BlockedExtensions: []string{"exe", "library-ms", "xll", "mht", "settingcontent-ms", "html"},
+	}, log)
+	var links []service.Link
+	proc := NewProcessor(linkRecorder{svc, &links}, ProcessorOptions{Hostname: "gw.example.com", GatewayID: "gw", LinkTTL: time.Hour,
+		Rewrite: mimeproc.Options{Blocked: svc.IsBlockedFilename}}, log)
+	env := Envelope{MailFrom: "a@ext.org", RcptTo: []string{"u@example.com"}, RemoteAddr: "192.0.2.1:25"}
+	for name, blocked := range map[string]bool{
+		"evil.exe": true, "invoice.exe .": true, "evil.exe . ": true, "evil.html .": true, "x.library-ms": true,
+		"my file.xll": true, "my page.mht": true, "a.settingcontent-ms": true, "Q4 report.url": false, "notes.txt": false,
+	} {
+		links = nil
+		raw := "From: a@ext.org\r\nTo: u@example.com\r\nSubject: hi\r\n\r\nsee\r\nbegin 644 " + name + "\r\n#35H*\r\n`\r\nend\r\n"
+		if _, err := proc.Process(context.Background(), env, []byte(raw)); err != nil {
+			t.Fatal(err)
+		}
+		if len(links) != 1 || (links[0].Status == model.StatusMalicious) != blocked {
+			t.Errorf("%q: %+v", name, links)
+		}
 	}
 }
 
@@ -1426,49 +1489,4 @@ func relayedText(t *testing.T, out []byte) string {
 	}
 	walk(root)
 	return b.String()
-}
-
-// The uuencode variants Thunderbird still shows as attachments (blank line
-// after "begin", trailing characters, a zero-length line), yEnc without
-// line=/size= and a BinHex block quarantine the whole message, and the
-// banner says why (not the generic "cannot parse" notice).
-func TestLenientEncodedBodyFileQuarantinesWhole(t *testing.T) {
-	var got []*mimeproc.Extracted
-	proc := NewProcessor(capQ{&got}, ProcessorOptions{Hostname: "gw.example.com", GatewayID: "gw", LinkTTL: time.Hour},
-		slog.New(slog.NewTextHandler(io.Discard, nil)))
-	env := Envelope{MailFrom: "a@ext.org", RcptTo: []string{"u@example.com"}, RemoteAddr: "192.0.2.1:25"}
-	const data = "13%J0``,````$````__\\``+@`\r\n"
-	for _, body := range []string{
-		"begin 644 invoice.exe\r\n\r\n" + data + "`\r\nend\r\n",
-		"begin 644 invoice.exe\r\n13%J0``,````$````__\\``+@` x\r\n`\r\nend\r\n",
-		"begin 644 invoice.exe\r\n`\r\n" + data + "end\r\n",
-		"=ybegin size=4 name=invoice.exe\r\nwv\x9a\xba\r\n=yend size=4\r\n",
-		"(This file must be converted with BinHex 4.0)\r\n:$f*TEQKPH#jdCA0d,R0TG!:\r\n",
-	} {
-		got = nil
-		raw := "From: a@ext.org\r\nTo: u@example.com\r\nSubject: hi\r\nContent-Type: text/plain\r\n\r\nsee below\r\n\r\n" + body
-		out, err := proc.Process(context.Background(), env, []byte(raw))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(got) != 1 || got[0].Filename != "original-message.eml" {
-			t.Fatalf("%q: whole message must be quarantined, got %d", body, len(got))
-		}
-		text := relayedText(t, out)
-		if strings.Contains(text, "see below") {
-			t.Errorf("%q: original text relayed", body)
-		}
-		if !strings.Contains(text, noticeEmbeddedFile) || strings.Contains(text, noticeUnparsable) {
-			t.Errorf("%q: wrong notice:\n%s", body, text)
-		}
-	}
-	// An unparsable message keeps the generic notice.
-	got = nil
-	out, err := proc.Process(context.Background(), env, []byte("From: a@ext.org\r\nTo: u@example.com\r\nContent-Type: text/plain\r\nContent-Type: text/html\r\n\r\nhi\r\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if text := relayedText(t, out); len(got) != 1 || !strings.Contains(text, noticeUnparsable) {
-		t.Errorf("generic notice missing (%d):\n%s", len(got), text)
-	}
 }

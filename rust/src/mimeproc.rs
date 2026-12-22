@@ -510,6 +510,11 @@ fn walk(
             // the inner message's bytes are verbatim in it.
             embedded(&data, msg_depth, true, prefix, out, b);
         }
+        if is_text_like(&mt) && !part.is_uuencoded_cte() {
+            // Files embedded in a text file, as in a text body.
+            let label = format!("{prefix}{name} > ");
+            encoded_in_text(&data, &label, &label, out, b);
+        }
         let in_raw = in_raw && data == part.raw_body();
         out.attachments.push(Attachment {
             filename: format!("{prefix}{name}"),
@@ -522,67 +527,17 @@ fn walk(
         return;
     }
     if is_text_like(&mt) {
-        let mut body = part.decode_body();
-        let mut stripped = false;
-        // The text as it came, when uuencoded blocks were taken out of it:
-        // scanned too, so text a block swallowed is never lost to the DLP.
-        let mut raw_text: Option<Vec<u8>> = None;
-        if mt == "text/plain" && mimetree::has_other_binary_encoding(&body) {
-            out.uninspectable.push(format!(
-                "{prefix}yEnc/BinHex로 인코딩된 파일이 포함되어 검사할 수 없음"
-            ));
-        }
+        let body = part.decode_body();
         if mt == "text/plain" {
-            // uuencoded files inside the text are attachments to recipients.
-            let (rest, blocks, remainder) = mimetree::split_uuencode(&body, b.uu);
-            b.uu = b.uu.saturating_sub(blocks.len());
-            if let Some(r) = remainder {
-                out.uninspectable.push(format!(
-                    "{prefix}uuencode 파일이 {}개를 초과하여 나머지를 검사할 수 없음",
-                    mimetree::MAX_ATTACHMENTS
-                ));
-                out.attachments.push(Attachment {
-                    filename: format!("{prefix}{}", mimetree::OVERFLOW_NAME),
-                    content_type: "application/octet-stream".into(),
-                    charset: None,
-                    data: r,
-                    expanded: false,
-                    in_raw: false,
-                });
-            }
-            for b in blocks {
-                let mut name = sanitize_filename(&b.name);
-                if name.is_empty() {
-                    name = "attachment".into();
-                }
-                out.attachments.push(Attachment {
-                    filename: format!("{prefix}{name}"),
-                    content_type: "application/octet-stream".into(),
-                    charset: None,
-                    data: b.data,
-                    expanded: false,
-                    in_raw: false,
-                });
-            }
-            stripped = body.len() != rest.len();
-            let orig = std::mem::replace(&mut body, rest);
-            if stripped {
-                raw_text = Some(orig);
-            }
+            encoded_in_text(&body, &format!("{prefix}본문 내장 첨부 "), prefix, out, b);
         }
         let mut text = match decode_text(&body, charset.as_deref()) {
             Decoded::Text(t) => t,
             // A charset encoding_rs does not know (e.g. UTF-7): mailparse's
             // charset support, then the heuristic text.
-            Decoded::UnknownCharset(t) | Decoded::Lossy(t) if stripped => t,
             Decoded::UnknownCharset(t) | Decoded::Lossy(t) => part.text().unwrap_or(t),
         };
         text = all_readings(text, &body, charset.as_deref());
-        if let Some(raw) = raw_text {
-            let (Decoded::Text(t) | Decoded::UnknownCharset(t) | Decoded::Lossy(t)) =
-                decode_text(&raw, charset.as_deref());
-            add_reading(&mut text, all_readings(t, &raw, charset.as_deref()));
-        }
         if mt == "text/plain" && is_flowed(&params) {
             // RFC 3676: clients join soft-broken lines (and with delsp=yes
             // drop the space), so a value split across lines is one there.
@@ -615,6 +570,93 @@ fn walk(
         expanded,
         in_raw,
     });
+}
+
+/// Size from which a decoded uuencode / yEnc block that is not text is
+/// inspected as a file (and may be reported as uninspectable); anything
+/// shorter, or text, is scanned as text.
+const MIN_ENCODED_FILE_BYTES: usize = 16;
+
+/// A decoded embedded block to scan as text: shorter than
+/// [`MIN_ENCODED_FILE_BYTES`] (a prose "begin" line decodes to a few junk
+/// bytes), or text (no NUL and mostly printable in the first 8 KiB).
+fn decoded_is_text(d: &[u8]) -> bool {
+    if d.len() < MIN_ENCODED_FILE_BYTES {
+        return true;
+    }
+    let head = &d[..d.len().min(8192)];
+    if head.contains(&0) {
+        return false;
+    }
+    let printable = head
+        .iter()
+        .filter(|&&c| c >= 0x20 || matches!(c, b'\n' | b'\r' | b'\t'))
+        .count();
+    printable * 100 / head.len() > 95
+}
+
+/// The files embedded in a text/plain body, as recipients' clients show
+/// them: every uuencode / yEnc block decoded as leniently as Thunderbird
+/// decodes it (no guess whether it is real), within the per-message
+/// budget. Text (or a few bytes) is scanned as text, anything else as an
+/// attachment; a BinHex block, not decoded, is uninspectable. The text
+/// itself is scanned as it is by the caller.
+/// Text copies are located at `text_label` + name, attachments named
+/// `att_label` + name (`att_label` also prefixes the problems reported).
+fn encoded_in_text(
+    body: &[u8],
+    text_label: &str,
+    att_label: &str,
+    out: &mut Parsed,
+    b: &mut Budget,
+) {
+    let prefix = att_label;
+    let (blocks, more) = mimetree::encoded_blocks(body, b.uu);
+    b.uu = b.uu.saturating_sub(blocks.len());
+    if let Some(off) = more {
+        out.uninspectable.push(format!(
+            "{prefix}uuencode 파일이 {}개를 초과하여 나머지를 검사할 수 없음",
+            mimetree::MAX_ATTACHMENTS
+        ));
+        out.attachments.push(Attachment {
+            filename: format!("{prefix}{}", mimetree::OVERFLOW_NAME),
+            content_type: "application/octet-stream".into(),
+            charset: None,
+            data: body[off..].to_vec(),
+            expanded: false,
+            in_raw: false,
+        });
+    }
+    for blk in blocks {
+        if blk.kind == mimetree::EncodedKind::BinHex {
+            out.uninspectable.push(format!(
+                "{prefix}BinHex로 인코딩된 파일이 포함되어 검사할 수 없음"
+            ));
+            continue;
+        }
+        let mut name = sanitize_filename(&blk.name);
+        if name.is_empty() {
+            name = "attachment".into();
+        }
+        if decoded_is_text(&blk.data) {
+            let (Decoded::Text(t) | Decoded::UnknownCharset(t) | Decoded::Lossy(t)) =
+                decode_text(&blk.data, None);
+            out.text_parts.push(TextPart {
+                location: format!("{text_label}{name}"),
+                text: all_readings(t, &blk.data, None),
+                html: false,
+            });
+            continue;
+        }
+        out.attachments.push(Attachment {
+            filename: format!("{prefix}{name}"),
+            content_type: "application/octet-stream".into(),
+            charset: None,
+            data: blk.data,
+            expanded: false,
+            in_raw: false,
+        });
+    }
 }
 
 /// The parameters declare RFC 3676 `format=flowed`.
@@ -1276,11 +1318,17 @@ pub fn sanitize_filename(name: &str) -> String {
                 || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
         })
         .collect();
-    let mut s = s
-        .trim()
-        .trim_start_matches('.')
-        .trim_end_matches([' ', '.'])
-        .to_string();
+    let mut s = s.trim().trim_start_matches('.');
+    // Trailing dots and spaces (and other whitespace), however mixed:
+    // Windows drops them on save ("evil.exe . " is evil.exe).
+    loop {
+        let t = s.trim_end().trim_end_matches([' ', '.']);
+        if t.len() == s.len() {
+            break;
+        }
+        s = t;
+    }
+    let mut s = s.to_string();
     if s.is_empty() {
         return String::new();
     }

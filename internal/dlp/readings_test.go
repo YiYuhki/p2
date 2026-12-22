@@ -262,9 +262,66 @@ func TestLenientEncodedFilesScanned(t *testing.T) {
 	if rep := scanMsg(t, "From: a@corp.example\r\nContent-Type: text/html\r\n\r\n<p>We will</p>\r\nbegin 2026 Q1.</span></p>\r\n<p>rrn 900101-1234567</p>\r\n"); !hasRRNAt(rep, "본문") {
 		t.Errorf("html: %+v %v", rep.Findings, rep.Uninspectable)
 	}
-	// Prose is left alone.
-	rep := scanMsg(t, "From: a@corp.example\r\nContent-Type: text/plain\r\n\r\nbegin 644 lines of text\r\nWe begin 644 tests.\r\nsee (This file must be converted with BinHex 4.0)\r\n")
+	// Prose is left alone: a begin line whose block decodes to a few junk
+	// bytes (under minEncodedFileBytes) is scanned as text, not reported.
+	rep := scanMsg(t, "From: a@corp.example\r\nContent-Type: text/plain\r\n\r\nWe begin 644 tests.\r\nsee (This file must be converted with BinHex 4.0)\r\nbegin 644 lines of text\r\nThanks.\r\n")
 	if len(rep.Findings) != 0 || len(rep.Uninspectable) != 0 {
 		t.Errorf("ordinary text: %+v %v", rep.Findings, rep.Uninspectable)
+	}
+}
+
+// Thunderbird's decoder ignores the character range (DEC(c) = (c - ' ') &
+// 077): data shifted to lowercase decodes the same, so the DLP decodes it
+// too, with no data-line heuristics, for any begin line.
+func TestLowercaseShiftedUUEncodeScanned(t *testing.T) {
+	csv := []byte("name,rrn\r\nkim,900101-1234567\r\n")
+	lines := strings.SplitAfter(uuencodeForTest("list.csv", csv), "\r\n")
+	for i := 1; i < len(lines); i++ {
+		if strings.HasPrefix(lines[i], "end") {
+			continue
+		}
+		b := []byte(lines[i])
+		for j, c := range b {
+			if c > ' ' && c < '@' {
+				b[j] = c + 64
+			}
+		}
+		lines[i] = string(b)
+	}
+	block := strings.Join(lines, "")
+	if strings.ContainsAny(block[len(lines[0]):], "#$%&()*+,-./0123456789:;<=>?") {
+		t.Fatalf("not shifted: %q", block)
+	}
+	for name, clean := range map[string]string{"list.csv": "list.csv", "list.csv .": "list.csv", "Q4 list.csv": "Q4 list.csv"} {
+		b := strings.Replace(block, "list.csv", name, 1)
+		if rep := scanMsg(t, "From: a@corp.example\r\nContent-Type: text/plain\r\n\r\nsee below\r\n"+b); !hasRRNAt(rep, "본문 내장 첨부 "+clean) {
+			t.Errorf("%q (body): %+v %v", name, rep.Findings, rep.Uninspectable)
+		}
+		if rep := scanMsg(t, attachment("text/plain; name=notes.txt", "", []byte("notes\r\n"+b))); !hasRRNAt(rep, "") {
+			t.Errorf("%q (text attachment): %+v %v", name, rep.Findings, rep.Uninspectable)
+		}
+	}
+}
+
+// A decoded block is reported as uninspectable only when it is at least
+// minEncodedFileBytes long and not text.
+func TestEncodedJunkNotUninspectable(t *testing.T) {
+	for _, body := range []string{
+		"Hi,\r\nbegin 0600 Monday.\r\nrrn 900101-1234567\r\n-- \r\nKim\r\n",
+		"The meeting will\r\nbegin 1400 sharp.\r\n------\r\nAgenda\r\n",
+		"Attached:\r\nbegin 2026 report.pdf\r\nThanks\r\n",
+	} {
+		if rep := scanMsg(t, "From: a@corp.example\r\nContent-Type: text/plain\r\n\r\n"+body); len(rep.Uninspectable) != 0 {
+			t.Errorf("%q: %v", body, rep.Uninspectable)
+		}
+	}
+	// 45 random-looking bytes of no known format: a file, uninspectable.
+	junk := make([]byte, 45)
+	for i := range junk {
+		junk[i] = byte(i*37 + 1)
+	}
+	rep := scanMsg(t, "From: a@corp.example\r\nContent-Type: text/plain\r\n\r\nsee\r\n"+uuencodeForTest("blob.bin", junk))
+	if len(rep.Uninspectable) == 0 {
+		t.Errorf("binary block not reported: %+v", rep)
 	}
 }

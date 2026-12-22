@@ -902,7 +902,7 @@ impl Part {
         }
         self.body
             .split(|&c| c == b'\n')
-            .filter_map(|l| uu_begin(trim_eol(l)).map(|(n, _)| n))
+            .filter_map(|l| uu_begin(trim_eol(l)))
             .take(MAX_ATTACHMENTS)
             .collect()
     }
@@ -970,9 +970,13 @@ impl Part {
     pub fn decode_body(&self) -> Vec<u8> {
         if self.is_uuencoded_cte() && self.opaque.is_none() && !self.is_multipart() {
             // One entity, one attachment: no block limit needed here.
-            let (_, blocks, _) = split_uuencode(&self.body, usize::MAX);
-            if !blocks.is_empty() {
-                return blocks.into_iter().flat_map(|b| b.data).collect();
+            let (blocks, _) = encoded_blocks(&self.body, usize::MAX);
+            let uu: Vec<EncodedBlock> = blocks
+                .into_iter()
+                .filter(|b| b.kind == EncodedKind::Uu)
+                .collect();
+            if !uu.is_empty() {
+                return uu.into_iter().flat_map(|b| b.data).collect();
             }
         }
         let Some(lb) = self.leaf_bytes() else {
@@ -1299,159 +1303,163 @@ fn valid_media_type(mt: &str) -> bool {
     }
 }
 
-/// One uuencoded file found in a text body.
-pub(crate) struct UuBlock {
+// ---------------------------------------------------------------------------
+// uuencode / yEnc / BinHex in text bodies
+//
+// Thunderbird (mimeunty.cpp) shows a uuencode, yEnc or BinHex block in a
+// text/plain body as an attachment, starting at a line it recognises by its
+// first characters alone. Its decoder accepts any characters, so no test of
+// the data lines tells a file from text, and guessing whether a begin line
+// is "real" was either bypassed or quarantined prose. The gateway does not
+// guess:
+//
+// - every such line in a text part that stays in the message is defanged
+//   ([`defang_encoded_lines`]): [`DEFANG_PREFIX`] goes in front of it, so
+//   it no longer starts at column 0 and Thunderbird shows plain text;
+// - a copy of every block, decoded as leniently as Thunderbird decodes it
+//   ([`encoded_blocks`]), is quarantined like any attachment, so a real
+//   file still reaches the portal and the analyzer;
+// - outbound DLP scans the text as it is and the decoded copies.
+
+/// The encoding of a file embedded in text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EncodedKind {
+    Uu,
+    Yenc,
+    BinHex,
+}
+
+/// One file embedded in a text body.
+pub(crate) struct EncodedBlock {
+    pub(crate) kind: EncodedKind,
+    /// As on the begin line (raw, unsanitized; empty for BinHex).
     pub(crate) name: String,
+    /// The decoded file (uuencode, yEnc) or, for BinHex, which is not
+    /// decoded here, the block's text from its marker line on.
     pub(crate) data: Vec<u8>,
 }
 
-/// Finds uuencoded blocks in `data` the way Thunderbird does
-/// (mimeunty.cpp, mimeenc.cpp); returns the text with the blocks removed,
-/// the decoded files (at most `max`) and, when there are more, the raw
-/// remainder of `data` from the first block beyond `max` onwards
-/// (undecoded). A block opens at a begin line (see [`uu_begin`]). A name
-/// with a file extension needs nothing more; any other name needs a
-/// plausible data line (see [`uu_data_line`]) among the next three
-/// non-blank lines, so prose such as "begin 0600 Monday." stays text. A
-/// block runs to an end line (see [`uu_end_line`]), the next begin line or
-/// the end of the text; one opened by its begin line alone (no plausible
-/// data line follows) also stops before the first prose line (see
-/// [`uu_prose_line`]), which stays in the text. Its lines are decoded
-/// leniently (see [`uu_decode_line`]). A file may be empty. Linear.
-pub(crate) fn split_uuencode(data: &[u8], max: usize) -> (Vec<u8>, Vec<UuBlock>, Option<Vec<u8>>) {
-    let mut rest: Vec<u8> = Vec::new();
-    let mut blocks: Vec<UuBlock> = Vec::new();
-    if !data.windows(6).any(|w| w == b"begin " || w == b"begin\t") {
-        return (data.to_vec(), blocks, None);
-    }
-    let mut cur: Option<UuBlock> = None;
-    // The open block was opened by its begin line alone.
-    let mut weak = false;
-    let mut off = 0;
-    let lines: Vec<&[u8]> = data.split_inclusive(|&b| b == b'\n').collect();
-    // next_text[i]: the first non-blank line at or after line i (one O(n)
-    // pass, so the look-ahead below is O(1) per begin line).
-    let mut next_text = vec![lines.len(); lines.len() + 1];
-    for i in (0..lines.len()).rev() {
-        next_text[i] = if trim_eol(lines[i]).is_empty() {
-            next_text[i + 1]
-        } else {
-            i
-        };
-    }
-    // A plausible data line among the three non-blank lines after line li.
-    let data_ahead = |li: usize| {
-        let mut j = li + 1;
-        for _ in 0..3 {
-            let k = next_text[j.min(lines.len())];
-            if k >= lines.len() {
-                return false;
-            }
-            if uu_data_line(trim_eol(lines[k])) {
-                return true;
-            }
-            j = k + 1;
-        }
-        false
-    };
-    for (li, &line) in lines.iter().enumerate() {
-        let start = off;
-        off += line.len();
-        let t = trim_eol(line);
-        let begin = uu_begin(t).and_then(|(name, ext)| {
-            let plausible = data_ahead(li);
-            (ext || plausible).then_some((name, plausible))
-        });
-        if let Some((name, plausible)) = begin {
-            if let Some(b) = cur.take() {
-                blocks.push(b);
-            }
-            if blocks.len() >= max {
-                return (rest, blocks, Some(data[start..].to_vec()));
-            }
-            cur = Some(UuBlock {
-                name,
-                data: Vec::new(),
-            });
-            weak = !plausible;
-            continue;
-        }
-        match cur.as_mut() {
-            None => rest.extend_from_slice(line),
-            Some(_) if weak && uu_prose_line(t) => {
-                // Not data: the block ends here and the text stays.
-                blocks.push(cur.take().unwrap());
-                rest.extend_from_slice(line);
-            }
-            Some(b) => {
-                if uu_end_line(t) {
-                    if t != b"end" {
-                        // Thunderbird hands the closing line to the decoder.
-                        uu_decode_line(t, &mut b.data);
-                    }
-                    blocks.push(cur.take().unwrap());
-                } else {
-                    uu_decode_line(t, &mut b.data);
-                }
+/// Put in front of every line Thunderbird would open an attachment at (see
+/// [`defang_encoded_lines`]): one space, the smallest change that moves
+/// "begin", "=ybegin " or the BinHex marker off column 0. A format=flowed
+/// part gets two, as RFC 3676 readers remove one (space-stuffing).
+pub(crate) const DEFANG_PREFIX: &[u8] = b" ";
+
+/// The line Thunderbird opens a BinHex attachment at (mimeunty.cpp
+/// BINHEX_MAGIC, there "... BinHex 4.0)"; any version here).
+const BINHEX_MARKER: &[u8] = b"(This file must be converted with BinHex";
+
+/// Calls `f` with every line of `data` (without its line ending) and the
+/// offset it starts at, until `f` returns false. Lines end at LF, CRLF or a
+/// bare CR, as in Thunderbird's line buffer (mimebuf.cpp).
+fn for_each_line(data: &[u8], mut f: impl FnMut(&[u8], usize) -> bool) {
+    let mut i = 0;
+    while i < data.len() {
+        let j = data[i..]
+            .iter()
+            .position(|&c| c == b'\n' || c == b'\r')
+            .map_or(data.len(), |p| i + p);
+        let mut next = j;
+        if j < data.len() {
+            next = j + 1;
+            if data[j] == b'\r' && data.get(next) == Some(&b'\n') {
+                next += 1;
             }
         }
+        if !f(&data[i..j], i) {
+            return;
+        }
+        i = next;
     }
-    if let Some(b) = cur {
-        blocks.push(b);
-    }
-    (rest, blocks, None)
 }
 
-/// Looks like a uuencoded data line: a length character in ' '..='`' for
-/// 1 to 45 bytes, a line long enough to hold them, and the characters
-/// that encode them (the first 1 + 4*ceil(n/3)) all in ' '..='`', so no
-/// lowercase letters. Characters beyond them are ignored, as decoders do.
-fn uu_data_line(t: &[u8]) -> bool {
-    let uu = |b: &u8| (b' '..=b'`').contains(b);
-    let Some(first) = t.first().filter(|b| uu(b)) else {
-        return false;
-    };
-    let n = ((first - b' ') & 63) as usize;
-    if n == 0 || n > 45 {
+/// "begin 644 name" → name. At least as broad as Thunderbird
+/// (MimeUntypedText_uu_begin_line_p): at column 0, "begin", spaces or
+/// tabs, three or four octal digits, a space or tab and anything (the
+/// name, possibly empty).
+fn uu_begin(t: &[u8]) -> Option<String> {
+    let r = t.strip_prefix(b"begin")?;
+    if !matches!(r.first(), Some(b' ' | b'\t')) {
+        return None;
+    }
+    let r = r.trim_ascii_start();
+    let n = r.iter().take_while(|b| (b'0'..=b'7').contains(b)).count();
+    if !(3..=4).contains(&n) {
+        return None;
+    }
+    let (&sep, name) = r[n..].split_first()?;
+    if sep != b' ' && sep != b'\t' {
+        return None;
+    }
+    Some(String::from_utf8_lossy(name).trim().to_string())
+}
+
+/// A line Thunderbird would open an attachment at, and the name it gives:
+/// a uuencode begin line (see [`uu_begin`]), any line starting with
+/// "=ybegin " (Thunderbird also wants line=, size= and name=; the name is
+/// what follows " name=") or with the BinHex marker.
+fn encoded_begin(t: &[u8]) -> Option<(EncodedKind, String)> {
+    if let Some(name) = uu_begin(t) {
+        return Some((EncodedKind::Uu, name));
+    }
+    if t.starts_with(b"=ybegin ") {
+        let name = t
+            .windows(6)
+            .position(|w| w == b" name=")
+            .map(|i| String::from_utf8_lossy(&t[i + 6..]).trim().to_string())
+            .unwrap_or_default();
+        return Some((EncodedKind::Yenc, name));
+    }
+    t.starts_with(BINHEX_MARKER)
+        .then(|| (EncodedKind::BinHex, String::new()))
+}
+
+/// Cheap pre-check for [`encoded_begin`] on any line of `data`.
+fn may_have_encoded_line(data: &[u8]) -> bool {
+    data.windows(5).any(|w| w == b"begin") || data.windows(9).any(|w| w == b"(This fil")
+}
+
+/// A line in `data` at which Thunderbird would open a uuencode, yEnc or
+/// BinHex attachment (see [`encoded_begin`]).
+pub(crate) fn has_encoded_line(data: &[u8]) -> bool {
+    if !may_have_encoded_line(data) {
         return false;
     }
-    let need = 1 + (n * 4).div_ceil(3);
-    let full = 1 + n.div_ceil(3) * 4;
-    t.len() >= need && t[..full.min(t.len())].iter().all(uu)
+    let mut found = false;
+    for_each_line(data, |t, _| {
+        found = encoded_begin(t).is_some();
+        !found
+    });
+    found
 }
 
-/// A line that is clearly prose, not uuencoded data: lowercase letters and
-/// a space between two words.
-fn uu_prose_line(t: &[u8]) -> bool {
-    t.iter().any(u8::is_ascii_lowercase)
-        && t.windows(3)
-            .any(|w| w[0].is_ascii_alphabetic() && w[1] == b' ' && w[2].is_ascii_alphabetic())
-}
-
-/// A begin-line name with a file extension: one token (no whitespace)
-/// whose part after the last dot is 1 to 10 letters or digits, trailing
-/// dots ignored (Windows drops them: "invoice.exe." is invoice.exe).
-fn uu_has_extension(name: &str) -> bool {
-    let name = name.trim_end_matches('.');
-    let Some((_, e)) = name.rsplit_once('.') else {
-        return false;
-    };
-    if !(1..=10).contains(&e.len()) || !e.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return false;
+/// `data` with `prefix` in front of every line at which Thunderbird would
+/// open a uuencode, yEnc or BinHex attachment, and how many lines changed
+/// (0: `None`). Nothing else changes. Linear.
+pub(crate) fn defang_encoded_lines(data: &[u8], prefix: &[u8]) -> Option<(Vec<u8>, usize)> {
+    if !may_have_encoded_line(data) {
+        return None;
     }
-    // A single-token name with any extension, or a name with spaces
-    // ("my invoice.exe") whose extension is a risky/document type; prose
-    // like "with e.g." or "see v1.2" stays text.
-    !name.bytes().any(|b| b.is_ascii_whitespace())
-        || UU_RISKY_EXTS.contains(&e.to_ascii_lowercase().as_str())
+    let mut out: Vec<u8> = Vec::new();
+    let (mut last, mut n) = (0, 0);
+    for_each_line(data, |t, start| {
+        if encoded_begin(t).is_some() {
+            if n == 0 {
+                out.reserve(data.len() + 16);
+            }
+            out.extend_from_slice(&data[last..start]);
+            out.extend_from_slice(prefix);
+            last = start;
+            n += 1;
+        }
+        true
+    });
+    if n == 0 {
+        return None;
+    }
+    out.extend_from_slice(&data[last..]);
+    Some((out, n))
 }
-
-const UU_RISKY_EXTS: &[&str] = &[
-    "exe", "scr", "com", "pif", "bat", "cmd", "js", "jse", "vbs", "vbe", "wsf", "wsh", "hta",
-    "lnk", "msi", "msp", "jar", "ps1", "psm1", "reg", "cpl", "dll", "html", "htm", "xhtml", "svg",
-    "pdf", "doc", "docx", "docm", "xls", "xlsx", "xlsm", "ppt", "pptx", "pptm", "rtf", "zip",
-    "rar", "7z", "gz", "tar", "iso", "img", "vhd", "one", "chm", "apk", "dmg", "app", "sh",
-];
 
 /// A line that closes a uuencoded attachment in Thunderbird
 /// (MimeUntypedText_uu_end_line_p): one starting with a space, a tab or
@@ -1466,48 +1474,94 @@ fn trim_eol(l: &[u8]) -> &[u8] {
     l.strip_suffix(b"\r").unwrap_or(l)
 }
 
-/// Embedded binary encodings other than uuencode that mail clients render as
-/// attachments (yEnc, BinHex 4.0). Not decoded here: a text part carrying one
-/// is extracted whole. At least as broad as Thunderbird: any "=ybegin " line
-/// with a name= (it also wants line= and size=), any line starting with
-/// "(This file must be converted with BinHex".
-pub(crate) fn has_other_binary_encoding(data: &[u8]) -> bool {
-    data.split(|&b| b == b'\n').any(|line| {
-        let t = line.trim_ascii_start();
-        (t.starts_with(b"=ybegin ") && t.windows(5).any(|w| w == b"name="))
-            || t.starts_with(b"(This file must be converted with BinHex")
-    })
-}
-
-/// "begin 644 name" → (name, has an extension). Thunderbird's form: at
-/// column 0, "begin", spaces or tabs, three or four octal digits, a space
-/// or tab and the name. An empty name is kept (Thunderbird shows a
-/// nameless attachment) but, having no extension, needs a data line (see
-/// [`split_uuencode`]).
-fn uu_begin(t: &[u8]) -> Option<(String, bool)> {
-    let r = t.strip_prefix(b"begin")?;
-    if !matches!(r.first(), Some(b' ' | b'\t')) {
-        return None;
+/// Decodes up to `max` embedded files in `data`, without any guess about
+/// whether a block is real: a block opens at every line [`encoded_begin`]
+/// recognises and runs to the line that closes it in Thunderbird
+/// (uuencode: see [`uu_end_line`]; yEnc: "=yend"; BinHex: the second ':'),
+/// the next begin line or the end of the text. Lines are decoded leniently
+/// (see [`uu_decode_line`]). A file may be empty. The offset of the first
+/// begin line beyond `max`, if any, comes back too. Linear.
+pub(crate) fn encoded_blocks(data: &[u8], max: usize) -> (Vec<EncodedBlock>, Option<usize>) {
+    let mut out: Vec<EncodedBlock> = Vec::new();
+    let mut more = None;
+    if !may_have_encoded_line(data) {
+        return (out, more);
     }
-    let r = r.trim_ascii_start();
-    let n = r.iter().take_while(|b| (b'0'..=b'7').contains(b)).count();
-    if !(3..=4).contains(&n) {
-        return None;
+    let mut cur: Option<EncodedBlock> = None;
+    // BinHex: the opening ':' was seen.
+    let mut colon = false;
+    for_each_line(data, |t, start| {
+        if let Some((kind, name)) = encoded_begin(t) {
+            out.extend(cur.take());
+            if out.len() >= max {
+                more = Some(start);
+                return false;
+            }
+            let mut b = EncodedBlock {
+                kind,
+                name,
+                data: Vec::new(),
+            };
+            if kind == EncodedKind::BinHex {
+                b.data.extend_from_slice(t);
+                b.data.push(b'\n');
+            }
+            cur = Some(b);
+            colon = false;
+            return true;
+        }
+        let Some(b) = cur.as_mut() else {
+            return true;
+        };
+        match b.kind {
+            EncodedKind::Uu => {
+                if uu_end_line(t) {
+                    if t != b"end" {
+                        // Thunderbird hands the closing line to the decoder.
+                        uu_decode_line(t, &mut b.data);
+                    }
+                    out.extend(cur.take());
+                } else {
+                    uu_decode_line(t, &mut b.data);
+                }
+            }
+            EncodedKind::Yenc => {
+                if t.starts_with(b"=yend") {
+                    out.extend(cur.take());
+                } else if !t.starts_with(b"=ypart ") {
+                    y_decode_line(t, &mut b.data);
+                }
+            }
+            EncodedKind::BinHex => {
+                b.data.extend_from_slice(t);
+                b.data.push(b'\n');
+                let mut rest = t;
+                if !colon {
+                    let Some(i) = t.iter().position(|&c| c == b':') else {
+                        return true;
+                    };
+                    colon = true;
+                    rest = &t[i + 1..];
+                }
+                if rest.contains(&b':') {
+                    out.extend(cur.take());
+                }
+            }
+        }
+        true
+    });
+    if more.is_none() {
+        out.extend(cur);
     }
-    let (&sep, name) = r[n..].split_first()?;
-    if sep != b' ' && sep != b'\t' {
-        return None;
-    }
-    let name = String::from_utf8_lossy(name).trim().to_string();
-    let ext = uu_has_extension(&name);
-    Some((name, ext))
+    (out, more)
 }
 
 /// Decodes one uuencoded line into `out` as Thunderbird's decoder does
 /// (mimeenc.cpp mime_decode_uue_buffer): the length character says how
 /// many bytes (capped at what the line holds), characters beyond them are
-/// ignored, nothing is range-checked, and blank and zero-length lines add
-/// nothing.
+/// ignored, nothing is range-checked (DEC(c) = (c - ' ') & 077, so
+/// lowercase-shifted data decodes the same), and blank and zero-length
+/// lines add nothing.
 fn uu_decode_line(t: &[u8], out: &mut Vec<u8>) {
     let Some(&first) = t.first() else {
         return;
@@ -1529,6 +1583,20 @@ fn uu_decode_line(t: &[u8], out: &mut Vec<u8>) {
             out.push(b);
             got += 1;
         }
+    }
+}
+
+/// Decodes one yEnc data line into `out`.
+fn y_decode_line(t: &[u8], out: &mut Vec<u8>) {
+    let mut i = 0;
+    while i < t.len() {
+        let mut c = t[i];
+        if c == b'=' && i + 1 < t.len() {
+            i += 1;
+            c = t[i].wrapping_sub(64);
+        }
+        out.push(c.wrapping_sub(42));
+        i += 1;
     }
 }
 
@@ -1570,6 +1638,10 @@ pub struct ExtractResult {
     pub signature_removed: bool,
     /// "signed" / "encrypted" when policy left the message untouched.
     pub skipped: String,
+    /// Lines defanged in kept text parts (uuencode / yEnc / BinHex begin
+    /// lines, see [`defang_encoded_lines`]): the message was modified even
+    /// when nothing was extracted.
+    pub defanged: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2084,8 +2156,9 @@ pub fn is_pgp_encrypted_packets(d: &[u8]) -> bool {
 }
 
 /// Any entity in the tree carries a blocked name (Content-Disposition
-/// filename or Content-Type name), or a text leaf embeds a uuencoded file
-/// with a blocked name.
+/// filename or Content-Type name), or a text/plain leaf has a line at which
+/// Thunderbird would open a uuencode, yEnc or BinHex attachment (see
+/// [`has_encoded_line`]).
 fn any_blocked_name(p: &Part, blocked: &dyn Fn(&str) -> bool) -> bool {
     any_blocked_name_in(p, blocked, 0)
 }
@@ -2108,20 +2181,14 @@ fn any_blocked_name_in(p: &Part, blocked: &dyn Fn(&str) -> bool, msg_depth: usiz
         let inner = parse(&p.decode_body());
         return any_blocked_name_in(&inner, blocked, msg_depth + 1);
     }
-    if !p.is_multipart() && p.opaque.is_none() && p.media_type().0 == "text/plain" {
-        let body = p.decode_body();
-        if has_other_binary_encoding(&body) {
-            return true;
-        }
-        let (_, blocks, rest) = split_uuencode(&body, MAX_PARTS);
-        if rest.is_some()
-            || blocks.iter().any(|b| {
-                let n = crate::mimeproc::sanitize_filename(&b.name);
-                n.is_empty() || blocked(&n)
-            })
-        {
-            return true;
-        }
+    if !p.is_multipart()
+        && p.opaque.is_none()
+        && p.media_type().0 == "text/plain"
+        && has_encoded_line(&p.decode_body())
+    {
+        // A line Thunderbird opens an embedded attachment at: it must be
+        // defanged, which breaks a signature (no passthrough).
+        return true;
     }
     p.children
         .iter()
@@ -2248,7 +2315,7 @@ pub fn extract_with(
             ctx.push(extract_leaf(root, ctx.blocked));
             root.make_multipart_mixed();
         } else {
-            extract_uuencoded(root, &mut ctx);
+            defang_text(root, &mut ctx);
         }
         return Ok(ctx.finish());
     }
@@ -2348,54 +2415,109 @@ fn process_child(c: Part, ctx: &mut Ctx) -> Result<(Option<Part>, bool), Extract
         return Ok((None, true));
     }
     let mut c = c;
-    let ch = extract_uuencoded(&mut c, ctx);
+    let ch = defang_text(&mut c, ctx);
     Ok((Some(c), ch))
 }
 
-/// Moves uuencoded files embedded in a kept text/plain body out into
-/// attachments (clients render them as attachments). Returns true when the
-/// body changed.
-fn extract_uuencoded(p: &mut Part, ctx: &mut Ctx) -> bool {
-    if p.is_multipart() || p.opaque.is_some() || p.media_type().0 != "text/plain" {
+/// Defangs a kept text/plain leaf (also a part without a Content-Type:
+/// Thunderbird looks for embedded files there, not in text/html): every
+/// line Thunderbird would open a uuencode, yEnc or BinHex attachment at
+/// gets [`DEFANG_PREFIX`] in front of it (see [`defang_encoded_lines`]),
+/// the rest of the text is left as it is, and the body is re-encoded in its
+/// own transfer encoding (charset untouched). A decoded copy of every
+/// non-empty block is extracted as an attachment named from its begin line,
+/// within the per-message entity budget (the text beyond it goes undecoded
+/// into the overflow blob). Returns true when the body changed.
+fn defang_text(p: &mut Part, ctx: &mut Ctx) -> bool {
+    if p.is_multipart()
+        || p.opaque.is_some()
+        || p.is_uuencoded_cte()
+        || p.media_type().0 != "text/plain"
+    {
         return false;
     }
     let data = p.decode_body();
-    if has_other_binary_encoding(&data) {
-        // yEnc / BinHex: move the whole text out as one opaque attachment.
-        ctx.budget = ctx.budget.saturating_sub(1);
-        ctx.push_raw(data);
-        p.set_header("Content-Transfer-Encoding", "7bit");
-        p.body = Vec::new();
-        return true;
+    let mut prefix = DEFANG_PREFIX.to_vec();
+    if p.media_type()
+        .1
+        .get("format")
+        .is_some_and(|f| f.trim().eq_ignore_ascii_case("flowed"))
+    {
+        prefix.extend_from_slice(DEFANG_PREFIX);
     }
-    let max = ctx.budget.min(MAX_ATTACHMENTS);
-    let (rest, blocks, remainder) = split_uuencode(&data, max);
-    if blocks.is_empty() && remainder.is_none() {
+    let Some((text, n)) = defang_encoded_lines(&data, &prefix) else {
         return false;
-    }
+    };
+    let max = ctx.budget.min(MAX_ATTACHMENTS);
+    let (blocks, more) = encoded_blocks(&data, max);
     ctx.budget = ctx.budget.saturating_sub(blocks.len());
     for b in blocks {
-        let mut name = crate::mimeproc::sanitize_filename(&b.name);
-        if name.is_empty() {
-            name = "attachment.bin".into();
+        if b.data.is_empty() {
+            continue;
         }
-        ctx.push(Extracted {
-            filename: name,
-            content_type: "application/octet-stream".into(),
-            data: b.data,
-        });
+        ctx.push(encoded_copy(b));
     }
-    if let Some(r) = remainder {
+    if let Some(off) = more {
         // Beyond the budget: the rest of the text, undecoded, as one blob.
-        ctx.push_raw(r);
+        ctx.push_raw(data[off..].to_vec());
     }
-    if matches!(p.cte().as_str(), "" | "7bit" | "8bit" | "binary") {
-        p.body = rest;
-    } else {
-        p.set_header("Content-Transfer-Encoding", "quoted-printable");
-        p.body = encode_qp(&rest);
-    }
+    p.body = match p.cte().as_str() {
+        "base64" => encode_base64_lines(&text),
+        "quoted-printable" => encode_qp_safe(&text),
+        // 7bit, 8bit, binary, none: the decoded body is the body.
+        _ => text,
+    };
+    p.has_sep = true;
+    ctx.res.defanged += n;
     true
+}
+
+/// The quarantined copy of an embedded file, named from its begin line
+/// (sanitized like any filename, so "invoice.exe ." is invoice.exe for the
+/// blocked-extension check).
+fn encoded_copy(b: EncodedBlock) -> Extracted {
+    let mut filename = crate::mimeproc::sanitize_filename(&b.name);
+    let mut content_type = "application/octet-stream";
+    if b.kind == EncodedKind::BinHex {
+        filename = "attachment.hqx".into();
+        content_type = "application/mac-binhex40";
+    } else if filename.is_empty() {
+        filename = "attachment.bin".into();
+    }
+    Extracted {
+        filename,
+        content_type: content_type.into(),
+        data: b.data,
+    }
+}
+
+/// Base64 in CRLF-terminated lines of 76 characters.
+fn encode_base64_lines(b: &[u8]) -> Vec<u8> {
+    use base64::Engine;
+    let enc = base64::engine::general_purpose::STANDARD.encode(b);
+    let mut out = Vec::with_capacity(enc.len() + enc.len() / 38 + 2);
+    for chunk in enc.as_bytes().chunks(76) {
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
+/// [`encode_qp`], with a leading '-' encoded so no line of the re-encoded
+/// body can be taken for a multipart boundary.
+fn encode_qp_safe(b: &[u8]) -> Vec<u8> {
+    let q = encode_qp(b);
+    let mut out = Vec::with_capacity(q.len() + 8);
+    let mut bol = true;
+    for &c in &q {
+        if bol && c == b'-' {
+            out.extend_from_slice(b"=2D");
+        } else {
+            out.push(c);
+        }
+        bol = c == b'\n';
+    }
+    out
 }
 
 fn is_raster_image(mt: &str) -> bool {
@@ -3567,7 +3689,6 @@ mod r2_tests {
             ("signed-sigpart", b"From: a@x\r\nContent-Type: multipart/signed; boundary=B; protocol=\"application/pkcs7-signature\"\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhello\r\n--B\r\nContent-Type: application/pkcs7-signature; name=evil.exe\r\nContent-Disposition: attachment; filename=evil.exe\r\n\r\nMZ\r\n--B--\r\n", &d),
             ("signed-sigpart-nested", b"From: a@x\r\nContent-Type: multipart/mixed; boundary=A\r\n\r\n--A\r\nContent-Type: multipart/signed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhello\r\n--B\r\nContent-Type: application/pgp-signature; name=evil.exe\r\n\r\nMZ\r\n--B--\r\n--A--\r\n", &d),
             ("signed-passthrough-content", b"From: a@x\r\nContent-Type: multipart/signed; boundary=B\r\n\r\n--B\r\nContent-Type: multipart/mixed; boundary=C\r\n\r\n--C\r\nContent-Type: text/plain\r\n\r\nhi\r\n--C\r\nContent-Type: application/octet-stream; name=evil.exe\r\n\r\nMZ\r\n--C--\r\n--B\r\nContent-Type: application/pgp-signature\r\n\r\nx\r\n--B--\r\n", &sp),
-            ("uuencode-nonmime", b"From: a@x\r\nSubject: s\r\n\r\nsee attached\r\n\r\nbegin 644 evil.exe\r\n#35H*\r\n`\r\nend\r\n", &d),
             ("dup-ct-first-text", b"From: a@x\r\nContent-Type: text/plain\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: application/octet-stream; name=evil.exe\r\n\r\nMZ\r\n--B--\r\n", &d),
             ("dup-boundary-param", b"From: a@x\r\nContent-Type: multipart/mixed; boundary=A; boundary=B\r\n\r\n--A\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: application/octet-stream; name=evil.exe\r\n\r\nMZ\r\n--A--\r\n", &d),
             ("ct-ws-case", b"From: a@x\r\nCONTENT-TYPE :  MultiPart/Mixed ;\r\n Boundary = \"B\"\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: application/octet-stream; name=evil.exe\r\n\r\nMZ\r\n--B--\r\n", &d),
@@ -3702,7 +3823,8 @@ mod r2_tests {
             assert_eq!(r.attachments.len(), 1);
             assert_eq!(r.attachments[0].filename, "evil.exe");
             assert_eq!(r.attachments[0].data, b"MZ\n");
-            assert!(!String::from_utf8_lossy(&root.to_bytes()).contains("begin 644"));
+            let out = String::from_utf8_lossy(&root.to_bytes()).to_string();
+            assert!(!out.contains("\r\nbegin 644") && out.contains("\r\n begin 644"), "{out}");
         }
     }
 
@@ -4097,9 +4219,7 @@ mod r3_tests {
             ("pgp-ct-name-mismatch", b"From: a@x\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=B\r\n\r\n--B\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--B\r\nContent-Type: application/octet-stream; name=evil.bat\r\nContent-Disposition: attachment; filename=msg.asc\r\n\r\n-----BEGIN PGP MESSAGE-----\r\ncalc.exe\r\n--B--\r\n", &o),
             ("smime-ct-name-mismatch", b"From: a@x\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data; name=evil.exe\r\nContent-Disposition: attachment; filename=smime.p7m\r\nContent-Transfer-Encoding: base64\r\n\r\nME1a\r\n", &o),
             ("inline-image-ct-name", b"From: a@x\r\nContent-Type: multipart/related; boundary=B\r\n\r\n--B\r\nContent-Type: text/html\r\n\r\n<img src=cid:x>\r\n--B\r\nContent-Type: image/png; name=evil.exe\r\nContent-ID: <x>\r\nContent-Disposition: inline; filename=logo.png\r\n\r\n\x89PNG MZ\r\n--B--\r\n", &o),
-            ("uu-in-qp", b"From: a@x\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nsee\r\nbegin=20644 evil.exe\r\n#35H*\r\n`\r\nend\r\n", &o),
             ("utf7-name", b"From: a@x\r\nContent-Type: multipart/related; boundary=B\r\n\r\n--B\r\nContent-Type: text/html\r\n\r\n<img src=cid:x>\r\n--B\r\nContent-Type: image/png; name=\"=?utf-7?Q?a+AC4-exe?=\"\r\nContent-ID: <x>\r\n\r\n\x89PNG MZ\r\n--B--\r\n", &o),
-            ("signed-uuencode", b"From: a@x\r\nContent-Type: multipart/signed; boundary=B; protocol=\"application/pgp-signature\"\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nsee\r\nbegin 644 evil.exe\r\n#35H*\r\n`\r\nend\r\n--B\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n--B--\r\n", &sp),
             ("report-headers-with-body", b"From: a@x\r\nContent-Type: multipart/report; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nbounce\r\n--B\r\nContent-Type: message/rfc822-headers\r\n\r\nContent-Type: multipart/mixed; boundary=C\r\n\r\n--C\r\nContent-Type: application/octet-stream; name=evil.exe\r\nContent-Transfer-Encoding: base64\r\n\r\nTVo=\r\n--C--\r\n--B--\r\n", &o),
         ];
         for (label, raw, o) in cases {
@@ -4226,25 +4346,6 @@ mod r3_tests {
     }
 
     #[test]
-    fn uuencode_and_yenc_binhex_extracted() {
-        let opts = Options::default();
-        for body in [
-            "hi\r\nbegin 644 evil.exe\r\n#35H*\r\n`\r\nend\r\n",
-            "hi\r\n=ybegin line=128 size=2 name=evil.exe\r\nxx\r\n=yend size=2\r\n",
-            "(This file must be converted with BinHex 4.0)\r\n:abc:\r\n",
-        ] {
-            let raw = format!("From: a@b.c\r\nContent-Type: text/plain\r\n\r\n{body}");
-            let mut p = parse(raw.as_bytes());
-            let r = extract(&mut p, &opts).unwrap();
-            assert_eq!(r.attachments.len(), 1, "{body:?}");
-            assert!(
-                !String::from_utf8_lossy(&p.to_bytes()).contains("evil.exe")
-                    || body.starts_with("(This")
-            );
-        }
-    }
-
-    #[test]
     fn rfc2231_plain_and_starred_param_is_ambiguous() {
         let img = b"Content-Type: image/png; name=logo.png; name*=utf-8''evil.exe\r\nContent-ID: <x>\r\n\r\niVBORw0K\r\n";
         assert_eq!(parse(img).opaque(), Some(Opaque::Ambiguous));
@@ -4296,12 +4397,13 @@ mod r3_tests {
         assert_eq!(out.as_bytes(), pgp);
         let smime = b"From: a@x\r\nContent-Type: multipart/signed; boundary=B; protocol=\"application/pkcs7-signature\"\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhello\r\n--B\r\nContent-Type: application/pkcs7-signature; name=smime.p7s\r\nContent-Disposition: attachment; filename=smime.p7s\r\nContent-Transfer-Encoding: base64\r\n\r\nMIHBBgkqhkiG9w0BBwKggbMwgbACAQExDTALBglghkgBZQMEAgEwCwYJKoZIhvcNAQcBMYGOMIGLAgEBMCQwDDEKMAgGA1UEAwwBdAIUJXRRYmZ2l3XvN6JGk3pN9D95iWQwCwYJYIZIAWUDBAIBMAoGCCqGSM49BAMCBEcwRQIgGruv8SYCzmbjoD+S2hyaJXV8kHYkc6vVHs/WBa/MlIMCIQC0b8S7wvO/C9CdizOekAGsO333Aw8JV3+xGAxHypQBQA==\r\n--B--\r\n";
         assert_eq!(run(smime, &sp).1, "signed");
-        // A text body with a harmless uuencoded file still passes.
+        // A text body with a begin line (even of a harmless file) does
+        // not: the line must be defanged.
         let ok_uu = String::from_utf8_lossy(pgp).replace(
             "hello\r\n",
             "see\r\nbegin 644 notes.txt\r\n#35H*\r\n`\r\nend\r\n",
         );
-        assert_eq!(run(ok_uu.as_bytes(), &sp).1, "signed");
+        assert_eq!(run(ok_uu.as_bytes(), &sp).1, "");
         // A non-armored signature body is not kept.
         let fake = String::from_utf8_lossy(pgp).replace("-----BEGIN PGP SIGNATURE-----", "MZ");
         let (n, s, _) = run(fake.as_bytes(), &sp);
@@ -4309,160 +4411,6 @@ mod r3_tests {
         // S/MIME enveloped-data with both names smime.p7m stays encrypted.
         let env = b"From: a@x\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data; name=smime.p7m\r\nContent-Disposition: attachment; filename=smime.p7m\r\nContent-Transfer-Encoding: base64\r\n\r\nMIAGCSqGSIb3DQEHA6CAMIACAQAx\r\n";
         assert_eq!(run(env, &Options::default()).1, "encrypted");
-    }
-
-    #[test]
-    fn uuencode_extraction_is_bounded() {
-        let raw = format!(
-            "From: a@x\r\nSubject: s\r\n\r\n{}",
-            "begin 644 a\r\n#35H*\r\nend\r\n".repeat(400_000)
-        );
-        let mut root = parse(raw.as_bytes());
-        let r = extract_with(&mut root, &Options::default(), &|_: &str| false).unwrap();
-        assert!(
-            r.attachments.len() <= MAX_ATTACHMENTS,
-            "{}",
-            r.attachments.len()
-        );
-        let last = r.attachments.last().unwrap();
-        assert_eq!(last.filename, OVERFLOW_NAME);
-        assert!(last.data.len() > 1_000_000);
-        assert!(!String::from_utf8_lossy(&root.to_bytes()).contains("begin 644"));
-        // Shared with MIME entities: many parts plus many uuencoded blocks.
-        let mut m = String::from("From: a@x\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n");
-        for _ in 0..1500 {
-            m.push_str("--B\r\nContent-Type: application/octet-stream; name=a.bin\r\n\r\nx\r\n");
-        }
-        m.push_str("--B\r\nContent-Type: text/plain\r\n\r\n");
-        m.push_str(&"begin 644 b\r\n#35H*\r\nend\r\n".repeat(5000));
-        m.push_str("--B--\r\n");
-        let mut root = parse(m.as_bytes());
-        let r = extract_with(&mut root, &Options::default(), &|_: &str| false).unwrap();
-        assert_eq!(r.attachments.len(), MAX_ATTACHMENTS);
-        assert_eq!(r.attachments.last().unwrap().filename, OVERFLOW_NAME);
-        // The DLP view is bounded too.
-        let p = crate::mimeproc::parse(raw.as_bytes()).unwrap();
-        assert!(p.attachments.len() <= MAX_ATTACHMENTS + 1);
-        assert!(!p.uninspectable.is_empty());
-    }
-
-    /// "MZ\n" uuencoded ("#35H*") as the variants Thunderbird still decodes:
-    /// a blank line after "begin", trailing characters on the first data
-    /// line, a zero-length line right after "begin" (and a few more).
-    const UU_VARIANTS: &[(&str, &str)] = &[
-        (
-            "blank line",
-            "begin 644 invoice.exe\r\n\r\n#35H*\r\n`\r\nend\r\n",
-        ),
-        (
-            "trailing",
-            "begin 644 invoice.exe\r\n#35H* x\r\n`\r\nend\r\n",
-        ),
-        (
-            "zero-length",
-            "begin 644 invoice.exe\r\n`\r\n#35H*\r\nend\r\n",
-        ),
-        (
-            "blank+zero",
-            "begin 644 invoice.exe\r\n\r\n`\r\n\r\n#35H*\r\nend\r\n",
-        ),
-        ("lowercase", "begin 644 invoice.exe\r\n#35H*abc\r\nend\r\n"),
-        ("no end", "begin 0755 invoice.exe\r\n\r\n#35H*\r\n"),
-    ];
-
-    #[test]
-    fn uuencode_thunderbird_variants_are_extracted() {
-        for (label, block) in UU_VARIANTS {
-            let raw = format!(
-                "From: a@b.c\r\nContent-Type: text/plain\r\n\r\nsee below\r\n\r\n{block}bye\r\n"
-            );
-            let mut root = parse(raw.as_bytes());
-            let r = extract_with(&mut root, &Options::default(), &exe).unwrap();
-            assert_eq!(r.attachments.len(), 1, "{label}");
-            assert_eq!(r.attachments[0].filename, "invoice.exe", "{label}");
-            assert!(r.attachments[0].data.starts_with(b"MZ\n"), "{label}");
-            let out = String::from_utf8_lossy(&root.to_bytes()).into_owned();
-            assert!(
-                !out.contains("invoice.exe") && !out.contains("#35H*"),
-                "{label}: {out}"
-            );
-            assert!(out.contains("see below"), "{label}");
-            // A signed message carrying one is not passed through.
-            let sp = Options {
-                signed_passthrough: true,
-                ..Default::default()
-            };
-            let signed = format!("From: a@x\r\nContent-Type: multipart/signed; boundary=B; protocol=\"application/pgp-signature\"\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nsee\r\n{block}--B\r\nContent-Type: application/pgp-signature; name=signature.asc\r\nContent-Disposition: attachment; filename=signature.asc\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\niQEz\r\n-----END PGP SIGNATURE-----\r\n--B--\r\n");
-            let (n, s, _) = run(signed.as_bytes(), &sp);
-            assert!(
-                s.is_empty() && n.contains(&"invoice.exe".to_string()),
-                "{label}: {n:?} {s}"
-            );
-        }
-        // The begin line alone opens an attachment, whatever follows.
-        for body in [
-            "begin 644 invoice.exe\r\n",
-            "begin 644 invoice.exe\r\nhello there\r\n",
-            "begin 644 invoice.exe.\r\n",
-            "begin 644 \r\n#35H*\r\nend\r\n",
-            "begin 644 my invoice\r\n\r\n#35H*\r\n",
-        ] {
-            let raw = format!("From: a@b.c\r\nContent-Type: text/plain\r\n\r\nhi\r\n{body}");
-            let (n, _, _) = run(raw.as_bytes(), &Options::default());
-            assert_eq!(n.len(), 1, "{body:?}");
-        }
-        // Each block closes at its end line; text after it stays.
-        let raw = b"From: a@b.c\r\nContent-Type: text/plain\r\n\r\nbegin 644 a.exe\r\n#35H*\r\nend\r\nmiddle\r\nbegin 644 b.exe\r\n#35H*\r\n  closing line\r\nafter\r\n";
-        let (n, _, out) = run(raw, &Options::default());
-        assert_eq!(n, ["a.exe", "b.exe"]);
-        assert!(out.contains("middle") && out.contains("after") && !out.contains("closing"));
-    }
-
-    #[test]
-    fn yenc_binhex_thunderbird_variants_are_extracted() {
-        for body in [
-            "=ybegin size=2 name=evil.exe\r\nxx\r\n=yend size=2\r\n",
-            "=ybegin line=128 name=evil.exe\r\nxx\r\n=yend size=2\r\n",
-            "=ybegin line=128 size=2 name=\r\nxx\r\n=yend size=2\r\n",
-            "=ybegin part=1 line=128 size=2 name=evil.exe\r\nxx\r\n",
-            "(This file must be converted with BinHex 4.0)\r\n\r\n:abc:\r\n",
-            "(This file must be converted with BinHex 5.0)\r\n:abc:\r\n",
-        ] {
-            let raw = format!("From: a@b.c\r\nContent-Type: text/plain\r\n\r\nhi\r\n{body}");
-            let (n, _, out) = run(raw.as_bytes(), &Options::default());
-            assert_eq!(n.len(), 1, "{body:?}");
-            assert!(!out.contains("xx") && !out.contains(":abc:"), "{body:?}");
-            let dlp = crate::mimeproc::parse(raw.as_bytes()).unwrap();
-            assert!(
-                dlp.uninspectable.iter().any(|u| u.contains("yEnc/BinHex")),
-                "{body:?}: {:?}",
-                dlp.uninspectable
-            );
-        }
-    }
-
-    #[test]
-    fn prose_mentioning_begin_is_not_uuencode() {
-        for body in [
-            "We begin 644 tests tomorrow.\r\nThe end\r\n",
-            "begin 644 lines of text\r\nThis is just prose.\r\nend\r\n",
-            "begin 644 lines of text\r\n\r\nand more prose\r\n",
-            "begin 12 things to do\r\nfirst\r\n",
-            "begin 644\r\n",
-            "beginning 644 x\r\n",
-            "=ybegin of the story\r\n",
-            "Please note: (This file must be converted with BinHex 4.0)\r\n",
-        ] {
-            let raw = format!("From: a@b.c\r\nContent-Type: text/plain\r\n\r\n{body}");
-            let (n, _, out) = run(raw.as_bytes(), &Options::default());
-            assert!(n.is_empty(), "{body:?}: {n:?}");
-            assert_eq!(out.as_bytes(), raw.as_bytes(), "{body:?}");
-            let dlp = crate::mimeproc::parse(raw.as_bytes()).unwrap();
-            assert!(
-                dlp.attachments.is_empty() && dlp.uninspectable.is_empty(),
-                "{body:?}"
-            );
-        }
     }
 }
 
@@ -4569,149 +4517,448 @@ begin 644 evil.exe\r\n#35H*\r\n`\r\nend\r\n";
     }
 }
 
-/// Prose begin lines ("begin 0600 Monday.") are text, not uuencode.
+/// uuencode / yEnc / BinHex begin lines in kept text parts are defanged
+/// (indented), the body otherwise left as it is, and decoded copies
+/// extracted.
 #[cfg(test)]
-mod uu_prose_tests {
+mod defang_tests {
     use super::*;
 
-    fn exe(n: &str) -> bool {
-        n.to_ascii_lowercase().ends_with(".exe")
-    }
+    const EXE: &[u8] =
+        b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00\xb8 payload payload payload";
 
-    fn run(raw: &[u8], o: &Options) -> (Vec<Extracted>, String, String) {
-        let mut root = parse(raw);
-        let r = extract_with(&mut root, o, &exe).unwrap();
-        (
-            r.attachments,
-            r.skipped,
-            String::from_utf8_lossy(&root.to_bytes()).into_owned(),
-        )
-    }
-
-    /// Lines that read like prose, not like a uuencode header.
-    const PROSE: &[&str] = &[
-        "begin 0600 Monday.",
-        "begin 1000 sharp",
-        "  begin 644 report.txt",
-        " begin 644 evil.exe",
-        "\tbegin 644 evil.exe",
-        "begin 100644 evil.exe",
-        "begin 7 evil.exe",
-        "begin 2026 strong.",
-        "begin 1200 units/week, see v1.2 notes",
-        "begin 2025 with e.g. new hires",
-    ];
-
-    #[test]
-    fn prose_begin_lines_leave_the_body_alone() {
-        for line in PROSE {
-            let body = format!(
-                "Hi team,\r\n\r\nWe will\r\n{line}\r\nPlease review the plan.\r\n\r\n-- \r\nKim Minsu\r\nACME\r\n"
-            );
-            let raw = format!("From: a@b.c\r\nContent-Type: text/plain\r\n\r\n{body}");
-            let (n, s, out) = run(raw.as_bytes(), &Options::default());
-            assert!(n.is_empty() && s.is_empty(), "{line:?}");
-            assert_eq!(out.as_bytes(), raw.as_bytes(), "{line:?}");
-            let dlp = crate::mimeproc::parse(raw.as_bytes()).unwrap();
-            assert!(
-                dlp.attachments.is_empty() && dlp.uninspectable.is_empty(),
-                "{line:?}"
-            );
-            // A signed message carrying one stays signed and intact.
-            let sp = Options {
-                signed_passthrough: true,
-                ..Default::default()
-            };
-            let signed = format!("From: a@x\r\nContent-Type: multipart/signed; boundary=B; protocol=\"application/pgp-signature\"\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\n{body}--B\r\nContent-Type: application/pgp-signature; name=signature.asc\r\nContent-Disposition: attachment; filename=signature.asc\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\niQEz\r\n-----END PGP SIGNATURE-----\r\n--B--\r\n");
-            let (n, s, out) = run(signed.as_bytes(), &sp);
-            assert!(n.is_empty() && s == "signed", "{line:?}: {s}");
-            assert_eq!(out.as_bytes(), signed.as_bytes(), "{line:?}");
+    /// `data` uuencoded as "begin 644 `name`" (LF line endings).
+    fn uuencode(name: &str, data: &[u8]) -> String {
+        let enc = |v: u8| if v == 0 { '`' } else { (v + b' ') as char };
+        let mut s = format!("begin 644 {name}\n");
+        for chunk in data.chunks(45) {
+            s.push(enc(chunk.len() as u8));
+            let mut c = chunk.to_vec();
+            while c.len() % 3 != 0 {
+                c.push(0);
+            }
+            for t in c.chunks(3) {
+                s.push(enc(t[0] >> 2));
+                s.push(enc(((t[0] << 4) | (t[1] >> 4)) & 63));
+                s.push(enc(((t[1] << 2) | (t[2] >> 6)) & 63));
+                s.push(enc(t[2] & 63));
+            }
+            s.push('\n');
         }
+        s.push_str("`\nend\n");
+        s
     }
 
-    #[test]
-    fn begin_in_html_is_not_uuencode() {
-        for html in [
-            "<p><span>We will begin</span></p>\r\nbegin 2026 Q1.</span></p>\r\n<p>thanks</p>\r\n",
-            "<p>x</p>\r\nbegin 644 invoice.exe\r\n#35H*\r\n`\r\nend\r\n",
-        ] {
-            let raw = format!("From: a@b.c\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: text/html\r\n\r\n{html}--B--\r\n");
-            let (n, _, out) = run(raw.as_bytes(), &Options::default());
-            assert!(n.is_empty(), "{html:?}");
-            assert_eq!(out.as_bytes(), raw.as_bytes(), "{html:?}");
+    /// Every uuencoded character in ' '..'?' moved up by 64, to lowercase:
+    /// Thunderbird's DEC(c) = (c - ' ') & 077 decodes it the same.
+    fn lower_shift(block: &str) -> String {
+        block
+            .split_inclusive('\n')
+            .enumerate()
+            .map(|(i, l)| {
+                if i == 0 || l.starts_with("end") {
+                    return l.to_string();
+                }
+                l.chars()
+                    .map(|c| {
+                        if c > ' ' && c < '@' {
+                            ((c as u8) + 64) as char
+                        } else {
+                            c
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Variants Thunderbird still decodes.
+    fn variants(name: &str) -> Vec<(&'static str, String)> {
+        let b = uuencode(name, EXE);
+        let (first, rest) = b.split_once('\n').unwrap();
+        let (data1, rest2) = rest.split_once('\n').unwrap();
+        vec![
+            ("plain", b.clone()),
+            ("blank line", format!("{first}\n\n{rest}")),
+            ("zero-length", format!("{first}\n`\n{rest}")),
+            ("junk line", format!("{first}\n\n`\n\n{rest}")),
+            ("trailing", format!("{first}\n{data1} x\n{rest2}")),
+            ("no end", b.trim_end_matches("`\nend\n").to_string()),
+            ("lowercase", lower_shift(&b)),
+        ]
+    }
+
+    fn crlf(s: &str) -> String {
+        s.replace('\n', "\r\n")
+    }
+
+    /// `text` with " " in front of each line starting with one of `begins`.
+    fn defanged(text: &str, begins: &[&str]) -> String {
+        let mut t = format!("\n{text}");
+        for b in begins {
+            t = t.replace(&format!("\n{b}"), &format!("\n {b}"));
         }
+        t[1..].to_string()
+    }
+
+    /// Runs extract on `raw`: the result, the relayed message and the
+    /// decoded body of its first text/plain leaf.
+    fn run(raw: &str, o: &Options) -> (ExtractResult, String, String) {
+        let mut p = parse(raw.as_bytes());
+        let r = extract(&mut p, o).unwrap();
+        let out = String::from_utf8_lossy(&p.to_bytes()).to_string();
+        fn body(p: &Part) -> Option<String> {
+            if p.is_multipart() {
+                return p.children.iter().find_map(body);
+            }
+            (p.media_type().0 == "text/plain")
+                .then(|| String::from_utf8_lossy(&p.decode_body()).to_string())
+        }
+        let b = body(&p).unwrap_or_default();
+        (r, out, b)
     }
 
     #[test]
-    fn extensionless_file_with_data_lines_is_extracted() {
-        for (block, name) in [
-            ("begin 644 data\r\n#35H*\r\n`\r\nend\r\n", "data"),
-            ("begin 644 my file\r\n#35H*\r\n`\r\nend\r\n", "my file"),
-            // Trailing junk on the data line is ignored.
-            ("begin 644 my file\r\n#35H*x\r\n`\r\nend\r\n", "my file"),
-            // One junk line before the data.
-            ("begin 644 my file\r\nx\r\n#35H*\r\n`\r\nend\r\n", "my file"),
-            ("begin 0600 Monday.\r\n\r\n#35H*\r\nend\r\n", "Monday."),
+    fn defang_lines() {
+        for (input, want) in [
+            (
+                "hi\nbegin 644 a.exe\n#35H*\nend\n",
+                "hi\n begin 644 a.exe\n#35H*\nend\n",
+            ),
+            (
+                "begin 0600 Monday.\r\nok\r\n",
+                " begin 0600 Monday.\r\nok\r\n",
+            ),
+            ("begin\t644\tx\n", " begin\t644\tx\n"),
+            ("begin  0755 \n", " begin  0755 \n"),
+            ("a\rbegin 644 x\r\n", "a\r begin 644 x\r\n"),
+            (
+                "=ybegin line=128 size=2 name=a\nxx\n",
+                " =ybegin line=128 size=2 name=a\nxx\n",
+            ),
+            ("=ybegin of the story\n", " =ybegin of the story\n"),
+            (
+                "x\n(This file must be converted with BinHex 5.0)\n:a:\n",
+                "x\n (This file must be converted with BinHex 5.0)\n:a:\n",
+            ),
+            ("We begin 644 tests.\n", "We begin 644 tests.\n"),
+            (" begin 644 x\n", " begin 644 x\n"),
+            (
+                "begin 64 x\nbegin 77777 x\nbegin 644\nbeginning 644 x\nbegin 6448x\n",
+                "begin 64 x\nbegin 77777 x\nbegin 644\nbeginning 644 x\nbegin 6448x\n",
+            ),
+            ("=ybegin\n", "=ybegin\n"),
+            (
+                "see (This file must be converted with BinHex 4.0)\n",
+                "see (This file must be converted with BinHex 4.0)\n",
+            ),
         ] {
-            let raw = format!(
-                "From: a@b.c\r\nContent-Type: text/plain\r\n\r\nsee below\r\n{block}bye\r\n"
-            );
-            let (n, _, out) = run(raw.as_bytes(), &Options::default());
-            assert_eq!(n.len(), 1, "{block:?}");
-            assert_eq!(n[0].data, b"MZ\n", "{block:?}");
+            let got = defang_encoded_lines(input.as_bytes(), DEFANG_PREFIX);
+            let got_s = got
+                .as_ref()
+                .map(|(t, _)| String::from_utf8_lossy(t).to_string())
+                .unwrap_or_else(|| input.to_string());
+            assert_eq!(got_s, want, "{input:?}");
             assert_eq!(
-                n[0].filename,
-                crate::mimeproc::sanitize_filename(name),
-                "{block:?}"
+                has_encoded_line(input.as_bytes()),
+                input != want,
+                "{input:?}"
             );
-            assert!(!out.contains("#35H*") && out.contains("bye"), "{block:?}");
+            assert!(!has_encoded_line(got_s.as_bytes()), "{input:?}");
         }
     }
 
     #[test]
-    fn begin_line_alone_stops_at_prose() {
-        let raw = b"From: a@b.c\r\nContent-Type: text/plain\r\n\r\nhi\r\nbegin 644 invoice.exe\r\n`\r\nhello there, see you\r\n\r\n-- \r\nKim\r\n";
-        let (n, _, out) = run(raw, &Options::default());
-        assert_eq!(n.len(), 1);
-        assert_eq!(n[0].filename, "invoice.exe");
-        assert!(!out.contains("invoice.exe"), "{out}");
-        assert!(
-            out.contains("hello there, see you\r\n\r\n-- \r\nKim\r\n"),
-            "{out}"
+    fn defanged_body_is_otherwise_identical_and_reencoded() {
+        use base64::Engine;
+        let text = format!(
+            "Hello,\n\nsee below.\n\n{}bye\n",
+            uuencode("invoice.exe", EXE)
         );
+        let want = crlf(&defanged(&text, &["begin 644 invoice.exe"]));
+        for cte in ["", "7bit", "8bit", "quoted-printable", "base64"] {
+            let body = match cte {
+                "quoted-printable" => String::from_utf8(encode_qp(crlf(&text).as_bytes())).unwrap(),
+                "base64" => format!(
+                    "{}\r\n",
+                    base64::engine::general_purpose::STANDARD.encode(crlf(&text))
+                ),
+                _ => crlf(&text),
+            };
+            let mut hdr =
+                "From: a@b.c\r\nContent-Type: text/plain; charset=iso-8859-1\r\n".to_string();
+            if !cte.is_empty() {
+                hdr.push_str(&format!("Content-Transfer-Encoding: {cte}\r\n"));
+            }
+            let (r, out, got) = run(&format!("{hdr}\r\n{body}"), &Options::default());
+            assert_eq!(got, want, "{cte}");
+            if matches!(cte, "" | "7bit" | "8bit") {
+                assert!(out.ends_with(&format!("\r\n\r\n{want}")), "{cte}: {out}");
+            }
+            assert!(out.contains("charset=iso-8859-1"), "{cte}: {out}");
+            if !cte.is_empty() {
+                assert!(
+                    out.contains(&format!("Content-Transfer-Encoding: {cte}")),
+                    "{cte}: {out}"
+                );
+            }
+            assert_eq!(r.defanged, 1, "{cte}");
+            assert_eq!(r.attachments.len(), 1, "{cte}");
+            assert_eq!(r.attachments[0].filename, "invoice.exe");
+            assert_eq!(r.attachments[0].data, EXE);
+        }
+        // yEnc and BinHex.
+        // ASCII after encoding, so the test text stays a str.
+        const YDATA: &[u8] = b"0123456789:;<=>?@ABCDEF";
+        let mut y = String::from("=ybegin line=128 size=23 name=evil.exe\n");
+        for &c in YDATA {
+            let mut e = c.wrapping_add(42);
+            if matches!(e, 0 | b'\n' | b'\r' | b'=') {
+                y.push('=');
+                e = e.wrapping_add(64);
+            }
+            y.push(e as char);
+        }
+        y.push_str("\n=yend size=26\n");
+        for (block, begin, name) in [
+            (y.as_str(), "=ybegin ", "evil.exe"),
+            (
+                "(This file must be converted with BinHex 4.0)\n\n:$f*TEQKPH#jdCA0d,R0TG!:\n",
+                "(This file",
+                "attachment.hqx",
+            ),
+        ] {
+            let text = format!("see below\n{block}thanks\n");
+            let raw = format!(
+                "From: a@b.c\r\nContent-Type: text/plain\r\n\r\n{}",
+                crlf(&text)
+            );
+            let (r, _, got) = run(&raw, &Options::default());
+            assert_eq!(got, crlf(&defanged(&text, &[begin])), "{block:?}");
+            assert_eq!(r.attachments.len(), 1, "{block:?}");
+            assert_eq!(r.attachments[0].filename, name);
+        }
+        let (r, _, _) = run(
+            &format!(
+                "From: a@b.c\r\nContent-Type: text/plain\r\n\r\n{}",
+                crlf(&y)
+            ),
+            &Options::default(),
+        );
+        assert_eq!(r.attachments[0].data.as_slice(), YDATA);
+        // No Content-Type: text/plain. HTML: left alone.
+        let (r, _, got) = run(
+            "From: a@b.c\r\n\r\nsee\r\nbegin 644 evil.exe\r\n#35H*\r\nend\r\n",
+            &Options::default(),
+        );
+        assert_eq!(got, "see\r\n begin 644 evil.exe\r\n#35H*\r\nend\r\n");
+        assert_eq!(r.attachments.len(), 1);
+        let html = "From: a@b.c\r\nContent-Type: text/html\r\n\r\n<p>x</p>\r\nbegin 644 invoice.exe\r\n#35H*\r\nend\r\n";
+        let (r, out, _) = run(html, &Options::default());
+        assert_eq!(
+            (r.defanged, r.attachments.len(), out.as_str()),
+            (0, 0, html)
+        );
+        // format=flowed: two spaces, one of them space-stuffing.
+        let (_, _, got) = run(
+            "From: a@b.c\r\nContent-Type: text/plain; format=flowed\r\n\r\nbegin 644 a.exe\r\n#35H*\r\nend\r\n",
+            &Options::default(),
+        );
+        assert_eq!(got, "  begin 644 a.exe\r\n#35H*\r\nend\r\n");
+        // A re-encoded QP line never looks like a boundary.
+        let raw = "From: a@b.c\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nbegin 644 a.exe\r\n=2D-B--\r\n--B--\r\n";
+        let (_, out, got) = run(raw, &Options::default());
+        assert!(got.contains("\r\n--B--"), "{got:?}");
+        assert_eq!(parse(out.as_bytes()).children().len(), 1, "{out}");
     }
 
     #[test]
-    fn data_line_rule() {
-        for (t, ok) in [
-            ("#35H*", true),
-            ("#35H*abc", true),
-            ("#35H* x", true),
-            ("M35H*", false),
-            ("#35h*", false),
-            ("`", false),
-            ("x", false),
-            ("", false),
-            ("Monday.", false),
-            ("SHARP", false),
+    fn thunderbird_bypasses_are_defanged_and_extracted() {
+        for (raw_name, want) in [
+            ("invoice.exe .", "invoice.exe"),
+            ("invoice.exe. .", "invoice.exe"),
+            ("evil.exe .", "evil.exe"),
+            ("evil.html .", "evil.html"),
+            ("evil.exe . ", "evil.exe"),
+            ("x.library-ms", "x.library-ms"),
+            ("a.settingcontent-ms", "a.settingcontent-ms"),
+            ("Q4 report.url", "Q4 report.url"),
+            ("my file.xll", "my file.xll"),
+            ("my page.mht", "my page.mht"),
         ] {
-            assert_eq!(uu_data_line(t.as_bytes()), ok, "{t:?}");
+            for (v, block) in variants(raw_name) {
+                let text = format!("Hello,\n\n{block}\nbye\n");
+                let raw = format!(
+                    "From: a@b.c\r\nContent-Type: text/plain\r\n\r\n{}",
+                    crlf(&text)
+                );
+                let (r, _, got) = run(&raw, &Options::default());
+                assert_eq!(
+                    got,
+                    crlf(&defanged(&text, &["begin 644 "])),
+                    "{raw_name:?} {v}"
+                );
+                assert_eq!(r.attachments.len(), 1, "{raw_name:?} {v}");
+                assert_eq!(r.attachments[0].filename, want, "{raw_name:?} {v}");
+                assert!(r.attachments[0].data.starts_with(EXE), "{raw_name:?} {v}");
+            }
         }
-        for (n, ok) in [
-            ("invoice.exe", true),
-            ("invoice.exe.", true),
-            ("v1.2", true),
-            ("strong.", false),
-            ("Monday.", false),
-            ("Q1.</span></p>", false),
-            ("my invoice.exe", true),
-            ("see v1.2", false),
-            ("with e.g.", false),
-            ("a.toolongextension", false),
-            ("sharp", false),
-            ("", false),
+        // A NUL in the name (quoted-printable "=00") is dropped.
+        let qp = "From: a@b.c\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nsee\r\nbegin=20644 evil.exe=00\r\n#35H*\r\nend\r\n";
+        let (r, _, got) = run(qp, &Options::default());
+        assert!(got.contains("\r\n begin 644 evil.exe\0\r\n"), "{got:?}");
+        assert_eq!(r.attachments.len(), 1);
+        assert_eq!(r.attachments[0].filename, "evil.exe");
+    }
+
+    /// The copies get the configured blocked-extension verdict by their
+    /// cleaned names (the service applies it to the extracted filename).
+    #[test]
+    fn copies_carry_names_for_the_blocked_extension_gate() {
+        let set: std::collections::HashSet<String> = [
+            "exe",
+            "library-ms",
+            "xll",
+            "mht",
+            "settingcontent-ms",
+            "html",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        for (name, blocked) in [
+            ("evil.exe", true),
+            ("invoice.exe .", true),
+            ("evil.exe . ", true),
+            ("evil.html .", true),
+            ("x.library-ms", true),
+            ("my file.xll", true),
+            ("my page.mht", true),
+            ("a.settingcontent-ms", true),
+            ("Q4 report.url", false),
+            ("notes.txt", false),
         ] {
-            assert_eq!(uu_has_extension(n), ok, "{n:?}");
+            let raw =
+                format!("From: a@b.c\r\n\r\nsee\r\nbegin 644 {name}\r\n#35H*\r\n`\r\nend\r\n");
+            let (r, _, _) = run(&raw, &Options::default());
+            assert_eq!(r.attachments.len(), 1, "{name}");
+            assert_eq!(
+                crate::service::is_blocked_for_test(&set, &r.attachments[0].filename),
+                blocked,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn prose_begin_lines_only_indented() {
+        for (text, begin) in [
+            (
+                "Hi team,\n\nThe meeting will\nbegin 1400 sharp.\n------\nAgenda:\n1. Budget\n2. Hiring\n\n-- \nKim Minsu\n",
+                "begin 1400 sharp.",
+            ),
+            ("We will\nbegin 2026 strong.\nPlease review the plan.\n", "begin 2026 strong."),
+            ("Classes\nbegin 0600 Monday.\n", "begin 0600 Monday."),
+            ("Attached:\nbegin 2026 report.pdf\nThanks\n", "begin 2026 report.pdf"),
+        ] {
+            let raw = format!("From: a@b.c\r\nContent-Type: text/plain\r\n\r\n{}", crlf(text));
+            let (r, _, got) = run(&raw, &Options::default());
+            assert_eq!(got, crlf(&defanged(text, &[begin])), "{begin}");
+            assert_eq!(r.defanged, 1);
+            assert!(r.attachments.iter().all(|a| !a.data.is_empty()
+                && a.filename != OVERFLOW_NAME
+                && a.content_type == "application/octet-stream"));
+        }
+        for text in [
+            "We begin 644 tests tomorrow.\r\nThe end\r\n",
+            "  begin 644 x\r\n",
+            "begin 12 things\r\n",
+        ] {
+            let raw = format!("From: a@b.c\r\nContent-Type: text/plain\r\n\r\n{text}");
+            let (r, out, _) = run(&raw, &Options::default());
+            assert_eq!((r.defanged, r.attachments.len()), (0, 0));
+            assert_eq!(out, raw);
+        }
+    }
+
+    #[test]
+    fn signed_passthrough_refused_for_encoded_lines() {
+        let sp = Options {
+            signed_passthrough: true,
+            ..Default::default()
+        };
+        let signed = |body: &str| {
+            format!("From: a@x\r\nContent-Type: multipart/signed; boundary=B; protocol=\"application/pgp-signature\"\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\n{body}--B\r\nContent-Type: application/pgp-signature; name=signature.asc\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\niQEz\r\n-----END PGP SIGNATURE-----\r\n--B--\r\n")
+        };
+        assert_eq!(
+            run(&signed("hello\r\nWe begin 644 tests.\r\n"), &sp)
+                .0
+                .skipped,
+            "signed"
+        );
+        for line in [
+            "begin 644 evil.exe\r\n#35H*\r\nend",
+            "begin 0600 Monday.",
+            "=ybegin line=128 size=2 name=a.txt\r\nxx\r\n=yend",
+            "(This file must be converted with BinHex 4.0)\r\n:abc:",
+        ] {
+            let (r, out, got) = run(&signed(&format!("see\r\n{line}\r\n")), &sp);
+            assert_eq!(r.skipped, "", "{line}");
+            assert!(r.signature_removed && r.defanged == 1, "{line}");
+            let first = line.split("\r\n").next().unwrap();
+            assert!(got.contains(&format!("see\r\n {first}")), "{line}: {got:?}");
+            assert!(!out.contains("multipart/signed"), "{line}: {out}");
+        }
+    }
+
+    #[test]
+    fn copies_are_bounded() {
+        let mut body = String::new();
+        for _ in 0..MAX_ATTACHMENTS + 10 {
+            body.push_str("begin 644 a.exe\r\n#35H*\r\nend\r\n");
+        }
+        let raw = format!("From: a@x\r\nContent-Type: text/plain\r\n\r\n{body}");
+        let (r, _, got) = run(&raw, &Options::default());
+        assert_eq!(r.defanged, MAX_ATTACHMENTS + 10);
+        assert!(!got.contains("\r\nbegin"));
+        assert_eq!(r.attachments.len(), MAX_ATTACHMENTS);
+        assert_eq!(r.attachments.last().unwrap().filename, OVERFLOW_NAME);
+        // Shared with MIME entities.
+        let mut mp = String::from("From: a@x\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n");
+        for _ in 0..MAX_PARTS {
+            mp.push_str(&format!(
+                "--B\r\nContent-Type: text/plain\r\n\r\n{}\r\n",
+                "begin 644 a.exe\r\n#35H*\r\nend"
+            ));
+        }
+        mp.push_str("--B--\r\n");
+        let (r, _, _) = run(&mp, &Options::default());
+        assert!(r.attachments.len() <= MAX_ATTACHMENTS);
+    }
+
+    #[test]
+    fn decoding_is_thunderbird_lenient() {
+        let (b, _) = encoded_blocks(lower_shift(&uuencode("a.exe", EXE)).as_bytes(), 10);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].data, EXE);
+        let (b, _) = encoded_blocks(
+            b"begin 644 a.exe\n#35H*\nend\ntext\nbegin 644 b.exe\n\ncsuHj\nend\n",
+            10,
+        );
+        assert_eq!(b.len(), 2);
+        assert_eq!(
+            (b[1].name.as_str(), b[1].data.as_slice()),
+            ("b.exe", &b"MZ\n"[..])
+        );
+        for begin in [
+            "=ybegin line=128 size=2 name=a",
+            "=ybegin size=2 name=a",
+            "=ybegin part=1 name=a",
+            "=ybegin line=128",
+        ] {
+            let (b, _) = encoded_blocks(format!("{begin}\nwx\n=yend\n").as_bytes(), 10);
+            assert_eq!(b.len(), 1, "{begin}");
+            assert_eq!(b[0].data, b"MN", "{begin}");
         }
     }
 }

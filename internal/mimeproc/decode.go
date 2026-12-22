@@ -39,8 +39,8 @@ func (p *Part) DecodeBody() []byte {
 	case "x-uuencode", "x-uue", "uuencode", "x-uu":
 		// The first uuencoded file (its name is in Filename); a body with
 		// no "begin" line is left as it is.
-		if fs := uuFiles(p.Body, 1); len(fs) > 0 {
-			return fs[0].Data
+		if f, ok := firstUU(p.Body); ok {
+			return f.Data
 		}
 		return p.Body
 	default:
@@ -558,7 +558,10 @@ func SanitizeFilename(name string) string {
 	name = strings.ReplaceAll(name, "\\", "/")
 	name = path.Base(name)
 	name = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || r == '"' || r == '/' || r == 0x202E || r == 0x202D {
+		// Control (NULs included, e.g. a QP "=00") and format characters
+		// (bidi controls, zero-width characters) are invisible or cut the
+		// name short in some consumer.
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '"' || r == '/' {
 			return -1
 		}
 		return r
@@ -569,7 +572,13 @@ func SanitizeFilename(name string) string {
 	// save, so "evil.exe." becomes "evil.exe". Normalizing here means every
 	// consumer (storage, banner, analyzer, download Content-Disposition, the
 	// blocked-extension gate) sees the name the OS will actually resolve.
-	name = strings.TrimRight(name, ". ")
+	for {
+		t := strings.TrimRight(strings.TrimSpace(name), ". ")
+		if t == name {
+			break
+		}
+		name = t
+	}
 	if name == "" || name == "." {
 		return ""
 	}

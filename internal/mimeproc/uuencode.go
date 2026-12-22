@@ -5,14 +5,48 @@ import (
 	"strings"
 )
 
-// EncodedFile is a file embedded in text with uuencode or yEnc.
+// Thunderbird (mimeunty.cpp) shows a uuencode, yEnc or BinHex block in a
+// text/plain body as an attachment, starting at a line it recognises by
+// its first characters alone. Guessing which of those lines are "real" is
+// a losing game (its decoder accepts any characters, so no data-line test
+// tells a file from text), so the gateway does not guess:
+//
+//   - every such line in a text part that stays in the message is
+//     defanged (DefangEncodedLines): DefangPrefix goes in front of it, so
+//     it no longer starts at column 0 and Thunderbird shows plain text;
+//   - a copy of every block, decoded as leniently as Thunderbird decodes
+//     it (EncodedFiles), is quarantined like any attachment, so a real
+//     file still reaches the portal and the analyzer;
+//   - outbound DLP scans the text as it is and the decoded copies.
+
+// EncodedKind is the encoding of an embedded file.
+type EncodedKind int
+
+const (
+	EncodedUU EncodedKind = iota + 1
+	EncodedYEnc
+	EncodedBinHex
+)
+
+// EncodedFile is a file embedded in text with uuencode, yEnc or BinHex.
 type EncodedFile struct {
+	Kind EncodedKind
 	Name string // as on the "begin" / "=ybegin" line (raw, unsanitised)
+	// Data is the decoded file (uuencode, yEnc) or, for BinHex, which is
+	// not decoded here, the block's text from its marker line on.
 	Data []byte
 }
 
-// MaxEncodedFiles bounds the embedded files EncodedFiles returns.
+// MaxEncodedFiles bounds the embedded files decoded per text (and, inbound,
+// per message).
 const MaxEncodedFiles = 64
+
+// DefangPrefix is put in front of every line Thunderbird would open an
+// attachment at (see DefangEncodedLines): one space, the smallest change
+// that moves "begin", "=ybegin " or the BinHex marker off column 0. A
+// format=flowed part gets two, as RFC 3676 readers remove one
+// (space-stuffing).
+const DefangPrefix = " "
 
 // isUUTransferEncoding reports a uuencode Content-Transfer-Encoding.
 func isUUTransferEncoding(p *Part) bool {
@@ -29,38 +63,54 @@ func (p *Part) uuTransferName() string {
 	if !isUUTransferEncoding(p) {
 		return ""
 	}
-	if fs := uuFiles(p.Body, 1); len(fs) > 0 {
-		return fs[0].Name
+	if f, ok := firstUU(p.Body); ok {
+		return f.Name
 	}
 	return ""
 }
 
-// lineIter yields the lines of a byte slice without their line endings.
-type lineIter struct{ b []byte }
-
-func (it *lineIter) next() ([]byte, bool) {
-	if len(it.b) == 0 {
-		return nil, false
+// firstUU is the first uuencoded file in b.
+func firstUU(b []byte) (EncodedFile, bool) {
+	fs, _ := encodedBlocks(b, MaxEncodedFiles)
+	for _, f := range fs {
+		if f.Kind == EncodedUU {
+			return f, true
+		}
 	}
-	line := it.b
-	if i := bytes.IndexByte(it.b, '\n'); i >= 0 {
-		line, it.b = it.b[:i], it.b[i+1:]
-	} else {
-		it.b = nil
-	}
-	return bytes.TrimRight(line, "\r"), true
+	return EncodedFile{}, false
 }
 
-// uuBegin parses a uuencode "begin MODE NAME" line as Thunderbird does
+// forEachLine calls f with every line of b (without its line ending) and
+// the offset it starts at, until f returns false. Lines end at LF, CRLF or
+// a bare CR, as in Thunderbird's line buffer (mimebuf.cpp).
+func forEachLine(b []byte, f func(line []byte, start int) bool) {
+	for i := 0; i < len(b); {
+		j := i
+		for j < len(b) && b[j] != '\n' && b[j] != '\r' {
+			j++
+		}
+		next := j
+		if j < len(b) {
+			next = j + 1
+			if b[j] == '\r' && next < len(b) && b[next] == '\n' {
+				next++
+			}
+		}
+		if !f(b[i:j], i) {
+			return
+		}
+		i = next
+	}
+}
+
+// uuBegin parses a uuencode begin line, at least as broadly as Thunderbird
 // (mimeunty.cpp MimeUntypedText_uu_begin_line_p): at column 0, "begin",
-// spaces or tabs, three or four octal digits, a space or tab and the name.
-// ext reports a name with a file extension (see uuHasExtension); any other
-// name, an empty one included, only counts with a data line after it (see
-// uuFiles).
-func uuBegin(line []byte) (name string, ext, ok bool) {
+// spaces or tabs, three or four octal digits, a space or tab and anything
+// (the name, possibly empty).
+func uuBegin(line []byte) (name string, ok bool) {
 	rest, found := bytes.CutPrefix(line, []byte("begin"))
 	if !found || len(rest) == 0 || (rest[0] != ' ' && rest[0] != '\t') {
-		return "", false, false
+		return "", false
 	}
 	rest = bytes.TrimLeft(rest, " \t")
 	n := 0
@@ -68,100 +118,89 @@ func uuBegin(line []byte) (name string, ext, ok bool) {
 		n++
 	}
 	if n < 3 || n > 4 || n == len(rest) || (rest[n] != ' ' && rest[n] != '\t') {
-		return "", false, false
+		return "", false
 	}
-	name = strings.TrimSpace(string(rest[n+1:]))
-	return name, uuHasExtension(name), true
+	return strings.TrimSpace(string(rest[n+1:])), true
 }
 
-// uuHasExtension reports a begin-line name with a file extension: one
-// token (no whitespace) whose part after the last dot is 1 to 10 letters or
-// digits, trailing dots ignored (Windows drops them: "invoice.exe." is
-// invoice.exe). Prose such as "strong." or "with e.g. new hires" has none.
-func uuHasExtension(name string) bool {
-	name = strings.TrimRight(name, ".")
-	i := strings.LastIndexByte(name, '.')
-	if i < 0 || len(name)-i-1 < 1 || len(name)-i-1 > 10 {
+// yBegin parses a yEnc begin line: any line starting with "=ybegin "
+// (Thunderbird also wants line=, size= and name=). The name is what
+// follows "name=", or "".
+func yBegin(line []byte) (name string, ok bool) {
+	if !bytes.HasPrefix(line, []byte("=ybegin ")) {
+		return "", false
+	}
+	i := bytes.Index(line, []byte(" name="))
+	if i < 0 {
+		return "", true
+	}
+	return strings.TrimSpace(string(line[i+len(" name="):])), true
+}
+
+// binHexMarker is the line Thunderbird opens a BinHex attachment at
+// (mimeunty.cpp BINHEX_MAGIC, there "... BinHex 4.0)"; any version here).
+var binHexMarker = []byte("(This file must be converted with BinHex")
+
+// encodedBegin reports a line Thunderbird would open an attachment at, and
+// the name it gives.
+func encodedBegin(line []byte) (EncodedKind, string) {
+	if name, ok := uuBegin(line); ok {
+		return EncodedUU, name
+	}
+	if name, ok := yBegin(line); ok {
+		return EncodedYEnc, name
+	}
+	if bytes.HasPrefix(line, binHexMarker) {
+		return EncodedBinHex, ""
+	}
+	return 0, ""
+}
+
+// mayHaveEncodedLine is a cheap pre-check for encodedBegin on any line of b.
+func mayHaveEncodedLine(b []byte) bool {
+	return bytes.Contains(b, []byte("begin")) || bytes.Contains(b, binHexMarker)
+}
+
+// HasEncodedLine reports a line in b at which Thunderbird would open a
+// uuencode, yEnc or BinHex attachment (see encodedBegin).
+func HasEncodedLine(b []byte) bool {
+	if !mayHaveEncodedLine(b) {
 		return false
 	}
-	ext := name[i+1:]
-	for _, c := range []byte(ext) {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
-			return false
-		}
-	}
-	// A single-token name with any extension, or a name with spaces
-	// ("my invoice.exe") whose extension is a risky/document type; prose
-	// like "with e.g." or "see v1.2" stays text.
-	return !strings.ContainsAny(name, " \t\r\n\v\f") || uuRiskyExts[strings.ToLower(ext)]
+	found := false
+	forEachLine(b, func(line []byte, _ int) bool {
+		k, _ := encodedBegin(line)
+		found = k != 0
+		return !found
+	})
+	return found
 }
 
-var uuRiskyExts = map[string]bool{}
-
-func init() {
-	for _, e := range []string{"exe", "scr", "com", "pif", "bat", "cmd", "js", "jse", "vbs", "vbe", "wsf", "wsh", "hta", "lnk", "msi", "msp", "jar", "ps1", "psm1", "reg", "cpl", "dll", "html", "htm", "xhtml", "svg", "pdf", "doc", "docx", "docm", "xls", "xlsx", "xlsm", "ppt", "pptx", "pptm", "rtf", "zip", "rar", "7z", "gz", "tar", "iso", "img", "vhd", "one", "chm", "apk", "dmg", "app", "sh"} {
-		uuRiskyExts[e] = true
+// DefangEncodedLines returns b with prefix inserted in front of every line
+// at which Thunderbird would open a uuencode, yEnc or BinHex attachment,
+// and how many lines it changed. Nothing else changes. Linear in len(b).
+func DefangEncodedLines(b []byte, prefix string) ([]byte, int) {
+	if !mayHaveEncodedLine(b) {
+		return b, 0
 	}
-}
-
-// uuDataLine reports a line that looks like uuencoded data: a length
-// character in ' '..'`' for 1 to 45 bytes, a line long enough to hold them,
-// and the characters that encode them (the first 1 + 4*ceil(n/3)) all in
-// ' '..'`', so no lowercase letters. Characters beyond them are ignored,
-// as decoders do.
-func uuDataLine(line []byte) bool {
-	if len(line) == 0 || line[0] < ' ' || line[0] > '`' {
-		return false
-	}
-	n := int((line[0] - ' ') & 0x3f)
-	if n == 0 || n > 45 {
-		return false
-	}
-	if len(line) < 1+(n*4+2)/3 {
-		return false
-	}
-	full := min(1+(n+2)/3*4, len(line))
-	for _, c := range line[:full] {
-		if c < ' ' || c > '`' {
-			return false
+	var out []byte
+	last, n := 0, 0
+	forEachLine(b, func(line []byte, start int) bool {
+		if k, _ := encodedBegin(line); k != 0 {
+			if out == nil {
+				out = make([]byte, 0, len(b)+16)
+			}
+			out = append(out, b[last:start]...)
+			out = append(out, prefix...)
+			last = start
+			n++
 		}
+		return true
+	})
+	if n == 0 {
+		return b, 0
 	}
-	return true
-}
-
-// uuDataFollows reports whether one of the next three non-blank lines of
-// it looks like uuencoded data (see uuDataLine). it is not advanced.
-func uuDataFollows(it lineIter) bool {
-	for seen := 0; seen < 3; {
-		line, ok := it.next()
-		if !ok {
-			return false
-		}
-		if len(line) == 0 {
-			continue
-		}
-		if uuDataLine(line) {
-			return true
-		}
-		seen++
-	}
-	return false
-}
-
-// uuProseLine reports a line that is clearly prose, not uuencoded data:
-// lowercase letters and a space between two words.
-func uuProseLine(line []byte) bool {
-	letter := func(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
-	lower, words := false, false
-	for i, c := range line {
-		if c >= 'a' && c <= 'z' {
-			lower = true
-		}
-		if c == ' ' && i > 0 && i+1 < len(line) && letter(line[i-1]) && letter(line[i+1]) {
-			words = true
-		}
-	}
-	return lower && words
+	return append(out, b[last:]...), n
 }
 
 // uuEndLine reports a line that closes a uuencoded attachment in
@@ -177,7 +216,8 @@ func uuEndLine(line []byte) bool {
 // uuDecodeLine appends the bytes of one uuencoded line to dst, as
 // Thunderbird's decoder does (mimeenc.cpp mime_decode_uue_buffer): the
 // length character says how many bytes (capped at what the line holds),
-// characters beyond them are ignored, nothing is range-checked, and blank
+// characters beyond them are ignored, nothing is range-checked (DEC(c) =
+// (c - ' ') & 077, so lowercase-shifted data decodes the same), and blank
 // and zero-length lines add nothing.
 func uuDecodeLine(dst, line []byte) []byte {
 	if len(line) == 0 {
@@ -205,132 +245,95 @@ func uuDecodeLine(dst, line []byte) []byte {
 	return dst
 }
 
-// uuFiles decodes up to max uuencoded files in b. As in Thunderbird, a
-// block opens at a begin line (see uuBegin): a name with a file extension
-// needs nothing more, any other name a data line among the next three
-// non-blank lines (see uuDataFollows), so prose such as "begin 0600
-// Monday." is text. A block runs to an end line (see uuEndLine), the next
-// begin line or the end of b; one opened by its begin line alone (no data
-// line follows) also stops before the first prose line (see uuProseLine).
-// Its lines are decoded leniently (see uuDecodeLine). A file may be empty.
-// Linear in len(b).
-func uuFiles(b []byte, max int) []EncodedFile {
-	var out []EncodedFile
-	if max <= 0 {
-		return nil
-	}
-	it := &lineIter{b: b}
-	var cur *EncodedFile
-	weak := false // cur was opened by its begin line alone
-	for {
-		line, ok := it.next()
-		if !ok {
-			break
+// yDecodeLine appends the bytes of one yEnc data line to dst.
+func yDecodeLine(dst, line []byte) []byte {
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if c == '=' && i+1 < len(line) {
+			i++
+			c = line[i] - 64
 		}
-		if name, ext, ok := uuBegin(line); ok {
-			if data := uuDataFollows(*it); ext || data {
-				if cur != nil {
-					if out = append(out, *cur); len(out) >= max {
-						return out
-					}
-				}
-				cur, weak = &EncodedFile{Name: name}, !data
-				continue
+		dst = append(dst, c-42)
+	}
+	return dst
+}
+
+// encodedBlocks decodes up to max embedded files in b, without any guess
+// about whether a block is real: a block opens at every line encodedBegin
+// recognises and runs to the line that closes it in Thunderbird (uuencode:
+// see uuEndLine; yEnc: "=yend"; BinHex: the second ':'), the next begin
+// line or the end of b. Lines are decoded leniently (see uuDecodeLine).
+// A file may be empty. more is the offset of the first begin line beyond
+// max, or -1. Linear in len(b).
+func encodedBlocks(b []byte, max int) (out []EncodedFile, more int) {
+	more = -1
+	if !mayHaveEncodedLine(b) {
+		return nil, more
+	}
+	var cur *EncodedFile
+	colon := false // BinHex: the opening ':' was seen
+	flush := func() {
+		if cur != nil {
+			out = append(out, *cur)
+			cur = nil
+		}
+	}
+	forEachLine(b, func(line []byte, start int) bool {
+		if k, name := encodedBegin(line); k != 0 {
+			flush()
+			if len(out) >= max {
+				more = start
+				return false
 			}
+			cur, colon = &EncodedFile{Kind: k, Name: name}, false
+			if k == EncodedBinHex {
+				cur.Data = append(append(cur.Data, line...), '\n')
+			}
+			return true
 		}
 		if cur == nil {
-			continue
+			return true
 		}
-		if prose := weak && uuProseLine(line); prose || uuEndLine(line) {
-			if !prose && string(line) != "end" {
-				// Thunderbird hands the closing line to the decoder too.
-				cur.Data = uuDecodeLine(cur.Data, line)
-			}
-			if out = append(out, *cur); len(out) >= max {
-				return out
-			}
-			cur = nil
-			continue
-		}
-		cur.Data = uuDecodeLine(cur.Data, line)
-	}
-	if cur != nil {
-		out = append(out, *cur)
-	}
-	return out
-}
-
-// yBegin parses a yEnc "=ybegin" line. Thunderbird needs "=ybegin line=N
-// size=N name=NAME"; any "=ybegin " line with a name= (possibly empty)
-// counts here, so the check is at least as broad.
-func yBegin(line []byte) (name string, ok bool) {
-	if !bytes.HasPrefix(line, []byte("=ybegin ")) {
-		return "", false
-	}
-	i := bytes.Index(line, []byte(" name="))
-	if i >= 0 {
-		i++
-	} else if i = bytes.Index(line, []byte("name=")); i < 0 {
-		return "", false
-	}
-	return strings.TrimSpace(string(line[i+len("name="):])), true
-}
-
-// yEncFiles decodes up to max yEnc files in b: from a "=ybegin" line to
-// "=yend", the next "=ybegin" line or the end of b, "=ypart" lines
-// skipped. A file may be empty.
-func yEncFiles(b []byte, max int) []EncodedFile {
-	var out []EncodedFile
-	if max <= 0 {
-		return nil
-	}
-	it := &lineIter{b: b}
-	var cur *EncodedFile
-	for {
-		line, ok := it.next()
-		if !ok {
-			break
-		}
-		if name, ok := yBegin(line); ok {
-			if cur != nil {
-				if out = append(out, *cur); len(out) >= max {
-					return out
+		switch cur.Kind {
+		case EncodedUU:
+			if uuEndLine(line) {
+				if string(line) != "end" {
+					// Thunderbird hands the closing line to the decoder too.
+					cur.Data = uuDecodeLine(cur.Data, line)
 				}
+				flush()
+				return true
 			}
-			cur = &EncodedFile{Name: name}
-			continue
-		}
-		if cur == nil {
-			continue
-		}
-		switch {
-		case bytes.HasPrefix(line, []byte("=yend")):
-			if out = append(out, *cur); len(out) >= max {
-				return out
+			cur.Data = uuDecodeLine(cur.Data, line)
+		case EncodedYEnc:
+			switch {
+			case bytes.HasPrefix(line, []byte("=yend")):
+				flush()
+			case bytes.HasPrefix(line, []byte("=ypart ")):
+			default:
+				cur.Data = yDecodeLine(cur.Data, line)
 			}
-			cur = nil
-			continue
-		case bytes.HasPrefix(line, []byte("=ypart ")):
-			continue
-		}
-		for i := 0; i < len(line); i++ {
-			c := line[i]
-			if c == '=' && i+1 < len(line) {
-				i++
-				c = line[i] - 64
+		case EncodedBinHex:
+			cur.Data = append(append(cur.Data, line...), '\n')
+			rest := line
+			if !colon {
+				i := bytes.IndexByte(line, ':')
+				if i < 0 {
+					return true
+				}
+				colon, rest = true, line[i+1:]
 			}
-			cur.Data = append(cur.Data, c-42)
+			if bytes.IndexByte(rest, ':') >= 0 {
+				flush()
+			}
 		}
+		return true
+	})
+	if more < 0 {
+		flush()
 	}
-	if cur != nil {
-		out = append(out, *cur)
-	}
-	return out
+	return out, more
 }
-
-// binHexMarker is the line Thunderbird opens a BinHex attachment at
-// (mimeunty.cpp BINHEX_MAGIC, there "... BinHex 4.0)"; any version here).
-var binHexMarker = []byte("(This file must be converted with BinHex")
 
 // HasBinHex reports a BinHex 4.0 block in text b: a line starting with
 // "(This file must be converted with BinHex". Thunderbird shows what
@@ -339,39 +342,18 @@ func HasBinHex(b []byte) bool {
 	if !bytes.Contains(b, binHexMarker) {
 		return false
 	}
-	it := &lineIter{b: b}
-	for {
-		line, ok := it.next()
-		if !ok {
-			return false
-		}
-		if bytes.HasPrefix(line, binHexMarker) {
-			return true
-		}
-	}
+	found := false
+	forEachLine(b, func(line []byte, _ int) bool {
+		found = bytes.HasPrefix(line, binHexMarker)
+		return !found
+	})
+	return found
 }
 
-// EncodedFiles returns the uuencoded and yEnc files embedded in text b
-// (at most MaxEncodedFiles). Mail clients such as Thunderbird show such
-// blocks in a text/plain body as attachments. Linear in len(b). BinHex
-// blocks are not decoded (see HasBinHex).
+// EncodedFiles returns the uuencoded, yEnc and BinHex blocks embedded in
+// text b (at most MaxEncodedFiles), decoded as leniently as Thunderbird
+// decodes them (see encodedBlocks). Linear in len(b).
 func EncodedFiles(b []byte) []EncodedFile {
-	out := uuFiles(b, MaxEncodedFiles)
-	return append(out, yEncFiles(b, MaxEncodedFiles-len(out))...)
-}
-
-// HasEncodedFile reports whether text b embeds a uuencoded, yEnc or BinHex
-// file the way Thunderbird recognises one: by its begin line alone (see
-// uuBegin, yBegin, HasBinHex). Ordinary text that merely mentions "begin"
-// is not one: the line must start with "begin", three or four octal digits
-// and a name, and a name without a file extension ("begin 0600 Monday.",
-// "begin 644 lines of text") needs a uuencoded data line after it.
-func HasEncodedFile(b []byte) bool {
-	if bytes.Contains(b, []byte("=ybegin ")) && len(yEncFiles(b, 1)) > 0 {
-		return true
-	}
-	if HasBinHex(b) {
-		return true
-	}
-	return bytes.Contains(b, []byte("begin")) && len(uuFiles(b, 1)) > 0
+	out, _ := encodedBlocks(b, MaxEncodedFiles)
+	return out
 }

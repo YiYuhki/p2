@@ -616,16 +616,37 @@ func (x *extractor) text(loc, name, mt string, params map[string]string, data []
 		x.problem(loc, "BinHex로 인코딩된 파일이 포함되어 검사할 수 없음")
 	}
 	for _, f := range mimeproc.EncodedFiles(data) {
+		if f.Kind == mimeproc.EncodedBinHex {
+			continue // reported above; its text is part of t
+		}
 		if x.exhausted(loc) || !x.charge(loc, int64(len(f.Data))) {
 			return
 		}
 		fname := mimeproc.SanitizeFilename(f.Name)
+		if decodedIsText(f.Data) {
+			// Too short to be a file, or text: scanned as text, never
+			// reported as uninspectable (a prose "begin" line decodes to
+			// a few junk bytes).
+			x.add(loc+" > "+fname, decodeText(f.Data))
+			continue
+		}
 		if depth+1 >= x.lim.MaxDepth {
 			x.tooDeep(loc + " > " + fname)
 			return
 		}
 		x.file(loc+" > "+fname, fname, f.Data, depth+1)
 	}
+}
+
+// minEncodedFileBytes is the size from which a decoded uuencode / yEnc
+// block that is not text is inspected as a file (and may be reported as
+// uninspectable); anything shorter, or text, is scanned as text.
+const minEncodedFileBytes = 16
+
+// decodedIsText reports a decoded embedded block to scan as text (see
+// minEncodedFileBytes).
+func decodedIsText(b []byte) bool {
+	return len(b) < minEncodedFileBytes || isTextLike("", b)
 }
 
 // ---- ZIP: plain archives and OOXML / HWPX / ODF documents ----

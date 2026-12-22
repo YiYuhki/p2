@@ -805,17 +805,25 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 			bodyN++
 			rep.Findings = append(rep.Findings, s.ScanText(prefix+"본문", text)...)
 			notePGPBlocks(rep, prefix+"본문", []byte(text))
-			if s.opts.ScanAttachments {
-				// uuencoded / yEnc files in the text: clients such as
-				// Thunderbird show them as attachments.
-				for _, f := range mimeproc.EncodedFiles(body) {
-					fname := mimeproc.SanitizeFilename(f.Name)
-					s.scanFile(rep, st, prefix+"본문 내장 첨부 "+fname, fname, "", nil, f.Data)
+			// uuencoded / yEnc files in the text, decoded as leniently as
+			// Thunderbird decodes them (clients show them as
+			// attachments): text (or a few bytes) is scanned as text,
+			// anything else as a file.
+			for _, f := range mimeproc.EncodedFiles(body) {
+				if f.Kind == mimeproc.EncodedBinHex {
+					continue
 				}
-				if mimeproc.HasBinHex(body) {
-					// Shown as an attachment by Thunderbird, not decoded here.
-					rep.Uninspectable = append(rep.Uninspectable, prefix+"본문: BinHex로 인코딩된 파일이 포함되어 검사할 수 없음")
+				fname := mimeproc.SanitizeFilename(f.Name)
+				loc := prefix + "본문 내장 첨부 " + fname
+				if decodedIsText(f.Data) {
+					rep.Findings = append(rep.Findings, s.ScanText(loc, decodeText(f.Data))...)
+				} else if s.opts.ScanAttachments {
+					s.scanFile(rep, st, loc, fname, "", nil, f.Data)
 				}
+			}
+			if s.opts.ScanAttachments && mimeproc.HasBinHex(body) {
+				// Shown as an attachment by Thunderbird, not decoded here.
+				rep.Uninspectable = append(rep.Uninspectable, prefix+"본문: BinHex로 인코딩된 파일이 포함되어 검사할 수 없음")
 			}
 		case strings.HasPrefix(mt, "message/") && isMessageData(p.DecodeBody()):
 			if !s.opts.ScanAttachments {

@@ -3045,19 +3045,34 @@ mod r2_tests {
             let body = format!("Content-Type: text/plain\r\n\r\nsee\r\n{block}");
             assert_rrn(label, body.as_bytes());
         }
-        for body in [
-            "=ybegin size=18 name=a.txt\r\nxx\r\n=yend size=18\r\n",
-            "=ybegin line=128 name=a.txt\r\nxx\r\n=yend size=18\r\n",
-            "(This file must be converted with BinHex 4.0)\r\n:abc:\r\n",
-        ] {
-            let raw = format!("Content-Type: text/plain\r\n\r\nsee\r\n{body}");
-            let r = s().scan_message(raw.as_bytes());
-            assert!(
-                r.uninspectable.iter().any(|u| u.contains("yEnc/BinHex")),
-                "{body:?}: {:?}",
-                r.uninspectable
-            );
+        // yEnc is decoded (any "=ybegin " line, no line=/size= needed);
+        // BinHex is reported as uninspectable.
+        let mut y = String::new();
+        for &c in b"rrn 900101-1234567" {
+            let mut e = c.wrapping_add(42);
+            if matches!(e, 0 | b'\n' | b'\r' | b'=') {
+                y.push('=');
+                e = e.wrapping_add(64);
+            }
+            y.push(e as char);
         }
+        for begin in [
+            "=ybegin size=18 name=a.txt",
+            "=ybegin line=128 name=a.txt",
+            "=ybegin line=128",
+        ] {
+            let raw = format!(
+                "Content-Type: text/plain\r\n\r\nsee\r\n{begin}\r\n{y}\r\n=yend size=18\r\n"
+            );
+            assert_rrn(begin, raw.as_bytes());
+        }
+        let raw = "Content-Type: text/plain\r\n\r\nsee\r\n(This file must be converted with BinHex 4.0)\r\n:abc:\r\n";
+        let r = s().scan_message(raw.as_bytes());
+        assert!(
+            r.uninspectable.iter().any(|u| u.contains("BinHex")),
+            "{:?}",
+            r.uninspectable
+        );
         // Prose: the text is scanned as text.
         assert_rrn(
             "prose",
@@ -3091,6 +3106,70 @@ mod r2_tests {
             "html",
             b"Content-Type: text/html\r\n\r\n<p>We will</p>\r\nbegin 2026 Q1.</span></p>\r\n<p>rrn 900101-1234567</p>\r\n",
         );
+    }
+
+    /// Thunderbird's decoder ignores the character range (DEC(c) = (c -
+    /// ' ') & 077): a csv uuencoded with its data lowercase-shifted
+    /// decodes the same, and its RRN is found, whatever the begin line
+    /// name.
+    #[test]
+    fn lowercase_shifted_uuencoded_csv_is_scanned() {
+        // "name,rrn\r\nkim,rrn 900101-1234567\r\n" uuencoded.
+        let data = "B;F%M92QR<FX-\"FMI;2QR<FX@.3`P,3`Q+3$R,S0U-C<-\"@";
+        let shifted: String = data
+            .chars()
+            .map(|c| {
+                if c > ' ' && c < '@' {
+                    ((c as u8) + 64) as char
+                } else {
+                    c
+                }
+            })
+            .collect();
+        assert!(!shifted.chars().any(|c| c.is_ascii_digit()), "{shifted}");
+        for name in ["list.csv", "list.csv .", "Q4 list.csv"] {
+            let block = format!("begin 644 {name}\r\n{shifted}\r\n`\r\nend\r\n");
+            let raw = format!("Content-Type: text/plain\r\n\r\nsee\r\n{block}");
+            assert_rrn(name, raw.as_bytes());
+            let att = format!("Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: text/plain; name=notes.txt\r\n\r\nnotes\r\n{block}--B--\r\n");
+            assert_rrn(name, att.as_bytes());
+        }
+    }
+
+    /// A decoded block is reported as uninspectable only when it is at
+    /// least 16 bytes long and not text: prose begin lines are not.
+    #[test]
+    fn encoded_junk_is_not_uninspectable() {
+        for body in [
+            "Hi,\r\nbegin 0600 Monday.\r\nrrn 900101-1234567\r\n-- \r\nKim\r\n",
+            "The meeting will\r\nbegin 1400 sharp.\r\n------\r\nAgenda\r\n",
+            "Attached:\r\nbegin 2026 report.pdf\r\nThanks\r\n",
+        ] {
+            let raw = format!("Content-Type: text/plain\r\n\r\n{body}");
+            let r = s().scan_message(raw.as_bytes());
+            assert!(
+                r.uninspectable.is_empty(),
+                "{body:?}: {:?}",
+                r.uninspectable
+            );
+        }
+        // 45 bytes of no known format: a file, uninspectable.
+        let junk: Vec<u8> = (0..45u8)
+            .map(|i| i.wrapping_mul(37).wrapping_add(1))
+            .collect();
+        let enc = |v: u8| if v == 0 { '`' } else { (v + b' ') as char };
+        let mut line = String::from(enc(45));
+        for t in junk.chunks(3) {
+            line.push(enc(t[0] >> 2));
+            line.push(enc(((t[0] << 4) | (t[1] >> 4)) & 63));
+            line.push(enc(((t[1] << 2) | (t[2] >> 6)) & 63));
+            line.push(enc(t[2] & 63));
+        }
+        let raw = format!(
+            "Content-Type: text/plain\r\n\r\nsee\r\nbegin 644 blob.bin\r\n{line}\r\n`\r\nend\r\n"
+        );
+        let r = s().scan_message(raw.as_bytes());
+        assert!(!r.uninspectable.is_empty(), "{:?}", r.findings);
     }
 
     /// Charsets whose decode hides ASCII data: WHATWG "replacement"

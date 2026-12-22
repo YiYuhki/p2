@@ -2,6 +2,7 @@ package mimeproc
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
@@ -38,7 +39,21 @@ type Options struct {
 	// inline is the per-message allowance of bytes keepInlineImage
 	// validates (set by Extract).
 	inline *inlineBudget
+	// encoded is the per-message allowance of embedded-file copies
+	// defangText extracts (set by Extract).
+	encoded *encodedBudget
 }
+
+// encodedBudget is what is left of MaxEncodedFiles for one message, and the
+// blob holding the undecoded text beyond it.
+type encodedBudget struct {
+	left     int
+	overflow *Extracted
+}
+
+// OverflowEncodedName names the blob holding the text of the embedded
+// files beyond MaxEncodedFiles per message (undecoded).
+const OverflowEncodedName = "remaining-encoded-files.txt"
 
 var (
 	ErrEncrypted = errors.New("mimeproc: encrypted message rejected by policy")
@@ -47,11 +62,6 @@ var (
 	// fields with different values: parsers disagree on which one wins, so
 	// the caller must quarantine the message as a whole.
 	ErrConflictingHeaders = errors.New("mimeproc: conflicting duplicate Content-* header fields")
-	// ErrEmbeddedFile means a text part that stays in the message embeds a
-	// uuencoded, yEnc or BinHex file (see HasEncodedFile): clients such as
-	// Thunderbird show it as an attachment the rewriter cannot detach, so
-	// the caller must quarantine the message as a whole.
-	ErrEmbeddedFile = errors.New("mimeproc: text part embeds a uuencoded, yEnc or BinHex file")
 )
 
 // Extracted is an attachment removed from the tree.
@@ -73,26 +83,35 @@ type Result struct {
 	// Skipped is set when the message was left untouched by policy
 	// (signed passthrough / encrypted passthrough).
 	Skipped string
+	// Defanged counts the lines defangText changed (uuencode / yEnc /
+	// BinHex begin lines in kept text parts): the message was modified even
+	// when nothing was extracted.
+	Defanged int
 }
 
 // Extract removes attachment parts from root in place.
 func Extract(root *Part, opts Options) (*Result, error) {
 	res := &Result{}
 	opts.inline = &inlineBudget{left: maxInlineBytes}
+	opts.encoded = &encodedBudget{left: MaxEncodedFiles}
+	defer func() {
+		if o := opts.encoded.overflow; o != nil {
+			res.Attachments = append(res.Attachments, o)
+		}
+	}()
 	if opts.EncryptedReject && containsEncrypted(root) {
 		return nil, ErrEncrypted
 	}
 	if conflictingContentHeaders(root) {
 		return nil, ErrConflictingHeaders
 	}
-	if embedsEncodedFile(root, opts) {
-		return nil, ErrEmbeddedFile
-	}
 	mt, _ := root.MediaType()
 
 	// Passthrough is only for genuine signed/encrypted structures with nothing
-	// suspicious anywhere inside (blocked names, ambiguous headers).
-	if !anyBlockedOrConflicting(root, opts) {
+	// suspicious anywhere inside (blocked names, ambiguous headers, a line
+	// Thunderbird would open an embedded attachment at: it must be defanged,
+	// which breaks the signature).
+	if !anyBlockedOrConflicting(root, opts) && !hasEncodedText(root) {
 		if validEncrypted(root) {
 			res.Skipped = "encrypted"
 			return res, nil
@@ -111,11 +130,14 @@ func Extract(root *Part, opts Options) (*Result, error) {
 			clearContentHeaders(root)
 			root.Header.Set("Content-Type", mime.FormatMediaType("multipart/mixed", map[string]string{"boundary": NewBoundary()}))
 			root.Body = nil
+		} else {
+			defangText(root, opts, res)
 		}
 		return res, nil
 	}
 	walk(root, opts, res)
-	if len(root.Children) == 0 {
+	// (A signed wrapper around a defanged text leaf is replaced by the leaf.)
+	if root.IsMultipart() && len(root.Children) == 0 {
 		// Keep root a (temporarily empty) multipart/mixed container.
 		clearContentHeaders(root)
 		root.Header.Set("Content-Type", mime.FormatMediaType("multipart/mixed", map[string]string{"boundary": NewBoundary()}))
@@ -123,24 +145,107 @@ func Extract(root *Part, opts Options) (*Result, error) {
 	return res, nil
 }
 
-// embedsEncodedFile reports a text/plain leaf that is not an attachment (it
-// stays in the message) whose decoded body embeds a uuencoded, yEnc or
-// BinHex file. Attached messages are attachments themselves and not descended.
-func embedsEncodedFile(p *Part, opts Options) bool {
+// hasEncodedText reports a text/plain leaf (also the type of a part
+// without a Content-Type; attachments included) with a line at which
+// Thunderbird would open a uuencode, yEnc or BinHex attachment (see
+// HasEncodedLine). Attached messages are attachments themselves and not
+// descended.
+func hasEncodedText(p *Part) bool {
 	if p.IsMultipart() {
 		for _, c := range p.Children {
-			if embedsEncodedFile(c, opts) {
+			if hasEncodedText(c) {
 				return true
 			}
 		}
 		return false
 	}
-	// text/plain only (also the type of a part without a Content-Type):
-	// Thunderbird looks for these blocks there, not in text/html.
-	if mt, _ := p.MediaType(); mt != "text/plain" || isAttachment(p, opts) {
+	if mt, _ := p.MediaType(); mt != "text/plain" {
 		return false
 	}
-	return HasEncodedFile(p.DecodeBody())
+	return HasEncodedLine(p.DecodeBody())
+}
+
+// defangText defangs a text/plain leaf that stays in the message (also a
+// part without a Content-Type: Thunderbird looks for embedded files there,
+// not in text/html): every line Thunderbird would open a uuencode, yEnc or
+// BinHex attachment at gets DefangPrefix in front of it (see
+// DefangEncodedLines), the rest of the text is left as it is, and the body
+// is re-encoded in its own transfer encoding and charset. A decoded copy
+// of every non-empty block is extracted as an attachment named from its
+// begin line (within the per-message MaxEncodedFiles; the text beyond it
+// goes undecoded into one OverflowEncodedName blob). Reports whether the
+// body changed.
+func defangText(p *Part, opts Options, res *Result) bool {
+	if mt, _ := p.MediaType(); mt != "text/plain" || isUUTransferEncoding(p) {
+		return false
+	}
+	body := p.DecodeBody()
+	prefix := DefangPrefix
+	if _, params := p.MediaType(); strings.EqualFold(strings.TrimSpace(params["format"]), "flowed") {
+		prefix += DefangPrefix
+	}
+	out, n := DefangEncodedLines(body, prefix)
+	if n == 0 {
+		return false
+	}
+	budget := opts.encoded
+	if budget == nil {
+		budget = &encodedBudget{left: MaxEncodedFiles}
+	}
+	files, more := encodedBlocks(body, budget.left)
+	budget.left -= len(files)
+	for _, f := range files {
+		if len(f.Data) == 0 {
+			continue
+		}
+		res.Attachments = append(res.Attachments, encodedCopy(f))
+	}
+	if more >= 0 {
+		if budget.overflow == nil {
+			budget.overflow = &Extracted{Filename: OverflowEncodedName, ContentType: "application/octet-stream"}
+		} else {
+			budget.overflow.Data = append(budget.overflow.Data, "\r\n----- remaining encoded text -----\r\n"...)
+		}
+		budget.overflow.Data = append(budget.overflow.Data, body[more:]...)
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Header.Get("Content-Transfer-Encoding"))) {
+	case "base64":
+		p.Body = encodeBase64Lines(out)
+	case "quoted-printable":
+		p.Body = encodeQP(out)
+	default:
+		p.Body = out // 7bit, 8bit, binary, none: the decoded body is the body
+	}
+	res.Defanged += n
+	return true
+}
+
+// encodedCopy is the quarantined copy of an embedded file, named from its
+// begin line (sanitised like any filename, so "invoice.exe ." is
+// invoice.exe for the blocked-extension check).
+func encodedCopy(f EncodedFile) *Extracted {
+	name := SanitizeFilename(f.Name)
+	ct := "application/octet-stream"
+	switch {
+	case f.Kind == EncodedBinHex:
+		name, ct = "attachment.hqx", "application/mac-binhex40"
+	case name == "":
+		name = "attachment.bin"
+	}
+	return &Extracted{Filename: name, Names: []string{name}, ContentType: ct, Data: f.Data}
+}
+
+// encodeBase64Lines is base64 in CRLF-terminated lines of 76 characters.
+func encodeBase64Lines(b []byte) []byte {
+	enc := base64.StdEncoding.EncodeToString(b)
+	out := make([]byte, 0, len(enc)+len(enc)/76*2+2)
+	for len(enc) > 76 {
+		out = append(out, enc[:76]...)
+		out = append(out, '\r', '\n')
+		enc = enc[76:]
+	}
+	out = append(out, enc...)
+	return append(out, '\r', '\n')
 }
 
 // isEncrypted reports an encrypted (or opaque) container type, whatever its
@@ -327,6 +432,8 @@ func walkSigned(p *Part, opts Options, res *Result) bool {
 		res.Attachments = append(res.Attachments, extractLeaf(content))
 		content = nil
 		sub = true
+	default:
+		sub = defangText(content, opts, res)
 	}
 	if !sub {
 		return false
@@ -371,6 +478,9 @@ func walkChildren(p *Part, opts Options, res *Result) bool {
 			res.Attachments = append(res.Attachments, extractLeaf(c))
 			changed = true
 			continue
+		}
+		if defangText(c, opts, res) {
+			changed = true
 		}
 		kept = append(kept, c)
 	}

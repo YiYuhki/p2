@@ -169,7 +169,25 @@ impl Service {
             }
         };
         if res.attachments.is_empty() {
-            return Ok(None);
+            if res.defanged == 0 && !res.signature_removed {
+                return Ok(None);
+            }
+            // Only defanged (uuencode / yEnc / BinHex begin lines indented,
+            // no copy worth quarantining): relayed rewritten, without a
+            // banner.
+            let marker = format!("{}; attachments=0", self.gateway_id);
+            return tokio::task::spawn_blocking(move || {
+                if root.header("mime-version").is_none() {
+                    root.set_header("MIME-Version", "1.0");
+                }
+                root.set_header("X-SecMail-Processed", &marker);
+                if rename_dkim {
+                    root.rename_header("DKIM-Signature", "X-SecMail-Original-DKIM-Signature");
+                }
+                Some(root.to_bytes())
+            })
+            .await
+            .map_err(|_| ProcessError::TempFail);
         }
         let subject = crate::mimeproc::subject_of(&root);
         let now = Utc::now();
@@ -403,6 +421,11 @@ impl Service {
 /// The name's final extension is blocked.
 fn is_blocked(set: &std::collections::HashSet<String>, name: &str) -> bool {
     file_ext(name).map(|e| set.contains(&e)).unwrap_or(false)
+}
+
+#[cfg(test)]
+pub(crate) fn is_blocked_for_test(set: &std::collections::HashSet<String>, name: &str) -> bool {
+    is_blocked(set, name)
 }
 
 #[async_trait::async_trait]
@@ -1177,14 +1200,41 @@ Content-Type: multipart/related; boundary=\"B\"\r\n\r\n\
         }
         assert!(queue.snapshot().is_empty());
         let _ = store;
-        // A uuencoded executable in plain text is quarantined (and blocked).
+        // A uuencoded executable in plain text: a copy is quarantined (and
+        // blocked).
         let raw = b"From: a@ext.org\r\nSubject: s\r\n\r\nsee attached\r\n\r\nbegin 644 evil.exe\r\n#35H*\r\n`\r\nend\r\n";
         let out = s.quarantine(&env, raw).await.unwrap();
         let o = String::from_utf8_lossy(&out);
-        assert!(!o.contains("begin 644"));
+        // The begin line is defanged (indented), the copy quarantined.
+        assert!(!o.contains("\r\nbegin 644") && o.contains("\r\n begin 644 evil.exe"));
         assert!(bodies(&out).contains("evil.exe"));
         assert!(bodies(&out).contains("[차단됨]"));
         assert!(bodies(&out).contains("see attached"));
+    }
+
+    /// A begin line whose block decodes to nothing is only defanged: the
+    /// message is relayed rewritten (and counts as modified, so the
+    /// original DKIM is renamed) with no banner and nothing stored.
+    #[tokio::test]
+    async fn defanged_only_message_is_rewritten_without_banner() {
+        let (s, _store, queue) = svc(&["exe".into()]).await;
+        let env = Envelope::default();
+        let raw = b"From: a@ext.org\r\nDKIM-Signature: v=1; d=ext.org; b=x\r\nSubject: s\r\n\r\nClasses\r\nbegin 0600 Monday.\r\n";
+        let out = s
+            .quarantine_shared(&env, bytes::Bytes::from_static(raw), true)
+            .await
+            .unwrap()
+            .expect("rewritten");
+        let o = String::from_utf8_lossy(&out);
+        assert!(
+            o.ends_with("\r\n\r\nClasses\r\n begin 0600 Monday.\r\n"),
+            "{o}"
+        );
+        assert!(
+            o.contains("attachments=0") && o.contains("X-SecMail-Original-DKIM-Signature"),
+            "{o}"
+        );
+        assert!(queue.snapshot().is_empty());
     }
 
     #[tokio::test]

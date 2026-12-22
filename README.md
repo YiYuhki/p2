@@ -31,6 +31,7 @@
 - 첨부 판별: `Content-Disposition: attachment`, 파일명 있는 파트, 이름 없는 비텍스트 파트, 전달된 메일(`message/rfc822`). HTML에 삽입된 인라인 이미지(`Content-ID`)는 옵션으로 유지.
 - 원본 파트는 바이트 단위로 보존하고, 배너가 들어가는 text/plain · text/html 파트만 UTF-8 + QP로 재인코딩 (EUC-KR/`ks_c_5601-1987` 본문 · 파일명 디코딩 지원).
 - 첨부만 있는 메일, 단일 파트 첨부 메일은 안내 파트를 새로 만듭니다.
+- 본문(text/plain)의 uuencode/yEnc/BinHex 시작 줄은 Thunderbird가 첨부로 열지 못하도록 줄 앞에 공백을 넣어 **무력화**하고(나머지 본문은 그대로, 메일 전체 격리 없음), 디코딩한 사본은 첨부로 격리합니다. 자세한 규칙은 [docs/dlp.md](docs/dlp.md) 참고.
 - **파싱 불가 메일은 전체를 `original-message.eml`로 격리** (fail-closed). MIME 구조 제한: 중첩 깊이 32, 전체 파트 수 10,000(초과 시 통째 격리 — 파트 폭탄 증폭 공격 방어).
 - SMTP 리스너에 동시 연결 수·IP별 연결 수 제한(초과 시 421), 최대 라인/메시지 크기, 읽기/쓰기 타임아웃(slow-loris 방지).
 - S/MIME·PGP 서명 메일: `rewrite`(서명 래퍼 제거 + 안내) / `passthrough`. 암호화 메일: `passthrough` / `reject`.
@@ -41,7 +42,7 @@
 - **SPF** (`spf.verify_inbound`): 접속 IP를 MAIL FROM(널 반송경로는 HELO) 도메인의 SPF 레코드와 대조해 `spf=...`를 기록.
 - **DMARC** (`dmarc.verify_inbound`): From 헤더 도메인 기준으로 SPF·DKIM 정렬(relaxed/strict, 조직 도메인 폴백)을 평가해 `dmarc=...`를 기록. 평가만 하며 거부는 내부 서버 정책에 맡깁니다.
 - 세 결과는 하나의 `Authentication-Results`로 합쳐지고, **게이트웨이 authserv-id를 사칭한 인바운드 헤더는 제거**합니다(RFC 8601 §5). 결과는 `secmail_inbound_auth_total{method,result}` 메트릭으로도 노출.
-- 게이트웨이 키로 재서명 (relaxed/relaxed, RSA 또는 Ed25519). 재서명은 게이트웨이가 메일을 **변경했고**(첨부 격리·서명 제거) 게이트웨이 자체 DMARC 평가가 **pass**인 경우에만 합니다(위조된 자사 도메인 From 등 미인증 메일에는 절대 서명하지 않음). 키 생성: `secmail dkim-keygen -domain example.com -selector secmail`.
+- 게이트웨이 키로 재서명 (relaxed/relaxed, RSA 또는 Ed25519). 재서명은 게이트웨이가 메일을 **변경했고**(첨부 격리·서명 제거·uuencode 등 시작 줄 무력화) 게이트웨이 자체 DMARC 평가가 **pass**인 경우에만 합니다(위조된 자사 도메인 From 등 미인증 메일에는 절대 서명하지 않음). 키 생성: `secmail dkim-keygen -domain example.com -selector secmail`.
 - 내부 메일 서버는 게이트웨이 IP와 게이트웨이 DKIM 서명, 그리고 `TrustedAuthservIDs`에 게이트웨이 hostname만 신뢰하도록 설정하세요.
 
 ### 3. 비동기 분석 연동 (`internal/service`, `internal/queue`)
