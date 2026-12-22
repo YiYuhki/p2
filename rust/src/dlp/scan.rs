@@ -164,8 +164,10 @@ pub struct Report {
     pub uninspectable: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub encrypted: Vec<String>,
-    /// Parts the scan could not fully cover (ambiguous parts beyond the
-    /// interpretation budget); also listed in `uninspectable`. The policy
+    /// Parts the scan could not fully cover because a limit was hit
+    /// (ambiguity / interpretation budget, MIME or archive depth, entry
+    /// counts, inflate budget or ratio caps); also listed in
+    /// `uninspectable`. The policy
     /// escalates these to its strictest configured action.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub incomplete: Vec<String>,
@@ -199,6 +201,66 @@ impl Report {
             .map(|n| format!("{} {}건", n, tot[n]))
             .collect::<Vec<_>>()
             .join(", ")
+    }
+}
+
+/// Text is matched in windows of this many bytes (plus [`SCAN_OVERLAP`]).
+const SCAN_WINDOW: usize = 4 << 20;
+/// Bytes shared by consecutive windows: far longer than any match plus the
+/// context detectors look at, so a match spanning a window boundary is seen
+/// whole, with its context, in one of them.
+const SCAN_OVERLAP: usize = 64 << 10;
+/// Distinct matches counted per detector and location (beyond every
+/// threshold; bounds memory on huge lists).
+const MAX_KEYS: usize = 100_000;
+
+/// One detector's matches so far in one location.
+#[derive(Default)]
+struct DetAcc {
+    /// Distinct matches (by key) counted.
+    seen: HashSet<String>,
+    samples: Vec<String>,
+    /// Checksum-valid matches that only lacked a nearby keyword.
+    pending: Vec<(String, String)>,
+    pending_keys: HashSet<String>,
+}
+
+/// A streaming scan of one location's (normalized) text: text is pushed in
+/// pieces of any size and matched in overlapping windows of bounded size,
+/// with matches de-duplicated across windows. Nothing is truncated.
+pub struct TextScan<'a> {
+    s: &'a Scanner,
+    acc: Vec<DetAcc>,
+    /// Text not yet matched (after a flush: the overlap, already matched).
+    buf: String,
+    /// `buf` holds text not matched yet.
+    fresh: bool,
+}
+
+impl TextScan<'_> {
+    /// Adds text (continuing the previous piece).
+    pub fn push(&mut self, mut text: &str) {
+        const FULL: usize = SCAN_WINDOW + SCAN_OVERLAP;
+        while !text.is_empty() {
+            let take = snap_down(text, text.len().min(FULL - self.buf.len()));
+            self.buf.push_str(&text[..take]);
+            text = &text[take..];
+            self.fresh |= take > 0;
+            if self.buf.len() + 4 > FULL {
+                self.s.scan_window(&self.buf, &mut self.acc);
+                let keep = snap_down(&self.buf, self.buf.len() - SCAN_OVERLAP);
+                self.buf.drain(..keep);
+                self.fresh = false;
+            }
+        }
+    }
+
+    /// Matches what is left and returns the findings for `loc`.
+    pub fn finish(mut self, loc: &str) -> Vec<Finding> {
+        if self.fresh {
+            self.s.scan_window(&self.buf, &mut self.acc);
+        }
+        self.s.findings(loc, self.acc)
     }
 }
 
@@ -269,8 +331,27 @@ impl Scanner {
     /// short whitespace-only separators are dropped — so "900101 - 1234567",
     /// "900101.1234567" and "9 0 0 1 0 1 - 1 2 3 4 5 6 7" all match.
     /// Matches are de-duplicated by their digits.
+    ///
+    /// Long text is matched in overlapping windows ([`TextScan`]), so there
+    /// is no size limit and no truncation.
     pub fn scan_text(&self, loc: &str, text: &str) -> Vec<Finding> {
-        let mut out = Vec::new();
+        let mut t = self.text_scan();
+        t.push(text);
+        t.finish(loc)
+    }
+
+    /// A streaming scan of one location's text.
+    pub fn text_scan(&self) -> TextScan<'_> {
+        TextScan {
+            s: self,
+            acc: self.detectors.iter().map(|_| DetAcc::default()).collect(),
+            buf: String::new(),
+            fresh: false,
+        }
+    }
+
+    /// Runs every detector over one window of text, adding to `acc`.
+    fn scan_window(&self, text: &str, acc: &mut [DetAcc]) {
         let lower = ascii_lower(text);
         let mut num_tokens: Option<Vec<(usize, usize)>> = None;
         // (view, lowercased view, number tokens) for tolerant detectors;
@@ -279,7 +360,10 @@ impl Scanner {
         let mut views: Option<Vec<View>> = None;
         let mut strict_views: Option<Vec<View>> = None;
 
-        for d in &self.detectors {
+        for (d, a) in self.detectors.iter().zip(acc.iter_mut()) {
+            if a.seen.len() >= MAX_KEYS {
+                continue; // beyond any threshold already
+            }
             let tolerant = d.digits && is_separator_tolerant(&d.id);
             let windows: Vec<(usize, usize)> = if d.digits {
                 num_tokens
@@ -321,13 +405,12 @@ impl Scanner {
                     sources.push((v, l, t.clone()));
                 }
             }
-            let mut seen: HashSet<String> = HashSet::new();
-            let mut samples: Vec<String> = Vec::new();
-            // Strict detectors: checksum-valid matches that only lacked a
-            // nearby keyword. Counted once another match in the same text is
-            // confirmed (a table under one "주민등록번호" header).
-            let mut pending: Vec<(String, String)> = Vec::new();
-            let mut pending_keys: HashSet<String> = HashSet::new();
+            let DetAcc {
+                seen,
+                samples,
+                pending,
+                pending_keys,
+            } = a;
             for (si, (src, src_lower, windows)) in sources.into_iter().enumerate() {
                 for (ws, we) in windows {
                     let seg = &src[ws..we];
@@ -421,6 +504,9 @@ impl Scanner {
                         {
                             continue;
                         }
+                        if seen.len() >= MAX_KEYS {
+                            continue;
+                        }
                         seen.insert(key);
                         if samples.len() < 3 {
                             samples.push((d.mask)(v));
@@ -428,8 +514,27 @@ impl Scanner {
                     }
                 }
             }
+        }
+    }
+
+    /// The findings of a finished streaming scan at `loc`.
+    fn findings(&self, loc: &str, acc: Vec<DetAcc>) -> Vec<Finding> {
+        let mut out = Vec::new();
+        for (d, a) in self.detectors.iter().zip(acc) {
+            let DetAcc {
+                mut seen,
+                mut samples,
+                pending,
+                ..
+            } = a;
+            // Strict detectors: checksum-valid matches that only lacked a
+            // nearby keyword count once another match in the same text is
+            // confirmed (a table under one "주민등록번호" header).
             if !seen.is_empty() {
                 for (k, masked) in pending {
+                    if seen.len() >= MAX_KEYS {
+                        break;
+                    }
                     if seen.insert(k) && samples.len() < 3 {
                         samples.push(masked);
                     }
@@ -560,9 +665,16 @@ impl Scanner {
             rep.findings
                 .extend(self.scan_text(&tp.location, &normalize_text(&tp.text, tp.html)));
         }
-        // One inflate budget for the whole message: many (or many readings
-        // of the same) archives do not each get a fresh one.
-        let mut inflate = self.opts.limits.max_inflate;
+        // One inflate budget for the whole message, scaled with the size of
+        // its archives: many (or many readings of the same) archives do not
+        // each get a fresh one, and ordinary documents are not cut short.
+        let compressed: u64 = parsed
+            .attachments
+            .iter()
+            .filter(|a| super::extract::is_zip(&a.data))
+            .map(|a| a.data.len() as u64)
+            .sum();
+        let mut inflate = self.opts.limits.message_budget(compressed);
         for att in &parsed.attachments {
             if !self.opts.scan_attachments {
                 break;
@@ -579,17 +691,20 @@ impl Scanner {
             }
             if super::extract::is_zip(&att.data) {
                 // ZIP archives and OOXML documents (docx/xlsx/pptx, ...).
+                let mut sink = ScanSink {
+                    s: self,
+                    open: Vec::new(),
+                    findings: &mut rep.findings,
+                };
                 let x = super::extract::extract_budgeted(
                     &loc,
                     &att.data,
                     &self.opts.limits,
                     &mut inflate,
+                    &mut sink,
                 );
-                for (l, t) in &x.texts {
-                    rep.findings
-                        .extend(self.scan_text(l, &normalize_text(t, false)));
-                }
                 rep.uninspectable.extend(x.problems);
+                rep.incomplete.extend(x.incomplete);
                 rep.encrypted.extend(x.encrypted);
                 continue;
             }
@@ -625,6 +740,30 @@ impl Scanner {
         self.escalate(&mut rep);
         rep.findings.sort_by_key(|f| std::cmp::Reverse(f.sev()));
         rep
+    }
+}
+
+/// Scans extracted documents as they are read (see
+/// [`super::extract::TextSink`]).
+struct ScanSink<'a, 'f> {
+    s: &'a Scanner,
+    open: Vec<(String, TextScan<'a>)>,
+    findings: &'f mut Vec<Finding>,
+}
+
+impl super::extract::TextSink for ScanSink<'_, '_> {
+    fn begin(&mut self, loc: &str) {
+        self.open.push((loc.to_string(), self.s.text_scan()));
+    }
+    fn text(&mut self, t: &str) {
+        if let Some((_, scan)) = self.open.last_mut() {
+            scan.push(t);
+        }
+    }
+    fn end(&mut self) {
+        if let Some((loc, scan)) = self.open.pop() {
+            self.findings.extend(scan.finish(&loc));
+        }
     }
 }
 
@@ -1557,6 +1696,60 @@ name,ssn\r\nkim,900101-1234567\r\n--B--\r\n";
     }
 
     #[test]
+    fn duplicate_parameters_are_read_under_each_value() {
+        use base64::Engine;
+        let s = scanner();
+        let enc = base64::engine::general_purpose::STANDARD.encode("주민번호 900101-1234567");
+        // Duplicate boundary: the body is split under the first and under
+        // the last value, so the base64 child is decoded either way.
+        for used in ["A", "Z"] {
+            let raw = format!("From: a@x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"A\"; boundary=\"Z\"\r\n\r\n--{used}\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n--{used}--\r\n");
+            let rep = s.scan_message(raw.as_bytes());
+            assert!(has_rrn(&rep), "{used}: {rep:?}");
+            assert!(rep.incomplete.is_empty(), "{used}: {rep:?}");
+        }
+        // Duplicate charset: decoded under each.
+        let (euc, _, _) = encoding_rs::EUC_KR.encode("주민번호 900101-1234567");
+        let qp: String = euc.iter().map(|b| format!("={b:02X}")).collect();
+        let raw = format!("From: a@x\r\nContent-Type: text/plain; charset=us-ascii; charset=euc-kr\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{qp}\r\n");
+        let rep = s.scan_message(raw.as_bytes());
+        assert!(has_rrn(&rep), "{rep:?}");
+        // Duplicate filename: an attachment under each name.
+        let z = super::super::extract::tests::build_zip(&[(
+            "a.txt",
+            "주민번호 900101-1234567".as_bytes(),
+        )]);
+        let zb = base64::engine::general_purpose::STANDARD.encode(&z);
+        let raw = format!("From: a@x\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=a.txt; filename=a.zip\r\nContent-Transfer-Encoding: base64\r\n\r\n{zb}\r\n--B--\r\n");
+        let rep = s.scan_message(raw.as_bytes());
+        assert!(has_rrn(&rep), "{rep:?}");
+        // Instances differing only in an ignored parameter cost one reading
+        // and are fully covered.
+        let mut raw = String::from("From: a@x\r\n");
+        for i in 0..900 {
+            raw.push_str(&format!("Content-Type: text/plain; x={i}\r\n"));
+        }
+        raw.push_str(&format!(
+            "Content-Transfer-Encoding: base64\r\n\r\n{enc}\r\n"
+        ));
+        let rep = s.scan_message(raw.as_bytes());
+        assert!(has_rrn(&rep) && rep.incomplete.is_empty(), "{rep:?}");
+        // Too many parameters to de-duplicate: read as text, incomplete.
+        let params: String = (0..70).map(|i| format!("; p{i}=1")).collect();
+        let raw = format!("From: a@x\r\nContent-Type: text/plain{params}; p0=2\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n");
+        let rep = s.scan_message(raw.as_bytes());
+        assert!(!rep.incomplete.is_empty(), "{rep:?}");
+    }
+
+    #[test]
+    fn mime_parser_limits_are_incomplete() {
+        let s = scanner();
+        let raw = crate::mimetree::tests::deep_message(200);
+        let rep = s.scan_message(&raw);
+        assert!(!rep.incomplete.is_empty(), "{rep:?}");
+    }
+
+    #[test]
     fn conflicting_content_headers_are_scanned_under_every_reading() {
         use base64::Engine;
         let s = scanner();
@@ -1628,6 +1821,70 @@ name,ssn\r\nkim,900101-1234567\r\n--B--\r\n";
             rep.findings.is_empty() && rep.uninspectable.is_empty(),
             "{rep:?}"
         );
+    }
+
+    #[test]
+    fn data_hidden_in_cms_signature_fields_is_found() {
+        use base64::Engine;
+        fn tlv(tag: u8, c: &[u8]) -> Vec<u8> {
+            let mut v = vec![tag];
+            if c.len() < 0x80 {
+                v.push(c.len() as u8);
+            } else {
+                v.extend_from_slice(&[0x82, (c.len() >> 8) as u8, c.len() as u8]);
+            }
+            v.extend_from_slice(c);
+            v
+        }
+        let oid_signed = [
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
+        ];
+        let oid_data = [
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01,
+        ];
+        let digest = tlv(
+            0x30,
+            &[
+                0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
+            ],
+        );
+        // A "certificate" whose OCTET STRING carries an RRN list.
+        let cert = tlv(0x30, &tlv(0x04, "주민번호 900101-1234567".as_bytes()));
+        let sd = [
+            vec![0x02, 0x01, 0x01],
+            tlv(0x31, &digest),
+            tlv(0x30, &oid_data),
+            tlv(0xa0, &cert),
+            tlv(0x31, &tlv(0x30, &[0x02, 0x01, 0x01])),
+        ]
+        .concat();
+        let ci = tlv(
+            0x30,
+            &[&oid_signed[..], &tlv(0xa0, &tlv(0x30, &sd))].concat(),
+        );
+        let sig = base64::engine::general_purpose::STANDARD.encode(&ci);
+        let raw = format!("From: a@x\r\nContent-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; micalg=sha-256; boundary=S\r\n\r\n--S\r\nContent-Type: text/plain\r\n\r\nhello\r\n--S\r\nContent-Type: application/pkcs7-signature; name=smime.p7s\r\nContent-Transfer-Encoding: base64\r\n\r\n{sig}\r\n--S--\r\n");
+        let rep = scanner().scan_message(raw.as_bytes());
+        assert!(has_rrn(&rep), "{rep:?}");
+        assert!(rep.uninspectable.is_empty(), "kept as a signature: {rep:?}");
+        // PGP: a notation subpacket followed by a subpacket whose length
+        // octet is the digit '1' (49 bytes).
+        let note = "주민번호 900101-1234567".as_bytes();
+        let mut hashed = vec![(note.len() + 1) as u8, 20];
+        hashed.extend_from_slice(note);
+        hashed.push(b'1');
+        hashed.push(2);
+        hashed.extend_from_slice(&[0x55; 48]);
+        let mut body = vec![4, 0, 1, 8, 0, hashed.len() as u8];
+        body.extend_from_slice(&hashed);
+        body.extend_from_slice(&[0, 0, 0xab, 0xcd, 0, 8, 0xff]);
+        let mut pkt = vec![0xc2, body.len() as u8];
+        pkt.extend_from_slice(&body);
+        let arm = base64::engine::general_purpose::STANDARD.encode(&pkt);
+        let raw = format!("From: a@x\r\nContent-Type: multipart/signed; protocol=\"application/pgp-signature\"; micalg=pgp-sha256; boundary=S\r\n\r\n--S\r\nContent-Type: text/plain\r\n\r\nhello\r\n--S\r\nContent-Type: application/pgp-signature; name=signature.asc\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\n{arm}\r\n-----END PGP SIGNATURE-----\r\n--S--\r\n");
+        let rep = scanner().scan_message(raw.as_bytes());
+        assert!(has_rrn(&rep), "{rep:?}");
+        assert!(rep.uninspectable.is_empty(), "{rep:?}");
     }
 
     #[test]
@@ -1769,6 +2026,59 @@ name,ssn\r\nkim,900101-1234567\r\n--B--\r\n";
         assert!(
             rep.uninspectable.iter().any(|u| u.contains("한도 초과")),
             "{rep:?}"
+        );
+        // Budget exhaustion is incomplete (strictest action).
+        assert!(!rep.incomplete.is_empty(), "{rep:?}");
+    }
+
+    #[test]
+    fn long_text_is_scanned_in_windows_without_losing_boundary_matches() {
+        let s = scanner();
+        // Put a match across every window boundary position around the
+        // first cut, and one far beyond the old 10 MiB text cap.
+        let filler = "lorem ipsum ".repeat((SCAN_WINDOW + SCAN_OVERLAP) / 12 + 1);
+        let full = SCAN_WINDOW + SCAN_OVERLAP;
+        for shift in [0usize, 3, 7, 12, 20] {
+            let head = &filler[..full - shift - 10];
+            let text = format!("{head}주민등록번호 900101-1234567 {filler}");
+            assert!(
+                s.scan_text("x", &text)
+                    .iter()
+                    .any(|f| f.detector == "kr_rrn"),
+                "shift {shift}"
+            );
+            // Pushed in small pieces: the same result.
+            let mut t = s.text_scan();
+            let mut i = 0;
+            while i < text.len() {
+                let j = snap_down(&text, (i + 777 * 1024 + shift).min(text.len()));
+                t.push(&text[i..j]);
+                i = j;
+            }
+            assert!(
+                t.finish("x").iter().any(|f| f.detector == "kr_rrn"),
+                "pieces, shift {shift}"
+            );
+        }
+        let big = format!(
+            "{}\n주민등록번호 900101-1234567\n",
+            "word ".repeat(11 << 18)
+        );
+        assert!(big.len() > 11 << 20);
+        let f = s.scan_text("x", &big);
+        let rrn: Vec<_> = f.iter().filter(|f| f.detector == "kr_rrn").collect();
+        assert_eq!(rrn.len(), 1);
+        assert_eq!(rrn[0].count, 1, "deduplicated across windows");
+        // The same match inside an overlap counts once.
+        let dup = format!(
+            "{}주민등록번호 900101-1234567{}",
+            "a ".repeat((full - 30) / 2),
+            " b".repeat(SCAN_WINDOW)
+        );
+        let f = s.scan_text("x", &dup);
+        assert_eq!(
+            f.iter().find(|f| f.detector == "kr_rrn").map(|f| f.count),
+            Some(1)
         );
     }
 

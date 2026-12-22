@@ -49,8 +49,10 @@ pub struct Parsed {
     pub uninspectable: Vec<String>,
     /// Opaque encrypted parts.
     pub encrypted: Vec<String>,
-    /// Ambiguous parts not inspected under every reading (interpretation
-    /// budget or value cap hit). The policy escalates these to its strictest
+    /// Parts not fully inspected because a limit was hit: ambiguous parts
+    /// not read under every reading (interpretation budget or value cap),
+    /// and parser limits (MIME depth, entity or header-field count,
+    /// embedded-message depth). The policy escalates these to its strictest
     /// configured action (see [`crate::outbound::decide`]); each is also
     /// listed in `uninspectable`.
     pub incomplete: Vec<String>,
@@ -159,12 +161,18 @@ fn walk_interpretations(
 ) {
     let mut truncated = false;
     let mut values = |name: &str| -> Vec<Option<String>> {
-        let mut v: Vec<String> = Vec::new();
-        for h in part.headers(name) {
-            if !v.contains(&h) {
-                v.push(h);
-            }
-        }
+        let all = part.headers(name);
+        // Charged before the work: reading every instance costs its bytes;
+        // without budget only the first and last instances are read.
+        let cost: usize = all.iter().map(|v| v.len() + 1).sum();
+        let mut v = if b.bytes >= cost {
+            b.bytes -= cost;
+            field_readings(name, &all)
+        } else {
+            truncated = true;
+            let ends: Vec<String> = all.first().into_iter().chain(all.last()).cloned().collect();
+            field_readings(name, &ends)
+        };
         if v.len() > MAX_FIELD_VALUES {
             // The first ones and the last one.
             truncated = true;
@@ -225,8 +233,11 @@ fn walk_interpretations(
         raw.extend_from_slice(part.raw_body());
         let mut p = mimetree::parse(&raw);
         if p.opaque() == Some(Opaque::Ambiguous) {
-            // Still ambiguous (duplicate parameters): read the body
-            // as one text leaf under this transfer encoding.
+            // Still ambiguous although every value is a de-duplicated
+            // reading (e.g. too many parameters): read the body as one text
+            // leaf under this transfer encoding, and record that this
+            // reading is not a full inspection.
+            truncated = true;
             let mut leaf = Vec::new();
             if let Some(v) = cte {
                 leaf.extend_from_slice(format!("Content-Transfer-Encoding: {v}\r\n").as_bytes());
@@ -243,13 +254,151 @@ fn walk_interpretations(
     }
 }
 
+/// The distinct readings of the instances `vals` of Content-* field `name`,
+/// in order: each value once per parameter reading ([`param_readings`]),
+/// de-duplicated on what the reading means for inspection (media type and
+/// the parameters that steer parsing / naming; the disposition type and
+/// names; the transfer encoding), so instances differing only in an
+/// ignored parameter cost one reading. Linear in the number of fields.
+fn field_readings(name: &str, vals: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for v in vals {
+        for r in param_readings(v) {
+            if seen.insert(effective_key(name, &r)) {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
+/// What a Content-* field value means for inspection: the (lowercased)
+/// media / disposition type, the raw segments of the parameters that steer
+/// parsing or naming (any RFC 2231 form included) and every segment that is
+/// not a `key=value` parameter. Conservative: values that could be read
+/// differently never share a key. Computed without parsing.
+fn effective_key(name: &str, v: &str) -> String {
+    if name == "content-transfer-encoding" {
+        return v.trim().to_ascii_lowercase();
+    }
+    const STEERING: [&str; 6] = [
+        "boundary",
+        "charset",
+        "name",
+        "filename",
+        "protocol",
+        "smime-type",
+    ];
+    let mut segs = v.split(';');
+    let mut key = segs.next().unwrap_or("").trim().to_ascii_lowercase();
+    let mut kept: Vec<&str> = segs
+        .filter(|seg| match param_key(seg) {
+            Some(k) => STEERING.contains(&k.split('*').next().unwrap_or("")),
+            None => !seg.trim().is_empty(),
+        })
+        .map(str::trim)
+        .collect();
+    kept.sort_unstable();
+    for k in kept {
+        key.push(';');
+        key.push_str(k);
+    }
+    key
+}
+
+/// A parameter segment's name as the ambiguity check compares it
+/// (whitespace and quotes removed, lowercased); None without a '='.
+fn param_key(seg: &str) -> Option<String> {
+    let (k, _) = seg.split_once('=')?;
+    Some(
+        k.chars()
+            .filter(|c| !c.is_whitespace() && *c != '"')
+            .collect::<String>()
+            .to_ascii_lowercase(),
+    )
+}
+
+/// Readings of one Content-* field value with duplicated parameters: the
+/// value itself when every parameter appears once; otherwise one reading
+/// keeping the first instance of each duplicated parameter (and the plain
+/// form of an RFC 2231 plain/starred pair) and one keeping the last
+/// instance (and the starred form) — what parsers taking the first or the
+/// last instance see. Parameters are split as the ambiguity check splits
+/// them, so neither reading is ambiguous for that reason.
+fn param_readings(v: &str) -> Vec<String> {
+    let segs: Vec<&str> = v.split(';').collect();
+    let keys: Vec<Option<String>> = segs.iter().skip(1).map(|s| param_key(s)).collect();
+    let plain: std::collections::HashSet<&str> = keys
+        .iter()
+        .flatten()
+        .filter(|k| !k.contains('*'))
+        .map(|k| k.as_str())
+        .collect();
+    let base = |k: &str| k.split('*').next().unwrap_or("").to_string();
+    let starred: std::collections::HashSet<String> = keys
+        .iter()
+        .flatten()
+        .filter(|k| k.contains('*') && plain.contains(base(k).as_str()))
+        .map(|k| base(k))
+        .collect();
+    let mut counts = std::collections::HashMap::new();
+    for k in keys.iter().flatten() {
+        *counts.entry(k.as_str()).or_insert(0usize) += 1;
+    }
+    if starred.is_empty() && counts.values().all(|&n| n == 1) {
+        return vec![v.to_string()];
+    }
+    let reading = |last: bool| -> String {
+        let mut used = std::collections::HashSet::new();
+        let mut kept: Vec<&str> = Vec::new();
+        let order: Vec<usize> = if last {
+            (0..keys.len()).rev().collect()
+        } else {
+            (0..keys.len()).collect()
+        };
+        for i in order {
+            if let Some(k) = &keys[i] {
+                let is_star = k.contains('*');
+                let b = base(k);
+                // RFC 2231 pair: plain form in the first reading, starred
+                // in the last.
+                if starred.contains(&b) && is_star != last {
+                    continue;
+                }
+                if !used.insert(k.clone()) {
+                    continue;
+                }
+            }
+            kept.push(segs[i + 1]);
+        }
+        if last {
+            kept.reverse();
+        }
+        std::iter::once(segs[0])
+            .chain(kept)
+            .collect::<Vec<_>>()
+            .join(";")
+    };
+    let (a, b) = (reading(false), reading(true));
+    if a == b {
+        vec![a]
+    } else {
+        vec![a, b]
+    }
+}
+
 fn walk(part: &Part, msg_depth: usize, prefix: &str, out: &mut Parsed, b: &mut Budget) {
     let (mt, params) = part.media_type();
     if let Some(o) = part.opaque() {
-        out.uninspectable
-            .push(format!("{prefix}{}", opaque_reason(o)));
+        let why = format!("{prefix}{}", opaque_reason(o));
+        out.uninspectable.push(why.clone());
         if o == Opaque::Ambiguous {
             walk_interpretations(part, msg_depth, prefix, out, b);
+        } else {
+            // A parser limit (depth, entity or field count) left the content
+            // unread: not a full inspection.
+            out.incomplete.push(why);
         }
         return;
     }
@@ -280,8 +429,9 @@ fn walk(part: &Part, msg_depth: usize, prefix: &str, out: &mut Parsed, b: &mut B
     }
     if mt == "message/rfc822" || mt == "message/global" {
         if msg_depth >= MAX_EMBEDDED {
-            out.uninspectable
-                .push(format!("{prefix}첨부 메일 중첩이 너무 깊어 검사할 수 없음"));
+            let why = format!("{prefix}첨부 메일 중첩이 너무 깊어 검사할 수 없음");
+            out.uninspectable.push(why.clone());
+            out.incomplete.push(why);
             return;
         }
         let inner = mimetree::parse(&part.decode_body());

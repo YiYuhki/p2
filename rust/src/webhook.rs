@@ -212,14 +212,15 @@ impl Notifier {
     }
 
     /// Queues `event` for background delivery: never blocks the caller.
-    /// A full queue drops the event (counted and dead-lettered).
-    pub fn send(self: &std::sync::Arc<Self>, mut event: Event) {
+    /// A full queue drops the event (counted and dead-lettered). Returns
+    /// whether the event was queued.
+    pub fn send(self: &std::sync::Arc<Self>, mut event: Event) -> bool {
         if event.at.is_none() {
             event.at = Some(Utc::now());
         }
         let tx = self.queue.get_or_init(|| self.start());
         match tx.try_send(event) {
-            Ok(()) => {}
+            Ok(()) => true,
             Err(std::sync::mpsc::TrySendError::Full(ev))
             | Err(std::sync::mpsc::TrySendError::Disconnected(ev)) => {
                 let n = self
@@ -236,6 +237,7 @@ impl Notifier {
                     let body = serde_json::to_vec(&ev).unwrap_or_default();
                     dlq.fail(&ev, &body, "webhook delivery queue full");
                 }
+                false
             }
         }
     }

@@ -45,12 +45,15 @@ pub struct Service {
     verdict_reuse_window: Option<chrono::Duration>,
     /// Post-verdict handling (the MALICIOUS webhook) for reused verdicts.
     verdicts: Option<Arc<crate::janitor::VerdictHandler>>,
-    /// Reused MALICIOUS verdicts already announced: (sha256, recipients) ->
-    /// when, so a client retrying the same message within the reuse window
-    /// does not post the event again.
-    reuse_announced:
-        std::sync::Mutex<std::collections::HashMap<(String, Vec<String>), std::time::Instant>>,
+    /// Reused MALICIOUS verdicts already announced: (sha256, recipients,
+    /// message identity) -> when, so a client retrying the same message
+    /// within the reuse window does not post the event again (a different
+    /// message with the same content does).
+    reuse_announced: std::sync::Mutex<std::collections::HashMap<ReuseKey, std::time::Instant>>,
 }
+
+/// (attachment sha256, sorted lowercase recipients, message identity).
+type ReuseKey = (String, Vec<String>, String);
 
 /// Most remembered reuse announcements (older ones are forgotten first).
 const MAX_REUSE_ANNOUNCED: usize = 10_000;
@@ -281,8 +284,13 @@ impl Service {
                 .iter()
                 .filter(|a| a.status == Status::Malicious && reused.contains(&a.id))
             {
-                if self.first_reuse_announcement(&a.sha256, &env.rcpt_to) {
-                    h.announce_reused_malicious(&a.id, &a.threat_name).await;
+                let key = reuse_key(&a.sha256, &env.rcpt_to, &msg, &env.mail_from);
+                // Recorded only once the event was actually queued, so a
+                // dropped event is posted again on the client's retry.
+                if !self.reuse_announced_recently(&key)
+                    && h.announce_reused_malicious(&a.id, &a.threat_name).await
+                {
+                    self.record_reuse_announcement(key);
                 }
             }
         }
@@ -313,28 +321,34 @@ impl Service {
         .map_err(|_| ProcessError::TempFail)
     }
 
-    /// Whether a reused MALICIOUS verdict for `sha256` to `rcpt` has not
-    /// been announced within the reuse window (and records it now).
-    fn first_reuse_announcement(&self, sha256: &str, rcpt: &[String]) -> bool {
-        let window = self
-            .verdict_reuse_window
+    fn reuse_window_std(&self) -> std::time::Duration {
+        self.verdict_reuse_window
             .and_then(|w| w.to_std().ok())
-            .unwrap_or_default();
-        let mut rcpt: Vec<String> = rcpt.iter().map(|r| r.to_ascii_lowercase()).collect();
-        rcpt.sort();
-        rcpt.dedup();
+            .unwrap_or_default()
+    }
+
+    /// Whether the reused MALICIOUS verdict `key` was already announced
+    /// within the reuse window.
+    fn reuse_announced_recently(&self, key: &ReuseKey) -> bool {
+        let window = self.reuse_window_std();
+        let now = std::time::Instant::now();
+        let m = self
+            .reuse_announced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        m.get(key)
+            .is_some_and(|&at| now.duration_since(at) < window)
+    }
+
+    /// Records that the reused MALICIOUS verdict `key` was announced now.
+    fn record_reuse_announcement(&self, key: ReuseKey) {
+        let window = self.reuse_window_std();
         let now = std::time::Instant::now();
         let mut m = self
             .reuse_announced
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let key = (sha256.to_string(), rcpt);
-        if m.get(&key)
-            .is_some_and(|&at| now.duration_since(at) < window)
-        {
-            return false;
-        }
-        if m.len() >= MAX_REUSE_ANNOUNCED {
+        if m.len() >= MAX_REUSE_ANNOUNCED && !m.contains_key(&key) {
             m.retain(|_, at| now.duration_since(*at) < window);
             if m.len() >= MAX_REUSE_ANNOUNCED {
                 if let Some(oldest) = m.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone()) {
@@ -343,7 +357,6 @@ impl Service {
             }
         }
         m.insert(key, now);
-        true
     }
 
     /// A verdict for identical content within the reuse window, if any.
@@ -505,6 +518,25 @@ pub fn build_banner(
     }
     t.push_str(&format!("\r\n링크 유효기간: {exp} 까지\r\n{rule}"));
     crate::mimetree::Banner { text: t, html: h }
+}
+
+/// Announcement key of a reused verdict: the content, the recipients and
+/// the message (its Message-ID, else a hash of envelope sender and
+/// subject), so only retries of the same message are deduplicated.
+fn reuse_key(sha256: &str, rcpt: &[String], msg: &Message, mail_from: &str) -> ReuseKey {
+    let mut rcpt: Vec<String> = rcpt.iter().map(|r| r.to_ascii_lowercase()).collect();
+    rcpt.sort();
+    rcpt.dedup();
+    let mid = msg.message_id.trim();
+    let ident = if mid.is_empty() {
+        let mut b = mail_from.to_ascii_lowercase().into_bytes();
+        b.push(0);
+        b.extend_from_slice(msg.subject.as_bytes());
+        format!("env:{}", sha256_hex(&b))
+    } else {
+        format!("mid:{mid}")
+    };
+    (sha256.to_string(), rcpt, ident)
 }
 
 #[cfg(test)]
@@ -803,6 +835,27 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--B--\r\n";
         // Another recipient is a separate event.
         s.quarantine(&env("c@example.com"), MSG).await.unwrap();
         assert_eq!(cap.wait(2).await.len(), 2);
+        // A different message (other Message-ID) with the same attachment
+        // to the same recipient is its own event; its retries are not.
+        let other = String::from_utf8_lossy(MSG).replacen(
+            "Subject:",
+            "Message-ID: <other@ext.org>\r\nSubject:",
+            1,
+        );
+        assert!(other.contains("Message-ID: <other@ext.org>"));
+        for _ in 0..2 {
+            s.quarantine(&env("b@example.com"), other.as_bytes())
+                .await
+                .unwrap();
+        }
+        assert_eq!(cap.wait(4).await.len(), 3);
+        // Without a Message-ID, sender + subject tell messages apart.
+        let resub = String::from_utf8_lossy(MSG).replacen("Subject: ", "Subject: Re: ", 1);
+        assert_ne!(resub.as_bytes(), MSG);
+        s.quarantine(&env("b@example.com"), resub.as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(cap.wait(5).await.len(), 4);
         // Reused CLEAN verdicts post nothing.
         let (s, store, _q) = svc(&[]).await;
         let cap = Arc::new(crate::webhook::Capture::default());

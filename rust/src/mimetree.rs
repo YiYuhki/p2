@@ -1232,14 +1232,133 @@ fn signature_ok(p: &Part, blocked: &dyn Fn(&str) -> bool) -> bool {
 /// Text of a detached signature part for DLP: its decoded body, plus the
 /// dearmored packets of a PGP signature, read as lossy UTF-8 (a signature
 /// can carry free-form data: notations, certificate fields).
+///
+/// Binary structure is also walked, so a value is not run together with the
+/// length and tag bytes around it (which are often digits): every
+/// primitive element of a CMS (BER/DER) signature and every packet and
+/// signature subpacket of a PGP signature is emitted on its own line.
 pub fn signature_text(p: &Part) -> String {
     let body = p.decode_body();
     let mut t = String::from_utf8_lossy(&body).replace('\0', " ");
     if let Some(b) = dearmor(&body, "PGP SIGNATURE") {
         t.push('\n');
         t.push_str(&String::from_utf8_lossy(&b).replace('\0', " "));
+        t.push('\n');
+        pgp_strings(&b, &mut t);
+    } else {
+        t.push('\n');
+        ber_strings(&body, 32, &mut t);
     }
     t
+}
+
+/// Appends `d` as lossy text on its own line.
+fn push_bytes(out: &mut String, d: &[u8]) {
+    out.push_str(&String::from_utf8_lossy(d).replace('\0', " "));
+    out.push('\n');
+}
+
+/// Appends the contents of every primitive BER element in `d` (recursing
+/// into constructed ones and into OCTET STRINGs that hold BER, `depth`
+/// levels at most), each on its own line; BMPStrings are decoded from
+/// UTF-16BE. Undecodable bytes are appended as they are.
+fn ber_strings(d: &[u8], depth: usize, out: &mut String) {
+    let mut i = 0;
+    while i < d.len() {
+        let rest = &d[i..];
+        let (Some((tag, h, len)), Some(total)) = (ber_header(rest), ber_len(rest, 32)) else {
+            return push_bytes(out, rest);
+        };
+        let content = &rest[h..if len.is_some() { total } else { total - 2 }];
+        if tag & 0x20 != 0 && depth > 0 {
+            ber_strings(content, depth - 1, out);
+        } else if tag == 0x1e {
+            let u: Vec<u16> = content
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            out.push_str(&String::from_utf16_lossy(&u));
+            out.push('\n');
+        } else {
+            push_bytes(out, content);
+            let nested = content.first().is_some_and(|&t| t & 0x20 != 0)
+                && ber_len(content, 32) == Some(content.len());
+            if tag == 0x04 && nested && depth > 0 {
+                ber_strings(content, depth - 1, out);
+            }
+        }
+        i += total.max(1);
+    }
+}
+
+/// Appends the body of every OpenPGP packet in `d`, and the data of every
+/// subpacket of a signature packet (notations, signer's user ID, ...),
+/// each on its own line.
+fn pgp_strings(d: &[u8], out: &mut String) {
+    let mut i = 0;
+    while let Some((tag, hl, len)) = d.get(i..).and_then(pgp_packet) {
+        let start = i + hl;
+        let Some(end) = len
+            .and_then(|n| start.checked_add(n))
+            .filter(|&e| e <= d.len())
+        else {
+            return push_bytes(out, d.get(start..).unwrap_or_default());
+        };
+        let body = &d[start..end];
+        push_bytes(out, body);
+        if tag == 2 {
+            signature_subpackets(body, out);
+        }
+        i = end;
+    }
+    if i < d.len() {
+        push_bytes(out, &d[i..]);
+    }
+}
+
+/// Appends the data of every hashed and unhashed subpacket of a v4/v5/v6
+/// signature packet body.
+fn signature_subpackets(b: &[u8], out: &mut String) {
+    let (count_len, mut i) = match b.first() {
+        Some(4) => (2, 4),
+        Some(5) | Some(6) => (4, 4),
+        _ => return,
+    };
+    for _ in 0..2 {
+        let Some(n) = b.get(i..i + count_len) else {
+            return;
+        };
+        let n = n.iter().fold(0usize, |a, &x| (a << 8) | usize::from(x));
+        i += count_len;
+        let Some(area) = i.checked_add(n).and_then(|e| b.get(i..e)) else {
+            return push_bytes(out, &b[i.min(b.len())..]);
+        };
+        let mut j = 0;
+        while j < area.len() {
+            let o = usize::from(area[j]);
+            let (hl, sl) = match o {
+                0..=191 => (1, o),
+                192..=254 => match area.get(j + 1) {
+                    Some(&o2) => (2, ((o - 192) << 8) + usize::from(o2) + 192),
+                    None => break,
+                },
+                _ => match area.get(j + 1..j + 5) {
+                    Some(x) => (5, u32::from_be_bytes([x[0], x[1], x[2], x[3]]) as usize),
+                    None => break,
+                },
+            };
+            let Some(sp) = (j + hl).checked_add(sl).and_then(|e| area.get(j + hl..e)) else {
+                push_bytes(out, &area[j..]);
+                break;
+            };
+            // Type octet, then the data.
+            if sp.len() > 1 {
+                push_bytes(out, &sp[1..]);
+            }
+            j += hl + sl;
+        }
+        i += n;
+    }
 }
 
 /// A detached signature that is the second child of a multipart/signed

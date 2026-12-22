@@ -271,16 +271,16 @@ impl VerdictHandler {
     /// recorded without analysis (copied from an identical attachment by
     /// verdict reuse). No recipient notice: the relayed message already
     /// carries the verdict in its banner. The attachment and its message
-    /// must already be stored.
-    pub async fn announce_reused_malicious(&self, attachment_id: &str, threat: &str) {
+    /// must already be stored. Returns whether the event was queued.
+    pub async fn announce_reused_malicious(&self, attachment_id: &str, threat: &str) -> bool {
         let Some(w) = self.webhook.clone() else {
-            return;
+            return false;
         };
         let m = match self.store.get_attachment(attachment_id).await {
             Ok(a) => self.store.get_message(&a.message_id).await.ok(),
             Err(_) => None,
         };
-        w.send(malicious_event(attachment_id, threat, m.as_ref()));
+        w.send(malicious_event(attachment_id, threat, m.as_ref()))
     }
 
     async fn after_verdict(&self, v: &Verdict, threat: &str) {
