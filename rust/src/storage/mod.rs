@@ -67,7 +67,8 @@ pub trait Storage: Send + Sync {
 }
 
 /// Wraps a [`Storage`] so object bodies are encrypted at rest with AES-256-GCM,
-/// using the same framing as the Go `storage.Encrypted`.
+/// using the same framing as the Go `storage.Encrypted` (writes v2 with the
+/// object key bound into the AAD; reads v1 and v2).
 pub struct Encrypted {
     inner: Arc<dyn Storage>,
     enc: Encryptor,
@@ -89,17 +90,17 @@ impl Encrypted {
 #[async_trait]
 impl Storage for Encrypted {
     async fn put(&self, key: &str, data: &[u8]) -> Result<()> {
-        self.inner.put(key, &self.enc.encrypt(data)).await
+        self.inner.put(key, &self.enc.encrypt(data, key)).await
     }
     async fn get(&self, key: &str) -> Result<Vec<u8>> {
         let ct = self.inner.get(key).await?;
         self.enc
-            .decrypt(&ct)
+            .decrypt(&ct, key)
             .map_err(|e| StorageError::Io(e.to_string()))
     }
     async fn get_stream(&self, key: &str) -> Result<ByteStream> {
         let inner = self.inner.get_stream(key).await?;
-        Ok(decrypt_stream(inner, self.enc.stream_decryptor()))
+        Ok(decrypt_stream(inner, self.enc.stream_decryptor(key)))
     }
     async fn delete(&self, key: &str) -> Result<()> {
         self.inner.delete(key).await
@@ -205,7 +206,7 @@ mod tests {
         assert!(collect_stream(s).await.is_err(), "truncation must surface");
         // Drop the final frame entirely (cut on a frame boundary).
         let frame = 5 + STREAM_CHUNK + 16;
-        fs.put("big", &ct[..8 + 3 * frame]).await.unwrap();
+        fs.put("big", &ct[..16 + 3 * frame]).await.unwrap();
         let s = enc.get_stream("big").await.unwrap();
         assert!(collect_stream(s).await.is_err(), "missing final frame");
         std::fs::remove_dir_all(&dir).ok();
@@ -226,6 +227,13 @@ mod tests {
         // Jobs must not advertise a plain "fs" object for ciphertext.
         assert_eq!(fs.kind(), "fs");
         assert_eq!(enc.kind(), "fs+aes-gcm");
+        // Swapping objects between keys on the backend is detected.
+        enc.put("a/c.bin", b"other attachment").await.unwrap();
+        fs.put("a/c.bin", &raw).await.unwrap();
+        assert!(enc.get("a/c.bin").await.is_err());
+        assert!(collect_stream(enc.get_stream("a/c.bin").await.unwrap())
+            .await
+            .is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

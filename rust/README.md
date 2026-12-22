@@ -29,7 +29,7 @@ A ground-up Rust reimplementation of the Go `secmail` secure mail gateway
 |---------|--------|
 | `database.type` | `memory` (default) or `postgres` (`database.dsn`; migrations run at startup under the same advisory lock as the Go service) |
 | `queue.type` | `memory` (default; verdicts via the internal API) or `redis` (`redis.addr`, `queue.key_prefix`) |
-| `storage.encryption_key` | 64 hex chars enables AES-256-GCM at rest (byte-compatible with Go) |
+| `storage.encryption_key` | 64 hex chars enables AES-256-GCM at rest (byte-compatible with Go: writes v2 with the object key in the AAD, reads v1 and v2) |
 | `smtp.tls_cert_file` / `tls_key_file` | enables inbound STARTTLS |
 | `upstream.starttls` / `require_tls` / `insecure_skip_verify` | upstream STARTTLS |
 | `portal.tls_cert_file` / `tls_key_file` | serves the portal over HTTPS |
