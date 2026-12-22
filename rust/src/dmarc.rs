@@ -404,6 +404,12 @@ mod tests {
             .evaluate("sub.victim.com", "fail", "attacker.net", &[])
             .await;
         assert_eq!((r.verdict.as_str(), r.policy.as_str()), ("fail", "reject"));
+        let e2 =
+            ev(Static::default().with_txt("_dmarc.victim.com", &["v=DMARC1; p=reject; sp=none"]));
+        let r = e2
+            .evaluate("sub.victim.com", "fail", "attacker.net", &[])
+            .await;
+        assert_eq!((r.verdict.as_str(), r.policy.as_str()), ("fail", "none"));
         // The org domain itself uses p=.
         let r = e.evaluate("victim.com", "fail", "attacker.net", &[]).await;
         assert_eq!(r.policy, "none");

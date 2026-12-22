@@ -27,7 +27,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::json;
 
 use super::auth::{self, authorize, is_admin, Guard, Who};
-use super::dlp::{parse_report, truncate};
+use super::dlp::{parse_report, truncate_reason};
 use super::html::{self, esc, fill, Html};
 use super::{json_error, json_response, redirect, AuthMode, Portal, Req};
 use crate::model::{AdminAction, HoldStatus};
@@ -453,7 +453,7 @@ async fn decide(st: Portal, id: String, req: Request, release: bool) -> Response
     let (action, reason, res) = if release {
         ("release", String::new(), reviewer.release(&id, &user).await)
     } else {
-        let reason = truncate(r.form_value("reason").trim(), 300);
+        let reason = truncate_reason(r.form_value("reason").trim());
         let res = reviewer
             .reject_and_notify(&id, &user, &reason)
             .await
@@ -525,7 +525,7 @@ pub(crate) async fn record_admin(
         actor: actor.into(),
         action: action.into(),
         target: target.into(),
-        detail: truncate(detail, 300),
+        detail: truncate_reason(detail),
         source: "portal".into(),
         result: result.into(),
     };

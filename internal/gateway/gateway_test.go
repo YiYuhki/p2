@@ -1038,15 +1038,23 @@ func TestRcptRefusedAfterFailedMail(t *testing.T) {
 
 // verifyGatewayDKIM returns the DKIM verifications of out against pub
 // published as sel._domainkey.example.com.
+func pubKeyB64(t *testing.T, pub *rsa.PublicKey) string {
+	t.Helper()
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(der)
+}
+
 func verifyGatewayDKIM(t *testing.T, out []byte, pub *rsa.PublicKey) []*dkim.Verification {
 	t.Helper()
-	pubDER, _ := x509.MarshalPKIXPublicKey(pub)
 	vs, err := dkim.VerifyWithOptions(bytes.NewReader(out), &dkim.VerifyOptions{
 		LookupTXT: func(d string) ([]string, error) {
 			if d != "sel._domainkey.example.com" {
 				return nil, errors.New("unexpected lookup " + d)
 			}
-			return []string{"v=DKIM1; k=rsa; p=" + base64.StdEncoding.EncodeToString(pubDER)}, nil
+			return []string{"v=DKIM1; k=rsa; p=" + pubKeyB64(t, pub)}, nil
 		},
 	})
 	if err != nil {

@@ -402,14 +402,9 @@ func TestEpilogueKept(t *testing.T) {
 		}
 	}
 
-	// Unmodified, the message is written as it is; modified, the
-	// delimiter-like line in its epilogue makes the boundary change.
-	in := "From: a@b.c\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n--M\r\n\r\nx\r\n--M--\r\n--M\r\n"
-	p = mustParse(t, []byte(in))
-	if out, err = p.Bytes(); err != nil || string(out) != in {
-		t.Fatalf("unmodified message changed (%v):\n%s", err, out)
-	}
-	p.Children[0].Body = []byte("y")
+	// A line in the epilogue that starts like a delimiter makes the
+	// boundary change, modified or not (see TestBoundaryPrefixCollides).
+	p = mustParse(t, []byte("From: a@b.c\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n--M\r\n\r\nx\r\n--M--\r\n--M\r\n"))
 	out, err = p.Bytes()
 	if err != nil {
 		t.Fatal(err)

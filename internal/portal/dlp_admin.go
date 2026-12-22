@@ -341,10 +341,7 @@ func (s *Server) adminDecide(release bool) http.HandlerFunc {
 			err = s.opts.Holds.Release(r.Context(), id, user)
 		} else {
 			action = "reject"
-			reason = strings.TrimSpace(r.PostFormValue("reason"))
-			if len(reason) > 300 {
-				reason = reason[:300]
-			}
+			reason = model.TruncateReason(strings.TrimSpace(r.PostFormValue("reason")))
 			err = s.opts.Holds.Reject(r.Context(), id, user, reason)
 		}
 		switch {
@@ -373,12 +370,9 @@ func (s *Server) adminDecide(release bool) http.HandlerFunc {
 // recordAdmin appends an admin-action audit record (best-effort: a store
 // failure is logged, never blocks the response).
 func (s *Server) recordAdmin(ctx context.Context, actor, action, target, detail, result string) {
-	if len(detail) > 300 {
-		detail = detail[:300]
-	}
 	err := s.store.RecordAdminAction(ctx, model.AdminAction{
 		ID: uuid.NewString(), At: time.Now().UTC(), Actor: actor,
-		Action: action, Target: target, Detail: detail, Source: "portal", Result: result,
+		Action: action, Target: target, Detail: model.TruncateReason(detail), Source: "portal", Result: result,
 	})
 	if err != nil {
 		s.log.Warn("portal: admin audit record failed", "action", action, "err", err)

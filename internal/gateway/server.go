@@ -33,6 +33,9 @@ type UpstreamOptions = smtpclient.Options
 // MessageProcessor transforms (inbound) or inspects (outbound) a message
 // before it is relayed. Returning ErrHeld accepts the message without
 // relaying it; returning an *smtp.SMTPError sends that reply to the client.
+//
+// raw has CRLF line endings only (see canonicalLines): it is, byte for byte,
+// what is relayed when it is returned unchanged.
 type MessageProcessor interface {
 	Process(ctx context.Context, env Envelope, raw []byte) ([]byte, error)
 }
@@ -430,6 +433,7 @@ func (s *session) Data(r io.Reader) error {
 		s.abortUpstream()
 		return err
 	}
+	raw = canonicalLines(raw)
 	env := Envelope{MailFrom: s.from, RcptTo: append([]string(nil), s.rcpt...), RemoteAddr: s.remote}
 	if s.conn != nil {
 		env.Helo = s.conn.Hostname()
@@ -467,8 +471,10 @@ func (s *session) Data(r io.Reader) error {
 		}
 		return s.upstreamErr(err)
 	}
-	// Bare CR/LF are normalised so the DATA writer dot-stuffs every line and
-	// no "\r.\r\n" reaches the next hop unstuffed (SMTP smuggling).
+	// The message was normalised before it was processed (canonicalLines), so
+	// this only covers a bare CR/LF the processor itself might have written:
+	// the DATA writer must dot-stuff every line, so that no "\r.\r\n" reaches
+	// the next hop unstuffed (SMTP smuggling).
 	body := smtpclient.NormalizeCRLF(out)
 	// go-smtp sets no deadline while the body is written (it clears its
 	// command deadline after the 354): bound the write, the terminating "."
@@ -493,6 +499,21 @@ func (s *session) Data(r io.Reader) error {
 	s.b.log.Info("relayed", "from", s.from, "rcpt", s.rcpt, "in_bytes", len(raw), "out_bytes", len(out))
 	s.resetState()
 	return nil
+}
+
+// canonicalLines returns a received message with the line endings it is
+// relayed with: every bare CR or LF becomes CRLF and the last line ends with
+// one (the DATA writer adds it to a BDAT message without it). It is applied
+// once, as soon as the message is read, so authentication, MIME parsing, DLP
+// and a held copy all see exactly the bytes the next hop gets: a header field
+// or a MIME delimiter behind a bare CR or LF is a line of its own to the
+// checks too. Mail that is CRLF already is returned as it is.
+func canonicalLines(raw []byte) []byte {
+	raw = smtpclient.NormalizeCRLF(raw)
+	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
+		raw = append(raw, '\r', '\n')
+	}
+	return raw
 }
 
 // openUpstreamData issues DATA upstream for the current transaction. The

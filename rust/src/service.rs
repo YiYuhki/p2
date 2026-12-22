@@ -169,11 +169,11 @@ impl Service {
             }
         };
         if res.attachments.is_empty() {
-            if res.defanged == 0 && !res.signature_removed {
+            if res.defanged == 0 && !res.signature_removed && !res.boundary_changed {
                 return Ok(None);
             }
             // Only defanged (uuencode / yEnc / BinHex begin lines indented,
-            // no copy worth quarantining): relayed rewritten, without a
+            // no copy worth quarantining) or given a new boundary: relayed rewritten, without a
             // download banner; a removed signature is still announced.
             let marker = format!("{}; attachments=0", self.gateway_id);
             let sig_removed = res.signature_removed;

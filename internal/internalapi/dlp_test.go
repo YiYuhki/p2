@@ -266,3 +266,25 @@ func TestDLPPolicyEndpoint(t *testing.T) {
 		t.Fatalf("policy endpoint: %d %s", code, body)
 	}
 }
+
+// LOW regression: the audit detail was cut at byte 300, inside a character.
+func TestAuditDetailCutAtCharacter(t *testing.T) {
+	st := store.NewMemory()
+	id := "00000000-0000-0000-0000-00000000abcd"
+	st.CreateHold(context.Background(), &model.Hold{ID: id, TokenHash: "t", Findings: json.RawMessage(`{}`),
+		Status: model.HoldHeld, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)})
+	obj, _ := storage.NewFS(t.TempDir())
+	api := New(st, obj, nil, secret, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	const admin = "admin-token-0123456789"
+	api.EnableDLPAdmin(admin, reviewer{st})
+	srv := httptest.NewServer(api.Handler())
+	defer srv.Close()
+	reason := "a" + strings.Repeat("가", 300)
+	if code, body := do(t, "POST", srv.URL+"/internal/v1/dlp/holds/"+id+"/reject", admin, `{"by":"sec","reason":"`+reason+`"}`); code != 200 {
+		t.Fatalf("reject: %d %s", code, body)
+	}
+	acts, err := st.ListAdminActions(context.Background(), 10, store.Page{})
+	if err != nil || len(acts) != 1 || acts[0].Detail != "a"+strings.Repeat("가", 299) {
+		t.Errorf("audit: %+v %v", acts, err)
+	}
+}

@@ -57,7 +57,7 @@ pub use auth::{
     code_message, normalize_email, sign_session, valid_email, verify_session, CodeCheck, CodeStore,
     Mailer, MemoryCodes, NoopMailer, RecordingMailer, SESSION_COOKIE,
 };
-pub use dlp::{truncate, HoldReviewer, StoreHoldReviewer};
+pub use dlp::{truncate, truncate_reason, HoldReviewer, StoreHoldReviewer};
 pub use html::html_escape;
 pub use proxy::{bucket_key, parse_nets, Net};
 

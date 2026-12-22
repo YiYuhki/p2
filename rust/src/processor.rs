@@ -236,6 +236,15 @@ impl MessageProcessor for InboundProcessor {
     /// with trace headers (n) and the sealed / signed outputs (n each, the
     /// previous one dropped as soon as the next exists).
     async fn process_shared(&self, env: &Envelope, raw: Bytes) -> Result<Bytes, ProcessError> {
+        // Some mail software (Dovecot) drops a NUL in a header ("From\0:" is a
+        // From field to it), so none of the checks below could be relied on.
+        // (One in the header of a MIME part gets that part quarantined.)
+        if nul_in_header(&raw) {
+            return Err(ProcessError::Reject(SmtpError::new(
+                550,
+                "5.6.0 Malformed message: NUL in the header",
+            )));
+        }
         let auth = self.authenticate(env, &raw).await;
         if auth.dmarc_rejects {
             return Err(ProcessError::Reject(SmtpError::new(
@@ -330,6 +339,17 @@ impl MessageProcessor for InboundProcessor {
         }
         Ok(Bytes::from(out))
     }
+}
+
+/// A NUL in the header block of a message (up to the first empty line).
+fn nul_in_header(raw: &[u8]) -> bool {
+    let Some(nul) = raw.iter().position(|&b| b == 0) else {
+        return false;
+    };
+    // The field spans cover the whole header block.
+    FieldSpans::new(raw)
+        .take_while(|span| span.0 <= nul)
+        .any(|span| nul < span.1)
 }
 
 /// "Name: value\r\n", folded at whitespace only when a line nears the

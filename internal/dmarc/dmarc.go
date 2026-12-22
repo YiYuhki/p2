@@ -54,7 +54,8 @@ func New(resolver Resolver, timeout time.Duration) *Evaluator {
 type Result struct {
 	AuthResults string // RFC 8601 fragment, e.g. "dmarc=fail header.from=ex.org"
 	Verdict     string // pass | fail | none | temperror
-	// Policy is the policy to apply: the published p= for a pass, and for a
+	// Policy is the policy to apply: the published p= (or sp=, see policyOf)
+	// for a pass, and for a
 	// fail the policy after pct= sampling (RFC 7489 §6.6.4: a failing
 	// message outside the pct% sample gets the next-lower policy, reject →
 	// quarantine → none). "" when there is no record.
@@ -82,7 +83,7 @@ func (e *Evaluator) EvaluateResult(ctx context.Context, fromDomain, spfResult, s
 	ctx, cancel := context.WithTimeout(ctx, e.timeout)
 	defer cancel()
 
-	rec, temp, found := e.lookupPolicy(ctx, fromDomain)
+	rec, atOrg, temp, found := e.lookupPolicy(ctx, fromDomain)
 	if temp {
 		return Result{AuthResults: frag("temperror"), Verdict: "temperror"}
 	}
@@ -90,7 +91,7 @@ func (e *Evaluator) EvaluateResult(ctx context.Context, fromDomain, spfResult, s
 		return Result{AuthResults: frag("none"), Verdict: "none"}
 	}
 	adkim, aspf := alignmentModes(rec)
-	policy := policyOf(rec)
+	policy := policyOf(rec, atOrg)
 
 	for _, s := range dkim {
 		if strings.EqualFold(s.Result, "pass") && aligned(s.Domain, fromDomain, adkim) {
@@ -142,16 +143,37 @@ func pctOf(rec string) int {
 	return 100
 }
 
-// policyOf parses the p= tag (none|quarantine|reject); unknown/absent → none.
-func policyOf(rec string) string {
+// policyOf returns the policy a record requests: p=, or, for mail from a
+// subdomain governed by its organizational domain's record (subdomain), sp=
+// when present, else p= (RFC 7489 §6.3). A tag with an unknown value counts
+// as absent, and no policy at all is none. The first valid tag wins.
+func policyOf(rec string, subdomain bool) string {
+	p, sp := "", ""
 	for _, tag := range strings.Split(rec, ";") {
-		kv := strings.SplitN(strings.TrimSpace(tag), "=", 2)
-		if len(kv) == 2 && strings.EqualFold(strings.TrimSpace(kv[0]), "p") {
-			switch v := strings.ToLower(strings.TrimSpace(kv[1])); v {
-			case "quarantine", "reject":
-				return v
+		k, v, ok := strings.Cut(tag, "=")
+		if !ok {
+			continue
+		}
+		v = strings.ToLower(strings.TrimSpace(v))
+		if v != "none" && v != "quarantine" && v != "reject" {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "p":
+			if p == "" {
+				p = v
+			}
+		case "sp":
+			if sp == "" {
+				sp = v
 			}
 		}
+	}
+	switch {
+	case subdomain && sp != "":
+		return sp
+	case p != "":
+		return p
 	}
 	return "none"
 }
@@ -168,18 +190,21 @@ func anyTemp(sigs []Signature) bool {
 }
 
 // lookupPolicy fetches the DMARC record for the domain, falling back to its
-// organizational domain (RFC 7489 §6.6.3). Returns (record, tempError, found).
-func (e *Evaluator) lookupPolicy(ctx context.Context, domain string) (string, bool, bool) {
+// organizational domain (RFC 7489 §6.6.3). atOrg reports that the record is
+// the organizational domain's, domain being a subdomain of it.
+func (e *Evaluator) lookupPolicy(ctx context.Context, domain string) (rec string, atOrg, temp, found bool) {
 	if rec, temp, ok := e.fetch(ctx, domain); ok || temp {
-		return rec, temp, ok
+		return rec, false, temp, ok
 	}
 	org := orgDomain(domain)
 	if org != "" && org != domain {
-		return e.fetch(ctx, org)
+		rec, temp, ok := e.fetch(ctx, org)
+		return rec, true, temp, ok
 	}
-	return "", false, false
+	return "", false, false, false
 }
 
+// fetch returns (record, tempError, found).
 func (e *Evaluator) fetch(ctx context.Context, domain string) (string, bool, bool) {
 	txts, err := e.resolver.LookupTXT(ctx, "_dmarc."+domain)
 	if err != nil {

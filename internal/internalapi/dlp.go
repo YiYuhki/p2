@@ -272,12 +272,9 @@ func (a *API) recordAdmin(ctx context.Context, actor, action, target, detail, re
 	if actor == "" {
 		actor = "admin-api"
 	}
-	if len(detail) > 300 {
-		detail = detail[:300]
-	}
 	err := a.store.RecordAdminAction(ctx, model.AdminAction{
 		ID: uuid.NewString(), At: time.Now().UTC(), Actor: actor,
-		Action: action, Target: target, Detail: detail, Source: "api", Result: result,
+		Action: action, Target: target, Detail: model.TruncateReason(detail), Source: "api", Result: result,
 	})
 	if err != nil {
 		a.log.Warn("internalapi: admin audit record failed", "action", action, "err", err)

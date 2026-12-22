@@ -986,3 +986,74 @@ func TestNoticeSkipsInvalidRecipients(t *testing.T) {
 		}
 	}
 }
+
+// HIGH regression (see gateway.TestInspectedBytesAreRelayedBytes): outbound
+// mail is scanned, held and released as the same CRLF bytes, so nothing hides
+// from the scan behind a bare CR or LF, and the next hop gets what was held.
+func TestBareLineEndingsScannedAndReleased(t *testing.T) {
+	e := setup(t, func(o *Options) { o.ExemptSenders = []string{"bot@example.com"} })
+	submit := func(from, raw string) {
+		t.Helper()
+		c, err := textproto.Dial("tcp", e.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if _, _, err := c.ReadResponse(220); err != nil {
+			t.Fatal(err)
+		}
+		for _, x := range []struct {
+			cmd  string
+			code int
+		}{{"EHLO c", 250}, {"MAIL FROM:<" + from + ">", 250}, {"RCPT TO:<partner@ext.org>", 250},
+			{"BDAT " + strconv.Itoa(len(raw)) + " LAST\r\n" + strings.TrimSuffix(raw, "\r\n"), 250}} {
+			if err := c.PrintfLine("%s", x.cmd); err != nil {
+				t.Fatal(err)
+			}
+			if _, msg, err := c.ReadResponse(x.code); err != nil {
+				t.Fatalf("%.20q: %v %s", x.cmd, err, msg)
+			}
+		}
+	}
+	held := func(name string) *model.Hold {
+		t.Helper()
+		if n := e.next.count(); n != 0 {
+			t.Fatalf("%s: relayed: %q", name, e.next.msgs[n-1])
+		}
+		hs, _ := e.store.ListHolds(context.Background(), model.HoldHeld, 10, store.Page{})
+		if len(hs) != 1 {
+			t.Fatalf("%s: %d holds", name, len(hs))
+		}
+		return hs[0]
+	}
+	// An attachment (base64) behind bare line endings in a text part.
+	enc := base64.StdEncoding.EncodeToString([]byte("주민번호 900101-1234567"))
+	submit("kim@example.com", "From: kim@example.com\r\nSubject: s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n"+
+		"--B\r\nContent-Type: text/plain\r\n\r\nhi\r--B\rContent-Type: text/plain; name=a.txt\rContent-Transfer-Encoding: base64\r\r"+enc+
+		"\n--B--\r\n")
+	h := held("attachment")
+	stored, err := e.svc.load(context.Background(), h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.ReplaceAll(string(stored), "\r\n", ""), "\r") {
+		t.Errorf("held with bare line endings: %q", stored)
+	}
+	if err := e.svc.Release(context.Background(), h.ID, "sec@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if e.next.count() != 1 || e.next.msgs[0] != string(stored) {
+		t.Fatalf("released message differs from the held one:\n%q\n%q", e.next.msgs, stored)
+	}
+	e.next.mu.Lock()
+	e.next.msgs = nil
+	e.next.mu.Unlock()
+	// A second From behind a bare CR does not count as the exempt sender's
+	// own, nor does one behind a NUL.
+	submit("bot@example.com", "X: a\rFrom: ceo@example.com\r\nFrom: bot@example.com\r\n\r\n900101-1234567\r\n")
+	if err := e.svc.Reject(context.Background(), held("bare CR From").ID, "sec", ""); err != nil {
+		t.Fatal(err)
+	}
+	submit("bot@example.com", "From: bot@example.com\r\nX: a\x00\r\n\r\n900101-1234567\r\n")
+	held("NUL")
+}

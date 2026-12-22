@@ -66,7 +66,7 @@ func TestPreambleAndCloseExact(t *testing.T) {
 	for _, tc := range []struct{ raw, pre string }{
 		{"Content-Type: multipart/mixed; boundary=b\r\n\r\npre\r\n\r\n--b\r\n\r\nx\r\n--b--\r\n", "pre\r\n\r\n"},
 		{"Content-Type: multipart/mixed; boundary=b\r\n\r\n\r\n--b\r\n\r\nx\r\n--b--\r\n", "\r\n"},
-		{"Content-Type: multipart/mixed; boundary=b\r\n\r\nsee --b here\r\n--bb\r\n--b\r\n\r\nx\r\n--b--\r\n", "see --b here\r\n--bb\r\n"},
+		{"Content-Type: multipart/mixed; boundary=b\r\n\r\nsee --b here\r\n-bb\r\n--b\r\n\r\nx\r\n--b--\r\n", "see --b here\r\n-bb\r\n"},
 		{"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nx\r\n--b--", ""},
 	} {
 		p := mustParse(t, []byte(tc.raw))
@@ -92,41 +92,154 @@ func TestPreambleAndCloseExact(t *testing.T) {
 	}
 }
 
-// LOW regression: a modified node's boundary was regenerated when it
-// occurred anywhere in a child, so a parent boundary that is a prefix of a
-// child's ("B2", "B20") changed for nothing. Only a delimiter at the start
-// of a line counts.
-func TestBoundaryPrefixNoCollision(t *testing.T) {
-	raw := "Content-Type: multipart/mixed; boundary=B2\r\n\r\n--B2\r\nContent-Type: multipart/alternative; boundary=B20\r\n\r\n" +
-		"--B20\r\nContent-Type: text/plain\r\n\r\nsee --B2 in a line\r\n--B20\r\nContent-Type: text/html\r\n\r\n<p>x</p>\r\n--B20--\r\n" +
-		"--B2\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=a.bin\r\n\r\nAAAA\r\n--B2--\r\n"
-	p := mustParse(t, []byte(raw))
-	alt := string(p.Children[0].Raw)
-	res, err := Extract(p, Options{})
-	if err != nil || len(res.Attachments) != 1 {
-		t.Fatalf("extract: %v %+v", err, res)
+// A line that starts with "--" and the boundary is a delimiter to parsers
+// that compare only the start of the line (Dovecot; RFC 2046 5.1.1), whatever
+// follows, so a multipart with one, wherever it is, gets a new boundary, also
+// when nothing else in the message changed. The delimiters of a longer
+// boundary nested in it are the exception.
+func TestBoundaryPrefixCollides(t *testing.T) {
+	long := strings.Repeat("L", 80)
+	mixed := func(bd, pre, body, epi string) string {
+		return "From: a@b.c\r\nContent-Type: multipart/mixed; boundary=\"" + bd + "\"\r\n\r\n" + pre + "--" + bd +
+			"\r\nContent-Type: text/plain\r\n\r\nhi\r\n" + body + "\r\n--" + bd + "--\r\n" + epi
 	}
-	out, err := p.Bytes()
+	nested := func(outer, inner, in, after string) string {
+		return "From: a@b.c\r\nContent-Type: multipart/mixed; boundary=\"" + outer + "\"\r\n\r\n--" + outer +
+			"\r\nContent-Type: multipart/alternative; boundary=\"" + inner + "\"\r\n\r\n--" + inner +
+			"\r\nContent-Type: text/plain\r\n\r\nx" + in + "\r\n--" + inner + "--\r\n" + after + "\r\n--" + outer + "--\r\n"
+	}
+	for name, tc := range map[string]struct {
+		raw     string
+		collide bool
+	}{
+		"plain":               {mixed("B2", "pre --B2\r\n", "-B2\r\n --B2\r\nx--B2\r\n--B", "-- \r\nfooter\r\n"), false},
+		"longer":              {mixed("B2", "", "--B20\r\nX: y", ""), true},
+		"colon":               {mixed("B2", "", "--B2:", ""), true},
+		"NUL":                 {mixed("B2", "", "--B2\x00", ""), true},
+		"form feed":           {mixed("B2", "", "--B2\f\r\nX: y", ""), true},
+		"bare CR":             {mixed("B2", "", "x\r--B2\rX: y", ""), true},
+		"bare LF":             {mixed("B2", "", "x\n--B2\nX: y", ""), true},
+		"preamble":            {mixed("B2", "--B2 is mentioned\r\n", "", ""), true},
+		"preamble, longer":    {mixed("B2", "--B20\r\n", "", ""), true},
+		"epilogue":            {mixed("B2", "", "", "--B2\r\nX: y\r\n"), true},
+		"epilogue, longer":    {mixed("B2", "", "", "x\r\n--B2x"), true},
+		"part header":         {strings.Replace(mixed("B2", "", "", ""), "Content-Type: text", "--B2: x\r\nContent-Type: text", 1), true},
+		"nested longer":       {nested("B2", "B20", "", ""), false},
+		"nested shorter":      {nested("B20", "B2", "", ""), false},
+		"nested, stray inner": {nested("B2", "B20", "\r\n--B200", ""), true},
+		"nested, stray outer": {nested("B2", "B20", "\r\n--B2x", ""), true},
+		"nested, after close": {nested("B2", "B20", "", "--B20\r\nX: y"), true},
+		"80 characters":       {mixed(long+"12345", "", "--"+long[1:], ""), false},
+		"80 characters match": {mixed(long+"12345", "", "--"+long+"9\r\nX: y", ""), true},
+		"nested, same 80":     {nested(long+"1", long+"2", "", ""), true},
+	} {
+		p := mustParse(t, []byte(tc.raw))
+		if p.BodyUnmodified() == tc.collide {
+			t.Errorf("%s: BodyUnmodified = %v", name, !tc.collide)
+		}
+		out, err := p.Bytes()
+		if err != nil || (string(out) == tc.raw) == tc.collide {
+			t.Errorf("%s: collision %v, written as (%v)\n%q", name, tc.collide, err, out)
+		}
+		// Modified trees follow the same rule, and the result is stable.
+		q := mustParse(t, []byte(tc.raw))
+		leaf := q
+		for len(leaf.Children) > 0 {
+			leaf = leaf.Children[0]
+		}
+		leaf.Body = append([]byte(nil), leaf.Body...)
+		out, err = q.Bytes()
+		if err != nil || (string(out) == tc.raw) == tc.collide {
+			t.Errorf("%s: modified: collision %v, written as (%v)\n%q", name, tc.collide, err, out)
+		}
+		if again := mustParse(t, out); !again.BodyUnmodified() {
+			t.Errorf("%s: still collides:\n%q", name, out)
+		}
+	}
+	// A prose mention in the preamble is one too (Dovecot starts a part there).
+	raw, err := os.ReadFile("testdata/preamble-dash.mime")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, params := p.MediaType(); params["boundary"] != "B2" {
-		t.Errorf("boundary regenerated: %q", params["boundary"])
+	if mustParse(t, raw).BodyUnmodified() {
+		t.Error("preamble-dash.mime relayed with its boundary")
 	}
-	if !strings.Contains(string(out), alt) {
-		t.Errorf("unchanged child not byte-identical:\n%s", out)
+}
+
+// A boundary regenerated inside signed content removes the signature, and
+// says so, with signed passthrough too; one outside it does not.
+func TestBoundaryCollisionInSigned(t *testing.T) {
+	raw := string(roundTripCorpus(t)["pgp-signed-nested.mime"])
+	sp := mustParse(t, []byte(raw))
+	content := sp.Children[0]
+	if !content.IsMultipart() {
+		t.Fatal("corpus: signed content is not a multipart")
 	}
-	// A real delimiter line at the start of a line still collides.
-	for _, body := range []string{"x\r\n--B2\r\n", "x\r\n--B2", "--B2 \r\n", "x\n--B2--"} {
-		p := mustParse(t, []byte(raw))
-		p.Children[1] = &Part{Body: []byte(body)}
-		if _, err := p.Bytes(); err != nil {
-			t.Fatal(err)
+	inner := strings.Replace(raw, "--"+content.Boundary+"--", "--"+content.Boundary+"9\r\nX: y\r\n\r\nz\r\n--"+content.Boundary+"--", 1)
+	wrapper := raw + "--" + sp.Boundary + "\r\nX: y\r\n\r\nz\r\n"
+	for _, pass := range []bool{false, true} {
+		p := mustParse(t, []byte(inner))
+		res, err := Extract(p, Options{SignedPassthrough: pass})
+		if err != nil || !res.SignatureRemoved || p.BodyUnmodified() {
+			t.Errorf("passthrough %v: collision in signed content: %+v %v", pass, res, err)
 		}
-		if _, params := p.MediaType(); params["boundary"] == "B2" {
-			t.Errorf("%q: colliding boundary kept", body)
+		if out, _ := p.Bytes(); strings.Contains(string(out), "multipart/signed") || strings.Contains(string(out), "PGP SIGNATURE") {
+			t.Errorf("passthrough %v: broken signature kept:\n%s", pass, out)
+		}
+		p = mustParse(t, []byte(wrapper))
+		res, err = Extract(p, Options{SignedPassthrough: pass})
+		if err != nil || res.SignatureRemoved || p.BodyUnmodified() {
+			t.Errorf("passthrough %v: collision in the wrapper: %+v %v", pass, res, err)
+		}
+		if out, _ := p.Bytes(); !bytes.Contains(out, content.Raw) || !strings.Contains(string(out), "multipart/signed") {
+			t.Errorf("passthrough %v: signed content changed:\n%s", pass, out)
 		}
 	}
+}
+
+// A NUL in a part's header (some parsers drop it) makes the part ambiguous:
+// it is quarantined whole.
+func TestNULInPartHeader(t *testing.T) {
+	for _, h := range []string{"X: a\x00b\r\n", "Content-Disposition: attach\x00ment; filename=evil.exe\r\n"} {
+		raw := "Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\r\nhi\r\n--B\r\n" + h + "\r\nMZEVIL\r\n--B--\r\n"
+		res, out := rewrite(t, []byte(raw), Options{})
+		if len(res.Attachments) != 1 || strings.Contains(string(out), "MZEVIL") {
+			t.Errorf("%q: %+v\n%s", h, names(res), out)
+		}
+	}
+}
+
+// LOW regression: a valid multipart/encrypted nested in another multipart was
+// kept with a preamble that opens an embedded file in Thunderbird.
+func TestNestedEncryptedPreambleDefanged(t *testing.T) {
+	enc := func(pre string) string {
+		return "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=E\r\n\r\n" + pre +
+			"--E\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--E\r\nContent-Type: application/octet-stream\r\n\r\n" +
+			strings.ReplaceAll(armor(pgpEncryptedBinary()), "\n", "\r\n") + "\r\n--E--\r\n"
+	}
+	signed := "Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=S\r\n\r\n--S\r\n%s\r\n--S\r\n" +
+		string(mustSignaturePart(t)) + "\r\n--S--\r\n"
+	mixed := "Content-Type: multipart/mixed; boundary=M\r\n\r\n--M\r\n%s\r\n--M--\r\n"
+	const uu = "begin 644 evil.exe\r\n#34I%\r\n`\r\nend\r\n"
+	for name, wrap := range map[string]string{"mixed": mixed, "signed": signed} {
+		res, out := rewrite(t, []byte(fmt.Sprintf(wrap, enc(uu))), Options{})
+		if !hasName(res, "evil.exe") || HasEncodedLine([]byte(out)) {
+			t.Errorf("%s: %v\n%s", name, names(res), out)
+		}
+		if res, _ := rewrite(t, []byte(fmt.Sprintf(wrap, enc(""))), Options{}); len(res.Attachments) != 0 {
+			t.Errorf("%s: clean encrypted part not kept: %v", name, names(res))
+		}
+	}
+}
+
+// mustSignaturePart is the signature part of the signed corpus message.
+func mustSignaturePart(t *testing.T) []byte {
+	t.Helper()
+	b, err := mustParse(t, roundTripCorpus(t)["pgp-signed-nested.mime"]).Children[1].Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 // Signed content stays byte-identical when the message around it is
@@ -237,7 +350,7 @@ func (g *genTree) entity(b *strings.Builder, depth int) {
 	case 2:
 		b.WriteString("This is a multi-part message in MIME format." + nl + nl)
 	case 3:
-		b.WriteString("about --" + bd + " here" + nl + "--" + bd + "X" + nl)
+		b.WriteString("about --" + bd + " here" + nl + "-" + bd + "X" + nl)
 	}
 	for n := g.r.Intn(3); n >= 0; n-- {
 		b.WriteString("--" + bd + g.lwsp() + nl)

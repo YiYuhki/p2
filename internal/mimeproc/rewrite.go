@@ -118,7 +118,9 @@ func Extract(root *Part, opts Options) (*Result, error) {
 			res.Skipped = "encrypted"
 			return res, nil
 		}
-		if mt == "multipart/signed" && opts.SignedPassthrough && validSigned(root) {
+		// (A new boundary inside the signed content breaks the signature; one
+		// for the wrapper itself does not.)
+		if mt == "multipart/signed" && opts.SignedPassthrough && validSigned(root) && !root.Children[0].hasStrayDelimiter() {
 			res.Skipped = "signed"
 			return res, nil
 		}
@@ -485,10 +487,18 @@ func blockedOrConflicting(p *Part, opts Options, msgDepth int) bool {
 
 // conflictingContentHeaders reports duplicate Content-Type,
 // Content-Transfer-Encoding or Content-Disposition fields whose values differ,
-// or a field that repeats a parameter with different values.
+// or a field that repeats a parameter with different values, or a header with
+// a NUL (some parsers drop it: "Content-Type\x00:" is a Content-Type field to
+// Dovecot).
 // The parser uses the first; other MUAs use the last, so such a part could
 // look harmless here and carry an attachment to the recipient.
 func conflictingContentHeaders(p *Part) bool {
+	fields := p.Header.Fields()
+	for fields.Next() {
+		if b, err := fields.Raw(); err == nil && bytes.IndexByte(b, 0) >= 0 {
+			return true
+		}
+	}
 	for _, k := range []string{"Content-Type", "Content-Transfer-Encoding", "Content-Disposition"} {
 		vals := p.Header.Values(k)
 		for _, v := range vals[min(1, len(vals)):] {
@@ -626,10 +636,12 @@ func walkSigned(p *Part, opts Options, res *Result) bool {
 		sub = true
 	case content.IsMultipart():
 		cmt, _ := content.MediaType()
-		if isEncrypted(cmt, nil) && validEncrypted(content) && !anyBlockedOrConflicting(content, opts) {
-			return false
+		if !(isEncrypted(cmt, nil) && validEncrypted(content) && !anyBlockedOrConflicting(content, opts) && !hasEncodedText(content)) {
+			sub = walk(content, opts, res)
 		}
-		sub = walk(content, opts, res)
+		// Content that cannot be written as it was signed (its boundary is
+		// regenerated, see prepareBoundaries) counts as changed.
+		sub = sub || content.hasStrayDelimiter()
 	case isAttachment(content, opts):
 		res.Attachments = append(res.Attachments, extractLeaves(content, opts.encoded)...)
 		content = nil
@@ -670,7 +682,7 @@ func walkChildren(p *Part, opts Options, res *Result) bool {
 		}
 		if c.IsMultipart() {
 			cmt, _ := c.MediaType()
-			if isEncrypted(cmt, nil) && validEncrypted(c) && !anyBlockedOrConflicting(c, opts) {
+			if isEncrypted(cmt, nil) && validEncrypted(c) && !anyBlockedOrConflicting(c, opts) && !hasEncodedText(c) {
 				kept = append(kept, c)
 				continue
 			}

@@ -276,3 +276,29 @@ func TestCSVSafe(t *testing.T) {
 		}
 	}
 }
+
+// LOW regression: a reason was cut at byte 300, in the middle of a Korean
+// character, and PostgreSQL refused the row. The limit is the input field's
+// 300 characters.
+func TestRejectReasonCutAtCharacter(t *testing.T) {
+	base, rv, m, ids := rolesFixture(t)
+	c := browser(t)
+	adminLogin(t, c, base, "admin@example.com", m)
+	reason := "a" + strings.Repeat("가", 300)
+	want := "a" + strings.Repeat("가", 299)
+	if resp, body := fetch(t, c, "POST", base+"/dlp/admin/holds/"+ids[0]+"/reject", url.Values{"reason": {reason}}); resp.StatusCode != 200 {
+		t.Fatalf("reject = %d\n%s", resp.StatusCode, body)
+	}
+	if h, err := rv.st.GetHold(context.Background(), ids[0]); err != nil || h.Reason != want {
+		t.Errorf("dashboard: reason %q (%v)", h.Reason, err)
+	}
+	acts, err := rv.st.ListAdminActions(context.Background(), 10, store.Page{})
+	if err != nil || len(acts) == 0 || acts[0].Detail != want {
+		t.Errorf("audit: %+v %v", acts, err)
+	}
+	hold, rv2, _ := holdFixture(t, AuthOptions{Mode: "none"})
+	fetch(t, browser(t), "POST", hold+"/reject", url.Values{"reason": {reason}})
+	if len(rv2.rejected) != 1 || rv2.rejected[0] != want {
+		t.Errorf("review page: reasons %q", rv2.rejected)
+	}
+}

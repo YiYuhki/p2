@@ -131,3 +131,27 @@ func TestEvaluateResultPolicy(t *testing.T) {
 		t.Fatalf("none case: verdict=%s policy=%q", r.Verdict, r.Policy)
 	}
 }
+
+// MEDIUM regression: sp= was ignored. The organizational domain's record
+// governs a subdomain through sp=, else p= (RFC 7489 §6.3); its own record,
+// and the organizational domain itself, through p=.
+func TestDMARCSubdomainPolicy(t *testing.T) {
+	for _, tc := range []struct{ at, rec, from, want string }{
+		{"example.net", "v=DMARC1; p=reject; sp=none", "sub.example.net", "none"},
+		{"example.net", "v=DMARC1; p=reject; sp=none", "a.b.example.net", "none"},
+		{"example.net", "v=DMARC1; p=reject; sp=none", "example.net", "reject"},
+		{"example.net", "v=DMARC1; p=none; sp=reject", "sub.example.net", "reject"},
+		{"example.net", "v=DMARC1; p=none; SP = Reject ", "sub.example.net", "reject"},
+		{"example.net", "v=DMARC1; p=none; sp=reject", "example.net", "none"},
+		{"example.net", "v=DMARC1; p=quarantine", "sub.example.net", "quarantine"},
+		{"example.net", "v=DMARC1; p=reject; sp=bogus", "sub.example.net", "reject"},
+		{"sub.example.net", "v=DMARC1; p=reject; sp=none", "sub.example.net", "reject"},
+		{"example.net", "v=DMARC1; p=none; sp=reject; pct=0", "sub.example.net", "quarantine"},
+	} {
+		e := New(fakeResolver{txt: map[string][]string{"_dmarc." + tc.at: {tc.rec}}}, 0)
+		r := e.EvaluateResult(context.Background(), tc.from, "pass", "evil.org", nil)
+		if r.Verdict != "fail" || r.Policy != tc.want {
+			t.Errorf("%q at %s, From %s: %s/%s, want fail/%s", tc.rec, tc.at, tc.from, r.Verdict, r.Policy, tc.want)
+		}
+	}
+}

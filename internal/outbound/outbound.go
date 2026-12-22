@@ -221,6 +221,12 @@ func headerFromMatches(raw []byte, mailFrom string) bool {
 	if err != nil {
 		return false
 	}
+	for f := h.Fields(); f.Next(); {
+		// Some mail software drops a NUL: a field it hides may be a From.
+		if b, err := f.Raw(); err != nil || bytes.IndexByte(b, 0) >= 0 {
+			return false
+		}
+	}
 	n := 0
 	for _, v := range h.Values("From") {
 		addrs, err := (&netmail.AddressParser{WordDecoder: &mime.WordDecoder{

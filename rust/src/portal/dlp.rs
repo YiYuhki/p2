@@ -316,6 +316,15 @@ pub fn truncate(s: &str, max: usize) -> String {
     s[..end].to_string()
 }
 
+/// The longest review reason (and audit detail) kept, in characters: the
+/// limit of the reason input field.
+const MAX_REASON_CHARS: usize = 300;
+
+/// Truncates a review reason or audit detail to [`MAX_REASON_CHARS`].
+pub fn truncate_reason(s: &str) -> String {
+    s.chars().take(MAX_REASON_CHARS).collect()
+}
+
 async fn hold_decide(st: Portal, token: String, req: Request, release: bool) -> Response {
     let Some(reviewer) = st.holds.clone() else {
         return (StatusCode::NOT_FOUND, "404 page not found").into_response();
@@ -337,7 +346,7 @@ async fn hold_decide(st: Portal, token: String, req: Request, release: bool) -> 
     let (action, reason) = if release {
         ("release", String::new())
     } else {
-        ("reject", truncate(r.form_value("reason").trim(), 300))
+        ("reject", truncate_reason(r.form_value("reason").trim()))
     };
     let mut notified = false;
     let res = if release {

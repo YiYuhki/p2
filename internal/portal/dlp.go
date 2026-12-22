@@ -143,10 +143,7 @@ func (s *Server) holdDecide(w http.ResponseWriter, r *http.Request, release bool
 	if release {
 		err = s.opts.Holds.Release(r.Context(), h.ID, by)
 	} else {
-		reason := strings.TrimSpace(r.PostFormValue("reason"))
-		if len(reason) > 300 {
-			reason = reason[:300]
-		}
+		reason := model.TruncateReason(strings.TrimSpace(r.PostFormValue("reason")))
 		err = s.opts.Holds.Reject(r.Context(), h.ID, by, reason)
 	}
 	fresh, gerr := s.store.GetHold(r.Context(), h.ID)

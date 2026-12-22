@@ -51,8 +51,8 @@ func (p *Postgres) queryHolds(ctx context.Context, sql string, args ...any) ([]*
 func (p *Postgres) CreateHold(ctx context.Context, h *model.Hold) error {
 	_, err := p.pool.Exec(ctx, `INSERT INTO dlp_holds (`+holdCols+`)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
-		h.ID, h.TokenHash, h.MailFrom, h.RcptTo, h.Subject, h.StorageKey, h.Size, []byte(h.Findings),
-		string(h.Status), h.CreatedAt, h.ExpiresAt, h.DecidedAt, h.DecidedBy, h.Reason)
+		h.ID, h.TokenHash, pgAddr(h.MailFrom), pgAddrs(h.RcptTo), pgText(h.Subject), h.StorageKey, h.Size,
+		pgJSON(h.Findings), string(h.Status), h.CreatedAt, h.ExpiresAt, h.DecidedAt, pgText(h.DecidedBy), pgText(h.Reason))
 	return err
 }
 
@@ -77,7 +77,7 @@ func (p *Postgres) ListHolds(ctx context.Context, st model.HoldStatus, limit int
 
 func (p *Postgres) DecideHold(ctx context.Context, id string, st model.HoldStatus, by, reason string, at time.Time) error {
 	tag, err := p.pool.Exec(ctx, `UPDATE dlp_holds SET status=$2, decided_by=$3, reason=$4, decided_at=$5
-		WHERE id=$1 AND status='HELD'`, id, string(st), by, reason, at)
+		WHERE id=$1 AND status='HELD'`, id, string(st), pgText(by), pgText(reason), at)
 	if err != nil {
 		return err
 	}
@@ -117,7 +117,8 @@ func (p *Postgres) RecordDLPEvent(ctx context.Context, ev *model.DLPEvent) error
 	_, err := p.pool.Exec(ctx, `INSERT INTO dlp_events
 		(id, mail_from, rcpt_to, subject, action, severity, findings, hold_id, at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-		ev.ID, ev.MailFrom, ev.RcptTo, ev.Subject, ev.Action, ev.Severity, []byte(ev.Findings), hold, ev.At)
+		ev.ID, pgAddr(ev.MailFrom), pgAddrs(ev.RcptTo), pgText(ev.Subject), ev.Action, ev.Severity,
+		pgJSON(ev.Findings), hold, ev.At)
 	return err
 }
 
@@ -125,7 +126,7 @@ func (p *Postgres) RecordAdminAction(ctx context.Context, a model.AdminAction) e
 	_, err := p.pool.Exec(ctx, `INSERT INTO admin_actions
 		(id, at, actor, action, target, detail, source, result)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-		a.ID, a.At, a.Actor, a.Action, a.Target, a.Detail, a.Source, a.Result)
+		a.ID, a.At, pgText(a.Actor), pgText(a.Action), pgText(a.Target), pgText(a.Detail), pgText(a.Source), pgText(a.Result))
 	return err
 }
 
@@ -196,7 +197,7 @@ func (p *Postgres) ListDLPEvents(ctx context.Context, f EventFilter, limit int, 
 // whose relay result is unknown). ErrConflict while it is still HELD (or
 // missing).
 func (p *Postgres) SetHoldReason(ctx context.Context, id, reason string) error {
-	tag, err := p.pool.Exec(ctx, `UPDATE dlp_holds SET reason=$2 WHERE id=$1 AND status<>'HELD'`, id, reason)
+	tag, err := p.pool.Exec(ctx, `UPDATE dlp_holds SET reason=$2 WHERE id=$1 AND status<>'HELD'`, id, pgText(reason))
 	if err != nil {
 		return err
 	}

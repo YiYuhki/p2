@@ -193,7 +193,8 @@ func (p *Postgres) CreateMessage(ctx context.Context, m *model.Message, atts []*
 		_, err := tx.Exec(ctx, `INSERT INTO mail_messages
 			(id, message_id, mail_from, rcpt_to, subject, remote_addr, received_at, attachment_count)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-			m.ID, m.MessageID, m.MailFrom, m.RcptTo, m.Subject, m.RemoteAddr, m.ReceivedAt, m.AttachmentCount)
+			m.ID, pgText(m.MessageID), pgAddr(m.MailFrom), pgAddrs(m.RcptTo), pgText(m.Subject), pgText(m.RemoteAddr),
+			m.ReceivedAt, m.AttachmentCount)
 		if err != nil {
 			return err
 		}
@@ -203,8 +204,8 @@ func (p *Postgres) CreateMessage(ctx context.Context, m *model.Message, atts []*
 				 status, threat_name, verdict_detail, attempts, created_at, updated_at, queued_at,
 				 analyzed_at, expires_at)
 				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
-				a.ID, a.MessageID, a.Filename, a.ContentType, a.Size, a.SHA256, a.StorageKey, a.TokenHash,
-				string(a.Status), a.ThreatName, nullJSON(a.VerdictDetail), a.Attempts, a.CreatedAt, a.UpdatedAt,
+				a.ID, a.MessageID, pgText(a.Filename), pgText(a.ContentType), a.Size, a.SHA256, a.StorageKey, a.TokenHash,
+				string(a.Status), pgText(a.ThreatName), nullJSON(a.VerdictDetail), a.Attempts, a.CreatedAt, a.UpdatedAt,
 				a.QueuedAt, a.AnalyzedAt, a.ExpiresAt)
 			if err != nil {
 				return err
@@ -212,13 +213,6 @@ func (p *Postgres) CreateMessage(ctx context.Context, m *model.Message, atts []*
 		}
 		return nil
 	})
-}
-
-func nullJSON(b json.RawMessage) any {
-	if len(b) == 0 {
-		return nil
-	}
-	return []byte(b)
 }
 
 const attachmentCols = `id, message_id, filename, content_type, size, sha256, storage_key, token_hash,
@@ -278,7 +272,7 @@ func (p *Postgres) SetVerdict(ctx context.Context, id string, st model.Status, t
 		SET status=$2, threat_name=$3, verdict_detail=$4, analyzed_at=$5, updated_at=$5, timed_out=false
 		WHERE id=$1 AND (status='PENDING'
 		     OR (status='ERROR' AND timed_out AND $2 IN ('CLEAN','MALICIOUS')))`,
-		id, string(st), threat, nullJSON(detail), at)
+		id, string(st), pgText(threat), nullJSON(detail), at)
 	if err != nil {
 		return err
 	}
@@ -376,7 +370,8 @@ func (p *Postgres) RecordDownload(ctx context.Context, ev model.DownloadEvent) e
 			return ErrNotFound
 		}
 		_, err = tx.Exec(ctx, `INSERT INTO download_events (attachment_id, username, remote_ip, user_agent, at)
-			VALUES ($1,$2,$3,$4,$5)`, ev.AttachmentID, ev.User, ev.RemoteIP, ev.UserAgent, ev.At)
+			VALUES ($1,$2,$3,$4,$5)`, ev.AttachmentID, pgText(ev.User), pgText(ev.RemoteIP),
+			pgText(ev.UserAgent), ev.At)
 		return err
 	})
 }

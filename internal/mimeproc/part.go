@@ -125,6 +125,9 @@ type Part struct {
 	// orig is the state of the part as parsed (nil for a part built by
 	// hand), against which prepareBoundaries tells whether it was modified.
 	orig *origState
+	// wire is the boundary a multipart is written with ("" for any other
+	// part): as parsed, then as prepareBoundaries leaves it.
+	wire string
 	// Set by prepareBoundaries for write: the header, and the body, are
 	// as parsed (written from orig.rawHeader, and Raw).
 	hdrClean, bodyClean bool
@@ -144,6 +147,8 @@ type origState struct {
 	boundary  string // Boundary
 	param     string // the boundary parameter in effect when parsed
 	multipart bool
+	// stray is the answer of strayDelimiter, once checked.
+	checked, stray bool
 }
 
 // snapshot records p as just parsed; rawHeader is its header block as in
@@ -151,6 +156,9 @@ type origState struct {
 func (p *Part) snapshot(rawHeader []byte, param string) {
 	o := &origState{rawHeader: rawHeader, raw: p.Raw, preamble: p.Preamble, epilogue: p.Epilogue,
 		closeTail: p.closeTail, boundary: p.Boundary, param: param, multipart: p.Children != nil}
+	if o.multipart {
+		p.wire = p.Boundary
+	}
 	if len(p.Children) > 0 {
 		o.children = append(make([]*Part, 0, len(p.Children)), p.Children...)
 	}
@@ -199,7 +207,7 @@ func (p *Part) headerUnmodified() bool {
 // bodyUnmodified reports that p's body serialises to Raw: a leaf still has
 // its parsed body; a multipart node its parsed boundary, preamble,
 // epilogue, close delimiter and children, each of them unmodified, header
-// included. The children's flags must be set (prepareBoundaries).
+// included, and no boundary collision. The children's flags must be set (prepareBoundaries).
 func (p *Part) bodyUnmodified() bool {
 	o := p.orig
 	if o == nil || !sameSlice(p.Raw, o.raw) {
@@ -221,12 +229,102 @@ func (p *Part) bodyUnmodified() bool {
 			return false
 		}
 	}
-	return true
+	return !p.strayDelimiter()
+}
+
+// A boundary collision is a line in a multipart that starts with "--" and its
+// boundary without being one of the delimiter lines the body was split at.
+// Whatever follows does not matter: RFC 2046 5.1.1 lets a parser compare only
+// the start of the line, and Dovecot does, so "--B20", "--B2 x" or "--B2:" is
+// a delimiter of boundary "B2" there, and what follows a part that was never
+// inspected here. The one exception is a delimiter line of a multipart nested
+// in it whose boundary is longer (B20 nested in B2 is fine): parsers
+// match the longest open boundary. A line starts after a CR, an LF or a CRLF,
+// and lines in part headers, the preamble and the epilogue count too.
+
+// maxBoundaryLen is how much of a boundary Dovecot keeps (RFC 2046 allows
+// 70 characters): longer ones are compared by this prefix.
+const maxBoundaryLen = 80
+
+// dashBoundary is what a line must start with to be taken for a delimiter of
+// boundary.
+func dashBoundary(boundary string) []byte {
+	return []byte("--" + boundary[:min(len(boundary), maxBoundaryLen)])
+}
+
+// nestedDelimiters counts the delimiter lines of the multiparts below p that
+// start with needle and belong to a longer boundary.
+func (p *Part) nestedDelimiters(needle []byte) int {
+	n := 0
+	for _, c := range p.Children {
+		if c.wire == "" {
+			continue // not a multipart
+		}
+		if d := dashBoundary(c.wire); len(d) > len(needle) && bytes.HasPrefix(d, needle) {
+			n += len(c.Children) + 1
+		}
+		n += c.nestedDelimiters(needle)
+	}
+	return n
+}
+
+// strayDelimiter reports a boundary collision in the body of a multipart as
+// parsed (Raw); p must be unmodified. Such a body must not be written
+// verbatim: it gets a fresh boundary, see prepareBoundaries. The answer is
+// kept, so asking at every level of a deep tree stays cheap.
+func (p *Part) strayDelimiter() bool {
+	if o := p.orig; !o.checked {
+		needle := dashBoundary(p.Boundary)
+		// Its own delimiter lines: one per child and the close delimiter.
+		o.stray = countLines(p.Raw, needle) != len(p.Children)+1+p.nestedDelimiters(needle)
+		o.checked = true
+	}
+	return p.orig.stray
+}
+
+// hasStrayDelimiter reports a multipart in p's subtree, as parsed, with a
+// boundary collision.
+func (p *Part) hasStrayDelimiter() bool {
+	if p.wire == "" {
+		return false
+	}
+	if p.strayDelimiter() {
+		return true
+	}
+	for _, c := range p.Children {
+		if c.hasStrayDelimiter() {
+			return true
+		}
+	}
+	return false
+}
+
+// countLines counts the lines of b (which starts at the start of a line; CR,
+// LF and CRLF end one) that start with needle. Linear.
+func countLines(b, needle []byte) int {
+	n := 0
+	for pos := 0; ; {
+		i := bytes.Index(b[pos:], needle)
+		if i < 0 {
+			return n
+		}
+		at := pos + i
+		if at == 0 || b[at-1] == '\n' || b[at-1] == '\r' {
+			n++
+		}
+		// The next match worth looking at starts a later line.
+		j := bytes.IndexAny(b[at:], "\r\n")
+		if j < 0 {
+			return n
+		}
+		pos = at + j + 1
+	}
 }
 
 // BodyUnmodified reports whether p's entity body is still exactly as
 // parsed (Raw): nothing in the subtree was changed, so a relay can carry
-// Raw unchanged after header-only edits (see HeaderBytes).
+// Raw unchanged after header-only edits (see HeaderBytes). It is false for a
+// body with a boundary collision (see strayDelimiter).
 func (p *Part) BodyUnmodified() bool {
 	p.prepareBoundaries()
 	return p.bodyClean
@@ -563,7 +661,8 @@ func (p *Part) WriteTo(w io.Writer) (int64, error) {
 // Bytes serialises the tree into a single buffer. A subtree that was not
 // modified since it was parsed is written exactly as it was parsed, so
 // Parse followed by Bytes is the identity (signatures over the content,
-// DKIM body hashes, stay valid).
+// DKIM body hashes, stay valid), except for a multipart with a boundary
+// collision: it gets a new boundary (see strayDelimiter).
 func (p *Part) Bytes() ([]byte, error) {
 	p.prepareBoundaries()
 	var buf bytes.Buffer
@@ -576,16 +675,17 @@ func (p *Part) Bytes() ([]byte, error) {
 
 // prepareBoundaries sets, bottom-up, which parts are unmodified since they
 // were parsed (hdrClean, bodyClean: such a subtree is written from its
-// input bytes and needs no check) and fixes the boundary of every
-// modified multipart, so the single pass of write never has to buffer a
-// subtree: a node whose boundary is missing or occurs as a delimiter (at
-// the start of a line, see lineMatcher) in its preamble, epilogue or one
-// of its (already fixed) children's serialisation gets a fresh one. The
+// input bytes; bodyUnmodified has checked it for collisions) and
+// fixes the boundary of every other multipart, so the single pass of write never has to buffer a
+// subtree: a node whose boundary is missing or collides with a line (see
+// strayDelimiter) of its preamble, epilogue or one of its (already fixed)
+// children's serialisation gets a fresh one. The
 // collision check streams each child through a matcher and allocates
 // O(1) regardless of the message size.
 func (p *Part) prepareBoundaries() {
 	defer func() { p.hdrClean = p.headerUnmodified() }()
 	if !p.IsMultipart() {
+		p.wire = ""
 		p.bodyClean = p.bodyUnmodified()
 		return
 	}
@@ -593,30 +693,37 @@ func (p *Part) prepareBoundaries() {
 		c.prepareBoundaries()
 	}
 	if p.bodyClean = p.bodyUnmodified(); p.bodyClean {
+		p.wire = p.Boundary
 		return
 	}
 	mt, params := p.MediaType()
 	boundary := params["boundary"]
 	collides := boundary == ""
 	if !collides {
-		// p's own preamble and epilogue too: a delimiter-like line there
-		// is one a lenient parser could split on.
-		m := &lineMatcher{needle: []byte("--" + boundary)}
+		// p's own preamble and epilogue too, and the children one by one:
+		// the only such lines left may be those of nested longer boundaries.
+		m := &lineMatcher{needle: dashBoundary(boundary)}
 		m.check(func(w writer) { w.Write(p.Preamble) })
 		m.check(func(w writer) { w.Write(p.Epilogue) })
 		for _, c := range p.Children {
-			if m.found {
-				break
-			}
-			m.check(func(w writer) { c.write(w) }) // children are checked one by one
+			m.check(func(w writer) { c.write(w) })
 		}
-		collides = m.found
+		collides = m.lines != p.nestedDelimiters(m.needle)
 	}
 	if collides {
 		params["boundary"] = NewBoundary()
-		p.Header.Set("Content-Type", mime.FormatMediaType(mt, params))
+		ct := mime.FormatMediaType(mt, params)
+		if ct == "" { // a parameter it cannot write: keep only the boundary
+			ct = mime.FormatMediaType(mt, map[string]string{"boundary": params["boundary"]})
+		}
+		if ct == "" {
+			ct = "multipart/mixed; boundary=" + params["boundary"]
+		}
+		p.Header.Set("Content-Type", ct)
 		p.hdrClean = false
+		boundary = params["boundary"]
 	}
+	p.wire = boundary
 }
 
 type writer interface {
@@ -685,43 +792,26 @@ func (p *Part) write(w writer) error {
 	return err
 }
 
-// lineMatcher records whether needle (a dash-boundary) occurs as a
-// delimiter in the bytes written to it: at the start of a line, followed by
-// LWSP, CR, LF, '-' or the end of the checked segment (see matchAfter), so
-// a boundary that is a prefix of another one ("B2", "B20") or one inside a
-// line is no collision. Matches span Write calls; the state is O(1).
+// lineMatcher counts the lines in the bytes written to it that start with
+// needle, a dash-boundary (see countLines). Matches span Write calls; the
+// state is O(1).
 type lineMatcher struct {
 	needle  []byte
-	matched int  // needle bytes matched from the line start; -1: no match on this line
-	pending bool // the whole needle matched: the next byte decides
-	found   bool
+	matched int // needle bytes matched from the line start; -1: done with this line
+	lines   int
 }
 
 // check streams one segment, which starts at the start of a line.
 func (m *lineMatcher) check(fn func(writer)) {
-	if m.found {
-		return
-	}
-	m.matched, m.pending = 0, false
+	m.matched = 0
 	fn(m)
-	if m.pending {
-		m.found = true // the needle ends the segment
-	}
 }
 
 func (m *lineMatcher) Write(b []byte) (int, error) {
 	n := len(b)
-	for len(b) > 0 && !m.found {
-		if m.pending {
-			m.pending = false
-			switch b[0] {
-			case ' ', '\t', '\r', '\n', '-':
-				m.found = true
-				return n, nil
-			}
-		}
+	for len(b) > 0 {
 		if m.matched < 0 {
-			i := bytes.IndexByte(b, '\n')
+			i := bytes.IndexAny(b, "\r\n")
 			if i < 0 {
 				return n, nil
 			}
@@ -734,9 +824,10 @@ func (m *lineMatcher) Write(b []byte) (int, error) {
 		switch {
 		case c == m.needle[m.matched]:
 			if m.matched++; m.matched == len(m.needle) {
-				m.pending, m.matched = true, -1
+				m.lines++
+				m.matched = -1
 			}
-		case c == '\n':
+		case c == '\n' || c == '\r':
 			m.matched = 0
 		default:
 			m.matched = -1

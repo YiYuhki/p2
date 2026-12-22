@@ -58,7 +58,8 @@ pub enum Opaque {
     Depth,
     /// The per-message entity budget ([`MAX_PARTS`]) was exhausted.
     Parts,
-    /// Conflicting duplicate Content-Type / Content-Disposition /
+    /// A NUL in the header block, or conflicting duplicate Content-Type /
+    /// Content-Disposition /
     /// Content-Transfer-Encoding fields or duplicate parameters: different
     /// clients would interpret the entity differently.
     Ambiguous,
@@ -87,7 +88,7 @@ impl Field {
         let v: Vec<u8> = self.raw[c..]
             .iter()
             .copied()
-            .filter(|&b| b != b'\r' && b != b'\n')
+            .filter(|&b| !matches!(b, b'\r' | b'\n' | 0))
             .collect();
         String::from_utf8_lossy(&v).trim().to_string()
     }
@@ -281,7 +282,10 @@ impl FieldReader {
         let mut i = span.0;
         while i < span.1 {
             let (j, end) = line_end(raw, i);
-            self.unfolded.extend_from_slice(&raw[i..j.min(span.1)]);
+            // Some mail software (Dovecot) drops a NUL in a header:
+            // "From\0:" is a From field to it.
+            let line = &raw[i..j.min(span.1)];
+            self.unfolded.extend(line.iter().filter(|&&b| b != 0));
             i = end;
         }
         self.text.clear();
@@ -378,6 +382,7 @@ fn parse_part(raw: &[u8], depth: usize, digest_child: bool, budget: &mut usize) 
         } else {
             let name = match line.iter().position(|&b| b == b':') {
                 Some(c) => String::from_utf8_lossy(&line[..c])
+                    .replace('\0', "")
                     .trim()
                     .to_ascii_lowercase(),
                 None => String::new(),
@@ -396,7 +401,9 @@ fn parse_part(raw: &[u8], depth: usize, digest_child: bool, budget: &mut usize) 
         opaque,
         ..Default::default()
     };
-    if p.opaque.is_none() && p.ambiguous_content_headers() {
+    // A NUL in the header: software that drops it reads other fields than
+    // software that does not.
+    if p.opaque.is_none() && (head.contains(&0) || p.ambiguous_content_headers()) {
         p.opaque = Some(Opaque::Ambiguous);
     }
     if p.opaque.is_some() {
@@ -551,6 +558,117 @@ fn split_multipart(body: &[u8], boundary: &str, max_kids: usize) -> Option<Split
     })
 }
 
+/// Where [`Part::write`] writes to: the bytes, and where they are in the
+/// tree.
+trait Sink {
+    fn put(&mut self, b: &[u8]);
+    /// The body of a multipart with this boundary starts / ends.
+    fn open(&mut self, _boundary: &str) {}
+    fn close(&mut self) {}
+    /// A delimiter line of the innermost open multipart follows.
+    fn delimiter(&mut self) {}
+}
+
+impl Sink for Vec<u8> {
+    fn put(&mut self, b: &[u8]) {
+        self.extend_from_slice(b);
+    }
+}
+
+/// How much of a boundary Dovecot keeps (RFC 2046 allows 70 characters):
+/// longer ones are compared by this prefix.
+const MAX_BOUNDARY_LEN: usize = 80;
+
+/// A [`Sink`] that finds the multiparts whose boundary collides: a line of
+/// the multipart starts with "--" and the boundary without being one of its
+/// delimiter lines. Whatever follows does not matter: RFC 2046 §5.1.1 lets a
+/// parser compare only the start of the line, and Dovecot does, so "--B20",
+/// "--B2 x" or "--B2:" is a delimiter of boundary "B2" there, and what follows
+/// a part the gateway never inspected. The one exception is a delimiter line
+/// of a multipart nested in it whose boundary is longer (parsers match the
+/// longest open boundary). A line starts after a CR, an LF or a CRLF; lines in
+/// part headers, preambles and epilogues count too. Linear, and allocates
+/// only per multipart.
+#[derive(Default)]
+struct CollisionSink {
+    /// The start of the current line, while it may still match.
+    line: Vec<u8>,
+    /// The rest of the current line does not matter.
+    skip: bool,
+    /// The current line is a delimiter line of the multipart at this depth.
+    real: Option<usize>,
+    /// The open multiparts: what a line must start with, and the number of
+    /// the multipart (in writing order).
+    open: Vec<(Vec<u8>, usize)>,
+    count: usize,
+    hits: std::collections::BTreeSet<usize>,
+}
+
+impl CollisionSink {
+    /// Checks the line start gathered; the rest of the line is skipped.
+    fn check(&mut self) {
+        self.skip = true;
+        let real = self.real.take();
+        let longest = real.map_or(0, |d| self.open[d].0.len());
+        for (i, (needle, id)) in self.open.iter().enumerate() {
+            let own = real == Some(i) || needle.len() < longest;
+            if !own && self.line.starts_with(needle) {
+                self.hits.insert(*id);
+            }
+        }
+        self.line.clear();
+    }
+}
+
+impl Sink for CollisionSink {
+    fn put(&mut self, mut b: &[u8]) {
+        while !b.is_empty() {
+            if self.skip {
+                let Some(i) = b.iter().position(|&c| c == b'\r' || c == b'\n') else {
+                    return;
+                };
+                self.skip = false;
+                b = &b[i + 1..];
+                continue;
+            }
+            let c = b[0];
+            b = &b[1..];
+            if c == b'\r' || c == b'\n' {
+                self.check();
+                self.skip = false;
+                continue;
+            }
+            self.line.push(c);
+            let n = self.line.len();
+            if n <= 2 && c != b'-' {
+                self.line.clear();
+                self.skip = true;
+            } else if n == MAX_BOUNDARY_LEN + 2 {
+                self.check();
+            }
+        }
+    }
+
+    fn open(&mut self, boundary: &str) {
+        let b = boundary.as_bytes();
+        let mut needle = b"--".to_vec();
+        needle.extend_from_slice(&b[..b.len().min(MAX_BOUNDARY_LEN)]);
+        self.open.push((needle, self.count));
+        self.count += 1;
+    }
+
+    fn close(&mut self) {
+        if !self.skip {
+            self.check(); // before the boundary is gone
+        }
+        self.open.pop();
+    }
+
+    fn delimiter(&mut self) {
+        self.real = Some(self.open.len() - 1);
+    }
+}
+
 impl Part {
     /// Serializes the part (headers, blank line, body or children).
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -559,53 +677,63 @@ impl Part {
         out
     }
 
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut impl Sink) {
         if self.verbatim {
-            out.extend_from_slice(&self.body);
+            out.put(&self.body);
             return;
         }
         let sep = self.has_sep || !self.body.is_empty() || self.boundary.is_some();
         let n = self.fields.len();
         for (i, f) in self.fields.iter().enumerate() {
-            out.extend_from_slice(&f.raw);
+            out.put(&f.raw);
             if !f.raw.ends_with(b"\r\n") && (i + 1 < n || sep) {
-                out.extend_from_slice(b"\r\n");
+                out.put(b"\r\n");
             }
         }
         if sep {
-            out.extend_from_slice(b"\r\n");
+            out.put(b"\r\n");
         }
         match &self.boundary {
             Some(b) => {
+                out.open(b);
                 if let Some(p) = &self.preamble {
-                    out.extend_from_slice(p);
-                    out.extend_from_slice(b"\r\n");
+                    out.put(p);
+                    out.put(b"\r\n");
                 }
                 let n = self.children.len();
                 for (i, c) in self.children.iter().enumerate() {
-                    out.extend_from_slice(b"--");
-                    out.extend_from_slice(b.as_bytes());
+                    out.delimiter();
+                    out.put(b"--");
+                    out.put(b.as_bytes());
                     match &c.delim_tail {
-                        Some(t) => out.extend_from_slice(t),
-                        None => out.extend_from_slice(b"\r\n"),
+                        Some(t) => out.put(t),
+                        None => out.put(b"\r\n"),
                     }
-                    let before = out.len();
+                    let empty = c.is_empty();
                     c.write(out);
                     let last = i + 1 == n;
-                    let empty_tight = c.no_tail_crlf && out.len() == before;
+                    let empty_tight = c.no_tail_crlf && empty;
                     if !(last && self.open_ended) && !empty_tight {
-                        out.extend_from_slice(b"\r\n");
+                        out.put(b"\r\n");
                     }
                 }
                 if !self.open_ended {
-                    out.extend_from_slice(b"--");
-                    out.extend_from_slice(b.as_bytes());
-                    out.extend_from_slice(b"--");
-                    out.extend_from_slice(&self.epilogue);
+                    out.delimiter();
+                    out.put(b"--");
+                    out.put(b.as_bytes());
+                    out.put(b"--");
+                    out.put(&self.epilogue);
                 }
+                out.close();
             }
-            None => out.extend_from_slice(&self.body),
+            None => out.put(&self.body),
         }
+    }
+
+    /// Nothing is written for this part.
+    fn is_empty(&self) -> bool {
+        let headerless = !self.has_sep && self.fields.iter().all(|f| f.raw.is_empty());
+        self.boundary.is_none() && self.body.is_empty() && (self.verbatim || headerless)
     }
 
     pub fn is_multipart(&self) -> bool {
@@ -1881,6 +2009,9 @@ pub struct ExtractResult {
     /// lines, see [`defang_encoded_lines`]): the message was modified even
     /// when nothing was extracted.
     pub defanged: usize,
+    /// A multipart got a new boundary because a line could pass for its
+    /// delimiter (see [`CollisionSink`]): the message was modified.
+    pub boundary_changed: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2395,8 +2526,8 @@ pub fn is_pgp_encrypted_packets(d: &[u8]) -> bool {
 }
 
 /// Any entity in the tree carries a blocked name (Content-Disposition
-/// filename or Content-Type name), or a text/plain leaf has a line at which
-/// Thunderbird would open a uuencode, yEnc or BinHex attachment (see
+/// filename or Content-Type name), or a text/plain leaf, a preamble or an
+/// epilogue has a line at which Thunderbird would open a uuencode, yEnc or BinHex attachment (see
 /// [`has_encoded_line`]).
 fn any_blocked_name(p: &Part, blocked: &dyn Fn(&str) -> bool) -> bool {
     any_blocked_name_in(p, blocked, 0)
@@ -2409,6 +2540,9 @@ const MAX_BLOCKED_SEARCH_DEPTH: usize = 3;
 fn any_blocked_name_in(p: &Part, blocked: &dyn Fn(&str) -> bool, msg_depth: usize) -> bool {
     if p.safe_names().iter().any(|n| blocked(n)) {
         return true;
+    }
+    if p.preamble.as_deref().is_some_and(has_encoded_line) || has_encoded_line(&p.epilogue) {
+        return true; // must be defanged (see defang_frames)
     }
     let mt = p.media_type().0;
     if !p.is_multipart() && p.opaque.is_none() && (mt == "message/rfc822" || mt == "message/global")
@@ -2548,7 +2682,9 @@ pub fn extract_with(
             return Err(ExtractError::Encrypted);
         }
         ctx.res.skipped = "encrypted".into();
-        return Ok(ctx.finish());
+        let mut res = ctx.finish();
+        res.fix_boundaries(root);
+        return Ok(res);
     }
     let (mt, _) = root.media_type();
     if mt == "multipart/signed"
@@ -2556,9 +2692,13 @@ pub fn extract_with(
         && opts.signed_passthrough
         && is_well_formed_signed(root, blocked)
         && !any_blocked_name(root, blocked)
+        && find_collisions(&root.children[0]).is_empty()
     {
+        // (A new boundary for the wrapper itself keeps the signature.)
         ctx.res.skipped = "signed".into();
-        return Ok(ctx.finish());
+        let mut res = ctx.finish();
+        res.fix_boundaries(root);
+        return Ok(res);
     }
     if !root.is_multipart() {
         if is_attachment(root, &ctx) {
@@ -2573,15 +2713,58 @@ pub fn extract_with(
     if root.is_multipart() && root.children.is_empty() {
         root.make_multipart_mixed();
     }
+    // Rewritten or not, no kept line may pass for a delimiter.
     let mut res = ctx.finish();
-    if res.defanged > 0 || res.signature_removed || !res.attachments.is_empty() {
-        // Rewritten: no kept line may pass for a delimiter.
-        res.signature_removed |= fix_boundary_collisions(root);
-    }
+    res.fix_boundaries(root);
     Ok(res)
 }
 
+impl ExtractResult {
+    fn fix_boundaries(&mut self, root: &mut Part) {
+        if let Some(signature_removed) = fix_boundary_collisions(root) {
+            self.boundary_changed = true;
+            self.signature_removed |= signature_removed;
+        }
+    }
+}
+
+/// Extracts from multipart `p`; returns whether it changed.
 fn walk(p: &mut Part, ctx: &mut Ctx) -> Result<bool, ExtractError> {
+    let framed = defang_frames(p, ctx);
+    Ok(walk_children(p, ctx)? || framed)
+}
+
+/// Treats the preamble and epilogue of multipart `p` (relayed as they are)
+/// like the text of a kept text/plain body (see [`defang_text`]): every line
+/// Thunderbird would open an embedded file at is defanged, and a decoded copy
+/// of each block is extracted. Returns whether one changed.
+fn defang_frames(p: &mut Part, ctx: &mut Ctx) -> bool {
+    let mut changed = false;
+    for b in [p.preamble.as_mut(), Some(&mut p.epilogue)]
+        .into_iter()
+        .flatten()
+    {
+        let Some((text, n)) = defang_encoded_lines(b, DEFANG_PREFIX) else {
+            continue;
+        };
+        let max = ctx.budget.min(MAX_ATTACHMENTS);
+        let (blocks, more) = encoded_blocks(b, max);
+        ctx.budget = ctx.budget.saturating_sub(blocks.len());
+        for f in blocks {
+            ctx.push(encoded_copy(f));
+        }
+        if let Some(off) = more {
+            ctx.push_raw(b[off..].to_vec());
+        }
+        ctx.res.defanged += n;
+        *b = text;
+        changed = true;
+    }
+    changed
+}
+
+/// [`walk`] after the preamble and epilogue.
+fn walk_children(p: &mut Part, ctx: &mut Ctx) -> Result<bool, ExtractError> {
     let (mt, _) = p.media_type();
     if mt == "multipart/signed" {
         if p.children.is_empty() {
@@ -3256,7 +3439,7 @@ pub fn insert_banner(root: &mut Part, b: &Banner) {
     // the banner).
     let removed = fix_boundary_collisions(root);
     debug_assert!(
-        !removed,
+        removed != Some(true),
         "insert_banner removed a signature extract did not announce"
     );
 }
@@ -3323,22 +3506,21 @@ fn banner_wrap_target(root: &Part, body: &[usize]) -> Vec<usize> {
     displayed_node(root, t).to_vec()
 }
 
-/// Invariant of a rewritten tree: no leaf body line starts with
-/// "--" + the boundary of a multipart it is in (a client could take it for
-/// a delimiter and see a part the gateway never inspected). A multipart
-/// whose boundary collides gets a fresh one. A new boundary inside the
-/// signed content of a multipart/signed breaks its signature: that wrapper
-/// (and every multipart/signed around it) is first replaced by its content,
-/// as [`walk`] does when content changes. Returns whether a signature was
-/// removed so.
-pub(crate) fn fix_boundary_collisions(root: &mut Part) -> bool {
-    let mut removed = false;
+/// Invariant of a relayed tree: no line can pass for a delimiter it is not
+/// (see [`CollisionSink`]; a client could take it for one and see a part the
+/// gateway never inspected). A multipart whose boundary collides gets a fresh
+/// one. A new boundary inside the signed content of a multipart/signed breaks
+/// its signature: that wrapper (and every multipart/signed around it) is
+/// first replaced by its content, as [`walk`] does when content changes.
+/// Returns whether a signature was removed so; `None` when nothing collided.
+pub(crate) fn fix_boundary_collisions(root: &mut Part) -> Option<bool> {
+    let (mut changed, mut removed) = (false, false);
     for _ in 0..8 {
-        let mut hits: Vec<Vec<usize>> = Vec::new();
-        find_collisions(root, &mut Vec::new(), &mut Vec::new(), &mut hits);
+        let hits = find_collisions(root);
         if hits.is_empty() {
-            return removed;
+            break;
         }
+        changed = true;
         // multipart/signed proper ancestors of the multiparts to change.
         let mut signed: Vec<Vec<usize>> = Vec::new();
         for path in &hits {
@@ -3377,55 +3559,42 @@ pub(crate) fn fix_boundary_collisions(root: &mut Part) -> bool {
             n.boundary = Some(b);
         }
     }
-    removed
+    changed.then_some(removed)
 }
 
-/// Paths of the multiparts in `p`'s subtree (with `bounds`: the boundaries
-/// of `p`'s ancestors and their paths) that a leaf line collides with.
-fn find_collisions(
-    p: &Part,
-    path: &mut Vec<usize>,
-    bounds: &mut Vec<(String, Vec<usize>)>,
-    hits: &mut Vec<Vec<usize>>,
-) {
-    if let Some(b) = &p.boundary {
-        bounds.push((format!("--{b}"), path.clone()));
+/// Paths of the multiparts in the tree whose boundary collides with a line
+/// (see [`CollisionSink`]).
+fn find_collisions(root: &Part) -> Vec<Vec<usize>> {
+    fn paths(
+        p: &Part,
+        path: &mut Vec<usize>,
+        n: &mut usize,
+        hits: &std::collections::BTreeSet<usize>,
+        out: &mut Vec<Vec<usize>>,
+    ) {
+        if !p.is_multipart() || p.verbatim {
+            return;
+        }
+        if hits.contains(n) {
+            out.push(path.clone());
+        }
+        *n += 1; // numbered as CollisionSink::open does
         for (i, c) in p.children.iter().enumerate() {
             path.push(i);
-            find_collisions(c, path, bounds, hits);
+            paths(c, path, n, hits, out);
             path.pop();
         }
-        bounds.pop();
-        return;
     }
-    if bounds.is_empty() || p.opaque.is_some() {
-        // Opaque entities (a verbatim remainder holds its parent's further
-        // delimiters) are always extracted, never kept.
-        return;
+    if !root.is_multipart() {
+        return Vec::new();
     }
-    for line in p.body.split(|&c| c == b'\n' || c == b'\r') {
-        if !line.starts_with(b"--") {
-            continue;
-        }
-        for (d, at) in bounds.iter() {
-            if is_delimiter_line(line, d.as_bytes()) && !hits.contains(at) {
-                hits.push(at.clone());
-            }
-        }
+    let mut sink = CollisionSink::default();
+    root.write(&mut sink);
+    let mut out = Vec::new();
+    if !sink.hits.is_empty() {
+        paths(root, &mut Vec::new(), &mut 0, &sink.hits, &mut out);
     }
-}
-
-/// Whether `line` (without its line break) would be read as the delimiter
-/// `d` ("--boundary") by a lenient parser: `d` followed by nothing, by
-/// linear whitespace or by "--". A longer boundary that merely starts with
-/// it ("--B20" for "--B2") is a different delimiter.
-fn is_delimiter_line(line: &[u8], d: &[u8]) -> bool {
-    match line.strip_prefix(d) {
-        Some(rest) => {
-            rest.is_empty() || rest[0] == b' ' || rest[0] == b'\t' || rest.starts_with(b"--")
-        }
-        None => false,
-    }
+    out
 }
 
 fn node_mut<'a>(root: &'a mut Part, path: &[usize]) -> &'a mut Part {
@@ -5904,44 +6073,175 @@ Content-Type: application/octet-stream; name=x.exe\r\n\r\nMZ+AAA-\r\n+AC0ALQ-B+A
         }
     }
 
-    /// Only a line a lenient parser reads as the delimiter collides: the
-    /// delimiter followed by nothing, whitespace or "--", never a longer
-    /// boundary that starts with it.
+    /// A line that starts with "--" and the boundary is a delimiter to
+    /// parsers that compare only the start of the line (Dovecot; RFC 2046
+    /// §5.1.1), whatever follows and wherever it is, so the multipart gets a
+    /// new boundary, also when nothing else changed. The delimiters of a
+    /// longer boundary nested in it are the exception.
     #[test]
-    fn delimiter_line_matching() {
-        for (l, hit) in [
-            ("--B2", true),
-            ("--B2 ", true),
-            ("--B2\tx", true),
-            ("--B2--", true),
-            ("--B2--x", true),
-            ("--B20", false),
-            ("--B2x", false),
-            ("-B2", false),
-            ("x--B2", false),
+    fn boundary_prefix_collides() {
+        let long = "L".repeat(80);
+        let mixed = |b: &str, pre: &str, body: &str, epi: &str| {
+            format!(
+                "From: a@x\r\nContent-Type: multipart/mixed; boundary=\"{b}\"\r\n\r\n{pre}--{b}\r\n\
+Content-Type: text/plain\r\n\r\nhi\r\n{body}\r\n--{b}--\r\n{epi}"
+            )
+        };
+        let nested = |o: &str, i: &str, inside: &str, after: &str| {
+            format!(
+                "From: a@x\r\nContent-Type: multipart/mixed; boundary=\"{o}\"\r\n\r\n--{o}\r\n\
+Content-Type: multipart/alternative; boundary=\"{i}\"\r\n\r\n--{i}\r\nContent-Type: text/plain\r\n\r\nx{inside}\r\n\
+--{i}--\r\n{after}\r\n--{o}--\r\n"
+            )
+        };
+        let l5 = format!("{long}12345");
+        for (name, raw, hit) in [
+            (
+                "plain",
+                mixed(
+                    "B2",
+                    "pre --B2\r\n",
+                    "-B2\r\n --B2\r\nx--B2\r\n--B",
+                    "-- \r\nfooter\r\n",
+                ),
+                false,
+            ),
+            ("longer", mixed("B2", "", "--B20\r\nX: y", ""), true),
+            ("space", mixed("B2", "", "--B2 x", ""), true),
+            ("colon", mixed("B2", "", "--B2:", ""), true),
+            ("NUL", mixed("B2", "", "--B2\0", ""), true),
+            (
+                "preamble",
+                mixed("B2", "--B2 is mentioned\r\n", "", ""),
+                true,
+            ),
+            ("epilogue", mixed("B2", "", "", "--B2\r\nX: y\r\n"), true),
+            (
+                "epilogue, no line break",
+                mixed("B2", "", "", "x\r\n--B2x"),
+                true,
+            ),
+            (
+                "part header",
+                mixed("B2", "", "", "")
+                    .replace("Content-Type: text", "--B2: x\r\nContent-Type: text"),
+                true,
+            ),
+            ("nested longer", nested("B2", "B20", "", ""), false),
+            ("nested shorter", nested("B20", "B2", "", ""), false),
+            (
+                "nested, stray inner",
+                nested("B2", "B20", "\r\n--B200", ""),
+                true,
+            ),
+            (
+                "nested, stray outer",
+                nested("B2", "B20", "\r\n--B2x", ""),
+                true,
+            ),
+            (
+                "nested, after close",
+                nested("B2", "B20", "", "--B20\r\nX: y"),
+                true,
+            ),
+            (
+                "80 characters",
+                mixed(&l5, "", &format!("--{}", &long[1..]), ""),
+                false,
+            ),
+            (
+                "80 characters match",
+                mixed(&l5, "", &format!("--{long}9\r\nX: y"), ""),
+                true,
+            ),
+            (
+                "nested, same 80",
+                nested(&format!("{long}1"), &format!("{long}2"), "", ""),
+                true,
+            ),
         ] {
-            assert_eq!(is_delimiter_line(l.as_bytes(), b"--B2"), hit, "{l}");
+            let mut p = parse(raw.as_bytes());
+            let r = extract(&mut p, &Options::default()).unwrap();
+            assert!(r.attachments.is_empty() && !r.signature_removed, "{name}");
+            assert_eq!(r.boundary_changed, hit, "{name}");
+            let out = p.to_bytes();
+            assert_eq!(out != raw.as_bytes(), hit, "{name}: {out:?}");
+            let mut again = parse(&out);
+            let r = extract(&mut again, &Options::default()).unwrap();
+            assert!(!r.boundary_changed, "{name}: still collides");
         }
     }
 
-    /// A parent boundary that is a prefix of a line in signed content
-    /// ("--B20" under boundary "B2") is no collision: the boundary is kept
-    /// and the signature stays.
+    /// Signed passthrough: a collision inside the signed content removes the
+    /// signature, one in the wrapper only changes the wrapper's boundary.
     #[test]
-    fn boundary_prefix_is_no_collision() {
-        let raw = "From: a@x\r\nContent-Type: multipart/mixed; boundary=B2\r\n\r\n--B2\r\n\
-Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=S\r\n\r\n--S\r\n\
-Content-Type: text/plain\r\n\r\nsigned\r\n--B20\r\n--B2x\r\n\
---S\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\niQEz\r\n-----END PGP SIGNATURE-----\r\n--S--\r\n\
---B2\r\nContent-Type: application/octet-stream; name=a.exe\r\nContent-Disposition: attachment; filename=a.exe\r\n\r\nMZ\r\n--B2--\r\n";
-        let mut p = parse(raw.as_bytes());
-        let r = extract(&mut p, &Options::default()).unwrap();
-        assert_eq!(r.attachments.len(), 1);
-        assert!(!r.signature_removed);
-        let out = String::from_utf8_lossy(&p.to_bytes()).into_owned();
-        assert!(out.contains("boundary=B2\r\n"), "{out}");
-        assert!(out.contains("multipart/signed"), "{out}");
-        assert!(out.contains("PGP SIGNATURE"), "{out}");
+    fn boundary_collision_in_signed_passthrough() {
+        let msg = |inside: &str, epi: &str| {
+            format!(
+                "From: a@x\r\nContent-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=S\r\n\r\n--S\r\n\
+Content-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\nContent-Type: text/plain\r\n\r\nhi{inside}\r\n--A--\r\n\
+--S\r\nContent-Type: application/pgp-signature\r\n\r\n-----BEGIN PGP SIGNATURE-----\r\n\r\niQEz\r\n-----END PGP SIGNATURE-----\r\n--S--\r\n{epi}"
+            )
+        };
+        let o = Options {
+            signed_passthrough: true,
+            ..Default::default()
+        };
+        for (raw, changed, removed) in [
+            (msg("", ""), false, false),
+            (msg("\r\n--A9", ""), true, true),
+            (msg("", "--S9\r\n"), true, false),
+        ] {
+            let mut p = parse(raw.as_bytes());
+            let r = extract(&mut p, &o).unwrap();
+            assert_eq!(
+                (r.boundary_changed, r.signature_removed),
+                (changed, removed),
+                "{raw}"
+            );
+            let out = String::from_utf8(p.to_bytes()).unwrap();
+            assert_eq!(out.contains("multipart/signed"), !removed, "{out}");
+            assert_eq!(out.contains("boundary=A\r\n"), !removed, "{out}");
+        }
+    }
+
+    /// A NUL in a part's header makes it opaque (quarantined whole).
+    #[test]
+    fn nul_in_part_header_is_ambiguous() {
+        for h in [
+            "X: a\0b\r\n",
+            "Content-Disposition\0: attachment; filename=evil.exe\r\n",
+        ] {
+            let raw = format!("Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\r\nhi\0\r\n--B\r\n{h}\r\nMZEVIL\r\n--B--\r\n");
+            let mut p = parse(raw.as_bytes());
+            assert_eq!(p.children[1].opaque(), Some(Opaque::Ambiguous));
+            assert_eq!(p.children[0].opaque(), None);
+            let r = extract(&mut p, &Options::default()).unwrap();
+            assert_eq!(r.attachments.len(), 1, "{h:?}");
+            assert!(!String::from_utf8_lossy(&p.to_bytes()).contains("MZEVIL"));
+        }
+    }
+
+    /// Begin lines in a preamble or an epilogue are defanged and their file
+    /// extracted, around encrypted content too.
+    #[test]
+    fn preamble_and_epilogue_are_defanged() {
+        let uu = "begin 644 evil.exe\r\n#34I%\r\n`\r\nend\r\n";
+        let msg = |pre: &str, epi: &str| {
+            format!("Content-Type: multipart/mixed; boundary=B\r\n\r\n{pre}--B\r\n\r\nhi\r\n--B--\r\n{epi}")
+        };
+        for raw in [msg(uu, ""), msg("", uu)] {
+            let mut p = parse(raw.as_bytes());
+            let r = extract(&mut p, &Options::default()).unwrap();
+            assert_eq!(r.defanged, 1);
+            assert_eq!(r.attachments.len(), 1);
+            assert_eq!(r.attachments[0].filename, "evil.exe");
+            assert!(!has_encoded_line(&p.to_bytes()));
+            assert_eq!(
+                p.to_bytes(),
+                raw.replace("begin 644", " begin 644").as_bytes()
+            );
+        }
     }
 
     /// A kept leaf line that a lenient parser reads as an ancestor's

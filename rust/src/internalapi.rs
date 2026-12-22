@@ -50,9 +50,6 @@ use crate::store::{EventFilter, Page, Store, StoreError};
 /// Request bodies larger than this are rejected (413).
 pub const MAX_BODY_BYTES: usize = 1 << 20;
 
-/// Maximum stored length (bytes) of a decision reason / audit detail.
-const MAX_REASON_BYTES: usize = 300;
-
 /// Core dependencies of the internal API. Kept to these three public fields
 /// so existing `ApiState { store, token, admin_token }` literals compile; the
 /// `with_*` setters return a fully configured [`Api`].
@@ -487,7 +484,7 @@ async fn decide(
     } else {
         by
     };
-    let reason = crate::portal::truncate(body.reason.trim(), MAX_REASON_BYTES);
+    let reason = crate::portal::truncate_reason(body.reason.trim());
     if status == HoldStatus::Released && st.holds.is_none() {
         record_admin(st, &by, action, id, &reason, "unavailable").await;
         return err(
@@ -538,7 +535,7 @@ async fn record_admin(
             actor: actor.to_string(),
             action: action.to_string(),
             target: crate::portal::truncate(target, 128),
-            detail: crate::portal::truncate(detail, MAX_REASON_BYTES),
+            detail: crate::portal::truncate_reason(detail),
             source: "api".to_string(),
             result: result.to_string(),
         })
@@ -1078,7 +1075,7 @@ mod tests {
     async fn multibyte_reason_is_truncated_safely() {
         let (addr, store, rec) = serve_with_reviewer().await;
         store.create_hold(&hold("h1")).await.unwrap();
-        let reason = format!("a{}", "가".repeat(101)); // 304 bytes, byte 300 mid-char
+        let reason = format!("a{}", "가".repeat(300)); // 301 characters
         let body = serde_json::json!({ "by": "sec", "reason": reason }).to_string();
         let (code, _) = request(
             &addr,
@@ -1091,8 +1088,8 @@ mod tests {
         assert_eq!(code, 200, "handler must answer");
         let h = store.get_hold("h1").await.unwrap();
         assert_eq!(h.status, HoldStatus::Rejected);
-        assert_eq!(h.reason.len(), 298, "truncated on a char boundary");
-        assert_eq!(rec.calls.lock().unwrap().as_slice(), ["reject h1 sec 298"]);
+        assert_eq!(h.reason, format!("a{}", "가".repeat(299)), "300 characters");
+        assert_eq!(rec.calls.lock().unwrap().as_slice(), ["reject h1 sec 898"]);
         let acts = store.list_admin_actions(10, Page::default()).await.unwrap();
         assert_eq!(acts.len(), 1, "audit row written");
         assert_eq!(acts[0].detail, h.reason);
