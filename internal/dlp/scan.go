@@ -728,7 +728,7 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 		return
 	}
 	if subj := root.Header.Get("Subject"); subj != "" {
-		rep.Findings = append(rep.Findings, s.ScanText(prefix+"제목", stripCellSep(mimeproc.DecodeHeader(subj)))...)
+		rep.Findings = append(rep.Findings, s.ScanText(prefix+"제목", stripCellSep(mimeproc.DecodeHeaderAll(subj)))...)
 	}
 	bodyN := 0
 	var walk func(p *mimeproc.Part)
@@ -801,11 +801,7 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 		isBody := name == "" && p.Disposition() != "attachment" && (mt == "text/plain" || mt == "text/html")
 		switch {
 		case isBody:
-			b, err := mimeproc.ToUTF8(params["charset"], p.DecodeBody())
-			if err != nil {
-				b = []byte(decodeText(p.DecodeBody()))
-			}
-			text := stripCellSep(string(b))
+			text := stripCellSep(mimeproc.DecodeText(params["charset"], p.DecodeBody()))
 			if mt == "text/html" {
 				text = htmlToText(text)
 			}

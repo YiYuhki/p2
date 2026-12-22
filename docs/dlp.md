@@ -41,7 +41,7 @@
 
 | 형식 | 방식 |
 |---|---|
-| txt, csv, json, xml, html, log, env, yaml, 소스코드 등 | UTF-8/UTF-16/EUC-KR 자동 판별 |
+| txt, csv, json, xml, html, log, env, yaml, 소스코드 등 | UTF-8/UTF-16/EUC-KR 자동 판별 (아래 "선언된 charset" 참고) |
 | docx, xlsx, pptx, odt/ods, **hwpx** | ZIP 안의 XML 추출 (Word의 쪼개진 텍스트 조각 결합, 엑셀 셀 구분). XML이 아닌 부분(`embeddings/`의 내장 xlsx·docx·csv, `oleObject*.bin` OLE 개체와 그 안의 패키지 파일 등)도 일반 파일처럼 판별해 추출하고, 읽을 수 없는 내장 개체는 **검사 불가**로 보고합니다. 미디어 폴더의 실제 그림(헤더 해석까지 확인)은 OCR로, 실제 음성·영상·벡터 그림(EMF/WMF)은 건너뛰며, 그 밖의 파일은 이름과 무관하게 내용으로 판별합니다. 프린터 설정(`printerSettings*.bin`)·글꼴·미리보기 그림은 문서·압축·텍스트가 아닌 한 보고하지 않습니다 |
 | **hwp (한글 5.x)** | OLE → BodyText 섹션 해제 → 문단 텍스트 |
 | pdf | 텍스트 레이어 추출. 페이지 트리는 방문한 객체를 기록하며 직접 순회하고(깊이 64, 노드 131,072개 한도), 상속 리소스는 `/Parent`를 방문 기록과 함께 따라갑니다. 순환 참조는 반복 부분을 무시하고 **검사 불가**로 보고합니다. 글꼴은 리소스 이름이 아니라 객체 단위로 캐시하고, `Do`로 그리는 Form XObject 안의 텍스트도 추출합니다(같은 양식·리소스는 한 번, 중첩 12단계). 파서의 파일 읽기는 검사 시간과 읽기 총량(파일 크기의 64배, 최소 512MB, 읽기 1회당 최소 4KB로 계산)으로 제한해, 순환 `/Prev`·`/Extends` 같은 구조에서 끝나지 않으면 중단하고 엄격한 조치를 적용합니다 |
@@ -52,6 +52,8 @@
 | 첨부된 메일(.eml) | 재귀 검사. `message/rfc822`로 선언된 것뿐 아니라 `application/octet-stream`·`text/plain` 등으로 선언된 첨부나 압축파일 안의 항목도, 이름이 `.eml`이거나 내용이 메일 헤더(From·Subject·Received 등)로 시작하면 메일로 풀어 base64·quoted-printable 파트를 디코딩해 검사합니다(원문 텍스트 검사도 함께 수행). 첨부 메일 1단계가 중첩 1단계로 계산되고 디코딩한 크기는 해제 한도에 포함됩니다 |
 | **이미지** (png/jpg/gif/bmp/tiff/webp) | **OCR** (아래 참고) |
 | 동영상·음성·실행파일 | 검사 대상 아님 |
+
+**선언된 charset**: 본문·텍스트 첨부·첨부 메일 안의 파트·제목(encoded-word)에 선언된 charset은 발신자가 고르는 값이고, 수신자의 프로그램(엑셀·메모장 등)은 이를 무시하고 바이트를 그대로 보여 주기도 합니다. 그래서 선언된 charset으로 디코딩한 텍스트와 함께, charset과 무관한 해석(BOM → 유효한 UTF-8 → EUC-KR(CP949) → 손실 UTF-8)이 다르면 그것도 **같은 위치에서** 검사합니다. 같은 값은 위치마다 한 번만 세므로 두 해석에 모두 있어도 대량 판정 개수가 늘지 않습니다. 또 내용을 가리는 charset은 믿지 않고 자동 판별합니다: 어떤 데이터든 U+FFFD 하나로 디코딩되는 WHATWG "replacement" 레이블(`iso-2022-kr`, `csiso2022kr`, `hz-gb-2312`, `iso-2022-cn`, `iso-2022-cn-ext`), BOM·NUL 없이 유효한 UTF-8(ASCII) 데이터에 선언된 `utf-16le`/`utf-16be`, 디코딩 결과의 10%를 넘는 문자가 U+FFFD인 경우입니다. UTF-8/UTF-16 BOM은 선언된 charset보다 우선합니다.
 
 다음 파일은 내용을 볼 수 없으므로 **검사 불가**로 보고되고, `actions.uninspectable` 정책이 적용됩니다.
 - 암호화된 zip 항목

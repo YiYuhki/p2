@@ -18,8 +18,8 @@ import (
 
 	"github.com/ledongthuc/pdf"
 	"github.com/richardlehane/mscfb"
-	"golang.org/x/text/encoding/korean"
-	"golang.org/x/text/transform"
+
+	"github.com/yiyuhki/p2/internal/mimeproc"
 )
 
 // Text is extracted content with a human-readable location, e.g.
@@ -572,33 +572,7 @@ func decodeText(b []byte) string {
 }
 
 func decodeTextRaw(b []byte) string {
-	switch {
-	case bytes.HasPrefix(b, []byte{0xEF, 0xBB, 0xBF}):
-		return string(b[3:])
-	case bytes.HasPrefix(b, []byte{0xFF, 0xFE}):
-		return utf16le(b[2:])
-	case bytes.HasPrefix(b, []byte{0xFE, 0xFF}):
-		u := make([]uint16, len(b[2:])/2)
-		for i := range u {
-			u[i] = binary.BigEndian.Uint16(b[2+2*i:])
-		}
-		return string(utf16.Decode(u))
-	}
-	if utf8.Valid(b) {
-		return string(b)
-	}
-	if s, _, err := transform.Bytes(korean.EUCKR.NewDecoder(), b); err == nil {
-		return string(s)
-	}
-	return strings.ToValidUTF8(string(b), " ")
-}
-
-func utf16le(b []byte) string {
-	u := make([]uint16, len(b)/2)
-	for i := range u {
-		u[i] = binary.LittleEndian.Uint16(b[2*i:])
-	}
-	return string(utf16.Decode(u))
+	return mimeproc.CharsetFree(b)
 }
 
 // ---- ZIP: plain archives and OOXML / HWPX / ODF documents ----

@@ -88,6 +88,19 @@ pub fn subject_of(p: &Part) -> String {
     ))
 }
 
+/// [`subject_of`] for inspection: also the charset-independent reading of
+/// its encoded words when it differs (see [`add_reading`]), so a declared
+/// charset cannot hide what a recipient's client may show.
+fn scan_subject(p: &Part) -> String {
+    let raw = p.header("subject").unwrap_or_default();
+    let raw = head_str(&raw, MAX_RAW_SUBJECT);
+    let mut s = decode_header(raw);
+    if raw.contains("=?") {
+        add_reading(&mut s, decode_header_with(raw, |_, b| charset_free(b)));
+    }
+    s
+}
+
 /// Parses a raw message, decoding headers/bodies and collecting the subject,
 /// every text-like leaf and every other leaf as an attachment. Every leaf ends
 /// up in exactly one of `text_parts`, `attachments`, `uninspectable` or
@@ -102,7 +115,7 @@ pub fn parse(raw: &[u8]) -> Result<Parsed, String> {
 pub fn parse_with(raw: &[u8], raw_scanned: bool) -> Result<Parsed, String> {
     let root = mimetree::parse(raw);
     let mut out = Parsed {
-        subject: subject_of(&root),
+        subject: scan_subject(&root),
         ..Default::default()
     };
     // uuencoded files share the per-message entity budget (and the
@@ -545,13 +558,16 @@ fn walk(
             stripped = body.len() != rest.len();
             body = rest;
         }
-        let text = match decode_text(&body, charset.as_deref()) {
+        let mut text = match decode_text(&body, charset.as_deref()) {
             Decoded::Text(t) => t,
             // A charset encoding_rs does not know (e.g. UTF-7): mailparse's
             // charset support, then the heuristic text.
             Decoded::UnknownCharset(t) | Decoded::Lossy(t) if stripped => t,
             Decoded::UnknownCharset(t) | Decoded::Lossy(t) => part.text().unwrap_or(t),
         };
+        if charset.is_some() {
+            add_reading(&mut text, charset_free(&body));
+        }
         out.text_parts.push(TextPart {
             location: format!("{prefix}본문"),
             text,
@@ -595,7 +611,7 @@ fn embedded(
     }
     let inner = mimetree::parse(data);
     let p = format!("{prefix}첨부 메일 ");
-    let subject = subject_of(&inner);
+    let subject = scan_subject(&inner);
     if !subject.is_empty() {
         out.text_parts.push(TextPart {
             location: format!("{p}제목"),
@@ -712,8 +728,16 @@ impl Decoded {
 /// Decodes text content: a BOM (UTF-8, UTF-16LE/BE) wins, then the declared
 /// charset, then valid UTF-8, UTF-16 detected by NUL density, EUC-KR/CP949,
 /// and finally lossy UTF-8 with NULs stripped.
+///
+/// A declared charset is not trusted when its reading would hide the text:
+/// WHATWG "replacement" labels (ISO-2022-KR/CN, HZ-GB-2312, which decode
+/// any data to one U+FFFD) are treated as unknown, UTF-16LE/BE declared on
+/// valid UTF-8 (ASCII) data without a BOM or UTF-16 NUL pattern is
+/// ignored, and a declared decode that is mostly U+FFFD
+/// ([`mostly_replacement`]) falls back to the heuristics. Inspection also
+/// reads the charset-independent text ([`charset_free`], [`add_reading`]).
 pub fn decode_text(data: &[u8], charset: Option<&str>) -> Decoded {
-    use encoding_rs::{Encoding, UTF_8};
+    use encoding_rs::{Encoding, REPLACEMENT, UTF_16BE, UTF_16LE, UTF_8};
     if let Some((enc, bom)) = Encoding::for_bom(data) {
         return Decoded::Text(enc.decode_without_bom_handling(&data[bom..]).0.into_owned());
     }
@@ -732,9 +756,17 @@ pub fn decode_text(data: &[u8], charset: Option<&str>) -> Decoded {
             match Encoding::for_label(cs.as_bytes()) {
                 // Declared UTF-8 that is not: fall through to the heuristics.
                 Some(enc) if enc == UTF_8 => {}
+                // Any data decodes to one U+FFFD: the charset says nothing.
+                Some(enc) if enc == REPLACEMENT => unknown = true,
+                // ASCII/UTF-8 text declared UTF-16 (CJK garbage when
+                // decoded so; a viewer shows the bytes).
+                Some(enc)
+                    if (enc == UTF_16LE || enc == UTF_16BE)
+                        && utf16_guess(data).is_none()
+                        && std::str::from_utf8(data).is_ok() => {}
                 Some(enc) => {
                     let (t, had_errors) = enc.decode_without_bom_handling(data);
-                    if !had_errors || utf16_guess(data).is_none() {
+                    if (!had_errors || utf16_guess(data).is_none()) && !mostly_replacement(&t) {
                         return Decoded::Text(t.into_owned());
                     }
                 }
@@ -747,6 +779,54 @@ pub fn decode_text(data: &[u8], charset: Option<&str>) -> Decoded {
             Decoded::UnknownCharset(t)
         }
         d => d,
+    }
+}
+
+/// More than a tenth of the characters of `t` are U+FFFD: a declared
+/// charset that does not fit the data.
+fn mostly_replacement(t: &str) -> bool {
+    let (mut n, mut bad) = (0usize, 0usize);
+    for c in t.chars() {
+        n += 1;
+        bad += usize::from(c == '\u{FFFD}');
+    }
+    bad * 10 > n
+}
+
+/// The charset-independent reading of text bytes: BOM, valid UTF-8, UTF-16
+/// by NUL density, EUC-KR/CP949, else lossy UTF-8 ([`decode_text`] with no
+/// declared charset). What many viewers (spreadsheets, editors) show
+/// whatever the MIME charset says.
+pub fn charset_free(data: &[u8]) -> String {
+    decode_text(data, None).into_string()
+}
+
+/// Appends `other` (another reading of the same bytes, e.g. its
+/// [`charset_free`] text) to `text` on a new line when it differs, so
+/// inspection covers both. Both readings stay in one location, where a
+/// match is counted once however many readings hold it.
+pub fn add_reading(text: &mut String, other: String) {
+    if other != *text && !text.contains(other.as_str()) {
+        text.push('\n');
+        text.push_str(&other);
+    }
+}
+
+/// [`decode_text`] for inspection: the declared reading plus, when it
+/// differs, the [`charset_free`] one (see [`add_reading`]).
+pub fn decode_text_all(data: &[u8], charset: Option<&str>) -> Decoded {
+    let d = decode_text(data, charset);
+    if charset.is_none() {
+        return d;
+    }
+    let add = |mut t: String| {
+        add_reading(&mut t, charset_free(data));
+        t
+    };
+    match d {
+        Decoded::Text(t) => Decoded::Text(add(t)),
+        Decoded::UnknownCharset(t) => Decoded::UnknownCharset(add(t)),
+        Decoded::Lossy(t) => Decoded::Lossy(add(t)),
     }
 }
 
@@ -805,6 +885,11 @@ fn utf16_guess(data: &[u8]) -> Option<&'static encoding_rs::Encoding> {
 /// split across words). Unknown charsets decode as lossy UTF-8; malformed
 /// words are kept verbatim.
 pub fn decode_header(v: &str) -> String {
+    decode_header_with(v, decode_charset)
+}
+
+/// [`decode_header`] with the charset decoder `dec` (charset, bytes).
+fn decode_header_with(v: &str, dec: impl Fn(&str, &[u8]) -> String) -> String {
     if !v.contains("=?") {
         return v.to_string();
     }
@@ -816,7 +901,7 @@ pub fn decode_header(v: &str) -> String {
     let mut i = 0;
     let flush = |out: &mut String, run: &mut Option<(String, Vec<u8>)>| {
         if let Some((cs, bytes)) = run.take() {
-            out.push_str(&decode_charset(&cs, &bytes));
+            out.push_str(&dec(&cs, &bytes));
         }
     };
     while i + 1 < b.len() {
@@ -921,16 +1006,13 @@ fn hex(c: u8) -> Option<u8> {
     (c as char).to_digit(16).map(|d| d as u8)
 }
 
-/// Decodes bytes in a named charset (UTF-7 included; lossy UTF-8 when
-/// unknown).
+/// Decodes bytes in a named charset (UTF-7 included) as [`decode_text`]
+/// does: an unknown or untrustworthy charset decodes heuristically.
 pub fn decode_charset(cs: &str, bytes: &[u8]) -> String {
     if is_utf7_label(cs) {
         return decode_utf7(bytes);
     }
-    match encoding_rs::Encoding::for_label(cs.trim().as_bytes()) {
-        Some(enc) => enc.decode_without_bom_handling(bytes).0.into_owned(),
-        None => String::from_utf8_lossy(bytes).into_owned(),
-    }
+    decode_text(bytes, Some(cs)).into_string()
 }
 fn is_utf7_label(cs: &str) -> bool {
     matches!(

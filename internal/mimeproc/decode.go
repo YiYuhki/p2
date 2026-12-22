@@ -11,8 +11,10 @@ import (
 	"path"
 	"strings"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
+	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/htmlindex"
 	"golang.org/x/text/encoding/korean"
 	"golang.org/x/text/transform"
@@ -57,27 +59,141 @@ func decodeBase64Lenient(in []byte) []byte {
 }
 
 // ToUTF8 converts text in the named charset to UTF-8.
+//
+// A declared charset whose reading would hide the text is refused like an
+// unknown one (an error: callers then read the bytes charset-independently,
+// see CharsetFree): WHATWG "replacement" labels (ISO-2022-KR/CN,
+// HZ-GB-2312, which decode any data to one U+FFFD; viewers such as
+// spreadsheets show the bytes as ASCII), UTF-16 declared on valid UTF-8
+// (ASCII) data with no BOM and no NULs, and a decode that is mostly U+FFFD.
+// A UTF-8/UTF-16 BOM wins over a declared charset.
 func ToUTF8(charset string, b []byte) ([]byte, error) {
-	cs := strings.ToLower(strings.TrimSpace(charset))
+	cs := strings.ToLower(strings.TrimSpace(strings.Trim(strings.TrimSpace(charset), `"`)))
 	switch cs {
 	case "", "utf-8", "utf8", "us-ascii", "ascii":
 		return b, nil
 	}
+	if hasUTF16BOM(b) || bytes.HasPrefix(b, []byte{0xEF, 0xBB, 0xBF}) {
+		return []byte(CharsetFree(b)), nil // a BOM wins
+	}
 	enc, err := htmlindex.Get(cs)
-	if err != nil {
+	if err != nil || enc == encoding.Replacement {
 		return nil, fmt.Errorf("unsupported charset %q", charset)
 	}
+	if n, _ := htmlindex.Name(enc); (n == "utf-16le" || n == "utf-16be") && !hasUTF16BOM(b) &&
+		utf8.Valid(b) && bytes.IndexByte(b, 0) < 0 {
+		return nil, fmt.Errorf("charset %q does not fit UTF-8 data", charset)
+	}
 	out, _, err := transform.Bytes(enc.NewDecoder(), b)
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	if mostlyReplacement(out) {
+		return nil, fmt.Errorf("charset %q does not fit the data", charset)
+	}
+	return out, nil
+}
+
+func hasUTF16BOM(b []byte) bool {
+	return bytes.HasPrefix(b, []byte{0xFF, 0xFE}) || bytes.HasPrefix(b, []byte{0xFE, 0xFF})
+}
+
+// mostlyReplacement reports whether more than a tenth of the characters of
+// b are U+FFFD: a declared charset that does not fit the data.
+func mostlyReplacement(b []byte) bool {
+	n, bad := 0, 0
+	for len(b) > 0 {
+		r, size := utf8.DecodeRune(b)
+		b = b[size:]
+		n++
+		if r == utf8.RuneError {
+			bad++
+		}
+	}
+	return bad*10 > n
+}
+
+// CharsetFree reads text bytes whatever charset was declared for them, as
+// many viewers (spreadsheets, editors) do: a UTF-8/UTF-16 BOM, else valid
+// UTF-8, else EUC-KR (CP949), else UTF-8 with invalid bytes as spaces.
+func CharsetFree(b []byte) string {
+	switch {
+	case bytes.HasPrefix(b, []byte{0xEF, 0xBB, 0xBF}):
+		return string(b[3:])
+	case bytes.HasPrefix(b, []byte{0xFF, 0xFE}):
+		return decodeUTF16(b[2:], false)
+	case bytes.HasPrefix(b, []byte{0xFE, 0xFF}):
+		return decodeUTF16(b[2:], true)
+	}
+	if utf8.Valid(b) {
+		return string(b)
+	}
+	if s, _, err := transform.Bytes(korean.EUCKR.NewDecoder(), b); err == nil {
+		return string(s)
+	}
+	return strings.ToValidUTF8(string(b), " ")
+}
+
+func decodeUTF16(b []byte, be bool) string {
+	u := make([]uint16, len(b)/2)
+	for i := range u {
+		if be {
+			u[i] = uint16(b[2*i])<<8 | uint16(b[2*i+1])
+		} else {
+			u[i] = uint16(b[2*i+1])<<8 | uint16(b[2*i])
+		}
+	}
+	return string(utf16.Decode(u))
+}
+
+// DecodeText decodes a text body in its declared charset (ToUTF8), or
+// charset-independently (CharsetFree) when the charset is unknown or does
+// not fit, and adds the CharsetFree reading when it differs (AddReading):
+// what inspection must read, so a declared charset cannot hide content a
+// recipient's viewer shows.
+func DecodeText(charset string, b []byte) string {
+	free := CharsetFree(b)
+	out, err := ToUTF8(charset, b)
+	if err != nil {
+		return free
+	}
+	return AddReading(string(out), free)
+}
+
+// AddReading appends other (another reading of the same bytes) to text on
+// a new line unless text already holds it. Both readings stay in one
+// location, where a value is counted once however many readings hold it.
+func AddReading(text, other string) string {
+	if strings.Contains(text, other) {
+		return text
+	}
+	return text + "\n" + other
 }
 
 var wordDecoder = &mime.WordDecoder{
 	CharsetReader: func(charset string, input io.Reader) (io.Reader, error) {
-		enc, err := htmlindex.Get(strings.ToLower(charset))
+		b, err := io.ReadAll(input)
 		if err != nil {
 			return nil, err
 		}
-		return transform.NewReader(input, enc.NewDecoder()), nil
+		// Unknown or unfitting charsets read charset-independently
+		// (an error would leave the whole header undecoded).
+		out, err := ToUTF8(charset, b)
+		if err != nil {
+			out = []byte(CharsetFree(b))
+		}
+		return bytes.NewReader(out), nil
+	},
+}
+
+// charsetFreeWordDecoder reads every encoded word with CharsetFree.
+var charsetFreeWordDecoder = &mime.WordDecoder{
+	CharsetReader: func(_ string, input io.Reader) (io.Reader, error) {
+		b, err := io.ReadAll(input)
+		if err != nil {
+			return nil, err
+		}
+		return strings.NewReader(CharsetFree(b)), nil
 	},
 }
 
@@ -85,6 +201,21 @@ var wordDecoder = &mime.WordDecoder{
 // Raw non-UTF-8 bytes are assumed to be EUC-KR (CP949), the most common
 // legacy charset in Korean mail.
 func DecodeHeader(v string) string {
+	return decodeHeader(v, wordDecoder)
+}
+
+// DecodeHeaderAll is DecodeHeader for inspection: it adds the reading of
+// the encoded words that ignores their declared charsets (CharsetFree)
+// when it differs (see AddReading).
+func DecodeHeaderAll(v string) string {
+	d := DecodeHeader(v)
+	if !strings.Contains(v, "=?") {
+		return d
+	}
+	return AddReading(d, decodeHeader(v, charsetFreeWordDecoder))
+}
+
+func decodeHeader(v string, wd *mime.WordDecoder) string {
 	if !utf8.ValidString(v) {
 		if dec, _, err := transform.String(korean.EUCKR.NewDecoder(), v); err == nil {
 			v = dec
@@ -92,7 +223,7 @@ func DecodeHeader(v string) string {
 			v = strings.ToValidUTF8(v, "�")
 		}
 	}
-	if d, err := wordDecoder.DecodeHeader(v); err == nil {
+	if d, err := wd.DecodeHeader(v); err == nil {
 		return d
 	}
 	return v

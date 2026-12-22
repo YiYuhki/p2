@@ -77,7 +77,7 @@ func (x *extractor) message(loc string, data []byte, depth int, declared bool) {
 		return
 	}
 	if subj := root.Header.Get("Subject"); subj != "" {
-		x.add(loc+" > 제목", mimeproc.DecodeHeader(subj))
+		x.add(loc+" > 제목", mimeproc.DecodeHeaderAll(subj))
 	}
 	leaves := 0
 	var walk func(p *mimeproc.Part) bool
@@ -112,8 +112,8 @@ func (x *extractor) message(loc string, data []byte, depth int, declared bool) {
 			x.add(sub, decodeText(body))
 			x.message(sub, body, depth+1, true)
 		case strings.HasPrefix(mt, "text/") && params["charset"] != "" && !looksLikeMessage(strings.ToLower(path.Ext(name)), body):
-			if b, err := mimeproc.ToUTF8(params["charset"], body); err == nil {
-				x.add(sub, stripCellSep(string(b)))
+			if _, err := mimeproc.ToUTF8(params["charset"], body); err == nil {
+				x.add(sub, stripCellSep(mimeproc.DecodeText(params["charset"], body)))
 				break
 			}
 			x.file(sub, name, body, depth+1)

@@ -820,7 +820,7 @@ impl Scanner {
             } else {
                 std::borrow::Cow::Borrowed(&att.data)
             };
-            let text = match crate::mimeproc::decode_text(&data, att.charset.as_deref()) {
+            let text = match crate::mimeproc::decode_text_all(&data, att.charset.as_deref()) {
                 crate::mimeproc::Decoded::Text(t) => Some(t),
                 other if text_like => Some(other.into_string()),
                 _ => None,
@@ -2853,6 +2853,166 @@ mod r2_tests {
         for (l, raw) in cases {
             assert_rrn(l, raw);
         }
+    }
+
+    /// Charsets whose decode hides ASCII data: WHATWG "replacement"
+    /// labels (one U+FFFD) and UTF-16 declared on ASCII (CJK garbage).
+    const HIDING_CHARSETS: &[&str] = &[
+        "iso-2022-kr",
+        "csiso2022kr",
+        "hz-gb-2312",
+        "iso-2022-cn",
+        "iso-2022-cn-ext",
+        "utf-16le",
+        "utf-16be",
+        "\"UTF-16LE\"",
+    ];
+
+    #[test]
+    fn declared_charset_does_not_hide_text() {
+        use base64::Engine;
+        let b64 = |d: &[u8]| base64::engine::general_purpose::STANDARD.encode(d);
+        let csv = b"name,rrn\r\nkim,900101-1234567\r\n";
+        for cs in HIDING_CHARSETS {
+            // text/csv attachment (base64 and plain).
+            let raw = format!(
+                "Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\
+Content-Type: text/plain\r\n\r\nhi\r\n--B\r\n\
+Content-Type: text/csv; charset={cs}; name=list.csv\r\n\
+Content-Disposition: attachment; filename=list.csv\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--B--\r\n",
+                b64(csv)
+            );
+            assert_rrn(&format!("csv {cs}"), raw.as_bytes());
+            // Inline text/plain.
+            let raw =
+                format!("Content-Type: text/plain; charset={cs}\r\n\r\nrrn 900101-1234567\r\n");
+            assert_rrn(&format!("inline {cs}"), raw.as_bytes());
+            // Subject encoded word.
+            let raw = format!(
+                "Subject: =?{}?Q?rrn_900101-1234567?=\r\nContent-Type: text/plain\r\n\r\nhi\r\n",
+                cs.trim_matches('"')
+            );
+            let r = s().scan_message(raw.as_bytes());
+            assert!(
+                r.findings
+                    .iter()
+                    .any(|f| f.detector == "kr_rrn" && f.location == "제목"),
+                "subject {cs}"
+            );
+            // A nested report.eml whose csv is base64 in the declared
+            // charset, attached as a file or as message/rfc822.
+            let inner = format!(
+                "From: a@b.c\r\nSubject: report\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=I\r\n\r\n--I\r\n\
+Content-Type: text/plain\r\n\r\nsee attached\r\n--I\r\n\
+Content-Type: text/csv; charset={cs}; name=a.csv\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--I--\r\n",
+                b64(csv)
+            );
+            for (ct, cte, body) in [
+                (
+                    "application/octet-stream; name=report.eml",
+                    "base64",
+                    b64(inner.as_bytes()),
+                ),
+                ("message/rfc822", "7bit", inner.clone()),
+            ] {
+                let raw = format!(
+                    "Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\
+Content-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: {ct}\r\n\
+Content-Disposition: attachment; filename=report.eml\r\n\
+Content-Transfer-Encoding: {cte}\r\n\r\n{body}\r\n--B--\r\n"
+                );
+                assert_rrn(&format!("nested {ct} {cs}"), raw.as_bytes());
+            }
+        }
+        use crate::mimeproc::{decode_header, decode_text, Decoded};
+        assert_eq!(
+            decode_text(b"rrn 1", Some("iso-2022-kr")),
+            Decoded::UnknownCharset("rrn 1".into())
+        );
+        assert_eq!(
+            decode_text(b"ab12", Some("utf-16le")),
+            Decoded::Text("ab12".into())
+        );
+        assert_eq!(decode_header("=?hz-gb-2312?Q?abc?="), "abc");
+    }
+
+    #[test]
+    fn ordinary_charsets_decode_once_without_extra_findings() {
+        let body = "주민등록번호 900101-1234567, 연락처 010-1234-5678\r\n";
+        let utf16: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain(body.encode_utf16().flat_map(|u| u.to_le_bytes()))
+            .collect();
+        let euc = encoding_rs::EUC_KR.encode(body).0.into_owned();
+        let cases: [(&str, Vec<u8>); 4] = [
+            ("euc-kr", euc.clone()),
+            ("ks_c_5601-1987", euc),
+            ("utf-8", body.as_bytes().to_vec()),
+            ("utf-16", utf16),
+        ];
+        let expect = s().scan_text("x", body);
+        for (cs, data) in cases {
+            use crate::mimeproc::decode_text_all;
+            assert_eq!(decode_text_all(&data, Some(cs)).into_string(), body, "{cs}");
+            let raw = [
+                format!("Subject: =?{cs}?B?").as_bytes(),
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body.trim_end())
+                    .as_bytes(),
+                b"?=\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n",
+                format!("Content-Type: text/plain; charset={cs}\r\n").as_bytes(),
+                b"Content-Transfer-Encoding: base64\r\n\r\n",
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &data)
+                    .as_bytes(),
+                b"\r\n--B\r\n",
+                format!("Content-Type: text/csv; charset={cs}; name=a.csv\r\n").as_bytes(),
+                b"Content-Transfer-Encoding: base64\r\n\r\n",
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &data)
+                    .as_bytes(),
+                b"\r\n--B--\r\n",
+            ]
+            .concat();
+            let r = s().scan_message(&raw);
+            // Body and attachment each counted like the plain text.
+            for loc in ["본문", "첨부 a.csv"] {
+                for e in &expect {
+                    let f = r
+                        .findings
+                        .iter()
+                        .find(|f| f.location == loc && f.detector == e.detector);
+                    assert_eq!(
+                        f.map(|f| f.count),
+                        Some(e.count),
+                        "{cs} {loc} {}",
+                        e.detector
+                    );
+                }
+            }
+            assert_eq!(
+                r.findings.iter().filter(|f| f.location != "제목").count(),
+                2 * expect.len(),
+                "{cs}: {:?}",
+                r.findings
+            );
+            assert!(r.uninspectable.is_empty(), "{cs}: {:?}", r.uninspectable);
+        }
+        // Readings that differ (Latin-1 text) still count each match once.
+        let raw = b"Content-Type: text/plain; charset=iso-8859-1\r\n\r\n\
+caf\xe9 \xe0 r\xe9sum\xe9 rrn 900101-1234567 010-1234-5678 900101-1234567\r\n";
+        let r = s().scan_message(raw);
+        let plain = s().scan_text(
+            "x",
+            "café à résumé rrn 900101-1234567 010-1234-5678 900101-1234567",
+        );
+        let n = |v: &[Finding]| {
+            v.iter()
+                .map(|f| (f.detector.clone(), f.count))
+                .collect::<Vec<_>>()
+        };
+        assert!(!plain.is_empty());
+        assert_eq!(n(&r.findings), n(&plain));
     }
 
     /// Deterministic xorshift for the synthetic corpora.
