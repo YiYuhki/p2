@@ -116,9 +116,11 @@ fn hold_reviewer(
     storage: &Arc<dyn secmail::storage::Storage>,
     next_hop: &SmtpOptions,
     notifier: &Option<Arc<secmail::notify::Notifier>>,
+    metrics: &Arc<Metrics>,
 ) -> Arc<dyn secmail::portal::HoldReviewer> {
     let base: Arc<dyn secmail::portal::HoldReviewer> = Arc::new(
-        secmail::janitor::RelayHoldReviewer::new(store.clone(), storage.clone(), next_hop.clone()),
+        secmail::janitor::RelayHoldReviewer::new(store.clone(), storage.clone(), next_hop.clone())
+            .with_metrics(metrics.clone()),
     );
     match notifier {
         Some(n) => Arc::new(secmail::notify::NotifyingHoldReviewer::new(
@@ -440,6 +442,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             greylist,
             rate_limit,
             tls: smtp_tls.clone(),
+            metrics: Some(metrics.clone()),
             ..limits(&cfg, &budget)
         },
     ));
@@ -472,6 +475,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             )
             .with_notifier_opt(notifier.clone())
             .with_webhook(webhook.clone())
+            .with_metrics(metrics.clone())
             .with_internal_domains(&cfg.outbound.sender_domains, cfg.dlp.scan_internal),
         );
         let obe = Arc::new(Backend::new(
@@ -573,7 +577,9 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         )));
     }
     if cfg.outbound.enabled {
-        portal = portal.with_holds(hold_reviewer(&store, &storage, &next_hop, &notifier));
+        portal = portal.with_holds(hold_reviewer(
+            &store, &storage, &next_hop, &notifier, &metrics,
+        ));
     }
     let portal_listen = bind_addr(&cfg.portal.listen);
     let portal_l = tokio::net::TcpListener::bind(&portal_listen)
@@ -634,7 +640,9 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         .with_verdicts(verdicts.clone())
         .with_storage(storage.clone());
         if cfg.outbound.enabled {
-            api = api.with_holds(hold_reviewer(&store, &storage, &next_hop, &notifier));
+            api = api.with_holds(hold_reviewer(
+                &store, &storage, &next_hop, &notifier, &metrics,
+            ));
         }
         app = app.merge(secmail::internalapi::router(api));
         eprintln!("internal API mounted (/internal/v1/...)");

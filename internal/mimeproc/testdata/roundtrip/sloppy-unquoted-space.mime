@@ -1,0 +1,13 @@
+From: a@b.c
+To: x@y.z
+Subject: s
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=a b
+
+--a b
+Content-Type: text/plain
+
+hello
+--a b--
+ 
+

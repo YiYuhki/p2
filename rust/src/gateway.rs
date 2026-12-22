@@ -339,6 +339,9 @@ pub struct BackendOptions {
     /// Message bytes in flight; share one budget between listeners for a
     /// global cap (None -> a private [`DEFAULT_MAX_INFLIGHT_BYTES`] budget).
     pub inflight: Option<ByteBudget>,
+    /// Counts messages by result (`secmail_inbound_messages_total`): set it on
+    /// the inbound listener only.
+    pub metrics: Option<Arc<crate::metrics::Metrics>>,
 }
 
 /// An IP network (address + prefix length) from `allowed_clients`.
@@ -536,6 +539,19 @@ impl Backend {
             data_per_ip: Arc::new(Mutex::new(HashMap::new())),
             max_data_per_ip,
             inflight,
+        }
+    }
+
+    /// Counts how a message ended by the final reply to DATA: relayed (2xx),
+    /// tempfail (4xx) or rejected (5xx).
+    fn count_message(&self, code: u16) {
+        let result = match code / 100 {
+            2 => "relayed",
+            4 => "tempfail",
+            _ => "rejected",
+        };
+        if let Some(m) = &self.opts.metrics {
+            m.inbound_messages.with_label_values(&[result]).inc();
         }
     }
 
@@ -987,6 +1003,7 @@ impl Backend {
                 }
                 "DATA" => {
                     if txn.broken {
+                        self.count_message(451);
                         conn.reply(451, UPSTREAM_LOST).await?;
                         continue;
                     }
@@ -999,6 +1016,7 @@ impl Backend {
                         Some(s) => s,
                         None => {
                             txn.abort().await;
+                            self.count_message(451);
                             conn.reply(451, "4.7.0 Too many concurrent messages from your host")
                                 .await?;
                             continue;
@@ -1013,6 +1031,7 @@ impl Backend {
                         Ok(Ok(p)) => p,
                         _ => {
                             txn.abort().await;
+                            self.count_message(451);
                             conn.reply(451, "4.3.2 System busy, please retry").await?;
                             continue;
                         }
@@ -1031,6 +1050,7 @@ impl Backend {
                         let n = if max > 0 { n.min(max) } else { n };
                         if budget.grow(n.min(BUDGET_CHUNK)).await.is_none() {
                             txn.abort().await;
+                            self.count_message(452);
                             conn.reply(452, "4.3.1 Insufficient system resources, please retry")
                                 .await?;
                             continue;
@@ -1064,6 +1084,7 @@ impl Backend {
                             // Drained through the terminator: still in sync.
                             drop(budget);
                             txn.abort().await;
+                            self.count_message(452);
                             conn.reply(452, "4.3.1 Insufficient system resources, please retry")
                                 .await?;
                             continue;
@@ -1072,12 +1093,16 @@ impl Backend {
                             // The rest of the message was drained, so the
                             // session is still in sync.
                             txn.abort().await;
+                            self.count_message(552);
                             conn.reply(552, "5.3.4 Message too big").await?;
                             continue;
                         }
                         Ok(Err(DataError::Abort(msg))) => {
                             txn.abort().await;
                             let code = if msg.starts_with('5') { 552 } else { 421 };
+                            if code / 100 == 5 {
+                                self.count_message(code);
+                            }
                             let _ = conn.reply(code, msg).await;
                             break;
                         }
@@ -1108,6 +1133,7 @@ impl Backend {
                     if budget.grow(raw.len().max(1)).await.is_none() {
                         drop(raw);
                         txn.abort().await;
+                        self.count_message(452);
                         conn.reply(452, "4.3.1 Insufficient system resources, please retry")
                             .await?;
                         continue;
@@ -1166,6 +1192,7 @@ impl Backend {
                             match res {
                                 Ok(()) => {
                                     txn.open = false;
+                                    self.count_message(250);
                                     conn.reply(250, "2.0.0 OK: queued").await?
                                 }
                                 Err(e) => {
@@ -1173,6 +1200,7 @@ impl Backend {
                                     // transaction open: RSET it so the session
                                     // stays in sync.
                                     let smtp = matches!(e, smtpclient::Error::Smtp { .. });
+                                    self.count_message(upstream_code(&e));
                                     conn.upstream_err(e, &mut txn.up).await?;
                                     if smtp {
                                         txn.abort().await;
@@ -1186,10 +1214,12 @@ impl Backend {
                         }
                         Err(ProcessError::Reject(err)) => {
                             txn.abort().await;
+                            self.count_message(err.code);
                             conn.reply(err.code, &err.message).await?;
                         }
                         Err(ProcessError::TempFail) => {
                             txn.abort().await;
+                            self.count_message(451);
                             conn.reply(451, "4.3.0 Temporary processing failure, please retry")
                                 .await?;
                         }
@@ -1325,6 +1355,14 @@ impl Conn {
                 self.reply(code, &clean).await
             }
         }
+    }
+}
+
+/// The code [`Conn::upstream_err`] answers `e` with.
+fn upstream_code(e: &smtpclient::Error) -> u16 {
+    match e {
+        smtpclient::Error::Smtp { code, .. } if *code != 421 => *code,
+        _ => 451,
     }
 }
 
@@ -1861,6 +1899,68 @@ mod tests {
         let got = String::from_utf8_lossy(&got);
         assert!(got.contains("Subject: hi"), "upstream got:\n{got}");
         assert!(got.contains("body line"));
+    }
+
+    /// Ends each message as its body says.
+    struct ByBody;
+
+    #[async_trait]
+    impl MessageProcessor for ByBody {
+        async fn process(&self, _: &Envelope, raw: &[u8]) -> Result<Vec<u8>, ProcessError> {
+            let body = String::from_utf8_lossy(raw);
+            if body.contains("tempfail") {
+                return Err(ProcessError::TempFail);
+            }
+            if body.contains("rejected") {
+                return Err(ProcessError::Reject(SmtpError::new(550, "5.7.1 no")));
+            }
+            Ok(raw.to_vec())
+        }
+    }
+
+    /// Every message is counted once by how it ended (the
+    /// SecmailInboundTempfailSpike alert), one over the size limit too.
+    #[tokio::test]
+    async fn messages_are_counted_by_result() {
+        let (up, _rec) = fake_upstream().await;
+        let m = Arc::new(crate::metrics::Metrics::new());
+        let backend = Arc::new(Backend::new(
+            Arc::new(ByBody),
+            BackendOptions {
+                metrics: Some(m.clone()),
+                max_message_bytes: 1000,
+                ..inbound(up)
+            },
+        ));
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        tokio::spawn(backend.serve(l));
+        let (mut r, mut w) = session(&addr).await;
+        let long = "x".repeat(2000);
+        for (body, result, code) in [
+            ("relayed", "relayed", 250),
+            ("tempfail", "tempfail", 451),
+            ("rejected", "rejected", 550),
+            (&long, "rejected", 552),
+        ] {
+            let before = m.inbound_messages.with_label_values(&[result]).get();
+            assert_eq!(cmd(&mut r, &mut w, "MAIL FROM:<a@ext.org>").await, 250);
+            assert_eq!(cmd(&mut r, &mut w, "RCPT TO:<user@example.com>").await, 250);
+            assert_eq!(cmd(&mut r, &mut w, "DATA").await, 354);
+            let msg = format!("Subject: s\r\n\r\n{body}\r\n.\r\n");
+            w.write_all(msg.as_bytes()).await.unwrap();
+            assert_eq!(read_reply(&mut r).await.0, code, "{result}");
+            assert_eq!(
+                m.inbound_messages.with_label_values(&[result]).get(),
+                before + 1,
+                "{result}"
+            );
+        }
+        let total: u64 = ["relayed", "tempfail", "rejected"]
+            .iter()
+            .map(|r| m.inbound_messages.with_label_values(&[r]).get())
+            .sum();
+        assert_eq!(total, 4);
     }
 
     /// The upstream drops sessions idle for 1s while the client takes 1.5s

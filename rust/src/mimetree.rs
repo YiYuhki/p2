@@ -29,6 +29,8 @@ use std::collections::BTreeMap;
 
 use mailparse::{parse_content_disposition, parse_content_type};
 
+use crate::paramread;
+
 /// Maximum multipart nesting the tree descends into. A multipart nested deeper
 /// stays an opaque leaf ([`Part::is_truncated`]) and is treated as an
 /// uninspectable attachment.
@@ -402,8 +404,17 @@ fn parse_part(raw: &[u8], depth: usize, digest_child: bool, budget: &mut usize) 
         ..Default::default()
     };
     // A NUL in the header: software that drops it reads other fields than
-    // software that does not.
-    if p.opaque.is_none() && (head.contains(&0) || p.ambiguous_content_headers()) {
+    // software that does not. So does software that unfolds a field before it
+    // looks for the colon ("Content-Type\r\n : x").
+    let folded_name = |f: &Field| {
+        f.name.is_empty()
+            && f.raw.contains(&b':')
+            && f.raw.len() >= 8
+            && f.raw[..8].eq_ignore_ascii_case(b"content-")
+    };
+    if p.opaque.is_none()
+        && (head.contains(&0) || p.fields.iter().any(folded_name) || p.ambiguous_content_headers())
+    {
         p.opaque = Some(Opaque::Ambiguous);
     }
     if p.opaque.is_some() {
@@ -562,8 +573,8 @@ fn split_multipart(body: &[u8], boundary: &str, max_kids: usize) -> Option<Split
 /// tree.
 trait Sink {
     fn put(&mut self, b: &[u8]);
-    /// The body of a multipart with this boundary starts / ends.
-    fn open(&mut self, _boundary: &str) {}
+    /// The body of a multipart, split at this boundary, starts / ends.
+    fn open(&mut self, _multipart: &Part, _boundary: &str) {}
     fn close(&mut self) {}
     /// A delimiter line of the innermost open multipart follows.
     fn delimiter(&mut self) {}
@@ -575,20 +586,32 @@ impl Sink for Vec<u8> {
     }
 }
 
-/// How much of a boundary Dovecot keeps (RFC 2046 allows 70 characters):
-/// longer ones are compared by this prefix.
-const MAX_BOUNDARY_LEN: usize = 80;
-
-/// A [`Sink`] that finds the multiparts whose boundary collides: a line of
-/// the multipart starts with "--" and the boundary without being one of its
-/// delimiter lines. Whatever follows does not matter: RFC 2046 §5.1.1 lets a
-/// parser compare only the start of the line, and Dovecot does, so "--B20",
-/// "--B2 x" or "--B2:" is a delimiter of boundary "B2" there, and what follows
-/// a part the gateway never inspected. The one exception is a delimiter line
-/// of a multipart nested in it whose boundary is longer (parsers match the
-/// longest open boundary). A line starts after a CR, an LF or a CRLF; lines in
-/// part headers, preambles and epilogues count too. Linear, and allocates
-/// only per multipart.
+/// A [`Sink`] that finds the multiparts whose boundary collides: software
+/// that reads the boundary or compares delimiter lines differently could see
+/// a part there the gateway never inspected. The rule covers every reading of
+/// the boundary parameter ([`crate::paramread::delimiters`]), so it does not
+/// depend on what one client does. A multipart collides when
+///
+/// - a line in it starts with "--" and one of the readings without being one
+///   of its delimiter lines. Whatever follows does not matter: RFC 2046
+///   §5.1.1 lets a parser compare only the start of the line, and Dovecot
+///   does, so "--B20", "--B2 x" or "--B2:" is a delimiter of boundary "B2"
+///   there. The one exception is a delimiter line of a multipart nested in it
+///   whose boundary is longer (parsers match the longest open boundary). A
+///   line starts after a CR, an LF or a CRLF; lines in part headers,
+///   preambles and epilogues count too, and in its own header one without a
+///   colon (the body starts there for some);
+/// - its Content-Type is ambiguous (readings differ, or it does not parse
+///   strictly) and its preamble or epilogue is not blank: its own close
+///   delimiter may open a part there, or be a delimiter of the multipart
+///   around it, and the epilogue is that part. (Any other delimiter line of
+///   its own starts a part that was inspected, whichever multipart it is
+///   counted to; a blank epilogue is an empty part.)
+/// - its Content-Type is ambiguous and it is, is in, or contains a
+///   multipart/digest: which multipart a part is counted to decides its
+///   default type.
+///
+/// Linear, and allocates only per multipart.
 #[derive(Default)]
 struct CollisionSink {
     /// The start of the current line, while it may still match.
@@ -597,11 +620,20 @@ struct CollisionSink {
     skip: bool,
     /// The current line is a delimiter line of the multipart at this depth.
     real: Option<usize>,
-    /// The open multiparts: what a line must start with, and the number of
-    /// the multipart (in writing order).
-    open: Vec<(Vec<u8>, usize)>,
+    open: Vec<OpenMultipart>,
     count: usize,
     hits: std::collections::BTreeSet<usize>,
+}
+
+struct OpenMultipart {
+    /// What a line must start with to be taken for a delimiter.
+    needles: Vec<Vec<u8>>,
+    /// Length of "--" and its own boundary, as far as it is compared.
+    own: usize,
+    ambiguous: bool,
+    digest: bool,
+    /// Number of the multipart (in writing order).
+    id: usize,
 }
 
 impl CollisionSink {
@@ -609,15 +641,23 @@ impl CollisionSink {
     fn check(&mut self) {
         self.skip = true;
         let real = self.real.take();
-        let longest = real.map_or(0, |d| self.open[d].0.len());
-        for (i, (needle, id)) in self.open.iter().enumerate() {
-            let own = real == Some(i) || needle.len() < longest;
-            if !own && self.line.starts_with(needle) {
-                self.hits.insert(*id);
+        let longest = real.map_or(0, |d| self.open[d].own);
+        for (i, m) in self.open.iter().enumerate() {
+            if real != Some(i)
+                && m.needles
+                    .iter()
+                    .any(|n| n.len() >= longest && self.line.starts_with(n))
+            {
+                self.hits.insert(m.id);
             }
         }
         self.line.clear();
     }
+}
+
+/// Nothing but line breaks and white space.
+fn is_blank(b: &[u8]) -> bool {
+    b.iter().all(|c| matches!(c, b'\r' | b'\n' | b' ' | b'\t'))
 }
 
 impl Sink for CollisionSink {
@@ -643,17 +683,36 @@ impl Sink for CollisionSink {
             if n <= 2 && c != b'-' {
                 self.line.clear();
                 self.skip = true;
-            } else if n == MAX_BOUNDARY_LEN + 2 {
+            } else if n == paramread::MAX_BOUNDARY_LEN + 2 {
                 self.check();
             }
         }
     }
 
-    fn open(&mut self, boundary: &str) {
-        let b = boundary.as_bytes();
-        let mut needle = b"--".to_vec();
-        needle.extend_from_slice(&b[..b.len().min(MAX_BOUNDARY_LEN)]);
-        self.open.push((needle, self.count));
+    fn open(&mut self, p: &Part, boundary: &str) {
+        let paramread::Delimiters { needles, ambiguous } =
+            paramread::delimiters(p.raw_value("content-type"), boundary);
+        let digest = p.media_type().0 == "multipart/digest";
+        let framed = !is_blank(p.preamble.as_deref().unwrap_or_default()) || !is_blank(&p.epilogue);
+        // The header ends at a line without a colon for some (Python).
+        let in_header = p
+            .fields
+            .iter()
+            .any(|f| f.name.is_empty() && needles.iter().any(|n| f.raw.starts_with(n)));
+        if in_header || ambiguous && (framed || digest || self.open.iter().any(|m| m.digest)) {
+            self.hits.insert(self.count);
+        }
+        if digest {
+            self.hits
+                .extend(self.open.iter().filter(|m| m.ambiguous).map(|m| m.id));
+        }
+        self.open.push(OpenMultipart {
+            needles,
+            own: 2 + boundary.len().min(paramread::MAX_BOUNDARY_LEN),
+            ambiguous,
+            digest,
+            id: self.count,
+        });
         self.count += 1;
     }
 
@@ -695,7 +754,7 @@ impl Part {
         }
         match &self.boundary {
             Some(b) => {
-                out.open(b);
+                out.open(self, b);
                 if let Some(p) = &self.preamble {
                     out.put(p);
                     out.put(b"\r\n");
@@ -766,6 +825,16 @@ impl Part {
     pub fn header(&self, name: &str) -> Option<String> {
         let n = name.to_ascii_lowercase();
         self.fields.iter().find(|f| f.name == n).map(Field::value)
+    }
+
+    /// The bytes after the colon of the first field `name` (lowercase), as
+    /// received; empty without one.
+    fn raw_value(&self, name: &str) -> &[u8] {
+        let raw = self.fields.iter().find(|f| f.name == name);
+        let raw = raw.map_or(&[][..], |f| &f.raw);
+        raw.iter()
+            .position(|&b| b == b':')
+            .map_or(&[], |c| &raw[c + 1..])
     }
 
     /// Every value of a header (unfolded), in order.
@@ -896,7 +965,7 @@ impl Part {
                     .find(|f| f.name == name)
                     .map(Field::value)
                 {
-                    if rfc2231_pairs(&raw)
+                    if rfc2231_pairs(&raw, "")
                         .iter()
                         .any(|(plain, starred)| name_ext(plain) != name_ext(starred))
                     {
@@ -905,7 +974,14 @@ impl Part {
                 }
             }
         }
-        false
+        // The boundary: a plain value next to an RFC 2231 one that differs,
+        // or a quoted pair (software differs on which one, and on whether the
+        // backslash, counts).
+        let raw = self.header("content-type").unwrap_or_default();
+        rfc2231_pairs(&raw, "boundary")
+            .iter()
+            .any(|(plain, starred)| plain != starred)
+            || paramread::boundary_has_quoted_pair(self.raw_value("content-type"))
     }
 
     /// Lowercase media type and its parameters. A missing (or empty)
@@ -934,6 +1010,14 @@ impl Part {
         (mt, params)
     }
 
+    /// The Content-Type is not a media type ([`Part::media_type`] reads
+    /// application/octet-stream): software that reads one from it anyway may
+    /// see a multipart, say.
+    fn has_invalid_type(&self) -> bool {
+        self.header("content-type")
+            .is_some_and(|v| !v.is_empty() && !valid_media_type(&split_params(&v).0))
+    }
+
     /// Lowercase disposition type ("" when absent) and its parameters.
     pub fn disposition(&self) -> (String, BTreeMap<String, String>) {
         match self.header("content-disposition") {
@@ -943,6 +1027,42 @@ impl Part {
                 (kind.to_ascii_lowercase(), params)
             }
         }
+    }
+
+    /// The disposition is neither absent, empty nor inline: an attachment
+    /// (RFC 2183 §2.8 for unknown types).
+    fn is_attachment_disposition(&self) -> bool {
+        !matches!(self.disposition().0.as_str(), "" | "inline")
+    }
+
+    /// Some software may read a file name from the headers, whether or not
+    /// one that means anything here.
+    fn may_have_name(&self) -> bool {
+        ["content-disposition", "content-type"]
+            .iter()
+            .any(|n| paramread::name_readings(self.raw_value(n)).map_or(true, |v| !v.is_empty()))
+    }
+
+    /// Some software may see parts in this leaf: see
+    /// [`paramread::hides_parts`]; and in a multipart/digest one with header
+    /// fields in its body is a message to software that does not read its
+    /// Content-Type field ("Content-Type\t: x").
+    fn hides_parts(&self) -> bool {
+        !self.is_multipart()
+            && (paramread::hides_parts(self.raw_value("content-type"), &self.body)
+                || self.digest_child && paramread::frame_has_part(&self.body))
+    }
+
+    /// A part without header fields whose body starts with some, as software
+    /// reads it that looks for the header after the blank line (Email::MIME).
+    fn headerless_reading(&self) -> Option<Part> {
+        let headerless = self.fields.iter().all(|f| f.name.is_empty());
+        if self.is_multipart() || self.opaque.is_some() || !headerless {
+            return None;
+        }
+        let body = self.body.trim_ascii_start();
+        let head = &body[..find(body, b"\r\n\r\n").unwrap_or(body.len())];
+        paramread::frame_has_part(head).then(|| parse(body))
     }
 
     /// Decoded (RFC 2231/2047) filename, unsanitized, or "". Only the tail of
@@ -977,7 +1097,7 @@ impl Part {
                 .find(|f| f.name == name)
                 .map(Field::value)
             {
-                for (p, st) in rfc2231_pairs(&raw) {
+                for (p, st) in rfc2231_pairs(&raw, "") {
                     for n in [p, st] {
                         if !n.is_empty() && !out.contains(&n) {
                             out.push(n);
@@ -1009,6 +1129,16 @@ impl Part {
                     if !out.contains(&n) {
                         out.push(n);
                     }
+                }
+            }
+        }
+        // Every other reading of the parameters (comments, quoted pairs,
+        // odd RFC 2231 forms, unquoted special characters).
+        for name in ["content-disposition", "content-type"] {
+            for n in paramread::name_readings(self.raw_value(name)).unwrap_or_default() {
+                let n = crate::mimeproc::decode_header(tail_str(&n, MAX_RAW_NAME));
+                if !out.contains(&n) {
+                    out.push(n);
                 }
             }
         }
@@ -1218,6 +1348,10 @@ impl Part {
             self.fields.push(f);
         }
         self.has_sep = true;
+        if self.fields.is_empty() && !src.digest_child {
+            // Never a part without a header (see headerless_reading).
+            self.add_header("Content-Type", "text/plain; charset=us-ascii");
+        }
         self.body = src.body;
         self.children = src.children;
         self.preamble = src.preamble;
@@ -1240,11 +1374,15 @@ fn name_ext(n: &str) -> String {
 
 /// For each parameter given both plain (`x=`) and in RFC 2231 form (`x*=` or
 /// `x*N[*]=`), the (decoded plain, decoded starred) values. Parsed from the
-/// raw header value (case and quotes preserved).
-fn rfc2231_pairs(raw: &str) -> Vec<(String, String)> {
+/// raw header value (case and quotes preserved). `only` names the one
+/// parameter to look at ("": all).
+fn rfc2231_pairs(raw: &str, only: &str) -> Vec<(String, String)> {
     let (_, params) = split_params(tail_str(raw, MAX_RAW_NAME * 4));
     let mut out = Vec::new();
     for (k, plain) in params.iter().filter(|(k, _)| !k.contains('*')) {
+        if !only.is_empty() && k != only {
+            continue;
+        }
         if let Some(starred) = rfc2231_value(&params, k) {
             out.push((crate::mimeproc::decode_header(plain), starred));
         }
@@ -1262,7 +1400,9 @@ const MAX_PARAM_SEGMENTS: usize = 4 * MAX_PARAMS;
 /// escapes honoured). `;` and `=` inside a quoted string are part of the
 /// value, so `name="logo.gif;.js"` is one parameter whose value is
 /// `logo.gif;.js` (unlike a naive split, which reads `logo.gif`). Segments
-/// without `=` are dropped.
+/// without `=` are dropped, and RFC 822 comments in the leading token and in
+/// the keys (values are kept as they are: `filename=report(1).pdf` is common;
+/// [`paramread`] has the other readings).
 fn split_params(raw: &str) -> (String, Vec<(String, String)>) {
     // Segments split on ';' outside quoted strings (raw text kept).
     let mut segs: Vec<&str> = Vec::new();
@@ -1290,13 +1430,14 @@ fn split_params(raw: &str) -> (String, Vec<(String, String)>) {
     }
     let head = segs
         .first()
-        .map(|h| h.trim().to_string())
+        .map(|h| paramread::strip_comments(h).trim().to_string())
         .unwrap_or_default();
     let params = segs
         .iter()
         .skip(1)
         .filter_map(|seg| {
             let (k, v) = seg.split_once('=')?;
+            let k = paramread::strip_comments(k);
             Some((k.trim().to_ascii_lowercase(), unquote(v.trim())))
         })
         .collect();
@@ -2526,7 +2667,9 @@ pub fn is_pgp_encrypted_packets(d: &[u8]) -> bool {
 }
 
 /// Any entity in the tree carries a blocked name (Content-Disposition
-/// filename or Content-Type name), or a text/plain leaf, a preamble or an
+/// filename or Content-Type name) or could not be interpreted (opaque, an
+/// unsplit multipart, an invalid Content-Type, or, in an embedded message, a boundary collision, see
+/// [`CollisionSink`]: whoever opens it may see other parts), or a text/plain leaf, a preamble or an
 /// epilogue has a line at which Thunderbird would open a uuencode, yEnc or BinHex attachment (see
 /// [`has_encoded_line`]).
 fn any_blocked_name(p: &Part, blocked: &dyn Fn(&str) -> bool) -> bool {
@@ -2541,18 +2684,40 @@ fn any_blocked_name_in(p: &Part, blocked: &dyn Fn(&str) -> bool, msg_depth: usiz
     if p.safe_names().iter().any(|n| blocked(n)) {
         return true;
     }
-    if p.preamble.as_deref().is_some_and(has_encoded_line) || has_encoded_line(&p.epilogue) {
+    if p.hides_parts()
+        || p.headerless_reading()
+            .is_some_and(|r| any_blocked_name_in(&r, blocked, msg_depth))
+    {
+        return true;
+    }
+    if p.opaque.is_some()
+        || (!p.is_multipart()
+            && (p.media_type().0.starts_with("multipart/") || p.has_invalid_type()))
+    {
+        return true;
+    }
+    let frames = [p.preamble.as_deref().unwrap_or_default(), &p.epilogue];
+    if frames
+        .iter()
+        .any(|b| has_encoded_line(b) || paramread::frame_has_part(b))
+    {
         return true; // must be defanged (see defang_frames)
     }
     let mt = p.media_type().0;
-    if !p.is_multipart() && p.opaque.is_none() && (mt == "message/rfc822" || mt == "message/global")
-    {
-        // An attached message: its own attachments count too.
+    if !p.is_multipart() && mt.starts_with("message/") && !is_report_message(&mt) {
+        // An attached message: its own attachments count too. Software that
+        // ignores the transfer encoding (Dovecot) reads the body as it is
+        // (without a colon, as base64, it holds no header).
         if msg_depth >= MAX_BLOCKED_SEARCH_DEPTH {
             return true;
         }
-        let inner = parse(&p.decode_body());
-        return any_blocked_name_in(&inner, blocked, msg_depth + 1);
+        let decoded = p.decode_body();
+        let raw = (decoded != p.body && p.body.contains(&b':')).then_some(&p.body);
+        return [Some(&decoded), raw].into_iter().flatten().any(|b| {
+            let inner = parse(b);
+            !find_collisions(&inner).is_empty()
+                || any_blocked_name_in(&inner, blocked, msg_depth + 1)
+        });
     }
     if !p.is_multipart()
         && p.opaque.is_none()
@@ -2737,9 +2902,39 @@ fn walk(p: &mut Part, ctx: &mut Ctx) -> Result<bool, ExtractError> {
 /// Treats the preamble and epilogue of multipart `p` (relayed as they are)
 /// like the text of a kept text/plain body (see [`defang_text`]): every line
 /// Thunderbird would open an embedded file at is defanged, and a decoded copy
-/// of each block is extracted. Returns whether one changed.
+/// of each block is extracted. One that looks like a part
+/// ([`paramread::frame_has_part`]) is extracted whole. Returns whether one
+/// changed.
 fn defang_frames(p: &mut Part, ctx: &mut Ctx) -> bool {
     let mut changed = false;
+    for (b, name) in [
+        (p.preamble.as_deref(), "preamble.txt"),
+        (Some(&p.epilogue[..]), "epilogue.txt"),
+    ] {
+        let Some(b) = b.filter(|b| paramread::frame_has_part(b)) else {
+            continue;
+        };
+        let names = paramread::name_readings(b).unwrap_or_default();
+        let blocked = names
+            .iter()
+            .map(|n| {
+                let n = crate::mimeproc::decode_header(tail_str(n, MAX_RAW_NAME));
+                crate::mimeproc::sanitize_filename(&n)
+            })
+            .find(|n| (ctx.blocked)(n));
+        ctx.push(Extracted {
+            filename: blocked.unwrap_or_else(|| name.into()),
+            content_type: "text/plain".into(),
+            data: b.to_vec(),
+        });
+        changed = true;
+    }
+    if p.preamble.as_deref().is_some_and(paramread::frame_has_part) {
+        p.preamble = None;
+    }
+    if paramread::frame_has_part(&p.epilogue) {
+        p.epilogue = b"\r\n".to_vec();
+    }
     for b in [p.preamble.as_mut(), Some(&mut p.epilogue)]
         .into_iter()
         .flatten()
@@ -3256,6 +3451,12 @@ fn is_attachment(p: &Part, ctx: &Ctx) -> bool {
     if p.opaque.is_some() || mt.starts_with("multipart/") {
         return true; // opaque, or an unsplit multipart (no boundary)
     }
+    if p.hides_parts()
+        || p.headerless_reading()
+            .is_some_and(|r| is_attachment(&r, ctx))
+    {
+        return true;
+    }
     if p.is_uuencoded_cte() {
         return true; // a file, named on its begin line or not
     }
@@ -3264,8 +3465,7 @@ fn is_attachment(p: &Part, ctx: &Ctx) -> bool {
         // cannot be checked for embedded files: fails closed.
         return true;
     }
-    let (disp, _) = p.disposition();
-    if disp == "attachment" {
+    if p.is_attachment_disposition() {
         return true;
     }
     // A headers-only report type that carries a body after its header block
@@ -3301,7 +3501,7 @@ fn is_attachment(p: &Part, ctx: &Ctx) -> bool {
     }
     // Any name (CD filename or CT name, in any reading) makes it a file to
     // clients, whichever one a client shows.
-    if !name.is_empty() || !p.safe_names().is_empty() {
+    if !name.is_empty() || !p.safe_names().is_empty() || p.may_have_name() {
         return true;
     }
     if mt.starts_with("text/") || mt.starts_with("message/") {
@@ -3552,10 +3752,19 @@ pub(crate) fn fix_boundary_collisions(root: &mut Part) -> Option<bool> {
         for path in hits {
             let n = node_mut(root, &path);
             let b = new_boundary();
-            let raw = n.header("content-type").unwrap_or_default();
-            let (mt, mut params) = parse_params(&raw);
+            let (mt, mut params) = n.media_type();
+            if !parse_params(&n.header("content-type").unwrap_or_default())
+                .1
+                .contains_key("charset")
+            {
+                params.remove("charset"); // the default
+            }
             params.insert("boundary".into(), b.clone());
-            n.set_header("Content-Type", &format_media_type(&mt, &params));
+            let mut ct = format_media_type(&mt, &params);
+            if paramread::delimiters(ct.as_bytes(), &b).ambiguous {
+                ct = format!("{mt}; boundary=\"{b}\""); // odd parameters
+            }
+            n.set_header("Content-Type", &ct);
             n.boundary = Some(b);
         }
     }
@@ -3640,7 +3849,7 @@ fn find_bodies(
         }
         return;
     }
-    if p.disposition().0 == "attachment" {
+    if p.is_attachment_disposition() {
         return;
     }
     match mt.as_str() {
@@ -6145,9 +6354,14 @@ Content-Type: multipart/alternative; boundary=\"{i}\"\r\n\r\n--{i}\r\nContent-Ty
                 true,
             ),
             (
-                "80 characters",
-                mixed(&l5, "", &format!("--{}", &long[1..]), ""),
+                "70 characters",
+                mixed(&l5, "", &format!("--{}", &long[..69]), ""),
                 false,
+            ),
+            (
+                "70 characters match",
+                mixed(&l5, "", &format!("--{}9\r\nX: y", &long[..70]), ""),
+                true,
             ),
             (
                 "80 characters match",
@@ -6169,6 +6383,178 @@ Content-Type: multipart/alternative; boundary=\"{i}\"\r\n\r\n--{i}\r\nContent-Ty
             let mut again = parse(&out);
             let r = extract(&mut again, &Options::default()).unwrap();
             assert!(!r.boundary_changed, "{name}: still collides");
+        }
+    }
+
+    fn readings_corpus(dir: &str) -> Vec<(String, Vec<u8>)> {
+        let d = format!(
+            "{}/../internal/mimeproc/testdata/readings/{dir}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|f| {
+                let f = f.unwrap();
+                (
+                    f.file_name().into_string().unwrap(),
+                    std::fs::read(f.path()).unwrap(),
+                )
+            })
+            .collect();
+        v.sort();
+        assert!(v.len() >= 10, "{dir}");
+        v
+    }
+
+    /// A header block with evil.exe that some reader of `msg` would find:
+    /// after any line starting with "--" and any reading of any boundary
+    /// parameter in it. Independent of the code under test; the corpus was
+    /// checked against Dovecot, Python's email, MIME::Parser and Email::MIME.
+    fn evil_visible(msg: &str) -> bool {
+        let fold = regex::Regex::new(r"\r\n[ \t]+").unwrap();
+        let param = regex::Regex::new(r"(?i)boundary[^=\r\n]*=[ \t]*([^\r\n]*)").unwrap();
+        let mut bounds = Vec::new();
+        for text in [fold.replace_all(msg, ""), fold.replace_all(msg, " ")] {
+            for m in param.captures_iter(&text) {
+                let v = &m[1];
+                let v = match v.strip_prefix('"') {
+                    Some(q) => q.split('"').next().unwrap(),
+                    None => v
+                        .split(|c| " \t()<>@,;:\\\"/[]?=".contains(c))
+                        .next()
+                        .unwrap(),
+                };
+                let v = v.trim();
+                let bare = v.trim_matches(|c| "<>'".contains(c));
+                let cut: String = v.chars().take(80).collect();
+                bounds.extend([v, bare, &cut].map(|v| format!("--{v}")));
+            }
+        }
+        let lines: Vec<&str> = msg.split("\r\n").collect();
+        lines.iter().enumerate().any(|(i, l)| {
+            bounds.iter().any(|b| l.starts_with(b))
+                && lines[i + 1..]
+                    .iter()
+                    .take_while(|h| !h.is_empty())
+                    .any(|h| h.to_lowercase().contains("evil.e"))
+        })
+    }
+
+    /// Messages in which other mail software sees an attachment this parser
+    /// does not (see `evil_visible`): none is relayed as it is, with or
+    /// without signed passthrough.
+    #[test]
+    fn readings_corpus_is_not_relayed() {
+        for dir in ["attack", "signed"] {
+            for (name, raw) in readings_corpus(dir) {
+                for pass in [dir == "signed", false] {
+                    let o = Options {
+                        keep_inline_images: true,
+                        signed_passthrough: pass,
+                        ..Default::default()
+                    };
+                    let mut p = parse(&raw);
+                    let exe = |n: &str| n.to_lowercase().ends_with(".exe");
+                    let r = extract_with(&mut p, &o, &exe).unwrap();
+                    assert_eq!(r.skipped, "", "{dir}/{name}");
+                    if !r.attachments.is_empty() {
+                        insert_banner(&mut p, &banner_for_test());
+                    }
+                    let out = p.to_bytes();
+                    let shown = String::from_utf8_lossy(&out);
+                    assert!(
+                        out != raw && !evil_visible(&shown),
+                        "{dir}/{name}: evil.exe still visible:\n{shown}"
+                    );
+                    assert!(
+                        find_collisions(&parse(&out)).is_empty(),
+                        "{dir}/{name}: still collides:\n{shown}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An ambiguous boundary with a preamble or an epilogue gets a fresh one
+    /// that every reader reads alike, whatever the other parameters.
+    #[test]
+    fn ambiguous_boundary_is_rewritten() {
+        for ct in [
+            "multipart/mixed; boundary=a b",
+            "multipart/mixed; x=\"y boundary=q\"; boundary=\"a b\"",
+            "multipart/mixed (c); boundary=\"a b\"; y",
+        ] {
+            for (pre, epi) in [("pre\r\n", ""), ("", "footer\r\n"), ("", "")] {
+                let raw =
+                    format!("Content-Type: {ct}\r\n\r\n{pre}--a b\r\n\r\nhi\r\n--a b--\r\n{epi}");
+                let mut p = parse(raw.as_bytes());
+                let r = extract(&mut p, &Options::default()).unwrap();
+                let framed = !(pre.is_empty() && epi.is_empty());
+                assert_eq!(r.boundary_changed, framed, "{ct} {pre:?} {epi:?}");
+                let out = p.to_bytes();
+                assert_eq!(out != raw.as_bytes(), framed, "{ct}");
+                if framed {
+                    let p = parse(&out);
+                    let b = p.boundary.as_deref().unwrap();
+                    assert!(b.starts_with("secmail-"));
+                    assert!(!paramread::delimiters(p.raw_value("content-type"), b).ambiguous);
+                }
+            }
+        }
+    }
+
+    /// Names are read in every way clients read them, and any disposition
+    /// but inline is an attachment.
+    #[test]
+    fn name_readings_are_extracted() {
+        let exe = |n: &str| n.ends_with(".exe");
+        let run = |h: &str| {
+            let raw = format!(
+                "Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n{h}\r\n\r\nx\r\n--B--\r\n"
+            );
+            let mut p = parse(raw.as_bytes());
+            let r = extract_with(&mut p, &Options::default(), &exe).unwrap();
+            (r.attachments, p.to_bytes() == raw.as_bytes())
+        };
+        for (h, want) in [
+            (
+                r#"Content-Disposition: attachment; filename="evil.e\xe""#,
+                "evil.exe",
+            ),
+            (
+                r#"Content-Disposition: (c) attachment; (c)filename="evil.exe""#,
+                "evil.exe",
+            ),
+            (
+                r#"Content-Disposition: inline; (c)filename="evil.exe""#,
+                "evil.exe",
+            ),
+            (
+                r#"Content-Type: text/plain; (c)name="evil.exe""#,
+                "evil.exe",
+            ),
+            (
+                r#"Content-Type: text/plain; name*00="evil"; name*01=".exe""#,
+                "evil.exe",
+            ),
+            (r#"Content-Type: text/plain; name*x="evil.exe""#, "evil.exe"),
+            (
+                "Content-Disposition: attachment; filename=report(1).exe",
+                "report(1).exe",
+            ),
+            ("Content-Disposition: (c) attachment", "attachment.bin"),
+        ] {
+            let (a, _) = run(h);
+            assert_eq!(a.len(), 1, "{h}");
+            assert_eq!(a[0].filename, want, "{h}");
+        }
+        for h in [
+            "Content-Disposition: inline (c)",
+            "Content-Disposition: ",
+            "Content-Type: text/plain; name=\"\"",
+        ] {
+            let (a, same) = run(h);
+            assert!(a.is_empty() && same, "{h}: {a:?}");
         }
     }
 

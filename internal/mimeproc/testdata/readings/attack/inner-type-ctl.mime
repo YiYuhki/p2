@@ -1,0 +1,20 @@
+From: a@b.c
+To: x@y.z
+Subject: s
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=B
+
+--B
+Content-Type: multipart/mixed; boundary="B2"
+
+--B2
+Content-Type: text/plain
+
+hello
+--B2--
+X: y
+Content-Type: application/octet-stream; name=evil.exe
+Content-Disposition: attachment
+
+MZEVIL
+--B--

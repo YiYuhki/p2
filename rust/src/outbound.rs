@@ -101,6 +101,7 @@ pub struct Service {
     /// (`dlp.scan_internal`). Empty domains: everything is scanned.
     own_domains: Vec<String>,
     scan_internal: bool,
+    metrics: Option<Arc<crate::metrics::Metrics>>,
 }
 
 /// Longest subject kept on holds/events and in notices (bytes).
@@ -127,7 +128,14 @@ impl Service {
             webhook: None,
             own_domains: Vec::new(),
             scan_internal: true,
+            metrics: None,
         }
+    }
+
+    /// Counts created holds (`secmail_holds_total`).
+    pub fn with_metrics(mut self, m: Arc<crate::metrics::Metrics>) -> Self {
+        self.metrics = Some(m);
+        self
     }
 
     /// Posts a security event for every non-allow decision to `w`.
@@ -637,6 +645,7 @@ impl MessageProcessor for Service {
                 let fx = self.effects();
                 let (store, storage, ttl) =
                     (self.store.clone(), self.storage.clone(), self.hold_ttl);
+                let metrics = self.metrics.clone();
                 let (env, findings) = (env.clone(), serde_json::to_value(&report).ok());
                 let task = tokio::spawn(async move {
                     let created = create_hold(
@@ -651,6 +660,9 @@ impl MessageProcessor for Service {
                     )
                     .await?;
                     if let Some((hold, token)) = created {
+                        if let Some(m) = metrics {
+                            m.holds.with_label_values(&["created"]).inc();
+                        }
                         fx.record_event(&env, &subject, &action, &report, &hold.id)
                             .await;
                         fx.post_webhook(&env, &subject, &action, &report, &hold.id);
@@ -811,6 +823,19 @@ mod tests {
             .unwrap();
         assert_eq!(holds.len(), 1);
         assert_eq!(holds[0].mail_from, "staff@corp.com");
+    }
+
+    #[tokio::test]
+    async fn created_hold_is_counted() {
+        let (svc, _store) = service(ACTION_HOLD).await;
+        let m = Arc::new(crate::metrics::Metrics::new());
+        let svc = Arc::into_inner(svc).unwrap().with_metrics(m.clone());
+        // The second one is a retry of the message already held.
+        for _ in 0..2 {
+            let r = svc.process(&env(), RRN_MSG).await;
+            assert!(matches!(r, Err(ProcessError::Held)));
+            assert_eq!(m.holds.with_label_values(&["created"]).get(), 1);
+        }
     }
 
     #[tokio::test]

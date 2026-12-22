@@ -1,0 +1,17 @@
+From: a@b.c
+To: x@y.z
+Subject: s
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary=----=_Part_12_345.67
+
+------=_Part_12_345.67
+Content-Type: text/plain
+
+hello
+------=_Part_12_345.67
+Content-Type: text/html
+
+<p>x</p>
+-- 
+sig
+------=_Part_12_345.67--

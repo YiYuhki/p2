@@ -462,7 +462,8 @@ pub struct Janitor {
     pub advertise_url: String,
     /// Tells the sender/admins when an undecided DLP hold expires.
     pub hold_notifier: Option<Arc<crate::notify::Notifier>>,
-    /// Counts failed re-queues (`secmail_analysis_enqueue_failures_total`).
+    /// Counts failed re-queues (`secmail_analysis_enqueue_failures_total`)
+    /// and expired holds (`secmail_holds_total`).
     pub metrics: Option<Arc<Metrics>>,
 }
 
@@ -635,6 +636,7 @@ impl Janitor {
             {
                 let _ = self.storage.delete(&h.storage_key).await;
                 st.holds_expired += 1;
+                count_hold(&self.metrics, "expired");
                 if let Some(n) = &self.hold_notifier {
                     n.hold_expired(&h);
                 }
@@ -664,6 +666,14 @@ impl Janitor {
                 r = shutdown.changed() => { if r.is_err() || *shutdown.borrow() { return; } }
             }
         }
+    }
+}
+
+/// Counts a DLP hold event (`secmail_holds_total`, labels as in the Go
+/// gateway).
+fn count_hold(metrics: &Option<Arc<Metrics>>, event: &str) {
+    if let Some(m) = metrics {
+        m.holds.with_label_values(&[event]).inc();
     }
 }
 
@@ -737,6 +747,7 @@ pub struct RelayHoldReviewer {
     storage: Arc<dyn Storage>,
     next_hop: SmtpOptions,
     relay_timeout: Duration,
+    metrics: Option<Arc<Metrics>>,
 }
 
 impl RelayHoldReviewer {
@@ -746,7 +757,14 @@ impl RelayHoldReviewer {
             storage,
             next_hop,
             relay_timeout: RELEASE_RELAY_TIMEOUT,
+            metrics: None,
         }
+    }
+
+    /// Counts released and rejected holds (`secmail_holds_total`).
+    pub fn with_metrics(mut self, m: Arc<Metrics>) -> Self {
+        self.metrics = Some(m);
+        self
     }
 
     /// Overrides [`RELEASE_RELAY_TIMEOUT`].
@@ -763,12 +781,15 @@ async fn finish_release(
     id: &str,
     storage_key: &str,
     outcome: RelayOutcome,
+    metrics: &Option<Arc<Metrics>>,
 ) -> Result<(), StoreError> {
     match outcome {
         RelayOutcome::Delivered { refused } => {
             let reason = if refused.is_empty() {
+                count_hold(metrics, "released");
                 String::new()
             } else {
+                count_hold(metrics, "released_partial");
                 eprintln!(
                     "janitor: hold {id} relayed; {} recipient(s) refused",
                     refused.len()
@@ -788,6 +809,7 @@ async fn finish_release(
             // second release would duplicate it). Keep RELEASED, flagged
             // (the claim already set RELAY_UNKNOWN), and keep the stored
             // copy for manual follow-up.
+            count_hold(metrics, "relay_unknown");
             eprintln!("janitor: relay result unknown for hold {id}: {e}");
             let _ = store.set_hold_reason(id, RELAY_UNKNOWN).await;
             Err(StoreError::Other(format!("{RELAY_UNKNOWN}: {e}")))
@@ -823,6 +845,7 @@ impl crate::portal::HoldReviewer for RelayHoldReviewer {
             self.next_hop.clone(),
         );
         let (id, timeout) = (id.to_string(), self.relay_timeout);
+        let metrics = self.metrics.clone();
         let task = tokio::spawn(async move {
             let _inflight = crate::shutdown::global().enter();
             let outcome = match tokio::time::timeout(
@@ -835,7 +858,7 @@ impl crate::portal::HoldReviewer for RelayHoldReviewer {
                 // Where it stopped is unknown: never reopen.
                 Err(_) => RelayOutcome::Unknown(format!("relay timed out after {timeout:?}")),
             };
-            finish_release(&*store, &*storage, &id, &h.storage_key, outcome).await
+            finish_release(&*store, &*storage, &id, &h.storage_key, outcome, &metrics).await
         });
         task.await
             .map_err(|e| StoreError::Other(format!("release task: {e}")))?
@@ -847,6 +870,7 @@ impl crate::portal::HoldReviewer for RelayHoldReviewer {
             .decide_hold(id, HoldStatus::Rejected, by, reason, Utc::now())
             .await?;
         let _ = self.storage.delete(&h.storage_key).await;
+        count_hold(&self.metrics, "rejected");
         Ok(())
     }
 }
@@ -1002,6 +1026,14 @@ mod tests {
             .await
             .unwrap();
         storage.put("k/a3", b"zzz").await.unwrap();
+        let m = Arc::new(Metrics::new());
+        store
+            .create_hold(&Hold {
+                expires_at: now - chrono::Duration::seconds(1),
+                ..hold("x1")
+            })
+            .await
+            .unwrap();
         let j = Janitor {
             store: store.clone(),
             storage: storage.clone(),
@@ -1011,7 +1043,7 @@ mod tests {
             audit_retention: None,
             advertise_url: "http://secmail:8081/".into(),
             hold_notifier: None,
-            metrics: None,
+            metrics: Some(m.clone()),
         };
         let st = j.sweep_once(now).await;
         assert_eq!(st.gave_up, 1);
@@ -1033,6 +1065,8 @@ mod tests {
             a1.verdict_url,
             "http://secmail:8081/internal/v1/attachments/a1/verdict"
         );
+        assert_eq!(st.holds_expired, 1);
+        assert_eq!(m.holds.with_label_values(&["expired"]).get(), 1);
         assert_eq!(st.expired, 1);
         assert!(storage.get("k/a3").await.is_err());
     }
@@ -1187,6 +1221,7 @@ mod tests {
     #[tokio::test]
     async fn release_outcomes_after_data() {
         let (store, storage, _q) = deps().await;
+        let m = Arc::new(Metrics::new());
         let reviewer = |addr: String| {
             RelayHoldReviewer::new(
                 store.clone(),
@@ -1197,6 +1232,7 @@ mod tests {
                     ..Default::default()
                 },
             )
+            .with_metrics(m.clone())
         };
         // QUIT error after an accepted message: success.
         store.create_hold(&hold("q1")).await.unwrap();
@@ -1231,6 +1267,29 @@ mod tests {
         assert_eq!(h.status, HoldStatus::Released);
         assert_eq!(h.reason, RELAY_UNKNOWN);
         assert!(storage.get("holds/q3").await.is_ok(), "copy kept");
+
+        store.create_hold(&hold("q4")).await.unwrap();
+        reviewer(String::new())
+            .reject("q4", "admin", "no")
+            .await
+            .unwrap();
+        // Partly refused recipients (the relay is tested on its own).
+        let partial = RelayOutcome::Delivered {
+            refused: vec!["x@y.z: 550".into()],
+        };
+        finish_release(
+            &*store,
+            &*storage,
+            "q3",
+            "holds/q3",
+            partial,
+            &Some(m.clone()),
+        )
+        .await
+        .unwrap();
+        for l in ["released", "released_partial", "relay_unknown", "rejected"] {
+            assert_eq!(m.holds.with_label_values(&[l]).get(), 1, "{l}");
+        }
     }
 
     /// A claimed release finishes on its own even when the caller (the HTTP
