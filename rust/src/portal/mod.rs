@@ -321,6 +321,9 @@ fn limiter_for(o: &PortalOptions) -> IpLimiter {
     )
 }
 
+/// Largest accepted request body (form posts).
+const MAX_FORM_BYTES: usize = 64 * 1024;
+
 /// Builds the portal router.
 pub fn router(state: impl Into<Portal>) -> Router {
     let state: Portal = state.into();
@@ -349,9 +352,15 @@ pub fn router(state: impl Into<Portal>) -> Router {
             .route("/dlp/admin/holds/{id}/release", post(admin::release))
             .route("/dlp/admin/holds/{id}/reject", post(admin::reject));
     }
-    r.layer(middleware::from_fn_with_state(state.clone(), check_origin))
-        .layer(middleware::from_fn(security_headers))
-        .with_state(state)
+    // Innermost: the whole (small) body arrives within a deadline before any
+    // handler, so a stalled upload cannot hold a connection slot.
+    r.layer(middleware::from_fn_with_state(
+        MAX_FORM_BYTES,
+        crate::http::buffer_body,
+    ))
+    .layer(middleware::from_fn_with_state(state.clone(), check_origin))
+    .layer(middleware::from_fn(security_headers))
+    .with_state(state)
 }
 
 // ---- middleware ----
@@ -452,7 +461,8 @@ impl Req {
         let peer_trusted = proxy::is_trusted(peer, &st.trusted_proxies);
         let query = parse_urlencoded(parts.uri.query().unwrap_or(""));
         let form = if parts.method == Method::POST {
-            match axum::body::to_bytes(body, 64 * 1024).await {
+            // Already buffered (within the deadline) by `http::buffer_body`.
+            match axum::body::to_bytes(body, MAX_FORM_BYTES).await {
                 Ok(b) => parse_urlencoded(&String::from_utf8_lossy(&b)),
                 Err(_) => HashMap::new(),
             }

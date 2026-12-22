@@ -580,9 +580,19 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         .await
         .map_err(|e| format!("bind portal {portal_listen}: {e}"))?;
     let portal_app = secmail::portal::router(portal);
+    // Trusted reverse proxies carry many clients' connections: no per-IP cap.
+    let portal_conn = secmail::http::ServeOptions {
+        per_ip_exempt: secmail::portal::parse_nets(&cfg.portal.trusted_proxies)?,
+        ..Default::default()
+    };
     let mut portal_task = if cfg.portal.tls_cert_file.is_empty() {
         eprintln!("portal listening on http://{portal_listen}");
-        tokio::spawn(secmail::http::serve(portal_l, portal_app))
+        tokio::spawn(secmail::http::serve_with(
+            portal_l,
+            portal_app,
+            None,
+            portal_conn,
+        ))
     } else {
         let tls = secmail::tls::reloading_server_config(
             &cfg.portal.tls_cert_file,
@@ -590,7 +600,12 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             Some(cert_expiry_hook(&metrics, "portal")),
         )?;
         eprintln!("portal listening on https://{portal_listen}");
-        tokio::spawn(secmail::http::serve_tls(portal_l, portal_app, tls))
+        tokio::spawn(secmail::http::serve_with(
+            portal_l,
+            portal_app,
+            Some(tls),
+            portal_conn,
+        ))
     };
 
     // ---- ops / internal API (metrics, health, analyzer verdicts, DLP admin) ----

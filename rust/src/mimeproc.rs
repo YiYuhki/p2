@@ -428,23 +428,7 @@ fn walk(part: &Part, msg_depth: usize, prefix: &str, out: &mut Parsed, b: &mut B
         return;
     }
     if mt == "message/rfc822" || mt == "message/global" {
-        if msg_depth >= MAX_EMBEDDED {
-            let why = format!("{prefix}첨부 메일 중첩이 너무 깊어 검사할 수 없음");
-            out.uninspectable.push(why.clone());
-            out.incomplete.push(why);
-            return;
-        }
-        let inner = mimetree::parse(&part.decode_body());
-        let p = format!("{prefix}첨부 메일 ");
-        let subject = subject_of(&inner);
-        if !subject.is_empty() {
-            out.text_parts.push(TextPart {
-                location: format!("{p}제목"),
-                text: subject,
-                html: false,
-            });
-        }
-        walk(&inner, msg_depth + 1, &p, out, b);
+        embedded(&part.decode_body(), msg_depth, prefix, out, b);
         return;
     }
     let charset = params
@@ -459,11 +443,19 @@ fn walk(part: &Part, msg_depth: usize, prefix: &str, out: &mut Parsed, b: &mut B
         if name.is_empty() {
             name = "attachment".into();
         }
+        let data = part.decode_body();
+        if looks_like_message(&name, &data) {
+            // A message saved as a file (fwd.eml) under another declared
+            // type: also read as the message a mail client would show, so
+            // base64/quoted-printable inner parts are decoded. The raw
+            // reading below stays (a viewer may show it as plain text).
+            embedded(&data, msg_depth, prefix, out, b);
+        }
         out.attachments.push(Attachment {
             filename: format!("{prefix}{name}"),
             content_type: mt,
             charset,
-            data: part.decode_body(),
+            data,
         });
         return;
     }
@@ -522,12 +514,90 @@ fn walk(part: &Part, msg_depth: usize, prefix: &str, out: &mut Parsed, b: &mut B
     }
     // Nameless non-text leaf (application/octet-stream, image/*, ...): goes
     // down the attachment path so it is scanned or reported, never skipped.
+    let data = part.decode_body();
+    if looks_like_message("", &data) {
+        embedded(&data, msg_depth, prefix, out, b);
+    }
     out.attachments.push(Attachment {
         filename: format!("{prefix}(이름 없는 {mt} 파트)"),
         content_type: mt,
         charset,
-        data: part.decode_body(),
+        data,
     });
+}
+
+/// An embedded message (message/rfc822 body, or a file that is one): its
+/// Subject and every part, at most [`MAX_EMBEDDED`] messages deep.
+fn embedded(data: &[u8], msg_depth: usize, prefix: &str, out: &mut Parsed, b: &mut Budget) {
+    if msg_depth >= MAX_EMBEDDED {
+        let why = format!("{prefix}첨부 메일 중첩이 너무 깊어 검사할 수 없음");
+        out.uninspectable.push(why.clone());
+        out.incomplete.push(why);
+        return;
+    }
+    let inner = mimetree::parse(data);
+    let p = format!("{prefix}첨부 메일 ");
+    let subject = subject_of(&inner);
+    if !subject.is_empty() {
+        out.text_parts.push(TextPart {
+            location: format!("{p}제목"),
+            text: subject,
+            html: false,
+        });
+    }
+    walk(&inner, msg_depth + 1, &p, out, b);
+}
+
+/// Header names that mark the start of an RFC 5322 message.
+const MESSAGE_FIELDS: &[&str] = &[
+    "mime-version",
+    "content-type",
+    "from",
+    "received",
+    "subject",
+];
+
+/// Reports whether a file is (most likely) an RFC 5322 message, whatever
+/// type it was declared as: it starts with a header block (well-formed
+/// `Name: value` lines, folding allowed) ended by a blank line within its
+/// first 64 KiB. A file named `*.eml` needs any such header block; others
+/// need one of [`MESSAGE_FIELDS`] among the fields.
+pub fn looks_like_message(name: &str, data: &[u8]) -> bool {
+    let eml = name
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+        .ends_with(".eml");
+    let head = &data[..data.len().min(64 << 10)];
+    let mut fields = 0usize;
+    let mut known = false;
+    let mut lines = head.split(|&c| c == b'\n').peekable();
+    while let Some(line) = lines.next() {
+        if lines.peek().is_none() {
+            return false; // no end of the header block within the head
+        }
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            return fields > 0 && (eml || known);
+        }
+        if line[0] == b' ' || line[0] == b'\t' {
+            if fields == 0 {
+                return false;
+            }
+            continue;
+        }
+        let Some(colon) = line.iter().position(|&c| c == b':') else {
+            return false;
+        };
+        let field = &line[..colon];
+        if field.is_empty() || !field.iter().all(|c| c.is_ascii_graphic()) {
+            return false;
+        }
+        fields += 1;
+        let field = String::from_utf8_lossy(field).to_ascii_lowercase();
+        known |= MESSAGE_FIELDS.contains(&field.as_str());
+    }
+    false
 }
 
 /// Media types whose content is text and is scanned as such.

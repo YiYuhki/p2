@@ -156,6 +156,11 @@ pub fn router(state: impl Into<Api>) -> Router {
         .route("/internal/v1/dlp/audit", get(list_audit))
         .route("/internal/v1/dlp/rules/test", post(test_rule))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        // Bodies arrive in full within a deadline before the handlers run.
+        .layer(axum::middleware::from_fn_with_state(
+            MAX_BODY_BYTES,
+            crate::http::buffer_body,
+        ))
         .with_state(state)
 }
 
@@ -748,6 +753,29 @@ mod tests {
             .unwrap_or(0);
         let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
         (code, body)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_body_times_out() {
+        let (addr, _) = serve().await;
+        let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        s.write_all(
+            format!(
+                "POST /internal/v1/verdicts HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {ANALYZER}\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{{"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let t0 = tokio::time::Instant::now();
+        let mut buf = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(60), s.read_to_end(&mut buf))
+            .await
+            .expect("connection still open")
+            .unwrap();
+        let out = String::from_utf8_lossy(&buf);
+        assert!(out.starts_with("HTTP/1.1 408"), "{out}");
+        assert!(t0.elapsed() <= crate::http::BODY_READ_TIMEOUT + std::time::Duration::from_secs(1));
     }
 
     fn pending(id: &str) -> crate::model::Attachment {

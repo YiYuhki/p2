@@ -2191,6 +2191,96 @@ name,ssn\r\nkim,900101-1234567\r\n--B--\r\n";
         assert!(x.problems.is_empty(), "{x:?}");
     }
 
+    /// A forwarded message saved as a file (fwd.eml) and attached under
+    /// another declared type is read as a message too, so its base64 inner
+    /// parts are decoded; the same inside a ZIP.
+    #[test]
+    fn eml_attachment_declared_as_other_type_is_unpacked() {
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let s = scanner();
+        let inner = format!(
+            "From: a@x\r\nSubject: fw\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=I\r\n\r\n--I\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--I--\r\n",
+            b64("주민번호 900101-1234567".as_bytes())
+        );
+        // The inner text never appears in the raw bytes.
+        assert!(!inner.contains("900101"));
+        let outer = |ct: &str, name: &str, cte: &str, body: &str| {
+            format!("From: a@x\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: {ct}{name}\r\nContent-Transfer-Encoding: {cte}\r\n\r\n{body}\r\n--B--\r\n")
+        };
+        for raw in [
+            outer(
+                "application/octet-stream",
+                "; name=fwd.eml",
+                "base64",
+                &b64(inner.as_bytes()),
+            ),
+            outer("text/plain", "; name=fwd.eml", "8bit", &inner),
+            outer("text/plain", "; name=\"FWD.EML\"", "7bit", &inner),
+            // Sniffed: no .eml name, but an RFC 5322 header block.
+            outer(
+                "application/octet-stream",
+                "; name=forward.dat",
+                "base64",
+                &b64(inner.as_bytes()),
+            ),
+            outer(
+                "application/octet-stream",
+                "",
+                "base64",
+                &b64(inner.as_bytes()),
+            ),
+        ] {
+            let rep = s.scan_message(raw.as_bytes());
+            assert!(has_rrn(&rep), "{raw}\n{rep:?}");
+        }
+        // The raw reading stays: text that only looks like headers is still
+        // scanned as written.
+        let fake =
+            "Subject: x\r\nContent-Transfer-Encoding: base64\r\n\r\n주민번호 900101-1234567\r\n";
+        let rep = s.scan_message(outer("text/plain", "; name=data.txt", "8bit", fake).as_bytes());
+        assert!(has_rrn(&rep), "{rep:?}");
+
+        // Inside a ZIP (and a ZIP inside the .eml inside the ZIP).
+        let z = super::super::extract::tests::build_zip(&[("mail/fwd.eml", inner.as_bytes())]);
+        let raw = outer("application/zip", "; name=a.zip", "base64", &b64(&z));
+        let rep = s.scan_message(raw.as_bytes());
+        assert!(has_rrn(&rep), "{rep:?}");
+        let x = super::super::extract::extract("a.zip", &z, &Default::default());
+        assert!(
+            x.texts.iter().any(|(_, t)| t.contains("900101-1234567")),
+            "{x:?}"
+        );
+        let csv = super::super::extract::tests::build_zip(&[(
+            "r.csv",
+            "주민번호,900101-1234567\n".as_bytes(),
+        )]);
+        let with_zip = format!(
+            "From: a@x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=I\r\n\r\n--I\r\nContent-Type: application/zip; name=r.zip\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--I--\r\n",
+            b64(&csv)
+        );
+        let z = super::super::extract::tests::build_zip(&[("fwd.eml", with_zip.as_bytes())]);
+        let x = super::super::extract::extract("a.zip", &z, &Default::default());
+        assert!(
+            x.texts.iter().any(|(_, t)| t.contains("900101-1234567")),
+            "{x:?}"
+        );
+    }
+
+    #[test]
+    fn message_sniffing() {
+        use crate::mimeproc::looks_like_message as m;
+        assert!(m("", b"From: a@x\r\nSubject: s\r\n\r\nbody"));
+        assert!(m("x.bin", b"Received: from x\n\tby y\nX-A: 1\n\nbody"));
+        assert!(m("fwd.eml", b"X-Custom: 1\r\n\r\nbody"));
+        assert!(!m("x.txt", b"X-Custom: 1\r\n\r\nbody"), "no message field");
+        assert!(!m("", b"From: a@x\r\nSubject: s\r\n"), "no end of header");
+        assert!(!m("", b"hello world\r\nFrom: a\r\n\r\n"));
+        assert!(!m("", b"From a@x Mon Jan 1\r\nSubject: s\r\n\r\n"));
+        assert!(!m("", b" folded: x\r\n\r\n"));
+        assert!(!m("fwd.eml", b"\r\nbody"));
+    }
+
     #[test]
     fn duplicate_parameters_are_read_under_each_value() {
         use base64::Engine;

@@ -722,6 +722,43 @@ mod tests {
         ));
     }
 
+    /// pct=0 puts no failing message in the p=reject sample (it gets
+    /// quarantine, which is not enforced); pct=100 and no pct reject.
+    #[tokio::test]
+    async fn dmarc_pct_sampling_enforced() {
+        for (rec, rejected) in [
+            ("v=DMARC1; p=reject; pct=0", false),
+            ("v=DMARC1; p=reject; pct=100", true),
+            ("v=DMARC1; p=reject", true),
+        ] {
+            let r = Static::default()
+                .with_txt("example.com", &["v=spf1 -all"])
+                .with_txt("_dmarc.example.com", &[rec]);
+            let p = InboundProcessor::with_options(
+                None,
+                None,
+                Options {
+                    hostname: "gw.corp.test".into(),
+                    auth: auth(r, true),
+                    ..Default::default()
+                },
+            );
+            for _ in 0..10 {
+                match p.process(&env(), MSG).await {
+                    Err(ProcessError::Reject(e)) => {
+                        assert!(rejected, "{rec}");
+                        assert_eq!(e.code, 550);
+                    }
+                    Ok(out) => {
+                        assert!(!rejected, "{rec}");
+                        assert!(String::from_utf8_lossy(&out).contains("dmarc=fail"));
+                    }
+                    Err(e) => panic!("{rec}: {e:?}"),
+                }
+            }
+        }
+    }
+
     /// A gateway signing key and its published DKIM TXT record.
     fn gw_key() -> (rsa::PrivateKey, String) {
         use base64::Engine;

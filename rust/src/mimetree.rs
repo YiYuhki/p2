@@ -824,7 +824,9 @@ impl Part {
         self.fname
             .get_or_init(|| {
                 let (_, dp) = self.disposition();
-                let raw = match dp.get("filename") {
+                // An empty CD filename (`filename=""`) does not hide the
+                // Content-Type name clients fall back to.
+                let raw = match dp.get("filename").filter(|n| !n.trim().is_empty()) {
                     Some(n) => n.clone(),
                     None => self.media_type().1.remove("name").unwrap_or_default(),
                 };
@@ -2114,7 +2116,7 @@ pub fn extract_with(
     }
     if !root.is_multipart() {
         if is_attachment(root, &ctx) {
-            ctx.push(extract_leaf(root));
+            ctx.push(extract_leaf(root, ctx.blocked));
             root.make_multipart_mixed();
         } else {
             extract_uuencoded(root, &mut ctx);
@@ -2145,7 +2147,7 @@ fn walk(p: &mut Part, ctx: &mut Ctx) -> Result<bool, ExtractError> {
         };
         let mut changed = false;
         for extra in kids.drain(keep_n..) {
-            ctx.push(extract_whole(&extra));
+            ctx.push(extract_whole(&extra, ctx.blocked));
             changed = true;
         }
         let content = kids.remove(0);
@@ -2177,7 +2179,7 @@ fn walk(p: &mut Part, ctx: &mut Ctx) -> Result<bool, ExtractError> {
             && c.opaque.is_none()
             && c.media_type().0 == "text/html"
         {
-            ctx.push(extract_leaf(&c));
+            ctx.push(extract_leaf(&c, ctx.blocked));
             changed = true;
             continue;
         }
@@ -2201,7 +2203,7 @@ fn process_child(c: Part, ctx: &mut Ctx) -> Result<(Option<Part>, bool), Extract
         if ctx.opts.encrypted_reject {
             return Err(ExtractError::Encrypted);
         }
-        ctx.push(extract_whole(&c));
+        ctx.push(extract_whole(&c, ctx.blocked));
         return Ok((None, true));
     }
     if c.is_multipart() {
@@ -2213,7 +2215,7 @@ fn process_child(c: Part, ctx: &mut Ctx) -> Result<(Option<Part>, bool), Extract
         return Ok((Some(c), ch));
     }
     if is_attachment(&c, ctx) {
-        ctx.push(extract_leaf(&c));
+        ctx.push(extract_leaf(&c, ctx.blocked));
         return Ok((None, true));
     }
     let mut c = c;
@@ -2524,7 +2526,9 @@ fn is_attachment(p: &Part, ctx: &Ctx) -> bool {
             return false;
         }
     }
-    if !name.is_empty() {
+    // Any name (CD filename or CT name, in any reading) makes it a file to
+    // clients, whichever one a client shows.
+    if !name.is_empty() || !p.safe_names().is_empty() {
         return true;
     }
     if mt.starts_with("text/") || mt.starts_with("message/") {
@@ -2533,10 +2537,25 @@ fn is_attachment(p: &Part, ctx: &Ctx) -> bool {
     true // nameless non-text leaves (signature parts outside multipart/signed too)
 }
 
-fn extract_leaf(p: &Part) -> Extracted {
+/// The name an extracted entity is stored under: a blocked one if any of
+/// its names is (so the blocked-extension gate sees it whichever name a
+/// client uses), else its filename, else any other name it carries.
+fn extracted_name(p: &Part, blocked: &dyn Fn(&str) -> bool) -> String {
+    let names = p.safe_names();
+    if let Some(n) = names.iter().find(|n| blocked(n)) {
+        return n.clone();
+    }
+    let f = p.filename();
+    if !crate::mimeproc::sanitize_filename(&f).is_empty() {
+        return f;
+    }
+    names.into_iter().next().unwrap_or_default()
+}
+
+fn extract_leaf(p: &Part, blocked: &dyn Fn(&str) -> bool) -> Extracted {
     let (mt, _) = p.media_type();
     let whole = p.opaque.is_some() || p.is_multipart() || mt.starts_with("multipart/");
-    let mut name = p.filename();
+    let mut name = extracted_name(p, blocked);
     if name.is_empty() {
         name = if p.opaque.is_some() {
             "uninspectable.eml".into()
@@ -2560,12 +2579,12 @@ fn extract_leaf(p: &Part) -> Extracted {
 }
 
 /// Extracts a whole entity (leaf or container) as one attachment.
-fn extract_whole(p: &Part) -> Extracted {
+fn extract_whole(p: &Part, blocked: &dyn Fn(&str) -> bool) -> Extracted {
     if !p.is_multipart() {
-        return extract_leaf(p);
+        return extract_leaf(p, blocked);
     }
     let (mt, _) = p.media_type();
-    let mut name = p.filename();
+    let mut name = extracted_name(p, blocked);
     if name.is_empty() {
         name = "attachment.eml".into();
     }
@@ -4033,6 +4052,40 @@ mod r3_tests {
             .unwrap()
             .attachments
             .is_empty());
+    }
+
+    /// `filename=""` in Content-Disposition does not hide the Content-Type
+    /// name: the part is an attachment, stored under the (blocked) name.
+    #[test]
+    fn empty_disposition_filename_falls_back_to_type_name() {
+        let blocked = |n: &str| n.to_ascii_lowercase().ends_with(".hta");
+        for (cd, ct) in [
+            ("inline; filename=\"\"", "text/plain; name=\"evil.hta\""),
+            ("inline; filename=", "text/html; name=evil.hta"),
+            (
+                "inline; filename=\"  \"",
+                "text/plain; name*=UTF-8''evil.hta",
+            ),
+            // A harmless CD filename and a blocked CT name: stored under the
+            // blocked one, so the extension gate sees it.
+            (
+                "inline; filename=\"ok.txt\"",
+                "text/plain; name=\"evil.hta\"",
+            ),
+        ] {
+            let raw = format!("From: a@b.c\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhello\r\n--B\r\nContent-Type: {ct}\r\nContent-Disposition: {cd}\r\n\r\n<script>x</script>\r\n--B--\r\n");
+            let mut p = parse(raw.as_bytes());
+            let r = extract_with(&mut p, &Options::default(), &blocked).unwrap();
+            assert_eq!(r.attachments.len(), 1, "{cd} / {ct}");
+            assert_eq!(r.attachments[0].filename, "evil.hta", "{cd} / {ct}");
+            assert!(!String::from_utf8_lossy(&p.to_bytes()).contains("<script>"));
+        }
+        // A single text part (the message itself) the same way.
+        let raw = b"From: a@b.c\r\nContent-Type: text/plain; name=\"evil.hta\"\r\nContent-Disposition: inline; filename=\"\"\r\n\r\nx\r\n";
+        let mut p = parse(raw);
+        let r = extract_with(&mut p, &Options::default(), &blocked).unwrap();
+        assert_eq!(r.attachments.len(), 1);
+        assert_eq!(r.attachments[0].filename, "evil.hta");
     }
 
     #[test]

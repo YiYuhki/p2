@@ -373,12 +373,45 @@ impl Extractor<'_> {
         {
             self.out.encrypted.push(format!("{loc}: PGP 암호화 메시지"));
         }
+        if crate::mimeproc::looks_like_message(name, data) {
+            self.message(loc, data, depth);
+        }
         let lname = name.to_ascii_lowercase();
         let ext = lname.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
         match crate::mimeproc::decode_text(data, None) {
             crate::mimeproc::Decoded::Text(t) => self.add(loc, &t),
             other if TEXT_EXTS.contains(&ext) => self.add(loc, &other.into_string()),
             _ => self.problem(loc, "텍스트로 해석할 수 없는 파일"),
+        }
+    }
+
+    /// An archive member that is a mail message (fwd.eml): its decoded
+    /// text parts, and its attachments as further members. Counts as one
+    /// nesting level (like an archive), so the depth limit bounds it too.
+    fn message(&mut self, loc: &str, data: &[u8], depth: usize) {
+        if depth >= self.lim.max_depth {
+            return self.limit(loc, DEPTH_MSG);
+        }
+        let Ok(m) = crate::mimeproc::parse(data) else {
+            return;
+        };
+        let with_loc = |v: Vec<String>| v.into_iter().map(|w| format!("{loc}: {w}"));
+        self.out.problems.extend(with_loc(m.uninspectable));
+        self.out.incomplete.extend(with_loc(m.incomplete));
+        self.out.encrypted.extend(with_loc(m.encrypted));
+        for t in m.text_parts {
+            self.sink.begin(&format!("{loc} > {}", t.location));
+            self.sink
+                .text(&super::scan::normalize_text(&t.text, t.html));
+            self.sink.end();
+        }
+        for a in m.attachments {
+            if self.deadline.expired() {
+                return self.limit(loc, DEADLINE_MSG);
+            }
+            let sub = format!("{loc} > 첨부 {}", label(&a.filename));
+            let name = a.filename.rsplit(' ').next().unwrap_or("").to_string();
+            self.file(&sub, &name, &a.data, depth + 1);
         }
     }
 

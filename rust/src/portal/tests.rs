@@ -1970,3 +1970,30 @@ async fn r2_otp_lockout_not_abusable() {
         "per-address ceiling locks the address everywhere"
     );
 }
+
+/// A POST that announces a body and never sends it gets 408 within the body
+/// deadline (before authentication or OTP sending), not a 30-minute hold.
+#[tokio::test(start_paused = true)]
+async fn stalled_form_body_times_out() {
+    let f = auth_fixture(test_options(AuthMode::Otp)).await;
+    let mut s = tokio::net::TcpStream::connect(&f.addr).await.unwrap();
+    s.write_all(
+        format!(
+            "POST {}/auth HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 10\r\n\r\n",
+            f.base
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let t0 = tokio::time::Instant::now();
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(60), s.read_to_end(&mut buf))
+        .await
+        .expect("connection still open")
+        .unwrap();
+    let out = String::from_utf8_lossy(&buf);
+    assert!(out.starts_with("HTTP/1.1 408"), "{out}");
+    assert!(t0.elapsed() <= crate::http::BODY_READ_TIMEOUT + Duration::from_secs(1));
+    assert!(f.mailer.sent().is_empty());
+}

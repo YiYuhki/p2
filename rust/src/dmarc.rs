@@ -19,7 +19,9 @@ pub struct Result {
     pub auth_results: String,
     /// pass | fail | none | temperror
     pub verdict: String,
-    /// none | quarantine | reject ("" when no policy was found)
+    /// none | quarantine | reject ("" when no policy was found). For a
+    /// `fail`, the policy applied to this message after `pct=` sampling
+    /// (RFC 7489 §6.6.4): outside the sample, the next lower one.
     pub policy: String,
 }
 
@@ -85,7 +87,7 @@ impl<R: Resolver> Evaluator<R> {
         if spf_temp || dkim_temp {
             return mk(frag("temperror"), "temperror", policy);
         }
-        mk(frag("fail"), "fail", policy)
+        mk(frag("fail"), "fail", sample(policy, pct_of(&rec), sampled))
     }
 
     async fn lookup_policy(&self, domain: &str) -> Lookup {
@@ -136,6 +138,34 @@ fn mk(ar: String, verdict: &str, policy: &str) -> Result {
         auth_results: ar,
         verdict: verdict.into(),
         policy: policy.into(),
+    }
+}
+
+/// The pct= tag: the percentage of failing mail the policy applies to
+/// (0..=100; absent or invalid → 100).
+fn pct_of(rec: &str) -> u8 {
+    tags(rec)
+        .find(|(k, _)| k == "pct")
+        .and_then(|(_, v)| v.parse::<u8>().ok())
+        .filter(|p| *p <= 100)
+        .unwrap_or(100)
+}
+
+/// Whether this message falls in a `pct`% sample (random).
+fn sampled(pct: u8) -> bool {
+    use rand::Rng;
+    pct >= 100 || (pct > 0 && rand::thread_rng().gen_range(0..100u8) < pct)
+}
+
+/// RFC 7489 §6.6.4: a failing message outside the `pct`% sample gets the
+/// next lower policy (reject → quarantine, quarantine → none).
+fn sample(policy: &'static str, pct: u8, in_sample: impl Fn(u8) -> bool) -> &'static str {
+    if pct >= 100 || in_sample(pct) {
+        return policy;
+    }
+    match policy {
+        "reject" => "quarantine",
+        _ => "none",
     }
 }
 
@@ -332,6 +362,38 @@ mod tests {
             )
             .await;
         assert_eq!(r.verdict, "temperror");
+    }
+
+    #[tokio::test]
+    async fn pct_samples_the_policy() {
+        let fail = |rec: &'static str| async move {
+            let e = ev(Static::default().with_txt("_dmarc.victim.com", &[rec]));
+            e.evaluate("victim.com", "fail", "attacker.net", &[]).await
+        };
+        for _ in 0..20 {
+            // pct=0: never in the sample → the next lower policy.
+            assert_eq!(fail("v=DMARC1; p=reject; pct=0").await.policy, "quarantine");
+            assert_eq!(fail("v=DMARC1; p=quarantine; pct=0").await.policy, "none");
+            // pct=100 and absent (default 100): always.
+            assert_eq!(fail("v=DMARC1; p=reject; pct=100").await.policy, "reject");
+            assert_eq!(fail("v=DMARC1; p=reject").await.policy, "reject");
+            // Invalid pct is ignored (100).
+            assert_eq!(fail("v=DMARC1; p=reject; pct=250").await.policy, "reject");
+            assert_eq!(fail("v=DMARC1; p=reject; pct=x").await.policy, "reject");
+        }
+        // pct does not lower the policy reported with a pass.
+        let e = ev(Static::default().with_txt("_dmarc.victim.com", &["v=DMARC1; p=reject; pct=0"]));
+        let r = e.evaluate("victim.com", "pass", "victim.com", &[]).await;
+        assert_eq!((r.verdict.as_str(), r.policy.as_str()), ("pass", "reject"));
+        // pct=50 lands on both sides.
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            seen.insert(fail("v=DMARC1; p=reject; pct=50").await.policy);
+        }
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(sample("reject", 30, |_| true), "reject");
+        assert_eq!(sample("reject", 30, |_| false), "quarantine");
+        assert_eq!(sample("none", 0, |_| false), "none");
     }
 
     #[tokio::test]
