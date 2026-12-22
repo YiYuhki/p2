@@ -49,11 +49,13 @@ func (p *Postgres) queryHolds(ctx context.Context, sql string, args ...any) ([]*
 }
 
 func (p *Postgres) CreateHold(ctx context.Context, h *model.Hold) error {
-	_, err := p.pool.Exec(ctx, `INSERT INTO dlp_holds (`+holdCols+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
-		h.ID, h.TokenHash, pgAddr(h.MailFrom), pgAddrs(h.RcptTo), pgText(h.Subject), h.StorageKey, h.Size,
-		pgJSON(h.Findings), string(h.Status), h.CreatedAt, h.ExpiresAt, h.DecidedAt, pgText(h.DecidedBy), pgText(h.Reason))
-	return err
+	return insertOnce(ctx, func() error {
+		_, err := p.pool.Exec(ctx, `INSERT INTO dlp_holds (`+holdCols+`)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+			h.ID, h.TokenHash, pgAddr(h.MailFrom), pgAddrs(h.RcptTo), pgText(h.Subject), h.StorageKey, h.Size,
+			pgJSON(h.Findings), string(h.Status), h.CreatedAt, h.ExpiresAt, h.DecidedAt, pgText(h.DecidedBy), pgText(h.Reason))
+		return err
+	})
 }
 
 func (p *Postgres) GetHold(ctx context.Context, id string) (*model.Hold, error) {
@@ -76,12 +78,14 @@ func (p *Postgres) ListHolds(ctx context.Context, st model.HoldStatus, limit int
 }
 
 func (p *Postgres) DecideHold(ctx context.Context, id string, st model.HoldStatus, by, reason string, at time.Time) error {
-	tag, err := p.pool.Exec(ctx, `UPDATE dlp_holds SET status=$2, decided_by=$3, reason=$4, decided_at=$5
-		WHERE id=$1 AND status='HELD'`, id, string(st), pgText(by), pgText(reason), at)
+	n, err := p.pool.execOnce(ctx, `UPDATE dlp_holds SET status=$2, decided_by=$3, reason=$4, decided_at=$5
+		WHERE id=$1 AND status='HELD'`, []any{id, string(st), pgText(by), pgText(reason), at},
+		`SELECT 1 FROM dlp_holds WHERE id=$1 AND status=$2 AND decided_by=$3 AND decided_at=$4`,
+		id, string(st), pgText(by), at)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
+	if n == 0 {
 		if _, err := p.GetHold(ctx, id); err != nil {
 			return err
 		}
@@ -96,17 +100,24 @@ func (p *Postgres) ListExpiredHolds(ctx context.Context, now time.Time, limit in
 }
 
 func (p *Postgres) PruneAuditEvents(ctx context.Context, cutoff time.Time) (int64, error) {
+	// In batches: a large backlog must make progress within the limit of one
+	// statement.
+	const batch = 10_000
 	var total int64
-	tag, err := p.pool.Exec(ctx, `DELETE FROM dlp_events WHERE at < $1`, cutoff)
-	if err != nil {
-		return total, err
+	for _, table := range []string{"dlp_events", "download_events"} {
+		for {
+			tag, err := p.pool.Exec(ctx, `DELETE FROM `+table+` WHERE ctid IN
+				(SELECT ctid FROM `+table+` WHERE at < $1 LIMIT $2)`, cutoff, batch)
+			if err != nil {
+				return total, err
+			}
+			total += tag.RowsAffected()
+			if tag.RowsAffected() < batch {
+				break
+			}
+		}
 	}
-	total += tag.RowsAffected()
-	tag, err = p.pool.Exec(ctx, `DELETE FROM download_events WHERE at < $1`, cutoff)
-	if err != nil {
-		return total, err
-	}
-	return total + tag.RowsAffected(), nil
+	return total, nil
 }
 
 func (p *Postgres) RecordDLPEvent(ctx context.Context, ev *model.DLPEvent) error {

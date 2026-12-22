@@ -6,15 +6,18 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"image"
 	"image/png"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/netip"
 	"net/textproto"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -1056,4 +1059,48 @@ func TestBareLineEndingsScannedAndReleased(t *testing.T) {
 	}
 	submit("bot@example.com", "From: bot@example.com\r\nX: a\x00\r\n\r\n900101-1234567\r\n")
 	held("NUL")
+}
+
+// lostAnswer records holds but reports err, as when the connection to the
+// database breaks before its answer comes.
+type lostAnswer struct {
+	*store.Memory
+	err error
+}
+
+func (l lostAnswer) CreateHold(ctx context.Context, h *model.Hold) error {
+	if errors.Is(l.err, store.ErrUnknown) {
+		l.Memory.CreateHold(ctx, h)
+	}
+	return l.err
+}
+
+// A hold that may be in the database keeps its message; one that is not
+// leaves nothing behind.
+func TestHoldOfUnknownOutcomeKeepsMessage(t *testing.T) {
+	ctx := context.Background()
+	sc, err := dlp.NewScanner(dlp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []error{fmt.Errorf("%w: timeout", store.ErrUnknown), errors.New("refused")} {
+		dir := t.TempDir()
+		obj, _ := storage.NewFS(dir)
+		st := lostAnswer{store.NewMemory(), want}
+		s := New(sc, st, obj, &mailbox{}, Options{HoldTTL: time.Hour}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if _, _, err := s.createHold(ctx, gateway.Envelope{MailFrom: "a@x"}, "s", []byte("raw"), nil); !errors.Is(err, want) {
+			t.Fatalf("error %v, want %v", err, want)
+		}
+		files := 0
+		filepath.WalkDir(dir, func(_ string, d fs.DirEntry, _ error) error {
+			if d != nil && !d.IsDir() {
+				files++
+			}
+			return nil
+		})
+		hs, _ := st.ListHolds(ctx, "", 10, store.Page{})
+		if files != len(hs) {
+			t.Errorf("%v: %d stored messages for %d holds", want, files, len(hs))
+		}
+	}
 }

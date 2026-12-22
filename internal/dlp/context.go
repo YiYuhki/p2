@@ -1,6 +1,7 @@
 package dlp
 
 import (
+	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -78,6 +79,10 @@ func mobileEnd(text string, p int) int {
 	}
 	a := skipGroupSep(text, p+2)
 	b := run(a)
+	// 010 is followed by 8 digits, the old codes by 7 or 8.
+	if n := b - a; text[p+1] == '0' && (n == 3 || n == 7) {
+		return 0
+	}
 	switch b - a {
 	case 7, 8:
 		return b
@@ -125,7 +130,7 @@ func mobileKey(v string) string {
 // checkAccount decides whether an account-shaped value is an account.
 func checkAccount(d *Detector, text, lower string, start, end int) ctxVerdict {
 	label, numbered := labelBefore(lower, start)
-	if afterCountryCode(text, start) || isRefLabel(label, numbered) {
+	if afterCountryCode(text, start) || isRefLabel(label, numbered) || isISBN(text[start:]) {
 		return ctxReject
 	}
 	bank := besideShortBankName(text, start, end)
@@ -136,6 +141,125 @@ func checkAccount(d *Detector, text, lower string, start, end int) ctxVerdict {
 		return ctxConfirmed
 	}
 	return ctxPending
+}
+
+// isISBN reports text that starts with a hyphenated ISBN: 978 or 979 and 13
+// digits in all, in its 5 groups or with a valid check digit.
+func isISBN(text string) bool {
+	if !strings.HasPrefix(text, "978-") && !strings.HasPrefix(text, "979-") {
+		return false
+	}
+	n := 0
+	for n < len(text) && n < 20 && (isDigitByte(text[n]) || text[n] == '-') {
+		n++
+	}
+	v := strings.TrimRight(text[:n], "-")
+	d := digits(v)
+	return len(d) == 13 && (strings.Count(v, "-") >= 4 || validEAN13(d))
+}
+
+// directAccount returns the end of the account written without hyphens at
+// start, or 0: 10-16 digits, contiguous or in space-separated groups
+// ("123456 01 234567"), directly after 계좌, 계좌번호 or a bank name. Only
+// 계좌 may be in the cell before it.
+func directAccount(text, lower string, start int) int {
+	before := lower[max(0, start-labelWindow):start]
+	for {
+		// "계좌번호(국민은행): 123..."
+		t := strings.TrimSuffix(strings.TrimRight(before, labelSeps+")]"), "：")
+		if t == before {
+			break
+		}
+		before = t
+	}
+	gap := lower[max(0, start-labelWindow)+len(before) : start]
+	if gap == "" || len(gap) > maxBankGap {
+		return 0
+	}
+	end := plainAccountEnd(text, start)
+	if end == 0 {
+		return 0
+	}
+	label, numbered := splitLabel(before)
+	if strings.HasSuffix(label, "계좌") || strings.HasSuffix(label, "계좌는") {
+		return end
+	}
+	if numbered || strings.ContainsAny(gap, "\t"+cellSep) {
+		return 0
+	}
+	d := digits(text[start:end])
+	named := endsWithAny(label, bankNames)
+	if r, ok := strings.CutSuffix(label, "은행"); ok {
+		c, _ := utf8.DecodeLastRuneInString(r)
+		named = unicode.IsLetter(c)
+	}
+	// After 우체국 a 13-digit number is a parcel's.
+	named = named || strings.HasSuffix(label, "우체국") && len(d) != 13 || len(d) > 10 && isShortBankName(label)
+	if !named || notAnAccount(d) {
+		return 0
+	}
+	return end
+}
+
+var bankNames = []string{"뱅크", "농협", "신한", "수협", "신협", "새마을", "새마을금고", "토스", "kb", "ibk"}
+
+// plainPhoneRE is a Korean phone number, digits only.
+var plainPhoneRE = regexp.MustCompile(`^0(?:50\d{8,9}|(?:[2-6]\d|[178]0|1[16-9])\d{7,8})$`)
+
+// notAnAccount reports digits after a bank name that are a phone number, a
+// date and serial, a barcode, a business registration or a card number.
+func notAnAccount(d string) bool {
+	date := d[:4] >= "1990" && d[:4] <= "2049" && d[4:6] >= "01" && d[4:6] <= "12" && d[6:8] >= "01" && d[6:8] <= "31"
+	return date || plainPhoneRE.MatchString(d) || isBarcode(d) || len(d) == 10 && validBizReg(d) || validCard(d)
+}
+
+func plainAccountEnd(text string, start int) int {
+	// A number that goes on, a unit or an amount is something else.
+	ends := func(p int) bool {
+		if p == len(text) {
+			return true
+		}
+		switch c := text[p]; c {
+		case '-', '.', ',', '/':
+			return p+1 == len(text) || !isDigitByte(text[p+1])
+		default:
+			return !isAlnumByte(c) && c != '_' && !strings.HasPrefix(strings.TrimLeft(text[p:min(len(text), p+32)], " "), "원")
+		}
+	}
+	run := func(p int) int {
+		q := p
+		for q < len(text) && q-p < 17 && isDigitByte(text[q]) {
+			q++
+		}
+		return q
+	}
+	p := run(start)
+	if p-start >= 10 {
+		if p-start <= 16 && ends(p) {
+			return p
+		}
+		return 0
+	}
+	p = start
+	n, found := 0, 0
+	for i, size := range [][2]int{{2, 6}, {2, 6}, {2, 7}, {1, 7}} {
+		if i > 0 {
+			if p == len(text) || text[p] != ' ' {
+				break
+			}
+			p++
+		}
+		e := run(p)
+		n += e - p
+		if e-p < size[0] || e-p > size[1] || n > 16 {
+			break
+		}
+		p = e
+		if i >= 2 && n >= 10 && ends(p) {
+			found = p
+		}
+	}
+	return found
 }
 
 // checkLicence does the same for driver licence numbers, whose shape
@@ -279,12 +403,12 @@ func endsWithAny(s string, words []string) bool {
 // refWords name a reference number by themselves, refNumberWords only
 // together with a word for "number" ("거래번호" is one, "거래" is not).
 var (
-	refWords = []string{"전표", "송장", "운송장", "인보이스", "청구서", "견적서", "발주서", "계약서", "영수증",
+	refWords = []string{"전표", "송장", "운송장", "등기", "인보이스", "청구서", "견적서", "발주서", "계약서", "영수증",
 		"세금계산서", "참조", "ref", "refno", "reference", "order", "orderno", "invoice", "invoiceno", "inv", "receipt",
 		"tracking", "transaction", "txn", "voucher", "shipment", "waybill", "awb", "ticket", "quote", "quotation",
-		"contract", "document", "doc", "po", "serial"}
+		"contract", "document", "doc", "po", "serial", "isbn"}
 	refNumberWords = []string{"거래", "주문", "접수", "문서", "관리", "승인", "예약", "계약", "견적", "발주", "청구",
-		"품의", "배송", "등기", "고객", "회원", "신청", "요청", "처리", "일련", "제품", "상품", "결제", "이체", "사건"}
+		"품의", "배송", "고객", "회원", "신청", "요청", "처리", "일련", "제품", "상품", "결제", "이체", "사건", "증권"}
 	accountLabels = []string{"계좌", "은행", "뱅크", "농협", "신한", "수협", "신협", "우체국", "새마을", "새마을금고",
 		"토스", "kb", "ibk", "account", "acct", "a/c"}
 )
@@ -303,19 +427,27 @@ var shortBankNames = []string{"국민", "우리", "하나", "기업"}
 // maxBankGap bounds the separators between a bank name and its account.
 const maxBankGap = 24
 
+// isShortBankName reports that s ends with a short bank name that is a word
+// of its own.
+func isShortBankName(s string) bool {
+	for _, w := range shortBankNames {
+		if head, ok := strings.CutSuffix(s, w); ok {
+			// "한빛기업" and "(주)하나" are company names.
+			r, size := utf8.DecodeLastRuneInString(head)
+			return size == 0 || r != ')' && r != '㈜' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		}
+	}
+	return false
+}
+
 func besideShortBankName(text string, start, end int) bool {
 	p := start
 	for p > 0 && start-p < maxBankGap && strings.IndexByte(" \t\x1f\r\n,|\"':([-/", text[p-1]) >= 0 {
 		p--
 	}
 	if p < start {
-		for _, w := range shortBankNames {
-			if !strings.HasSuffix(text[:p], w) {
-				continue
-			}
-			// "한빛기업" and "(주)하나" are company names.
-			r, size := utf8.DecodeLastRuneInString(text[:p-len(w)])
-			return size == 0 || r != ')' && r != '㈜' && !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		if endsWithAny(text[:p], shortBankNames) {
+			return isShortBankName(text[:p])
 		}
 	}
 	// After the value the name must fill its cell: "... 하나 더" does not.

@@ -13,8 +13,10 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
+use deadpool_postgres::{Client, Manager, ManagerConfig, Pool, RecyclingMethod};
 use serde_json::Value as Json;
+use std::time::Duration;
+use tokio::time::timeout;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{NoTls, Row};
 
@@ -84,12 +86,38 @@ pub struct PoolOptions {
     /// Connections kept open even when idle (warm).
     pub min_conns: usize,
     /// Connections older than this are closed rather than reused.
-    pub max_lifetime: Option<std::time::Duration>,
+    pub max_lifetime: Option<Duration>,
+}
+
+/// Bounds every statement on the server unless the DSN has its own options.
+const STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Added to the server's limit to get the client's: past it the connection is
+/// dead, or the server is.
+const CLIENT_GRACE: Duration = Duration::from_secs(5);
+/// How long data may stay unacknowledged before the connection is closed.
+const TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
+/// A connection idle for longer than this is pinged before it is used...
+const PING_IDLE: Duration = Duration::from_secs(1);
+/// ...and replaced when it does not answer in time.
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The `statement_timeout` set in a DSN's options.
+fn dsn_statement_timeout(options: &str) -> Option<Duration> {
+    let v = options.split_once("statement_timeout=")?.1;
+    let n = v.bytes().take_while(u8::is_ascii_digit).count();
+    let (num, unit) = v.split_at(n);
+    let ms = match unit {
+        u if u.starts_with("min") => 60_000,
+        u if u.starts_with("ms") => 1,
+        u if u.starts_with('s') => 1000,
+        _ => 1,
+    };
+    Some(Duration::from_millis(num.parse::<u64>().ok()? * ms))
 }
 
 /// How often idle connections are checked against the lifetime and the
 /// warm minimum restored.
-const POOL_MAINTENANCE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+const POOL_MAINTENANCE_EVERY: Duration = Duration::from_secs(30);
 
 /// Opens connections until the pool holds at least `min` (best effort).
 async fn warm(pool: &Pool, min: usize) {
@@ -114,9 +142,9 @@ async fn warm(pool: &Pool, min: usize) {
 
 /// Background pool upkeep until the pool is closed: retires idle
 /// connections past `lifetime` and keeps `min` connections open.
-async fn maintain(pool: Pool, min: usize, lifetime: Option<std::time::Duration>) {
+async fn maintain(pool: Pool, min: usize, lifetime: Option<Duration>) {
     let every = match lifetime.filter(|d| !d.is_zero()) {
-        Some(l) => POOL_MAINTENANCE_EVERY.min(l.max(std::time::Duration::from_secs(1))),
+        Some(l) => POOL_MAINTENANCE_EVERY.min(l.max(Duration::from_secs(1))),
         None => POOL_MAINTENANCE_EVERY,
     };
     loop {
@@ -134,6 +162,8 @@ async fn maintain(pool: Pool, min: usize, lifetime: Option<std::time::Duration>)
 /// PostgreSQL-backed store over a `deadpool_postgres` connection pool.
 pub struct Postgres {
     pool: Pool,
+    /// Longest wait for one operation (a statement, or a transaction).
+    op_timeout: Duration,
 }
 
 impl Postgres {
@@ -159,10 +189,27 @@ impl Postgres {
         // A hung database must fail calls, not stall mail processing: bound
         // connecting and every statement unless the DSN says otherwise.
         if cfg.get_connect_timeout().is_none() {
-            cfg.connect_timeout(std::time::Duration::from_secs(10));
+            cfg.connect_timeout(Duration::from_secs(10));
         }
         if cfg.get_options().is_none() {
-            cfg.options("-c statement_timeout=30000");
+            cfg.options(format!(
+                "-c statement_timeout={}",
+                STATEMENT_TIMEOUT.as_millis()
+            ));
+        }
+        let limit = match cfg.get_options().and_then(dsn_statement_timeout) {
+            // 0 lifts the server's limit; a dead connection still needs one.
+            Some(t) if !t.is_zero() => t,
+            _ => STATEMENT_TIMEOUT,
+        };
+        // A connection can die without either side being told.
+        if cfg.get_tcp_user_timeout().is_none() {
+            cfg.tcp_user_timeout(TCP_USER_TIMEOUT);
+        }
+        if cfg.get_keepalives_interval().is_none() && cfg.get_keepalives_retries().is_none() {
+            cfg.keepalives_idle(Duration::from_secs(30))
+                .keepalives_interval(Duration::from_secs(10))
+                .keepalives_retries(3);
         }
         let mgr = Manager::from_config(
             cfg,
@@ -173,11 +220,25 @@ impl Postgres {
         );
         let mut builder = Pool::builder(mgr)
             .runtime(deadpool_postgres::Runtime::Tokio1)
-            .wait_timeout(Some(std::time::Duration::from_secs(15)))
-            .create_timeout(Some(std::time::Duration::from_secs(15)));
+            .wait_timeout(Some(Duration::from_secs(15)))
+            .create_timeout(Some(Duration::from_secs(15)));
         if opts.max_conns > 0 {
             builder = builder.max_size(opts.max_conns);
         }
+        builder = builder.pre_recycle(deadpool_postgres::Hook::async_fn(|c, m| {
+            Box::pin(async move {
+                if m.last_used() < PING_IDLE {
+                    return Ok(());
+                }
+                match tokio::time::timeout(PING_TIMEOUT, c.simple_query("")).await {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(e)) => Err(deadpool_postgres::HookError::Backend(e)),
+                    Err(_) => Err(deadpool_postgres::HookError::message(
+                        "connection does not answer",
+                    )),
+                }
+            })
+        }));
         if let Some(life) = opts.max_lifetime.filter(|d| !d.is_zero()) {
             // Connections past their lifetime are closed instead of reused
             // (avoids stale server-side state / connections pinned to a
@@ -195,7 +256,10 @@ impl Postgres {
         let pool = builder
             .build()
             .map_err(|e| format!("postgres: build pool: {e}"))?;
-        let p = Postgres { pool };
+        let p = Postgres {
+            pool,
+            op_timeout: limit + CLIENT_GRACE,
+        };
         p.ping().await.map_err(|e| format!("postgres: ping: {e}"))?;
         p.migrate()
             .await
@@ -246,19 +310,77 @@ impl Postgres {
         res.and(reset)
     }
 
+    /// The result of an operation on `client`, run for at most `op_timeout`.
+    /// Past it the connection is closed instead of going back to the pool, and
+    /// the error is [`StoreError::Unknown`]: what was sent may be applied.
+    fn finish<T>(
+        &self,
+        client: Client,
+        r: std::result::Result<Result<T>, tokio::time::error::Elapsed>,
+    ) -> Result<T> {
+        r.unwrap_or_else(|_| {
+            drop(Client::take(client));
+            let e = format!("no answer within {:?}", self.op_timeout);
+            eprintln!("postgres: {e}, connection closed");
+            Err(StoreError::Unknown(e))
+        })
+    }
+
+    async fn create_message_tx(&self, m: &Message, atts: &[Attachment]) -> Result<()> {
+        let mut client = self.pool.get().await.map_err(other)?;
+        let r = timeout(self.op_timeout, create_message(&mut client, m, atts)).await;
+        self.finish(client, r)
+    }
+
+    async fn create_hold_tx(&self, h: &Hold, key: &str) -> Result<Option<Hold>> {
+        let mut client = self.pool.get().await.map_err(other)?;
+        let r = timeout(self.op_timeout, create_hold_once(&mut client, h, key)).await;
+        self.finish(client, r)
+    }
+
     async fn query(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>> {
         let client = self.pool.get().await.map_err(other)?;
-        client.query(sql, params).await.map_err(other)
+        let r = timeout(self.op_timeout, client.query(sql, params)).await;
+        self.finish(client, r.map(|r| r.map_err(other)))
+            .map_err(read_err)
     }
 
     async fn query_opt(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Option<Row>> {
         let client = self.pool.get().await.map_err(other)?;
-        client.query_opt(sql, params).await.map_err(other)
+        let r = timeout(self.op_timeout, client.query_opt(sql, params)).await;
+        self.finish(client, r.map(|r| r.map_err(other)))
+            .map_err(read_err)
     }
 
     async fn execute(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<u64> {
         let client = self.pool.get().await.map_err(other)?;
-        client.execute(sql, params).await.map_err(other)
+        let r = timeout(self.op_timeout, client.execute(sql, params)).await;
+        self.finish(client, r.map(|r| r.map_err(write_err)))
+    }
+
+    /// [`Self::execute`] for an UPDATE that can only apply once and records
+    /// `at`. When the outcome is unknown it is sent again; if that changes
+    /// nothing, `mine` (a query for the row as this UPDATE leaves it) tells
+    /// whether the first one had been applied.
+    async fn execute_once(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+        mine: &str,
+        mine_params: &[&(dyn ToSql + Sync)],
+    ) -> Result<u64> {
+        let first = self.execute(sql, params).await;
+        let Err(StoreError::Unknown(e)) = first else {
+            return first;
+        };
+        let unknown = |_| StoreError::Unknown(e.clone());
+        match self.execute(sql, params).await.map_err(unknown)? {
+            0 => {
+                let row = self.query_opt(mine, mine_params).await.map_err(unknown)?;
+                Ok(u64::from(row.is_some()))
+            }
+            n => Ok(n),
+        }
     }
 
     /// Reports whether a row with this UUID id exists in `table`.
@@ -349,6 +471,26 @@ fn insert_err(e: tokio_postgres::Error) -> StoreError {
         StoreError::Conflict
     } else {
         other(e)
+    }
+}
+
+/// The error of a statement that writes (or of a COMMIT): unless the server
+/// itself refused it, it may have been applied.
+fn write_err(e: tokio_postgres::Error) -> StoreError {
+    let io = std::error::Error::source(&e).is_some_and(|s| s.is::<std::io::Error>());
+    // Class 57P: the server ended the session, perhaps after applying it.
+    if e.is_closed() || io || e.code().is_some_and(|c| c.code().starts_with("57P")) {
+        StoreError::Unknown(e.to_string())
+    } else {
+        other(e)
+    }
+}
+
+/// Reads change nothing: their outcome does not matter.
+fn read_err(e: StoreError) -> StoreError {
+    match e {
+        StoreError::Unknown(e) => StoreError::Other(e),
+        e => e,
     }
 }
 
@@ -585,70 +727,164 @@ fn pg_json(v: &Option<Json>) -> Option<Json> {
     v.as_ref().map(clean)
 }
 
-#[async_trait]
-impl Store for Postgres {
-    async fn ping(&self) -> Result<()> {
-        let client = self.pool.get().await.map_err(other)?;
-        client.simple_query("SELECT 1").await.map_err(other)?;
-        Ok(())
-    }
-
-    async fn create_message(&self, m: &Message, atts: &[Attachment]) -> Result<()> {
-        let mut client = self.pool.get().await.map_err(other)?;
-        let tx = client.transaction().await.map_err(other)?;
-        let count = i32::try_from(m.attachment_count)
-            .map_err(|_| StoreError::Other("attachment_count out of range".into()))?;
+async fn create_message(client: &mut Client, m: &Message, atts: &[Attachment]) -> Result<()> {
+    let tx = client.transaction().await.map_err(other)?;
+    let count = i32::try_from(m.attachment_count)
+        .map_err(|_| StoreError::Other("attachment_count out of range".into()))?;
+    tx.execute(
+        "INSERT INTO mail_messages
+            (id, message_id, mail_from, rcpt_to, subject, remote_addr, received_at, attachment_count)
+         VALUES ($1::text::uuid, $2, $3, $4, $5, $6, COALESCE($7, now()), $8)",
+        &[
+            &m.id,
+            &pg_text(&m.message_id),
+            &pg_text(&m.mail_from),
+            &pg_texts(&m.rcpt_to),
+            &pg_text(&m.subject),
+            &pg_text(&m.remote_addr),
+            &m.received_at,
+            &count,
+        ],
+    )
+    .await
+    .map_err(insert_err)?;
+    for a in atts {
         tx.execute(
-            "INSERT INTO mail_messages
-                (id, message_id, mail_from, rcpt_to, subject, remote_addr, received_at, attachment_count)
-             VALUES ($1::text::uuid, $2, $3, $4, $5, $6, COALESCE($7, now()), $8)",
+            "INSERT INTO attachments
+                (id, message_id, filename, content_type, size, sha256, storage_key, token_hash,
+                 status, threat_name, verdict_detail, attempts, created_at, updated_at, queued_at,
+                 analyzed_at, expires_at, download_count, last_downloaded_at)
+             VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+                     $13, $14, $15, $16, $17, $18, $19)",
             &[
-                &m.id,
-                &pg_text(&m.message_id),
-                &pg_text(&m.mail_from),
-                &pg_texts(&m.rcpt_to),
-                &pg_text(&m.subject),
-                &pg_text(&m.remote_addr),
-                &m.received_at,
-                &count,
+                &a.id,
+                &a.message_id,
+                &pg_text(&a.filename),
+                &pg_text(&a.content_type),
+                &a.size,
+                &a.sha256,
+                &a.storage_key,
+                &a.token_hash,
+                &a.status.as_str(),
+                &pg_text(&a.threat_name),
+                &pg_json(&a.verdict_detail),
+                &a.attempts,
+                &a.created_at,
+                &a.updated_at,
+                &a.queued_at,
+                &a.analyzed_at,
+                &a.expires_at,
+                &a.download_count,
+                &a.last_downloaded_at,
             ],
         )
         .await
         .map_err(insert_err)?;
-        for a in atts {
-            tx.execute(
-                "INSERT INTO attachments
-                    (id, message_id, filename, content_type, size, sha256, storage_key, token_hash,
-                     status, threat_name, verdict_detail, attempts, created_at, updated_at, queued_at,
-                     analyzed_at, expires_at, download_count, last_downloaded_at)
-                 VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-                         $13, $14, $15, $16, $17, $18, $19)",
-                &[
-                    &a.id,
-                    &a.message_id,
-                    &pg_text(&a.filename),
-                    &pg_text(&a.content_type),
-                    &a.size,
-                    &a.sha256,
-                    &a.storage_key,
-                    &a.token_hash,
-                    &a.status.as_str(),
-                    &pg_text(&a.threat_name),
-                    &pg_json(&a.verdict_detail),
-                    &a.attempts,
-                    &a.created_at,
-                    &a.updated_at,
-                    &a.queued_at,
-                    &a.analyzed_at,
-                    &a.expires_at,
-                    &a.download_count,
-                    &a.last_downloaded_at,
-                ],
-            )
-            .await
-            .map_err(insert_err)?;
+    }
+    tx.commit().await.map_err(write_err)
+}
+
+async fn record_download(client: &mut Client, ev: DownloadEvent) -> Result<()> {
+    let tx = client.transaction().await.map_err(other)?;
+    let n = tx
+        .execute(
+            "UPDATE attachments SET download_count = download_count + 1, last_downloaded_at = $2
+             WHERE id = $1::text::uuid",
+            &[&ev.attachment_id, &ev.at],
+        )
+        .await
+        .map_err(other)?;
+    if n == 0 {
+        return Err(StoreError::NotFound);
+    }
+    tx.execute(
+        "INSERT INTO download_events (attachment_id, username, remote_ip, user_agent, at)
+         VALUES ($1::text::uuid, $2, $3, $4, $5)",
+        &[
+            &ev.attachment_id,
+            &pg_text(&ev.user),
+            &pg_text(&ev.remote_ip),
+            &pg_text(&ev.user_agent),
+            &ev.at,
+        ],
+    )
+    .await
+    .map_err(other)?;
+    tx.commit().await.map_err(write_err)
+}
+
+async fn create_hold_once(client: &mut Client, h: &Hold, key: &str) -> Result<Option<Hold>> {
+    let tx = client.transaction().await.map_err(other)?;
+    // Serialises concurrent inserts of the same key (a retry racing the
+    // original delivery) without a unique constraint, which expired
+    // holds with the same key would otherwise violate.
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 7312))",
+        &[&key],
+    )
+    .await
+    .map_err(other)?;
+    let sql = format!(
+        "SELECT {HOLD_COLS} FROM dlp_holds WHERE idempotency_key = $1 AND expires_at > $2
+         ORDER BY expires_at DESC LIMIT 1"
+    );
+    if let Some(r) = tx
+        .query_opt(&sql, &[&key, &h.created_at])
+        .await
+        .map_err(other)?
+    {
+        let existing = scan_hold(&r)?;
+        tx.commit().await.map_err(write_err)?;
+        return Ok(Some(existing));
+    }
+    tx.execute(
+        "INSERT INTO dlp_holds
+            (id, token_hash, mail_from, rcpt_to, subject, storage_key, size, findings, status,
+             created_at, expires_at, decided_at, decided_by, reason, idempotency_key)
+         VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, COALESCE($8, 'null'::jsonb), $9,
+                 $10, $11, $12, $13, $14, $15)",
+        &[
+            &h.id,
+            &h.token_hash,
+            &pg_text(&h.mail_from),
+            &pg_texts(&h.rcpt_to),
+            &pg_text(&h.subject),
+            &h.storage_key,
+            &h.size,
+            &pg_json(&h.findings),
+            &h.status.as_str(),
+            &h.created_at,
+            &h.expires_at,
+            &h.decided_at,
+            &pg_text(&h.decided_by),
+            &pg_text(&h.reason),
+            &key,
+        ],
+    )
+    .await
+    .map_err(insert_err)?;
+    tx.commit().await.map_err(write_err)?;
+    Ok(None)
+}
+
+#[async_trait]
+impl Store for Postgres {
+    async fn ping(&self) -> Result<()> {
+        let client = self.pool.get().await.map_err(other)?;
+        let r = timeout(self.op_timeout, client.simple_query("SELECT 1")).await;
+        self.finish(client, r.map(|r| r.map(|_| ()).map_err(other)))
+            .map_err(read_err)
+    }
+
+    async fn create_message(&self, m: &Message, atts: &[Attachment]) -> Result<()> {
+        match self.create_message_tx(m, atts).await {
+            // The ids are new: a conflict now is with the first attempt.
+            Err(StoreError::Unknown(e)) => match self.create_message_tx(m, atts).await {
+                Ok(()) | Err(StoreError::Conflict) => Ok(()),
+                Err(_) => Err(StoreError::Unknown(e)),
+            },
+            r => r,
         }
-        tx.commit().await.map_err(other)
     }
 
     async fn get_message(&self, id: &str) -> Result<Message> {
@@ -701,7 +937,7 @@ impl Store for Postgres {
             return Err(StoreError::NotFound);
         }
         let n = self
-            .execute(
+            .execute_once(
                 // PENDING, or a CLEAN/MALICIOUS verdict arriving late for an
                 // attachment the janitor gave up on (timeout ERROR).
                 "UPDATE attachments
@@ -719,6 +955,9 @@ impl Store for Postgres {
                     &pg_json(&detail),
                     &at,
                 ],
+                "SELECT 1 FROM attachments
+                 WHERE id = $1::text::uuid AND status = $2 AND analyzed_at = $3",
+                &[&id, &status.as_str(), &at],
             )
             .await?;
         if n == 0 {
@@ -797,32 +1036,8 @@ impl Store for Postgres {
             return Err(StoreError::NotFound);
         }
         let mut client = self.pool.get().await.map_err(other)?;
-        let tx = client.transaction().await.map_err(other)?;
-        let n = tx
-            .execute(
-                "UPDATE attachments SET download_count = download_count + 1, last_downloaded_at = $2
-                 WHERE id = $1::text::uuid",
-                &[&ev.attachment_id, &ev.at],
-            )
-            .await
-            .map_err(other)?;
-        if n == 0 {
-            return Err(StoreError::NotFound);
-        }
-        tx.execute(
-            "INSERT INTO download_events (attachment_id, username, remote_ip, user_agent, at)
-             VALUES ($1::text::uuid, $2, $3, $4, $5)",
-            &[
-                &ev.attachment_id,
-                &pg_text(&ev.user),
-                &pg_text(&ev.remote_ip),
-                &pg_text(&ev.user_agent),
-                &ev.at,
-            ],
-        )
-        .await
-        .map_err(other)?;
-        tx.commit().await.map_err(other)
+        let r = timeout(self.op_timeout, record_download(&mut client, ev)).await;
+        self.finish(client, r)
     }
 
     async fn list_stale_pending(
@@ -901,58 +1116,15 @@ impl Store for Postgres {
     }
 
     async fn create_hold_once(&self, h: &Hold, key: &str) -> Result<Option<Hold>> {
-        let mut client = self.pool.get().await.map_err(other)?;
-        let tx = client.transaction().await.map_err(other)?;
-        // Serialises concurrent inserts of the same key (a retry racing the
-        // original delivery) without a unique constraint, which expired
-        // holds with the same key would otherwise violate.
-        tx.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1, 7312))",
-            &[&key],
-        )
-        .await
-        .map_err(other)?;
-        let sql = format!(
-            "SELECT {HOLD_COLS} FROM dlp_holds WHERE idempotency_key = $1 AND expires_at > $2
-             ORDER BY expires_at DESC LIMIT 1"
-        );
-        if let Some(r) = tx
-            .query_opt(&sql, &[&key, &h.created_at])
-            .await
-            .map_err(other)?
-        {
-            let existing = scan_hold(&r)?;
-            tx.commit().await.map_err(other)?;
-            return Ok(Some(existing));
-        }
-        tx.execute(
-            "INSERT INTO dlp_holds
-                (id, token_hash, mail_from, rcpt_to, subject, storage_key, size, findings, status,
-                 created_at, expires_at, decided_at, decided_by, reason, idempotency_key)
-             VALUES ($1::text::uuid, $2, $3, $4, $5, $6, $7, COALESCE($8, 'null'::jsonb), $9,
-                     $10, $11, $12, $13, $14, $15)",
-            &[
-                &h.id,
-                &h.token_hash,
-                &pg_text(&h.mail_from),
-                &pg_texts(&h.rcpt_to),
-                &pg_text(&h.subject),
-                &h.storage_key,
-                &h.size,
-                &pg_json(&h.findings),
-                &h.status.as_str(),
-                &h.created_at,
-                &h.expires_at,
-                &h.decided_at,
-                &pg_text(&h.decided_by),
-                &pg_text(&h.reason),
-                &key,
-            ],
-        )
-        .await
-        .map_err(insert_err)?;
-        tx.commit().await.map_err(other)?;
-        Ok(None)
+        let r = match self.create_hold_tx(h, key).await {
+            Err(StoreError::Unknown(e)) => self
+                .create_hold_tx(h, key)
+                .await
+                .map_err(|_| StoreError::Unknown(e)),
+            r => r,
+        };
+        // The first attempt had been applied.
+        r.map(|o| o.filter(|existing| existing.id != h.id))
     }
 
     async fn create_hold(&self, h: &Hold) -> Result<()> {
@@ -1030,11 +1202,14 @@ impl Store for Postgres {
             return Err(StoreError::NotFound);
         }
         let n = self
-            .execute(
+            .execute_once(
                 "UPDATE dlp_holds SET status = $2, decided_by = $3, reason = $4, decided_at = $5
                  WHERE id = $1::text::uuid AND status = 'HELD'
                    AND ($2 <> 'RELEASED' OR expires_at > $5)",
                 &[&id, &status.as_str(), &pg_text(by), &pg_text(reason), &at],
+                "SELECT 1 FROM dlp_holds
+                 WHERE id = $1::text::uuid AND status = $2 AND decided_by = $3 AND decided_at = $4",
+                &[&id, &status.as_str(), &pg_text(by), &at],
             )
             .await?;
         if n == 0 {
@@ -1842,6 +2017,7 @@ mod tests {
         let TestDb { store, dsn, schema } = db;
         let shared: std::sync::Arc<dyn Store> = std::sync::Arc::new(Postgres {
             pool: store.pool.clone(),
+            op_timeout: store.op_timeout,
         });
         crate::store::conformance::picks_and_timeouts(shared).await;
         TestDb { store, dsn, schema }.drop().await;
@@ -1855,6 +2031,7 @@ mod tests {
         let TestDb { store, dsn, schema } = db;
         let shared: std::sync::Arc<dyn Store> = std::sync::Arc::new(Postgres {
             pool: store.pool.clone(),
+            op_timeout: store.op_timeout,
         });
         crate::store::conformance::policy_verdicts_not_reused(shared).await;
         TestDb { store, dsn, schema }.drop().await;
@@ -1868,6 +2045,7 @@ mod tests {
         let TestDb { store, dsn, schema } = db;
         let shared: std::sync::Arc<dyn Store> = std::sync::Arc::new(Postgres {
             pool: store.pool.clone(),
+            op_timeout: store.op_timeout,
         });
         crate::store::conformance::hold_idempotency(shared).await;
         TestDb { store, dsn, schema }.drop().await;
@@ -1912,6 +2090,112 @@ mod tests {
         let later = pid(&p).await;
         assert_ne!(later, first, "connection past max lifetime was reused");
         p.pool.close();
+        db.drop().await;
+    }
+
+    #[test]
+    fn statement_timeout_of_a_dsn() {
+        for (o, want) in [
+            ("-c statement_timeout=45000", Some(45_000)),
+            ("-c search_path=x -c statement_timeout=2min", Some(120_000)),
+            ("-c statement_timeout=90s", Some(90_000)),
+            ("-c statement_timeout=0", Some(0)),
+            ("-c search_path=x", None),
+        ] {
+            let got = dsn_statement_timeout(o).map(|d| d.as_millis());
+            assert_eq!(got, want, "{o}");
+        }
+    }
+
+    /// Connections that die silently: an idle one is replaced before use, a
+    /// call on one gives up in time and closes it, and a write whose answer
+    /// was lost is neither lost nor reported as done twice.
+    #[tokio::test]
+    async fn frozen_connections_do_not_block_callers() {
+        let Some(db) = TestDb::new().await else {
+            return;
+        };
+        let host = db
+            .dsn
+            .split_whitespace()
+            .find_map(|p| p.strip_prefix("host="))
+            .unwrap();
+        let proxy = crate::testproxy::Proxy::start(&format!("{host}:5432")).await;
+        let (addr, port) = proxy.addr.split_once(':').unwrap();
+        let dsn = db
+            .dsn
+            .replace(&format!("host={host}"), &format!("host={addr} port={port}"));
+        let mut s = Postgres::connect(&format!("{dsn} options='-c search_path={}'", db.schema), 2)
+            .await
+            .unwrap();
+        s.op_timeout = std::time::Duration::from_millis(500);
+        let deadline = std::time::Duration::from_secs(3);
+
+        // A read gives up and the connection leaves the pool.
+        proxy.freeze();
+        let r = timeout(deadline, s.list_holds(None, 1, Page::default())).await;
+        assert!(matches!(r, Ok(Err(StoreError::Other(_)))), "{r:?}");
+        assert_eq!(s.pool_size(), 0);
+        s.ping().await.unwrap();
+
+        // The server applies these, the answers are lost.
+        let (msg, a) = (id(), id());
+        proxy.freeze_on("COMMIT");
+        timeout(
+            deadline,
+            s.create_message(&message(&msg), &[att(&a, &msg, "x", Status::Pending)]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        proxy.freeze_on(&a);
+        timeout(
+            deadline,
+            s.set_verdict(&a, Status::Clean, "", None, Utc::now()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // Another verdict is still a conflict.
+        let r = s.set_verdict(&a, Status::Clean, "", None, Utc::now()).await;
+        assert_eq!(r, Err(StoreError::Conflict));
+        let h = hold(&id(), Utc::now());
+        proxy.freeze_on("COMMIT");
+        let r = timeout(deadline, s.create_hold_once(&h, "k1"))
+            .await
+            .unwrap();
+        assert!(matches!(r, Ok(None)), "the hold is the caller's own: {r:?}");
+        proxy.freeze_on("REJECTED");
+        timeout(
+            deadline,
+            s.decide_hold(&h.id, HoldStatus::Rejected, "x", "", Utc::now()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // Not repeatable: reported as unknown.
+        proxy.freeze_on("COMMIT");
+        let ev = DownloadEvent {
+            attachment_id: a.clone(),
+            user: "u".into(),
+            remote_ip: String::new(),
+            user_agent: String::new(),
+            at: Utc::now(),
+        };
+        let r = timeout(deadline, s.record_download(ev)).await.unwrap();
+        assert!(matches!(r, Err(StoreError::Unknown(_))), "{r:?}");
+        assert_eq!(s.get_attachment(&a).await.unwrap().download_count, 1);
+
+        // An idle connection is checked before it is used.
+        s.ping().await.unwrap();
+        s.op_timeout = std::time::Duration::from_secs(60);
+        tokio::time::sleep(PING_IDLE + std::time::Duration::from_millis(100)).await;
+        proxy.freeze();
+        timeout(PING_TIMEOUT * 2, s.get_hold(&h.id))
+            .await
+            .unwrap()
+            .unwrap();
+        s.pool.close();
         db.drop().await;
     }
 

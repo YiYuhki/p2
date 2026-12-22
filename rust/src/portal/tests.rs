@@ -1231,6 +1231,56 @@ async fn admin_events_and_export() {
     assert!(r.body.contains("\"action\":\"export\""));
 }
 
+/// A store error in the middle of an export is not a complete file.
+#[tokio::test]
+async fn admin_export_reports_a_store_error() {
+    let f = hold_fixture(admin_options(AuthMode::Otp), 1).await;
+    for i in 0..501 {
+        f.store
+            .record_dlp_event(&DlpEvent {
+                id: format!("ev-{i:04}"),
+                mail_from: "kim@example.com".into(),
+                rcpt_to: vec!["p@ext.org".into()],
+                subject: "s".into(),
+                action: "block".into(),
+                severity: "high".into(),
+                findings: None,
+                hold_id: String::new(),
+                at: Utc::now(),
+            })
+            .await
+            .unwrap();
+    }
+    let mut c = Browser::new(&f.addr);
+    admin_login(&mut c, &f, "sec@example.com").await;
+    for (kind, lists) in [("events", 1), ("holds", 0)] {
+        f.store.fail_lists_after(lists);
+        let r = c.get(&format!("/dlp/admin/export?kind={kind}")).await;
+        assert_eq!(r.code, 500, "{kind}");
+        assert!(
+            r.header("content-type").unwrap().contains("json"),
+            "{}",
+            r.body
+        );
+        assert!(!r.body.contains("mail_from"), "{}", r.body);
+    }
+    f.store.fail_lists_after(usize::MAX);
+    let r = c.get("/dlp/admin/export?kind=events").await;
+    assert_eq!((r.code, r.body.lines().count()), (200, 502));
+    let acts = f
+        .store
+        .list_admin_actions(10, Default::default())
+        .await
+        .unwrap();
+    let mut got: Vec<_> = acts
+        .iter()
+        .filter(|a| a.action == "export")
+        .map(|a| format!("{} {}", a.target, a.result))
+        .collect();
+    got.sort();
+    assert_eq!(got, ["events error", "events ok", "holds error"]);
+}
+
 #[tokio::test]
 async fn admin_dashboard_disabled_without_auth() {
     let f = hold_fixture(admin_options(AuthMode::None), 1).await;

@@ -135,6 +135,23 @@ fn rrn_checksum(d: &str) -> bool {
     check == d_at(d, 12)
 }
 
+/// A valid EAN-13 check digit.
+pub fn valid_ean13(d: &str) -> bool {
+    d.len() == 13 && {
+        let sum: i32 = (0..13)
+            .map(|i| d_at(d, i) * if i % 2 == 1 { 3 } else { 1 })
+            .sum();
+        sum % 10 == 0
+    }
+}
+
+/// 13 digits that are a product barcode of a country whose prefix also reads
+/// as a birth year and month: Korea (880), Japan (45, 49) or China (69).
+/// Many are resident numbers too, check digit included.
+pub fn is_barcode(d: &str) -> bool {
+    ["880", "45", "49", "69"].iter().any(|p| d.starts_with(p)) && valid_ean13(d)
+}
+
 pub fn luhn(d: &str) -> bool {
     let mut sum = 0;
     let mut alt = false;
@@ -168,7 +185,7 @@ pub fn valid_biz_reg(v: &str) -> bool {
 }
 
 /// A dashed 10–16 digit number that is not shaped like a phone number
-/// (`010-2345-6789`, `02-123-4567`) or a checksum-valid business
+/// (`010-2345-6789`, `02-123-4567`, virtual `0502-1234-5678`) or a checksum-valid business
 /// registration number (`214-86-18758`).
 pub fn valid_bank_account(v: &str) -> bool {
     let d = digits(v);
@@ -179,7 +196,7 @@ pub fn valid_bank_account(v: &str) -> bool {
     let lens: Vec<usize> = groups.iter().map(|g| g.len()).collect();
     let phone = lens.len() == 3
         && v.starts_with('0')
-        && (2..=3).contains(&lens[0])
+        && ((2..=3).contains(&lens[0]) || (lens[0] == 4 && v.starts_with("050")))
         && (3..=4).contains(&lens[1])
         && lens[2] == 4;
     let biz = lens == [3, 2, 5] && valid_biz_reg(v);
@@ -362,22 +379,26 @@ pub fn valid_card(v: &str) -> bool {
     if d.len() < 13 || d.len() > 19 || !luhn(&d) {
         return false;
     }
-    let b0 = d.as_bytes()[0];
-    if d.len() == 13 && b0 != b'4' {
-        return false; // only (old) Visa numbers have 13 digits
-    }
     let p2: i32 = d[..2].parse().unwrap_or(-1);
     let p3: i32 = d[..3].parse().unwrap_or(-1);
     let p4: i32 = d[..4].parse().unwrap_or(-1);
-    let ok = b0 == b'4'
-        || (b0 == b'9' && d.len() == 16)
-        || (51..=55).contains(&p2)
-        || (2221..=2720).contains(&p4)
-        || matches!(p2, 34 | 37 | 35 | 62 | 65)
-        || p4 == 6011
-        // Diners Club.
-        || (300..=305).contains(&p3)
-        || matches!(p2, 36 | 38 | 39);
+    let n = d.len();
+    let ok = match p2 {
+        // Visa (13: old numbers).
+        40..=49 => matches!(n, 13 | 16 | 19),
+        // Korean domestic.
+        90..=99 => n == 16,
+        // Mastercard.
+        51..=55 => n == 16,
+        22..=27 => n == 16 && (2221..=2720).contains(&p4),
+        // Amex.
+        34 | 37 => n == 15,
+        // Diners.
+        30 | 36 | 38 => n >= 14,
+        // JCB, UnionPay, Discover.
+        35 | 62 | 65 => n >= 16,
+        _ => n >= 16 && (p4 == 6011 || (644..=649).contains(&p3)),
+    };
     if !ok {
         return false;
     }
