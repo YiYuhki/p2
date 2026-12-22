@@ -163,6 +163,20 @@ func TestCardKeywordWordBoundary(t *testing.T) {
 		"cards on file: 4532015112830366":                     true,
 		"Expiry 12/27 4532015112830366":                       true,
 		"credit 4532015112830366":                             true,
+		// camelCase and concatenated keys: long keywords are substrings,
+		// short ones accept a lower→Upper transition as a boundary.
+		"DebitCard: 4532015112830366":            true,
+		`{"debitCardNumber":"4532015112830366"}`: true,
+		"giftCardNo 4532015112830366":            true,
+		"cardPan=4532015112830366":               true,
+		"userPAN 4532015112830366":               true,
+		"panNo: 4532015112830366":                true,
+		"cvvCode 123 ref 4532015112830366":       true,
+		"JAPAN office ref 4532015112830366":      false,
+		"Company: ACME, ref 4532015112830366":    false,
+		"companyName ACME ref 4532015112830366":  false,
+		"Panels shipped, ref 4532015112830366":   false,
+		"expectedShipping ref 4532015112830366":  false,
 	} {
 		_, got := ids(s.ScanText("t", text))["credit_card"]
 		if got != want {
@@ -191,6 +205,17 @@ func TestIBANNotCreditCard(t *testing.T) {
 		"card refund to AT23 3427 3174 8622 9229":    false,
 		"카드번호 2253 1911 2628 7215":                   true, // the same digits alone are a card
 		"카드번호 87 2253 1911 2628 7215":                true, // no country code
+		// Only a whole, valid IBAN of a known country is exempt; anything
+		// else is an ordinary candidate (a short leading group joined by the
+		// card's separator needs a keyword, exactly as "87 2253 ..." does).
+		"IBAN AT45 4532 0151 1283 0366":        false, // valid AT IBAN, card-valid BBAN
+		"card AT45 4532 0151 1283 0366":        false,
+		"card AB12 4111 1111 1111 1111":        true, // AB is not an IBAN country
+		"카드번호 AB12 4111 1111 1111 1111":        true,
+		"card number DE00 4111 1111 1111 1111": true, // DE is 22 long, bad checksum
+		"card AT00 4532 0151 1283 0366":        true, // AT length ok, bad checksum
+		"card AT45 4532 0151 1283 0366 77":     true, // run longer than an AT IBAN
+		"카드번호 GB12 4111 1111 1111 1111":        true,
 	} {
 		_, got := ids(s.ScanText("t", text))["credit_card"]
 		if got != want {

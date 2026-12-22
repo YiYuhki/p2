@@ -290,7 +290,7 @@ func (ts *textScan) feed(text string, lo, hi int) {
 			if _, dup := ds.seen[h]; dup || (d.Validate != nil && !d.Validate(v)) {
 				return
 			}
-			if needCtx && len(d.Context) > 0 && !hasContext(lower, start, end, d.Context) {
+			if needCtx && len(d.Context) > 0 && !hasContext(text, lower, start, end, d.Context) {
 				return
 			}
 			if ds.seen == nil {
@@ -437,35 +437,47 @@ func numberTokens(text string) [][2]int {
 	return out
 }
 
-// hasContext reports whether a keyword occurs near lower[start:end]. An
-// ASCII keyword must stand as a word (no ASCII letter right before or
-// after it: "pan" is not in "company", "japan" or "panel"); other keywords
-// (Hangul) match anywhere, as Korean attaches particles to words.
-func hasContext(lower string, start, end int, kws []string) bool {
+// hasContext reports whether a keyword occurs near lower[start:end] (text is
+// the original, same byte offsets). A keyword longer than 3 bytes matches as
+// a plain case-insensitive substring ("DebitCard", "debitCardNumber",
+// "giftCardNo", "Mastercard"). A short ASCII keyword (pan, exp, cvv, cvc,
+// jcb) must stand as a word: no ASCII letter right before or after it,
+// except that a lowercase→Uppercase transition in the raw text also counts
+// as a boundary ("cardPan", "panNo" match; "company", "japan", "panel" do
+// not). Non-ASCII keywords (Hangul) match anywhere, as Korean attaches
+// particles to words.
+func hasContext(text, lower string, start, end int, kws []string) bool {
 	lo, hi := max(0, start-contextWindow), min(len(lower), end+contextWindow)
-	win := lower[lo:hi]
+	raw, win := text[lo:hi], lower[lo:hi]
 	for _, k := range kws {
-		if containsKeyword(win, k) {
+		if containsKeyword(raw, win, k) {
 			return true
 		}
 	}
 	return false
 }
 
-func containsKeyword(s, k string) bool {
-	if k == "" || !isASCII(k) {
+// shortKeyword is the length up to which an ASCII keyword must match on word
+// boundaries.
+const shortKeyword = 3
+
+func containsKeyword(raw, s, k string) bool {
+	if k == "" || len(k) > shortKeyword || !isASCII(k) {
 		return strings.Contains(s, k)
 	}
+	isLower := func(c byte) bool { return c >= 'a' && c <= 'z' }
+	isUpper := func(c byte) bool { return c >= 'A' && c <= 'Z' }
 	for i := 0; ; {
 		j := strings.Index(s[i:], k)
 		if j < 0 {
 			return false
 		}
 		a, b := i+j, i+j+len(k)
-		// An ASCII keyword must start a word ("pan" not in "company"); a
-		// short one (pan, exp, cvv) must also end it ("panel"), a longer one
-		// may be a prefix ("cards", "mastercard").
-		if (a == 0 || !isASCIILetter(s[a-1])) && (len(k) > 3 || b == len(s) || !isASCIILetter(s[b])) {
+		// Boundary before a: start, a non-letter, or camelCase "cardPan".
+		startOK := a == 0 || !isASCIILetter(s[a-1]) || (isLower(raw[a-1]) && isUpper(raw[a]))
+		// Boundary after b: end, a non-letter, or camelCase "panNo".
+		endOK := b == len(s) || !isASCIILetter(s[b]) || (isLower(raw[b-1]) && isUpper(raw[b]))
+		if startOK && endOK {
 			return true
 		}
 		i = a + 1
