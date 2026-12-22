@@ -114,3 +114,27 @@ func itoa(i int) string {
 	}
 	return string(b)
 }
+
+// A send to more recipients than the per-network pending quota, retried in
+// the same order, must drain over successive retries instead of livelocking.
+func TestLargeSendDrainsOverRetries(t *testing.T) {
+	now := time.Now()
+	g := New(5*time.Minute, 24*time.Hour)
+	g.now = func() time.Time { return now }
+	g.maxPendingNet = 200
+	const n = 1000
+	passed := make([]bool, n)
+	for round := 0; round < 30; round++ {
+		for i := 0; i < n; i++ {
+			if !passed[i] && g.Allow("198.51.100.9", "news@esp.example", "u"+itoa(i)+"@us") {
+				passed[i] = true
+			}
+		}
+		now = now.Add(15 * time.Minute)
+	}
+	for i, p := range passed {
+		if !p {
+			t.Fatalf("recipient %d never passed", i)
+		}
+	}
+}

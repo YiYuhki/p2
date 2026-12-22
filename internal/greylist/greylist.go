@@ -110,11 +110,14 @@ func (g *Greylist) Allow(ip, from, to string) bool {
 	return false
 }
 
-// insertPending adds a new pending triplet, evicting to stay within the caps.
+// insertPending adds a new pending triplet within the caps. A network at its
+// pending quota is simply deferred without being recorded: evicting its oldest
+// entry instead would let a large send (more recipients than the quota,
+// retried in the same order) push out the triplets about to pass, so none ever
+// would. Recorded triplets keep their place, pass on retry and free the slot.
 func (g *Greylist) insertPending(k, nk string, now time.Time) {
-	if q := g.pending[nk]; len(q) >= g.maxPendingNet {
-		delete(g.seen, q[0])
-		g.pending[nk] = q[1:]
+	if len(g.pending[nk]) >= g.maxPendingNet {
+		return
 	}
 	if len(g.seen) >= g.maxEntries {
 		g.evictOne()
