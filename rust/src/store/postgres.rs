@@ -867,6 +867,59 @@ async fn create_hold_once(client: &mut Client, h: &Hold, key: &str) -> Result<Op
     Ok(None)
 }
 
+/// See [`Store::announce_hold`]. Repeating it with the same event is fine.
+async fn announce_hold(client: &mut Client, id: &str, th: &str, ev: &DlpEvent) -> Result<bool> {
+    let tx = client.transaction().await.map_err(other)?;
+    // The row lock serialises callers; the next statement sees their events.
+    let sql = "SELECT status, created_at FROM dlp_holds WHERE id = $1::text::uuid FOR UPDATE";
+    let row = tx.query_opt(sql, &[&id]).await.map_err(other)?;
+    let row = row.ok_or(StoreError::NotFound)?;
+    let status: String = row.try_get(0).map_err(other)?;
+    let created: DateTime<Utc> = row.try_get(1).map_err(other)?;
+    if let Some(r) = tx
+        .query_opt(HOLD_EVENT, &[&id, &created])
+        .await
+        .map_err(other)?
+    {
+        return Ok(r.try_get::<_, String>(0).map_err(other)? == ev.id);
+    }
+    if status != HoldStatus::Held.as_str() {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE dlp_holds SET token_hash = $2 WHERE id = $1::text::uuid",
+        &[&id, &th],
+    )
+    .await
+    .map_err(other)?;
+    tx.execute(
+        "INSERT INTO dlp_events
+            (id, mail_from, rcpt_to, subject, action, severity, findings, hold_id, at)
+         VALUES ($1::text::uuid, $2, $3, $4, $5, $6, COALESCE($7, 'null'::jsonb),
+                 $8::text::uuid, $9)",
+        &[
+            &ev.id,
+            &pg_text(&ev.mail_from),
+            &pg_texts(&ev.rcpt_to),
+            &pg_text(&ev.subject),
+            &ev.action,
+            &ev.severity,
+            &pg_json(&ev.findings),
+            &id,
+            &ev.at,
+        ],
+    )
+    .await
+    .map_err(other)?;
+    tx.commit().await.map_err(write_err)?;
+    Ok(true)
+}
+
+/// The event of hold $1, created at $2: found by the index on `at` (one an
+/// hour older is another clock's).
+const HOLD_EVENT: &str = "SELECT id::text FROM dlp_events
+     WHERE hold_id = $1::text::uuid AND at > $2::timestamptz - interval '1 hour' LIMIT 1";
+
 #[async_trait]
 impl Store for Postgres {
     async fn ping(&self) -> Result<()> {
@@ -1153,6 +1206,30 @@ impl Store for Postgres {
         )
         .await?;
         Ok(())
+    }
+
+    async fn hold_announced(&self, id: &str) -> Result<bool> {
+        let created = self.get_hold(id).await?.created_at;
+        let row = self.query_opt(HOLD_EVENT, &[&id, &created]).await?;
+        Ok(row.is_some())
+    }
+
+    async fn announce_hold(&self, id: &str, token_hash: &str, ev: &DlpEvent) -> Result<bool> {
+        if !valid_uuid(id) {
+            return Err(StoreError::NotFound);
+        }
+        let mut lost = None;
+        loop {
+            let mut client = self.pool.get().await.map_err(other)?;
+            let r = announce_hold(&mut client, id, token_hash, ev);
+            let r = timeout(self.op_timeout, r).await;
+            match (self.finish(client, r), lost.take()) {
+                // Once more: it may have been applied.
+                (Err(StoreError::Unknown(e)), None) => lost = Some(e),
+                (Err(_), Some(e)) => return Err(StoreError::Unknown(e)),
+                (r, _) => return r,
+            }
+        }
     }
 
     async fn get_hold(&self, id: &str) -> Result<Hold> {
@@ -2034,6 +2111,20 @@ mod tests {
             op_timeout: store.op_timeout,
         });
         crate::store::conformance::policy_verdicts_not_reused(shared).await;
+        TestDb { store, dsn, schema }.drop().await;
+    }
+
+    #[tokio::test]
+    async fn hold_announcement_conformance() {
+        let Some(db) = TestDb::new().await else {
+            return;
+        };
+        let TestDb { store, dsn, schema } = db;
+        let shared: std::sync::Arc<dyn Store> = std::sync::Arc::new(Postgres {
+            pool: store.pool.clone(),
+            op_timeout: store.op_timeout,
+        });
+        crate::store::conformance::hold_announcement(shared).await;
         TestDb { store, dsn, schema }.drop().await;
     }
 

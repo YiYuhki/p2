@@ -1,0 +1,25 @@
+From: Alice <alice@example.org>
+To: bob@example.com
+Subject: =?UTF-8?B?7JWI64WV7ZWY7IS47JqU?=
+Date: Mon, 21 Dec 2026 10:00:00 +0900
+Message-ID: <u6@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mix_1"
+
+--mix_1
+Content-Type: text/html; charset=ks_c_5601-1987
+Content-Transfer-Encoding: base64
+
+PGh0bWw+PGJvZHk+PHA+vsiz58fPvLy/5CC6u7muPC9wPjxwPqfZp9mn2afZp9mn2afZp9mn2afZ
+p9mn2afZp9mn2afZp9mn2afZp9kgMTAgoco8L3A+PC9ib2R5PjwvaHRtbD4=
+
+--mix_1
+Content-Type: application/pdf;
+ name="a.pdf"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment;
+ filename="a.pdf"
+
+JVBERi0xLjQgcmVwb3J0
+
+--mix_1--

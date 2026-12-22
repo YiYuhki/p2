@@ -1,0 +1,29 @@
+From: Alice <alice@example.org>
+To: bob@example.com
+Subject: =?UTF-8?B?7JWI64WV7ZWY7IS47JqU?=
+Date: Mon, 21 Dec 2026 10:00:00 +0900
+Message-ID: <l1@example.org>
+MIME-Version: 1.0
+Precedence: list
+X-Mailman-Version: 2.1.39
+List-Id: <users.lists.example.org>
+Content-Type: multipart/mixed; boundary="===============1234567890=="
+
+--===============1234567890==
+Content-Type: text/plain; charset="UTF-8"
+Content-Transfer-Encoding: base64
+
+7JWI64WV7ZWY7IS47JqUIOuzuOusuAo=
+
+--===============1234567890==
+Content-Type: text/plain; charset="us-ascii"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+Content-Disposition: inline
+
+_______________________________________________
+Users mailing list
+Users@lists.example.org
+https://lists.example.org/mailman/listinfo/users
+
+--===============1234567890==--

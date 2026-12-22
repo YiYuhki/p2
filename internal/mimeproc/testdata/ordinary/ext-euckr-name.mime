@@ -1,0 +1,29 @@
+From: Alice <alice@example.org>
+To: bob@example.com
+Subject: =?UTF-8?B?7JWI64WV7ZWY7IS47JqU?=
+Date: Mon, 21 Dec 2026 10:00:00 +0900
+Message-ID: <n4@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/related; boundary="----=_Part_1_1"
+
+------=_Part_1_1
+Content-Type: text/html; charset="UTF-8"
+Content-Transfer-Encoding: base64
+
+PGh0bWw+PGJvZHk+PHA+7JWI64WV7ZWY7IS47JqUIOuzuOusuDwvcD48aW1nIHNyYz0iY2lkOmxv
+Z28xIj48L2JvZHk+PC9odG1sPg==
+
+------=_Part_1_1
+Content-Type: image/png;
+ name="=?euc-kr?B?yLi757fOsO1fw9bBvl8yMDI0?=
+ =?euc-kr?B?s+JfvK247b/rX8DMuczB9i5wbg==?=
+ =?euc-kr?B?Zw==?="
+Content-Transfer-Encoding: base64
+Content-ID: <logo1>
+Content-Disposition: inline;
+ filename*=euc-kr''%C8%B8%BB%E7%B7%CE%B0%ED_%C3%D6%C1%BE_2024%B3%E2_%BC%AD%B8%ED%BF%EB_%C0%CC%B9%CC%C1%F6.png
+
+iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGP4z8AARGDiPwMAHfAD
+/aAzCYkAAAAASUVORK5CYII=
+
+------=_Part_1_1--

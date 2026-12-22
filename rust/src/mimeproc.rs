@@ -1473,6 +1473,42 @@ fn path_ext(name: &str) -> &str {
 #[cfg(test)]
 mod tests {
 
+    /// The outcomes of the Go `TestUnparseableMessageEscalated` and
+    /// `TestRepeatedBoundaryEveryReading`, exactly: a part of a multipart
+    /// without its close delimiter is scanned, and conflicting boundaries are
+    /// reported whatever is found. (Nothing is unparseable here: junk after a
+    /// delimiter makes it text; and both orders have both readings scanned.)
+    #[test]
+    fn unclosed_and_conflicting_boundaries_are_scanned() {
+        use base64::Engine;
+        let secret = "주민번호 900101-1234567\n";
+        let secret = base64::engine::general_purpose::STANDARD.encode(secret);
+        let scanner = crate::dlp::Scanner::new(Default::default()).unwrap();
+        let open = format!("--A\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n{secret}\r\n");
+        let both = format!("--A\r\nContent-Type: text/plain\r\n\r\nhello\r\n--Z\r\nContent-Type: application/octet-stream; name=x.txt\r\nContent-Transfer-Encoding: base64\r\n\r\n{secret}\r\n--A--\r\n");
+        for (boundary, body, ambiguous) in [
+            (
+                "boundary=\"A\"",
+                format!("{open}--A junk\r\n\r\nx\r\n--A--\r\n"),
+                false,
+            ),
+            ("boundary=\"A\"", open, false),
+            ("boundary=\"A\"; boundary=\"Z\"", both.clone(), true),
+            ("boundary=\"Z\"; boundary=\"A\"", both, true),
+        ] {
+            let raw = format!(
+                "From: a@corp.example\r\nContent-Type: multipart/mixed; {boundary}\r\n\r\n{body}"
+            );
+            let rep = scanner.scan_message(raw.as_bytes());
+            let found = rep.findings.iter().any(|f| f.detector == "kr_rrn");
+            assert!(found, "{boundary}: {rep:?}");
+            assert!(rep.incomplete.is_empty(), "{boundary}: {rep:?}");
+            let want = opaque_reason(Opaque::Ambiguous);
+            let reported = rep.uninspectable.iter().any(|u| u.contains(&want));
+            assert_eq!(reported, ambiguous, "{boundary}: {rep:?}");
+        }
+    }
+
     #[test]
     fn utf16_label_with_bom_decodes_in_headers() {
         let mut be = vec![0xFE, 0xFF];

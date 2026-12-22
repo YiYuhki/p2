@@ -591,7 +591,7 @@ func (p *Part) Filenames() []string {
 		}
 	}
 	for _, k := range []string{"Content-Disposition", "Content-Type"} {
-		names, _ := nameReadings(p.rawValue(k))
+		names, _, _ := nameReadings(p.rawValue(k))
 		for _, n := range names {
 			addRaw(n)
 		}

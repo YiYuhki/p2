@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -99,10 +100,18 @@ func dumpTree(p *Part, b *strings.Builder, depth int) {
 	}
 }
 
+// anyUnclosed reports a multipart parsed without its close delimiter.
+func (p *Part) anyUnclosed() bool {
+	return p.orig.multipart && p.orig.closeAt < 0 || slices.ContainsFunc(p.Children, (*Part).anyUnclosed)
+}
+
 func checkSameAsRef(t *testing.T, raw []byte) {
 	t.Helper()
 	got, gerr := Parse(raw)
 	want, werr := refParse(raw)
+	if gerr == nil && got.anyUnclosed() {
+		return // an error to MultipartReader; see TestUnclosedMultipart
+	}
 	if (gerr == nil) != (werr == nil) {
 		t.Fatalf("error mismatch for %q: got %v, ref %v", raw, gerr, werr)
 	}
@@ -294,8 +303,15 @@ func TestRepeatedBoundaryParameter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ConflictingContentHeaders(same) {
-		t.Fatal("a parameter repeated with the same value is not conflicting")
+	if !ConflictingContentHeaders(same) {
+		t.Fatal("a repeated boundary is conflicting whatever its values")
+	}
+	charset, err := Parse([]byte("Content-Type: text/plain; charset=utf-8; charset=\"utf-8\"\r\n\r\nhello\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ConflictingContentHeaders(charset) {
+		t.Fatal("another parameter repeated with the same value is not conflicting")
 	}
 }
 

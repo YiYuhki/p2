@@ -19,6 +19,9 @@ pub(crate) const MAX_BOUNDARY_LEN: usize = 70;
 /// is not read at all (see the callers: it fails closed).
 const MAX_OCCURRENCES: usize = 16;
 
+/// The same for file names, which software cuts into many RFC 2231 sections.
+const MAX_NAME_OCCURRENCES: usize = 64;
+
 /// Most bytes looked at between names and their "=" in one field (a comment
 /// without an end is looked at to the end of the field), so that a hostile
 /// field is read in linear time. A field with more fails closed as well.
@@ -29,6 +32,14 @@ const MAX_BOUNDARY_READ: usize = 1024;
 
 /// Most bytes read of a name value.
 const MAX_NAME_READ: usize = 8 * 1024;
+
+/// Most bytes in all readings of the names in one field; one with more is not
+/// read at all.
+const MAX_NAME_READINGS: usize = 512 << 10;
+
+/// Most beginnings of delimiter lines one boundary parameter may have. With
+/// more, any line starting with "--" may be one.
+const MAX_NEEDLES: usize = 32;
 
 fn is_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')
@@ -152,11 +163,22 @@ fn unfoldings(raw: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
+/// A place in a field read as a parameter.
+struct Occurrence<'a> {
+    /// Where the parameter's name starts.
+    at: usize,
+    /// What follows the "=".
+    val: &'a [u8],
+    /// With an RFC 2231 mark ("*").
+    ext: bool,
+    /// What is between the first "*" and the "=": "", "0", "0*".
+    sect: Vec<u8>,
+}
+
 /// What follows the "=" wherever `name` (lowercase) is followed by one, with
 /// only an RFC 2231 section, white space, comments, quotes, backslashes or
-/// control characters between them; and whether there was a section. None:
-/// too many.
-fn occurrences<'a>(v: &'a [u8], name: &str) -> Option<Vec<(&'a [u8], bool)>> {
+/// control characters between them. None: more than `max`.
+fn occurrences<'a>(v: &'a [u8], name: &str, max: usize) -> Option<Vec<Occurrence<'a>>> {
     let n = name.len();
     let mut out = Vec::new();
     let (mut i, mut between) = (0, 0);
@@ -165,14 +187,16 @@ fn occurrences<'a>(v: &'a [u8], name: &str) -> Option<Vec<(&'a [u8], bool)>> {
             i += 1;
             continue;
         }
+        let at = i;
         i += n;
-        let (mut rest, mut ext) = (&v[i..], false);
+        let (mut rest, mut ext, mut sect) = (&v[i..], false, Vec::new());
         loop {
             rest = skip_cfws(rest);
             match rest.first() {
+                Some(&b) if ext && is_token(b) => sect.push(b),
                 Some(b'*') => ext = true,
                 Some(b'"' | b'\\') => {}
-                Some(&b) if b < b' ' || (ext && is_token(b)) => {}
+                Some(&b) if b < b' ' => {}
                 _ => break,
             }
             rest = &rest[1..];
@@ -185,10 +209,11 @@ fn occurrences<'a>(v: &'a [u8], name: &str) -> Option<Vec<(&'a [u8], bool)>> {
             return None;
         }
         if rest.first() == Some(&b'=') {
-            if out.len() == MAX_OCCURRENCES {
+            if out.len() == max {
                 return None;
             }
-            out.push((&rest[1..], ext));
+            let val = &rest[1..];
+            out.push(Occurrence { at, val, ext, sect });
         }
     }
     Some(out)
@@ -294,8 +319,8 @@ fn percent_decode(v: &[u8]) -> Vec<u8> {
 fn readings(raw: &[u8], name: &str, max: usize) -> Option<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     for v in unfoldings(raw) {
-        for (val, ext) in occurrences(&v, name)? {
-            value_readings(&val[..val.len().min(max)], ext, &mut out);
+        for o in occurrences(&v, name, MAX_OCCURRENCES)? {
+            value_readings(&o.val[..o.val.len().min(max)], o.ext, &mut out);
         }
     }
     out.sort();
@@ -334,7 +359,97 @@ pub(crate) fn delimiters(raw: &[u8], boundary: &str) -> Delimiters {
             needles.push(n);
         }
     }
+    if needles.len() > MAX_NEEDLES {
+        return Delimiters {
+            needles: vec![b"--".to_vec()],
+            ambiguous: true,
+        };
+    }
     Delimiters { needles, ambiguous }
+}
+
+/// The needles ([`Delimiters::needles`]) of the multiparts open around a
+/// line, matched against its start all at once: the cost of a line does not
+/// depend on how many there are. A trie; node 0 is the empty string.
+#[derive(Default)]
+pub(crate) struct NeedleSet {
+    nodes: Vec<NeedleNode>,
+    /// For each open multipart, the nodes there were before it, and the ones
+    /// that got a child or it as an owner.
+    open: Vec<(usize, Vec<usize>)>,
+}
+
+#[derive(Default)]
+struct NeedleNode {
+    kids: Vec<(u8, usize)>,
+    /// The multiparts (by depth, ascending) this is a needle of.
+    owners: Vec<usize>,
+}
+
+impl NeedleSet {
+    /// Adds the needles of a multipart in the ones open.
+    pub(crate) fn open(&mut self, needles: &[Vec<u8>]) {
+        if self.nodes.is_empty() {
+            self.nodes.push(NeedleNode::default());
+        }
+        let (len, depth) = (self.nodes.len(), self.open.len());
+        let mut touched = Vec::new();
+        for needle in needles {
+            let mut n = 0;
+            for &c in needle {
+                n = match self.nodes[n].kids.iter().find(|k| k.0 == c) {
+                    Some(k) => k.1,
+                    None => {
+                        let new = self.nodes.len();
+                        self.nodes[n].kids.push((c, new));
+                        touched.push(n);
+                        self.nodes.push(NeedleNode::default());
+                        new
+                    }
+                };
+            }
+            self.nodes[n].owners.push(depth);
+            touched.push(n);
+        }
+        self.open.push((len, touched));
+    }
+
+    /// Removes those of the innermost one.
+    pub(crate) fn close(&mut self) {
+        let Some((len, touched)) = self.open.pop() else {
+            return;
+        };
+        let depth = self.open.len();
+        self.nodes.truncate(len);
+        for n in touched {
+            if let Some(n) = self.nodes.get_mut(n) {
+                n.kids.retain(|k| k.1 < len);
+                n.owners.retain(|&o| o < depth);
+            }
+        }
+    }
+
+    /// Calls `keep` with the depth of each multipart that has a needle `line`
+    /// starts with and that needle's length; false: that needle is no longer
+    /// looked for.
+    pub(crate) fn matches(&mut self, line: &[u8], mut keep: impl FnMut(usize, usize) -> bool) {
+        let mut n = 0;
+        for i in 0..=line.len() {
+            let Some(node) = self.nodes.get_mut(n) else {
+                return;
+            };
+            if !node.owners.is_empty() {
+                node.owners.retain(|&o| keep(o, i));
+            }
+            let kid = line
+                .get(i)
+                .and_then(|c| node.kids.iter().find(|k| k.0 == *c));
+            match kid {
+                Some(k) => n = k.1,
+                None => return,
+            }
+        }
+    }
 }
 
 /// The body of a part that is no multipart has a line that starts like a
@@ -346,20 +461,33 @@ pub(crate) fn hides_parts(raw: &[u8], body: &[u8]) -> bool {
         return true;
     };
     all.retain(|v| !v.is_empty());
-    !all.is_empty()
-        && body.split(|&c| c == b'\r' || c == b'\n').any(|l| {
-            l.strip_prefix(b"--")
-                .is_some_and(|l| all.iter().any(|v| l.starts_with(v)))
-        })
+    if all.is_empty() {
+        return false;
+    }
+    if all.len() > MAX_NEEDLES {
+        all = vec![Vec::new()];
+    }
+    let mut set = NeedleSet::default();
+    set.open(&all);
+    let mut hit = false;
+    body.split(|&c| c == b'\r' || c == b'\n').any(|l| {
+        if let Some(l) = l.strip_prefix(b"--") {
+            set.matches(l, |_, _| {
+                hit = true;
+                true
+            });
+        }
+        hit
+    })
 }
 
 /// The boundary in raw Content-Type value `raw` has a quoted pair: software
 /// differs on whether the backslash is part of it.
 pub(crate) fn boundary_has_quoted_pair(raw: &[u8]) -> bool {
     unfoldings(raw).iter().any(|v| {
-        occurrences(v, "boundary").map_or(true, |o| {
-            o.iter().any(|(v, _)| {
-                let v = skip_cfws(v);
+        occurrences(v, "boundary", MAX_OCCURRENCES).map_or(true, |o| {
+            o.iter().any(|o| {
+                let v = skip_cfws(o.val);
                 v.first() == Some(&b'"') && quoted(v).1.contains(&b'\\')
             })
         })
@@ -368,7 +496,8 @@ pub(crate) fn boundary_has_quoted_pair(raw: &[u8]) -> bool {
 
 /// `raw` is a Content-Type value every parser reads alike: "type/subtype"
 /// tokens, then "; name=value" parameters whose values are tokens or quoted
-/// strings (white space around the separators and empty parameters allowed).
+/// strings (white space around the separators and empty parameters allowed,
+/// and an unquoted "/" in the value of any but the boundary: type=text/html).
 fn is_strict(raw: &[u8]) -> bool {
     fn token(v: &[u8]) -> Option<&[u8]> {
         let n = until(v, |b| !is_token(b)).len();
@@ -384,7 +513,9 @@ fn is_strict(raw: &[u8]) -> bool {
             if v.is_empty() || v[0] == b';' {
                 continue;
             }
-            v = ws(ws(token(v)?).strip_prefix(b"=")?);
+            let after = token(v)?;
+            let boundary = v[..v.len() - after.len()].eq_ignore_ascii_case(b"boundary");
+            v = ws(ws(after).strip_prefix(b"=")?);
             v = if v.first() == Some(&b'"') {
                 let (_, raw, rest) = quoted(v);
                 if raw.len() + 2 > v.len() || raw.iter().any(|&b| b < b' ' && !is_ws(b)) {
@@ -392,7 +523,11 @@ fn is_strict(raw: &[u8]) -> bool {
                 }
                 rest
             } else {
-                token(v)?
+                let mut v = token(v)?;
+                while let (false, Some(rest)) = (boundary, v.strip_prefix(b"/")) {
+                    v = token(rest)?;
+                }
+                v
             };
             v = ws(v);
         }
@@ -402,22 +537,131 @@ fn is_strict(raw: &[u8]) -> bool {
 }
 
 /// The names (raw: not yet decoded or sanitized) a raw Content-Type or
-/// Content-Disposition value may give the entity: every reading of a "name"
-/// or "filename" parameter, in any RFC 2231 form. The start of an unquoted
-/// value before a special character is only listed when it has an extension.
-/// None: too many places to read.
-pub(crate) fn name_readings(raw: &[u8]) -> Option<Vec<String>> {
-    let mut out: Vec<String> = Vec::new();
-    for v in readings(raw, "name", MAX_NAME_READ)? {
-        let v = String::from_utf8_lossy(&v).into_owned();
-        if !v.trim().is_empty() && !out.contains(&v) {
-            out.push(v);
+/// Content-Disposition value may give the entity, see [`name_readings`].
+#[derive(Default)]
+pub(crate) struct NameReadings {
+    /// Every reading of a "name" or "filename" parameter. The start of an
+    /// unquoted value before a special character is only listed when it has
+    /// an extension. Of a value cut into RFC 2231 sections (`name*0=`,
+    /// `name*1*=`, also `name*00=` or `name*x=`): the sections joined.
+    pub(crate) names: Vec<String>,
+    /// Every reading of each such section by itself, which is no name (most
+    /// mailers cut a long one anywhere) but what software that does not know
+    /// RFC 2231 may show: only good for finding a blocked extension.
+    pub(crate) parts: Vec<String>,
+}
+
+/// The [`NameReadings`] of a raw field value. None: too many places to read.
+pub(crate) fn name_readings(raw: &[u8]) -> Option<NameReadings> {
+    let (mut all, mut cut) = (Vec::new(), Vec::new());
+    for v in unfoldings(raw) {
+        let (mut name, mut filename) = (Vec::new(), Vec::new());
+        for mut o in occurrences(&v, "name", MAX_NAME_OCCURRENCES)? {
+            // Not the end of another parameter's name ("x-name").
+            let file = o.at >= 4 && v[o.at - 4..o.at].eq_ignore_ascii_case(b"file");
+            let start = if file { o.at - 4 } else { o.at };
+            if start > 0 && is_token(v[start - 1]) {
+                continue;
+            }
+            o.val = &o.val[..o.val.len().min(MAX_NAME_READ)];
+            if o.sect.is_empty() {
+                value_readings(o.val, o.ext, &mut all);
+            } else {
+                value_readings(o.val, true, &mut cut);
+                if file {
+                    filename.push(o);
+                } else {
+                    name.push(o);
+                }
+            }
+            if [&all, &cut]
+                .into_iter()
+                .flatten()
+                .map(Vec::len)
+                .sum::<usize>()
+                > MAX_NAME_READINGS
+            {
+                return None;
+            }
+        }
+        for s in [name, filename].iter().filter(|s| !s.is_empty()) {
+            join_sections(s, &mut all);
         }
     }
+    let distinct = |v: Vec<Vec<u8>>| {
+        let mut out: Vec<String> = v
+            .iter()
+            .map(|v| String::from_utf8_lossy(v).into_owned())
+            .filter(|v| !v.trim().is_empty())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    };
+    let mut names = distinct(all);
     // Starts of another reading.
-    let all = out.clone();
-    out.retain(|v| v.contains('.') || !all.iter().any(|o| o.len() > v.len() && o.starts_with(v)));
-    Some(out)
+    let all = names.clone();
+    names.retain(|v| v.contains('.') || !all.iter().any(|o| o.len() > v.len() && o.starts_with(v)));
+    let parts = distinct(cut);
+    Some(NameReadings { names, parts })
+}
+
+/// Reads the RFC 2231 sections of one parameter, in the order of the field:
+/// joined, in that order, in the order of their numbers and up to the first
+/// number missing. Each by itself is a reading of the whole value too when a
+/// number is repeated or nothing is left joined.
+fn join_sections(s: &[Occurrence], joined: &mut Vec<Vec<u8>>) {
+    struct Section {
+        /// None: not a number.
+        n: Option<u32>,
+        star: bool,
+        val: Vec<u8>,
+    }
+    let mut secs: Vec<Section> = Vec::new();
+    let mut repeated = false;
+    for o in s {
+        let (num, star) = match o.sect.strip_suffix(b"*") {
+            Some(n) => (n, true),
+            None => (&o.sect[..], false),
+        };
+        let digits = num.iter().all(u8::is_ascii_digit);
+        let n = std::str::from_utf8(num).ok().filter(|_| digits);
+        let n = n.and_then(|n| n.parse().ok());
+        let v = skip_cfws(o.val);
+        let val = if v.first() == Some(&b'"') {
+            quoted(v).0
+        } else {
+            trim(until(v, |b| b == b';')).to_vec()
+        };
+        repeated |= n.is_some() && secs.iter().any(|s| s.n == n);
+        secs.push(Section { n, star, val });
+    }
+    let join = |secs: &[Section]| {
+        let mut out = Vec::new();
+        for (i, s) in secs.iter().enumerate() {
+            let mut v = &s.val[..];
+            if !s.star {
+                out.extend_from_slice(v);
+                continue;
+            }
+            if i == 0 {
+                // charset'language'value
+                v = v.splitn(3, |&b| b == b'\'').nth(2).unwrap_or(v);
+            }
+            out.extend(percent_decode(v));
+        }
+        out
+    };
+    let first = join(&secs);
+    let blank = trim(&first).is_empty();
+    joined.push(first);
+    secs.sort_by_key(|s| s.n.unwrap_or(u32::MAX));
+    joined.push(join(&secs));
+    let gap = (0..).zip(&secs).position(|(i, s)| s.n != Some(i));
+    joined.extend(gap.map(|i| join(&secs[..i])));
+    if repeated || blank {
+        s.iter().for_each(|o| value_readings(o.val, true, joined));
+    }
 }
 
 /// Text outside the parts of a multipart (a preamble or an epilogue) with a
@@ -474,6 +718,9 @@ mod tests {
             ),
             ("m/x (c); boundary=ab", "ab", vec!["ab"], true),
             ("m/x y; boundary=ab", "ab", vec!["ab"], true),
+            ("m/x; type=text/html; boundary=ab", "ab", vec!["ab"], false),
+            ("m/x; type=a@b; boundary=ab", "ab", vec!["ab"], true),
+            ("m/x; boundary=a/b", "a/b", vec!["a"], true),
         ] {
             let d = delimiters(raw.as_bytes(), ours);
             let got: Vec<&str> = d
@@ -493,6 +740,45 @@ mod tests {
             delimiters(many.as_bytes(), "ab").needles,
             vec![b"--".to_vec()]
         );
+    }
+
+    /// More needles than [`MAX_NEEDLES`]: any line starting with "--".
+    #[test]
+    fn needles_are_bounded() {
+        for (n, all) in [(5, false), (15, true)] {
+            let more: String = (0..n)
+                .map(|i| format!("; x{i}-boundary*=\"u''%4{i:x}\""))
+                .collect();
+            let d = delimiters(format!("m/x; boundary=ab{more}").as_bytes(), "ab");
+            assert!(d.ambiguous && d.needles.len() <= MAX_NEEDLES);
+            assert_eq!(d.needles == [b"--"], all, "{:?}", d.needles);
+        }
+    }
+
+    #[test]
+    fn needle_set() {
+        let v = |n: &[&str]| -> Vec<Vec<u8>> { n.iter().map(|n| n.as_bytes().to_vec()).collect() };
+        let find = |s: &mut NeedleSet, l: &str, keep: bool| {
+            let mut out = Vec::new();
+            s.matches(l.as_bytes(), |d, n| {
+                out.push((d, n));
+                keep
+            });
+            out
+        };
+        let mut s = NeedleSet::default();
+        assert!(find(&mut s, "--A", true).is_empty());
+        s.open(&v(&["--A", "--B"]));
+        s.open(&v(&["--A", "--AB"]));
+        assert_eq!(find(&mut s, "--ABC", true), [(0, 3), (1, 3), (1, 4)]);
+        assert_eq!(find(&mut s, "--", true), []);
+        s.close();
+        assert_eq!(find(&mut s, "--ABC", true), [(0, 3)]);
+        s.open(&v(&["--"]));
+        assert_eq!(find(&mut s, "--B", false), [(1, 2), (0, 3)]);
+        assert_eq!(find(&mut s, "--B", false), []);
+        s.close();
+        assert_eq!(find(&mut s, "--A", true), [(0, 3)]);
     }
 
     /// Fields made to be read over and over fail closed instead.

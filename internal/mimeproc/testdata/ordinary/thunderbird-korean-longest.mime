@@ -1,0 +1,58 @@
+From: Alice <alice@example.org>
+To: bob@example.com
+Subject: =?UTF-8?B?7JWI64WV7ZWY7IS47JqU?=
+Date: Mon, 21 Dec 2026 10:00:00 +0900
+Message-ID: <t1@example.org>
+MIME-Version: 1.0
+User-Agent: Mozilla Thunderbird
+Content-Language: ko
+Content-Type: multipart/alternative; boundary="------------alt0aB"
+
+This is a multi-part message in MIME format.
+--------------alt0aB
+Content-Type: text/plain; charset="UTF-8"
+Content-Transfer-Encoding: base64
+
+7JWI64WV7ZWY7IS47JqUIOuzuOusuAo=
+
+--------------alt0aB
+Content-Type: multipart/related; boundary="------------rel0aB"
+
+--------------rel0aB
+Content-Type: text/html; charset="UTF-8"
+Content-Transfer-Encoding: base64
+
+PGh0bWw+PGJvZHk+PHA+7JWI64WV7ZWY7IS47JqUIOuzuOusuDwvcD48aW1nIHNyYz0iY2lkOmxv
+Z28xIj48L2JvZHk+PC9odG1sPg==
+
+--------------rel0aB
+Content-Type: image/png;
+ name="=?utf-8?B?7KO87Iud7ZqM7IKsIO2VnOq1reyghOyekOyDgeqxsOuemA==?=
+ =?utf-8?B?IOyjvOyLne2ajOyCrCDtlZzqta3soITsnpDsg4HqsbA=?=
+ =?utf-8?B?656YIOyjvOyLne2ajOyCrCDtlZzqta3soITsnpDsg4E=?=
+ =?utf-8?B?6rGw656YIOyjvOyLne2ajOyCrCDtlZzqta3soITsnpA=?=
+ =?utf-8?B?7IOB6rGw656YIOyjvOyLne2ajOyCrCDtlZzqta3soIQ=?=
+ =?utf-8?B?7J6Q7IOB6rGw656YIOyEnOuqheyaqSDsnbTrr7jsp4A=?=
+ =?utf-8?B?ICjstZzsooUpLnBuZw==?="
+Content-Transfer-Encoding: base64
+Content-ID: <logo1>
+Content-Disposition: inline;
+ filename*0*=UTF-8''%EC%A3%BC%EC%8B%9D%ED%9A%8C%EC%82%AC%20%ED%95%9C%EA%B5;
+ filename*1*=%AD%EC%A0%84%EC%9E%90%EC%83%81%EA%B1%B0%EB%9E%98%20%EC;
+ filename*2*=%A3%BC%EC%8B%9D%ED%9A%8C%EC%82%AC%20%ED%95%9C%EA%B5%AD;
+ filename*3*=%EC%A0%84%EC%9E%90%EC%83%81%EA%B1%B0%EB%9E%98%20%EC%A3;
+ filename*4*=%BC%EC%8B%9D%ED%9A%8C%EC%82%AC%20%ED%95%9C%EA%B5%AD%EC;
+ filename*5*=%A0%84%EC%9E%90%EC%83%81%EA%B1%B0%EB%9E%98%20%EC%A3%BC;
+ filename*6*=%EC%8B%9D%ED%9A%8C%EC%82%AC%20%ED%95%9C%EA%B5%AD%EC%A0;
+ filename*7*=%84%EC%9E%90%EC%83%81%EA%B1%B0%EB%9E%98%20%EC%A3%BC%EC;
+ filename*8*=%8B%9D%ED%9A%8C%EC%82%AC%20%ED%95%9C%EA%B5%AD%EC%A0%84;
+ filename*9*=%EC%9E%90%EC%83%81%EA%B1%B0%EB%9E%98%20%EC%84%9C%EB%AA;
+ filename*10*=%85%EC%9A%A9%20%EC%9D%B4%EB%AF%B8%EC%A7%80%20%28%EC%B5;
+ filename*11*=%9C%EC%A2%85%29.png
+
+iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGP4z8AARGDiPwMAHfAD
+/aAzCYkAAAAASUVORK5CYII=
+
+--------------rel0aB--
+
+--------------alt0aB--

@@ -308,21 +308,8 @@ impl Effects {
         report: &Report,
         hold_id: &str,
     ) {
-        let findings = serde_json::to_value(report).ok();
-        let _ = self
-            .store
-            .record_dlp_event(&DlpEvent {
-                id: uuid::Uuid::new_v4().to_string(),
-                mail_from: env.mail_from.clone(),
-                rcpt_to: env.rcpt_to.clone(),
-                subject: subject.to_string(),
-                action: action.to_string(),
-                severity: report.max_severity().as_str().to_string(),
-                findings,
-                hold_id: hold_id.to_string(),
-                at: Utc::now(),
-            })
-            .await;
+        let ev = event(env, subject, action, report, hold_id);
+        let _ = self.store.record_dlp_event(&ev).await;
     }
 
     /// Queues the notices for a flagged message (never blocks the SMTP reply).
@@ -346,6 +333,21 @@ impl Effects {
             review_url: hold.map(|(_, t)| n.review_url(t)).unwrap_or_default(),
             hold_expires: hold.map(|(h, _)| h.expires_at),
         });
+    }
+}
+
+/// The audit record of a decision.
+fn event(env: &Envelope, subject: &str, action: &str, report: &Report, hold_id: &str) -> DlpEvent {
+    DlpEvent {
+        id: uuid::Uuid::new_v4().to_string(),
+        mail_from: env.mail_from.clone(),
+        rcpt_to: env.rcpt_to.clone(),
+        subject: subject.to_string(),
+        action: action.to_string(),
+        severity: report.max_severity().as_str().to_string(),
+        findings: serde_json::to_value(report).ok(),
+        hold_id: hold_id.to_string(),
+        at: Utc::now(),
     }
 }
 
@@ -471,11 +473,12 @@ pub fn idempotency_key(env: &Envelope, raw: &[u8]) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Stores the message and the hold; returns the hold and its review token
-/// (plaintext, only its hash is stored). `None` when a live hold with the
-/// same idempotency key exists (a client retry of a message already held):
-/// nothing new is stored. Takes owned arguments: it runs in its own task
-/// ([`POST_SCAN_TIMEOUT`]).
+/// Stores the message and the hold; returns the hold and a review token for
+/// it (plaintext, only its hash is stored) and whether it is new. When a live
+/// hold with the same idempotency key exists (a client retry of a message
+/// already held), that is returned and nothing is stored: the token is only
+/// valid once [`Store::announce_hold`] accepts it. Takes owned arguments: it
+/// runs in its own task ([`POST_SCAN_TIMEOUT`]).
 #[allow(clippy::too_many_arguments)]
 async fn create_hold(
     store: Arc<dyn Store>,
@@ -486,7 +489,7 @@ async fn create_hold(
     findings: Option<serde_json::Value>,
     raw: Bytes,
     key: String,
-) -> Result<Option<(Hold, String)>, ProcessError> {
+) -> Result<(Hold, String, bool), ProcessError> {
     let id = uuid::Uuid::new_v4().to_string();
     let key_path = format!("holds/{id}");
     storage
@@ -512,7 +515,7 @@ async fn create_hold(
         reason: String::new(),
     };
     match store.create_hold_once(&hold, &key).await {
-        Ok(None) => Ok(Some((hold, token))),
+        Ok(None) => Ok((hold, token, true)),
         Ok(Some(existing)) => {
             // Lost a race with a concurrent delivery of the same message.
             let _ = storage.delete(&hold.storage_key).await;
@@ -520,7 +523,7 @@ async fn create_hold(
                 "dlp: duplicate delivery of held message (hold {})",
                 existing.id
             );
-            Ok(None)
+            Ok((existing, token, false))
         }
         Err(crate::store::StoreError::Unknown(e)) => {
             // The hold may be in the database (and the retry of this
@@ -585,15 +588,25 @@ impl MessageProcessor for Service {
         }
         // A retry of a message already held (the client timed out waiting
         // for our reply) gets the same answer, without a second hold, event
-        // or notice.
+        // or notice. One without an event was recorded without our knowing
+        // (the store's answer was lost): this delivery announces it.
         let key = idempotency_key(env, &raw);
-        if let Ok(h) = self
+        let held = self
             .store
             .find_hold_by_idempotency_key(&key, Utc::now())
             .await
-        {
+            .ok();
+        if let Some(h) = &held {
+            let done = h.status != HoldStatus::Held
+                || self
+                    .store
+                    .hold_announced(&h.id)
+                    .await
+                    .map_err(|_| ProcessError::TempFail)?;
             eprintln!("dlp: repeat delivery of held message (hold {})", h.id);
-            return Err(ProcessError::Held);
+            if done {
+                return Err(ProcessError::Held);
+            }
         }
         // MIME parsing + regex scanning of up to max_message_bytes is
         // CPU-bound: run it on the blocking pool.
@@ -614,10 +627,14 @@ impl MessageProcessor for Service {
                 timed_out_report(wait)
             }
         };
-        let action = decide(&report, &self.policy);
+        // (A message already held stays so, whatever the policy is now.)
+        let action = match &held {
+            Some(_) => ACTION_HOLD.to_string(),
+            None => decide(&report, &self.policy),
+        };
         let subject = hdr.subject;
 
-        if self.policy.dry_run {
+        if self.policy.dry_run && held.is_none() {
             // Would have acted, but dry-run relays regardless (no notices,
             // no hold).
             self.record_event(env, &subject, &action, &report, "").await;
@@ -648,23 +665,38 @@ impl MessageProcessor for Service {
                 let metrics = self.metrics.clone();
                 let (env, findings) = (env.clone(), serde_json::to_value(&report).ok());
                 let task = tokio::spawn(async move {
-                    let created = create_hold(
-                        store,
-                        storage,
-                        ttl,
-                        env.clone(),
-                        subject.clone(),
-                        findings,
-                        raw,
-                        key,
-                    )
-                    .await?;
-                    if let Some((hold, token)) = created {
+                    let (hold, token, new) = match held {
+                        Some(h) => (h, random_token(), false),
+                        None => {
+                            create_hold(
+                                store.clone(),
+                                storage,
+                                ttl,
+                                env.clone(),
+                                subject.clone(),
+                                findings,
+                                raw,
+                                key,
+                            )
+                            .await?
+                        }
+                    };
+                    let ev = event(&env, &subject, &action, &report, &hold.id);
+                    let th = sha256_hex(token.as_bytes());
+                    let first = match store.announce_hold(&hold.id, &th, &ev).await {
+                        Ok(first) => first,
+                        // Its token is valid and its message safe: only the
+                        // audit record is missing.
+                        Err(e) if new => {
+                            eprintln!("dlp: record event of hold {}: {e}", hold.id);
+                            true
+                        }
+                        Err(_) => return Err(ProcessError::TempFail),
+                    };
+                    if first {
                         if let Some(m) = metrics {
                             m.holds.with_label_values(&["created"]).inc();
                         }
-                        fx.record_event(&env, &subject, &action, &report, &hold.id)
-                            .await;
                         fx.post_webhook(&env, &subject, &action, &report, &hold.id);
                         fx.notify(&env, &subject, report, &action, Some((&hold, &token)));
                     }
@@ -773,6 +805,56 @@ mod tests {
                 .unwrap();
             assert_eq!(svc.storage.get(&h.storage_key).await.is_ok(), kept);
         }
+    }
+
+    /// A hold recorded though the store's answer was lost is announced by the
+    /// sender's retry, once, with a review token that works.
+    #[tokio::test]
+    async fn retry_announces_a_hold_of_unknown_outcome_once() {
+        let rec = Arc::new(RecordingSender::new());
+        let (svc, store, storage) =
+            notifying_service(policy(ACTION_HOLD), notifier(&rec, false)).await;
+        *store.lost_hold.lock().unwrap() = Some(StoreError::Unknown("timeout".into()));
+        let r = svc.process(&env(), RRN_MSG).await;
+        assert!(matches!(r, Err(ProcessError::TempFail)), "{r:?}");
+        assert!(wait_sent(&rec, 0).await.is_empty());
+        // Two at once, then another one.
+        let (e, e2) = (env(), env());
+        let (a, b) = tokio::join!(svc.process(&e, RRN_MSG), svc.process(&e2, RRN_MSG));
+        for r in [a, b, svc.process(&env(), RRN_MSG).await] {
+            assert!(matches!(r, Err(ProcessError::Held)), "{r:?}");
+        }
+        let sent = wait_sent(&rec, 1).await;
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let (_, token) = sent[0].body.split_once("http://portal.test/dlp/").unwrap();
+        let token = token.split_whitespace().next().unwrap();
+        let hold = store
+            .get_hold_by_token_hash(&sha256_hex(token.as_bytes()))
+            .await
+            .unwrap();
+        assert!(storage.get(&hold.storage_key).await.is_ok());
+        let evs = store
+            .list_dlp_events(Default::default(), 10, Page::default())
+            .await
+            .unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!((&evs[0].hold_id, &evs[0].action[..]), (&hold.id, "hold"));
+        // One decided meanwhile is not announced.
+        let msg = [b"X-N: 2\r\n", RRN_MSG].concat();
+        *store.lost_hold.lock().unwrap() = Some(StoreError::Unknown("timeout".into()));
+        assert!(svc.process(&env(), &msg).await.is_err());
+        let key = idempotency_key(&env(), &msg);
+        let h = store
+            .find_hold_by_idempotency_key(&key, Utc::now())
+            .await
+            .unwrap();
+        store
+            .decide_hold(&h.id, HoldStatus::Rejected, "admin", "", Utc::now())
+            .await
+            .unwrap();
+        let r = svc.process(&env(), &msg).await;
+        assert!(matches!(r, Err(ProcessError::Held)), "{r:?}");
+        assert_eq!(wait_sent(&rec, 2).await.len(), 1);
     }
 
     #[tokio::test]

@@ -291,6 +291,23 @@ impl Store for Memory {
         Ok(None)
     }
 
+    async fn hold_announced(&self, id: &str) -> Result<bool> {
+        let g = self.inner.lock().unwrap();
+        Ok(g.dlp_events.iter().any(|e| e.hold_id == id))
+    }
+
+    async fn announce_hold(&self, id: &str, token_hash: &str, ev: &DlpEvent) -> Result<bool> {
+        let mut g = self.inner.lock().unwrap();
+        let announced = g.dlp_events.iter().any(|e| e.hold_id == id);
+        let h = g.holds.get_mut(id).ok_or(StoreError::NotFound)?;
+        if announced || h.status != HoldStatus::Held {
+            return Ok(false);
+        }
+        h.token_hash = token_hash.to_string();
+        g.dlp_events.push(ev.clone());
+        Ok(true)
+    }
+
     async fn get_hold(&self, id: &str) -> Result<Hold> {
         self.inner
             .lock()
@@ -621,6 +638,11 @@ mod tests {
     #[tokio::test]
     async fn hold_idempotency_conformance() {
         crate::store::conformance::hold_idempotency(std::sync::Arc::new(Memory::new())).await;
+    }
+
+    #[tokio::test]
+    async fn hold_announcement_conformance() {
+        crate::store::conformance::hold_announcement(std::sync::Arc::new(Memory::new())).await;
     }
 
     #[tokio::test]

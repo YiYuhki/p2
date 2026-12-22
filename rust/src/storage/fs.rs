@@ -37,6 +37,18 @@ impl Fs {
     }
 }
 
+/// Tests keep their objects in a directory of their own under the system's
+/// temporary one, named secmail-*: it goes with the store.
+#[cfg(test)]
+impl Drop for Fs {
+    fn drop(&mut self) {
+        let name = self.dir.file_name().unwrap_or_default().to_string_lossy();
+        if self.dir.parent() == Some(&std::env::temp_dir()) && name.starts_with("secmail-") {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
 #[async_trait]
 impl Storage for Fs {
     async fn put_bytes(&self, key: &str, data: Bytes) -> Result<()> {
@@ -186,6 +198,16 @@ mod tests {
             Err(StorageError::Invalid(_))
         ));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn test_directories_go_with_the_store() {
+        let dir = std::env::temp_dir().join(format!("secmail-fs-{}", uuid::Uuid::new_v4()));
+        let fs = Fs::new(dir.to_str().unwrap()).await.unwrap();
+        fs.put("a/b", b"x").await.unwrap();
+        assert!(dir.exists());
+        drop(fs);
+        assert!(!dir.exists());
     }
 
     #[tokio::test]

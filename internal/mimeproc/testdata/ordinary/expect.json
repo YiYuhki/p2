@@ -1,0 +1,991 @@
+{
+ "apple-ascii": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "apple-korean": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "apple-korean-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "cp949-ohm-attachment": {
+  "attachments": [
+   "a.pdf"
+  ],
+  "body": [
+   "안녕하세요 본문",
+   "ΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩΩ 10 Å</p>"
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "dsn-postfix-full": {
+  "attachments": [
+   "forwarded-message.eml"
+  ],
+  "body": [
+   "I'm sorry to have to inform you."
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "dsn-postfix-headers": {
+  "attachments": [],
+  "body": [
+   "I'm sorry to have to inform you."
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "euckr-body": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "exchange-korean-dates": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "ext-euckr-name": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "gmail-ascii": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "gmail-ascii-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "gmail-attachment": {
+  "attachments": [
+   "2024년 4분기 영업실적 보고서 (최종본) 검토용.pdf"
+  ],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "gmail-korean": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "gmail-korean-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "gmail-korean-longest": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "groupware-attachment": {
+  "attachments": [
+   "2024년 4분기 영업실적 보고서 (최종본) 검토용.pdf"
+  ],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "groupware-korean": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "groupware-korean-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "groupware-q-attachment": {
+  "attachments": [
+   "2024년 4분기 영업실적 보고서 (최종본) 검토용.pdf"
+  ],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "groupware-q-korean": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "groupware-q-korean-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "hanmail-attachment": {
+  "attachments": [
+   "2024년 4분기 영업실적 보고서 (최종본) 검토용.pdf"
+  ],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "hanmail-korean": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "hanmail-korean-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "invite-google": {
+  "attachments": [
+   "invite.ics"
+  ],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "invite-outlook": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "javamail-rfc2231-ascii-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "javamail-rfc2231-korean": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "javamail-rfc2231-korean-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "javamail-rfc2231-korean-longest": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "javamail-words-ascii-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "javamail-words-korean": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "javamail-words-korean-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "javamail-words-korean-longest": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "mailman-footer": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "mailman-pgp": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "mailman-plain": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "mdn": {
+  "attachments": [],
+  "body": [
+   "I'm sorry to have to inform you."
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "naver-attachment": {
+  "attachments": [
+   "2024년 4분기 영업실적 보고서 (최종본) 검토용.pdf"
+  ],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "naver-korean": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "naver-korean-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "nodemailer-ascii-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "nodemailer-attachment": {
+  "attachments": [
+   "2024년 4분기 영업실적 보고서 (최종본) 검토용.pdf"
+  ],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "nodemailer-korean": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "nodemailer-korean-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "nodemailer-korean-longest": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "outlook-ascii-plain": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "outlook-attachment": {
+  "attachments": [
+   "2024년 4분기 영업실적 보고서 (최종본) 검토용.pdf"
+  ],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "outlook-korean-long-words": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "outlook-korean-long-words-euckr": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "outlook-korean-word": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "param-charset-twice": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "param-charset-twice-quoted": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "param-flowed": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "param-name-twice": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "param-other-names": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "param-trailing-semicolon": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "param-x-name": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "pgp-enigmail": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": true
+ },
+ "pgp-gpgol": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": true
+ },
+ "pgp-kmail": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": true
+ },
+ "pgp-mutt": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": true
+ },
+ "pgp-nameless": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": true
+ },
+ "pgp-thunderbird": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": true
+ },
+ "pgp-thunderbird-78": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": true
+ },
+ "pgp-thunderbird-key": {
+  "attachments": [
+   "OpenPGP_0x1234.asc"
+  ],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": true
+ },
+ "pgp-thunderbird-logo": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": true
+ },
+ "phpmailer-ascii-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "phpmailer-attachment": {
+  "attachments": [
+   "2024년 4분기 영업실적 보고서 (최종본) 검토용.pdf"
+  ],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "phpmailer-korean": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "phpmailer-korean-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "phpmailer-korean-longest": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "python-mime-rfc2231-korean": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "python-mime-rfc2231-korean-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "python-mime-words-korean": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "python-mime-words-korean-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "python-smtp-ascii": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "python-smtp-ascii-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "python-smtp-attachment": {
+  "attachments": [
+   "2024년 4분기 영업실적 보고서 (최종본) 검토용.pdf"
+  ],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "python-smtp-korean": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "python-smtp-korean-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "python-smtp-korean-longest": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "raw-euckr-name": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "raw-utf8-name": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "related-type-unquoted": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "repeated-fields-case": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "smime-attachment": {
+  "attachments": [
+   "2024년 4분기 영업실적 보고서 (최종본) 검토용.pdf"
+  ],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": true
+ },
+ "smime-logo": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": true
+ },
+ "smime-plain": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": true
+ },
+ "thunderbird-ascii": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "thunderbird-ascii-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "thunderbird-attachment": {
+  "attachments": [
+   "2024년 4분기 영업실적 보고서 (최종본) 검토용.pdf"
+  ],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "thunderbird-korean": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "thunderbird-korean-long": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "thunderbird-korean-longest": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "thunderbird-no-type-name": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "thunderbird-sections-both": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "type-comma": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "unclosed-alternative": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "unclosed-attachment": {
+  "attachments": [
+   "a.pdf"
+  ],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [
+   "logo1"
+  ],
+  "signed": false
+ },
+ "unclosed-both": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": false
+ },
+ "unclosed-inner": {
+  "attachments": [],
+  "body": [
+   "안녕하세요 본문"
+  ],
+  "inline": [],
+  "signed": false
+ }
+}
