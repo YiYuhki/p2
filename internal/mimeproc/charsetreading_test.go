@@ -354,3 +354,126 @@ func TestBannerNoCharset(t *testing.T) {
 		}
 	}
 }
+
+// One body of a multipart/alternative the banner cannot be appended to
+// (utf-8 labelled text with stray latin-1 bytes) while the other takes
+// it: the refused leaf is wrapped in place in a multipart/mixed of itself,
+// byte-identical, and a banner of its own type, so both views show it.
+func TestBannerWrapsRefusedAlternativeBody(t *testing.T) {
+	const okPlain = "Content-Type: text/plain; charset=us-ascii\r\n\r\nplain body\r\n"
+	const okHTML = "Content-Type: text/html; charset=us-ascii\r\n\r\n<html><body><p>html body</p></body></html>\r\n"
+	const badPlain = "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\ncaf\xe9 au\xa0lait\r\n"
+	const badHTML = "Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n<html><body><p>caf\xe9\xa0</p></body></html>\r\n"
+	for what, c := range map[string]struct {
+		plain, html      string
+		wrapPlain, wrapH bool
+	}{
+		"plain ok, html refused": {okPlain, badHTML, false, true},
+		"plain refused, html ok": {badPlain, okHTML, true, false},
+	} {
+		raw := "From: a@b.c\r\nContent-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\n" + c.plain + "--A\r\n" + c.html + "--A--\r\n"
+		orig := mustParse(t, []byte(raw))
+		p, out := bannerPart(t, raw)
+		if mt, _ := p.MediaType(); mt != "multipart/alternative" || len(p.Children) != 2 {
+			t.Fatalf("%s: structure changed:\n%s", what, out)
+		}
+		for i, wrap := range []bool{c.wrapPlain, c.wrapH} {
+			want, isHTML := banner.Text, i == 1
+			leafType := "text/plain"
+			if isHTML {
+				want, leafType = banner.HTML, "text/html"
+			}
+			got := p.Children[i]
+			if !wrap {
+				if got.IsMultipart() || !strings.Contains(string(got.DecodeBody()), want) {
+					t.Errorf("%s: %s banner not in place:\n%s", what, leafType, out)
+				}
+				continue
+			}
+			if mt, _ := got.MediaType(); mt != "multipart/mixed" || len(got.Children) != 2 {
+				t.Fatalf("%s: %s not wrapped:\n%s", what, leafType, out)
+			}
+			kept, ban := got.Children[0], got.Children[1]
+			o := orig.Children[i]
+			if !bytes.Equal(kept.Body, o.Body) || kept.Header.Get("Content-Type") != o.Header.Get("Content-Type") ||
+				kept.Header.Get("Content-Transfer-Encoding") != o.Header.Get("Content-Transfer-Encoding") {
+				t.Errorf("%s: %s changed:\n%s", what, leafType, out)
+			}
+			if mt, params := ban.MediaType(); mt != leafType || params["charset"] != "utf-8" || !strings.Contains(string(ban.DecodeBody()), want) {
+				t.Errorf("%s: banner leaf %s %v:\n%s", what, mt, params, out)
+			}
+		}
+	}
+
+	// Both refused: the banner goes in its own part, both bodies untouched.
+	raw := "From: a@b.c\r\nContent-Type: multipart/alternative; boundary=A\r\n\r\n--A\r\n" + badPlain + "--A\r\n" + badHTML + "--A--\r\n"
+	orig := mustParse(t, []byte(raw))
+	p, out := bannerPart(t, raw)
+	if mt, _ := p.MediaType(); mt != "multipart/mixed" || len(p.Children) != 2 {
+		t.Fatalf("both refused: no banner part:\n%s", out)
+	}
+	alt := p.Children[1]
+	for i := range orig.Children {
+		if alt.IsMultipart() && i < len(alt.Children) && bytes.Equal(alt.Children[i].Body, orig.Children[i].Body) && !alt.Children[i].IsMultipart() {
+			continue
+		}
+		t.Errorf("both refused: body %d changed:\n%s", i, out)
+	}
+	if b := findLeaf(p.Children[0], "text/html"); b == nil || !strings.Contains(string(b.DecodeBody()), banner.HTML) {
+		t.Errorf("both refused: no html banner:\n%s", out)
+	}
+}
+
+// HTML rewritten to UTF-8 for the banner names utf-8 in its <meta>, not
+// the charset it was in (Outlook's ks_c_5601-1987 here).
+func TestBannerRewritesMetaCharset(t *testing.T) {
+	euckr := "\xc7\xd1\xb1\xdb \xc5\xd8\xbd\xba\xc6\xae"
+	han := "\xed\x95\x9c\xea\xb8\x80 \xed\x85\x8d\xec\x8a\xa4\xed\x8a\xb8"
+	for what, head := range map[string]string{
+		"http-equiv": `<meta http-equiv="Content-Type" content="text/html; charset=ks_c_5601-1987">`,
+		"charset":    `<meta charset="ks_c_5601-1987">`,
+		"both":       `<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=ks_c_5601-1987"><meta charset=ks_c_5601-1987>`,
+	} {
+		raw := "From: a@b.c\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n--M\r\n" +
+			"Content-Type: text/html; charset=\"ks_c_5601-1987\"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" +
+			"<html><head>" + head + "<meta name=Generator content=\"Microsoft Word 15 (filtered medium)\"></head><body><p>" +
+			euckr + "</p></body></html>\r\n--M--\r\n"
+		p, out := bannerPart(t, raw)
+		l := findLeaf(p, "text/html")
+		if l == nil || len(p.Children) != 1 {
+			t.Fatalf("%s: banner not in place:\n%s", what, out)
+		}
+		txt := string(l.DecodeBody())
+		if strings.Contains(strings.ToLower(txt), "ks_c_5601") || metaCharset([]byte(txt)) != "utf-8" ||
+			!strings.Contains(txt, han) || !strings.Contains(txt, banner.HTML) {
+			t.Errorf("%s: %q", what, txt)
+		}
+	}
+	if got := string(metaCharsetUTF8([]byte(strings.Repeat(" ", 1100) + `<meta charset="euc-kr">`))); !strings.Contains(got, "euc-kr") {
+		t.Errorf("declaration past 1024 bytes rewritten: %q", got)
+	}
+}
+
+// Vendor code-page labels htmlindex does not know read as the encoding
+// they name (as in the Rust port).
+func TestCharsetVendorAliases(t *testing.T) {
+	for label, c := range map[string]struct{ in, want string }{
+		"cp949":         {"\xc7\xd1", "한"},
+		"ms949":         {"\xc7\xd1", "한"},
+		"x-windows-949": {"\xc7\xd1", "한"},
+		"UHC":           {"\xc7\xd1", "한"},
+		"cp932":         {"\x82\xa0", "あ"},
+		"cp936":         {"\xc4\xe3", "你"},
+		"euc-cn":        {"\xc4\xe3", "你"},
+		"cp950":         {"\xa4\xa4", "中"},
+		"cp874":         {"\xa1", "ก"},
+	} {
+		got, err := ToUTF8(label, []byte(c.in))
+		if err != nil || string(got) != c.want {
+			t.Errorf("ToUTF8 %s: %q %v", label, got, err)
+		}
+		if got := CharsetReading(label, []byte(c.in)); string(got) != c.want {
+			t.Errorf("CharsetReading %s: %q", label, got)
+		}
+	}
+}

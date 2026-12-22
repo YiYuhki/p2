@@ -149,7 +149,7 @@ func toUTF8(charset string, b []byte, bomWins bool) ([]byte, error) {
 	if bomWins && (hasUTF16BOM(b) || bytes.HasPrefix(b, []byte{0xEF, 0xBB, 0xBF})) {
 		return []byte(CharsetFree(b)), nil // a BOM wins
 	}
-	enc, err := htmlindex.Get(cs)
+	enc, err := lookupCharset(cs)
 	if err != nil || enc == encoding.Replacement {
 		return nil, fmt.Errorf("unsupported charset %q", charset)
 	}
@@ -183,7 +183,7 @@ func CharsetReading(charset string, b []byte) []byte {
 	case "", "utf-8", "utf8", "us-ascii", "ascii":
 		return nil
 	}
-	enc, err := htmlindex.Get(cs)
+	enc, err := lookupCharset(cs)
 	if err != nil || enc == encoding.Replacement {
 		return nil
 	}
@@ -195,6 +195,30 @@ func CharsetReading(charset string, b []byte) []byte {
 		return nil
 	}
 	return out
+}
+
+// charsetAliases maps vendor code-page labels that mail clients send but
+// the WHATWG index (htmlindex) does not know to the encoding they name
+// there (the Rust port maps the same labels).
+var charsetAliases = map[string]string{
+	"cp949": "euc-kr", "ms949": "euc-kr", "x-windows-949": "euc-kr", "uhc": "euc-kr",
+	"cp932":  "shift_jis",
+	"cp936":  "gbk",
+	"euc-cn": "gbk",
+	"cp950":  "big5",
+	"cp874":  "windows-874",
+}
+
+// lookupCharset is the encoding of a lower-cased, trimmed charset label:
+// htmlindex's, else that of a vendor alias (charsetAliases).
+func lookupCharset(cs string) (encoding.Encoding, error) {
+	enc, err := htmlindex.Get(cs)
+	if err != nil {
+		if alias, ok := charsetAliases[cs]; ok {
+			return htmlindex.Get(alias)
+		}
+	}
+	return enc, err
 }
 
 func hasUTF16BOM(b []byte) bool {

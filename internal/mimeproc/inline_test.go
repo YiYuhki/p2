@@ -184,3 +184,31 @@ func TestInlineImageMessageBudget(t *testing.T) {
 		t.Fatalf("8 x 6 MiB inline pictures: %d extracted, want those past the 32 MiB allowance", n)
 	}
 }
+
+// An inline picture with a uuencode transfer encoding is validated as the
+// file DecodeBody returns, its first block: a body with any other file in
+// it is extracted like any attachment, so that file is quarantined too.
+func TestInlineImageUUTransferExtraBlocks(t *testing.T) {
+	var buf bytes.Buffer
+	png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 4, 4)))
+	pic := uuencode("pic.png", buf.Bytes())
+	raw := func(body string) []byte {
+		return crlf("From: a@b.c\nContent-Type: multipart/related; boundary=\"R\"\n\n--R\nContent-Type: text/html\n\n<img src=\"cid:x\">\n" +
+			"--R\nContent-Type: image/png\nContent-ID: <x>\nContent-Transfer-Encoding: x-uuencode\n\n" + body + "--R--\n")
+	}
+	if res, _ := rewrite(t, raw(pic), Options{KeepInlineImages: true}); len(res.Attachments) != 0 {
+		t.Fatalf("single-block picture extracted: %v", names(res))
+	}
+	for what, body := range map[string]string{
+		"after":  pic + uuencode("evil.exe", testExe),
+		"before": "begin 644 empty\n`\nend\n" + pic + uuencode("evil.exe", testExe),
+	} {
+		res, out := rewrite(t, raw(body), Options{KeepInlineImages: true})
+		if attachmentWith(res, testExe) == nil || attachmentWith(res, buf.Bytes()) == nil {
+			t.Errorf("%s: %v\n%s", what, names(res), out)
+		}
+		if strings.Contains(out, "Content-ID: <x>") {
+			t.Errorf("%s: picture kept:\n%s", what, out)
+		}
+	}
+}

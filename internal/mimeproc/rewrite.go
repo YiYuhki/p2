@@ -127,7 +127,7 @@ func Extract(root *Part, opts Options) (*Result, error) {
 	if !root.IsMultipart() {
 		switch {
 		case isAttachment(root, opts):
-			res.Attachments = append(res.Attachments, extractLeaves(root)...)
+			res.Attachments = append(res.Attachments, extractLeaves(root, opts.encoded)...)
 		case defangText(root, opts, res) == textQuarantine:
 			// Only the content headers go with the body.
 			ent := &Part{Body: root.Body}
@@ -363,13 +363,20 @@ func quarantineEncoded(b []byte, opts Options, res *Result, seen map[[sha256.Siz
 		res.Attachments = append(res.Attachments, encodedCopy(f))
 	}
 	if more >= 0 {
-		if budget.overflow == nil {
-			budget.overflow = &Extracted{Filename: OverflowEncodedName, ContentType: "application/octet-stream"}
-		} else {
-			budget.overflow.Data = append(budget.overflow.Data, "\r\n----- remaining encoded text -----\r\n"...)
-		}
-		budget.overflow.Data = append(budget.overflow.Data, b[more:]...)
+		budget.addOverflow(b[more:])
 	}
+}
+
+// addOverflow appends text holding embedded files beyond the message's
+// MaxEncodedFiles to its OverflowEncodedName blob (one per message).
+func (budget *encodedBudget) addOverflow(text []byte) {
+	if budget.overflow == nil {
+		budget.overflow = &Extracted{Filename: OverflowEncodedName, Names: []string{OverflowEncodedName},
+			ContentType: "application/octet-stream"}
+	} else {
+		budget.overflow.Data = append(budget.overflow.Data, "\r\n----- remaining encoded text -----\r\n"...)
+	}
+	budget.overflow.Data = append(budget.overflow.Data, text...)
 }
 
 // encodedCopy is the quarantined copy of an embedded file, named from its
@@ -581,7 +588,7 @@ func walkSigned(p *Part, opts Options, res *Result) bool {
 		}
 		sub = walk(content, opts, res)
 	case isAttachment(content, opts):
-		res.Attachments = append(res.Attachments, extractLeaves(content)...)
+		res.Attachments = append(res.Attachments, extractLeaves(content, opts.encoded)...)
 		content = nil
 		sub = true
 	default:
@@ -634,7 +641,7 @@ func walkChildren(p *Part, opts Options, res *Result) bool {
 			continue
 		}
 		if isAttachment(c, opts) {
-			res.Attachments = append(res.Attachments, extractLeaves(c)...)
+			res.Attachments = append(res.Attachments, extractLeaves(c, opts.encoded)...)
 			changed = true
 			continue
 		}
@@ -762,6 +769,11 @@ func keepInlineImage(p *Part, mt string, names []string, budget *inlineBudget) b
 		if !rasterExt[strings.ToLower(path.Ext(name))] {
 			return false
 		}
+	}
+	// A uuencode transfer encoding decodes to the first file of the body
+	// only; any other file in it would pass unvalidated.
+	if files, more := UUTransferExtraFiles(p); len(files) > 0 || more >= 0 {
+		return false
 	}
 	b := p.DecodeBody()
 	if budget == nil {
@@ -1060,17 +1072,54 @@ var (
 
 // extractLeaves quarantines an attachment leaf (extractLeaf) and, for a
 // uuencode transfer encoding, a decoded copy of every other non-empty
-// file in its body (UUTransferExtraFiles) and the text beyond
-// MaxEncodedFiles of them, undecoded.
-func extractLeaves(p *Part) []*Extracted {
+// file in its body (see UUTransferExtraFiles) within what is left of the
+// message's MaxEncodedFiles (budget; nil: no message context, one
+// allowance for this part); the text from the first block beyond it is
+// appended undecoded to the message's OverflowEncodedName blob. The leaf
+// itself (the file DecodeBody returns) is always extracted and does not
+// count against the budget.
+func extractLeaves(p *Part, budget *encodedBudget) []*Extracted {
 	out := []*Extracted{extractLeaf(p)}
-	files, more := UUTransferExtraFiles(p)
+	if !isUUTransferEncoding(p) {
+		return out
+	}
+	all, allMore := UUTransferExtraFiles(p)
+	if len(all) == 0 && allMore < 0 {
+		return out
+	}
+	local := budget == nil
+	if local {
+		budget = &encodedBudget{left: MaxEncodedFiles}
+	}
+	// The file DecodeBody returns (firstUU: the first non-empty uuencode
+	// block among the first MaxEncodedFiles non-empty ones) is the leaf.
+	seen, primary := 0, false
+	keep := func(f *EncodedFile) bool {
+		seen++
+		if !primary && f.Kind == EncodedUU && seen <= MaxEncodedFiles {
+			primary = true
+			return false
+		}
+		return true
+	}
+	files, more := encodedBlocksKeep(p.Body, budget.left, keep)
+	taken := 0
 	for _, f := range files {
+		if len(f.Data) == 0 {
+			continue
+		}
+		budget.left--
+		taken++
 		out = append(out, encodedCopy(f))
 	}
-	if more >= 0 {
-		out = append(out, &Extracted{Filename: OverflowEncodedName, Names: []string{OverflowEncodedName},
-			ContentType: "application/octet-stream", Data: p.Body[more:]})
+	// more may point at a begin line although every extra file was
+	// copied (an empty block, or the leaf's own one): only text that
+	// still holds one goes to the overflow blob.
+	if more >= 0 && (taken < len(all) || allMore >= 0) {
+		budget.addOverflow(p.Body[more:])
+	}
+	if local && budget.overflow != nil {
+		out = append(out, budget.overflow)
 	}
 	return out
 }
@@ -1105,17 +1154,58 @@ type Banner struct {
 }
 
 // InsertBanner appends the banner to the first text/plain and first
-// text/html body parts. If none can be modified, a new banner part is added.
+// text/html body parts. A body it cannot be appended to without changing
+// its text (see bannerText) while the other one takes it is wrapped in
+// place (wrapWithBanner), so both views of a multipart/alternative show
+// the banner. If no body is found, or none can be modified, a new banner
+// part is added.
 func InsertBanner(root *Part, b Banner) {
 	var plain, html *Part
 	findBodies(root, &plain, &html)
 
 	okPlain := plain != nil && appendToText(plain, b.Text, false)
 	okHTML := html != nil && appendToText(html, b.HTML, true)
-	if okPlain || okHTML {
+	if !okPlain && !okHTML {
+		addBannerPart(root, b)
 		return
 	}
-	addBannerPart(root, b)
+	if plain != nil && !okPlain {
+		wrapWithBanner(plain, bannerLeaf(b, false))
+	}
+	if html != nil && !okHTML {
+		wrapWithBanner(html, bannerLeaf(b, true))
+	}
+}
+
+// bannerLeaf is a banner body of its own: text/plain or text/html, UTF-8.
+func bannerLeaf(b Banner, isHTML bool) *Part {
+	if isHTML {
+		htm := &Part{Body: encodeQP([]byte("<html><body>" + b.HTML + "</body></html>\r\n"))}
+		htm.Header.Set("Content-Type", "text/html; charset=utf-8")
+		htm.Header.Set("Content-Transfer-Encoding", "quoted-printable")
+		return htm
+	}
+	txt := &Part{Body: encodeQP([]byte(b.Text + "\r\n"))}
+	txt.Header.Set("Content-Type", "text/plain; charset=utf-8")
+	txt.Header.Set("Content-Transfer-Encoding", "quoted-printable")
+	return txt
+}
+
+// wrapWithBanner turns leaf p, in place, into a multipart/mixed of the
+// original leaf (its content headers and body byte-identical) and banner;
+// p keeps its non-content headers (p may be the message root).
+func wrapWithBanner(p *Part, banner *Part) {
+	inner := &Part{Body: p.Body}
+	fields := p.Header.Fields()
+	for fields.Next() {
+		if isContentHeader(fields.Key()) {
+			inner.Header.Add(fields.Key(), fields.Value())
+		}
+	}
+	clearContentHeaders(p)
+	p.Header.Set("Content-Type", mime.FormatMediaType("multipart/mixed", map[string]string{"boundary": NewBoundary()}))
+	p.Body, p.Preamble = nil, nil
+	p.Children = []*Part{inner, banner}
 }
 
 func findBodies(p *Part, plain, html **Part) {
@@ -1151,6 +1241,9 @@ func appendToText(p *Part, banner string, isHTML bool) bool {
 		return false // left byte-identical; the banner goes in its own part
 	}
 	if isHTML {
+		// The text is UTF-8 now: a <meta> naming its old charset would
+		// make a client read it in that one.
+		text = metaCharsetUTF8(text)
 		text = insertBeforeBodyEnd(text, []byte(banner))
 	} else {
 		// The text as rewritten (in UTF-8) must not open an attachment
@@ -1208,6 +1301,31 @@ func metaCharset(head []byte) string {
 		return string(m[1])
 	}
 	return ""
+}
+
+// metaCharsetUTF8 is html with every <meta> charset declaration (see
+// metaCharset) starting in its first 1024 bytes naming utf-8.
+func metaCharsetUTF8(html []byte) []byte {
+	// A little past 1024 bytes, so a label across the limit is replaced
+	// whole.
+	ms := metaCharsetRE.FindAllSubmatchIndex(html[:min(len(html), 1024+256)], -1)
+	if len(ms) == 0 {
+		return html
+	}
+	out := make([]byte, 0, len(html)+8)
+	last := 0
+	for _, m := range ms {
+		if m[0] >= 1024 {
+			break
+		}
+		if strings.EqualFold(string(html[m[2]:m[3]]), "utf-8") {
+			continue
+		}
+		out = append(out, html[last:m[2]]...)
+		out = append(out, "utf-8"...)
+		last = m[3]
+	}
+	return append(out, html[last:]...)
 }
 
 func insertBeforeBodyEnd(html, banner []byte) []byte {
@@ -1287,13 +1405,7 @@ const upperhex = "0123456789ABCDEF"
 func addBannerPart(root *Part, b Banner) {
 	alt := &Part{}
 	alt.Header.Set("Content-Type", mime.FormatMediaType("multipart/alternative", map[string]string{"boundary": NewBoundary()}))
-	txt := &Part{Body: encodeQP([]byte(b.Text + "\r\n"))}
-	txt.Header.Set("Content-Type", "text/plain; charset=utf-8")
-	txt.Header.Set("Content-Transfer-Encoding", "quoted-printable")
-	htm := &Part{Body: encodeQP([]byte("<html><body>" + b.HTML + "</body></html>\r\n"))}
-	htm.Header.Set("Content-Type", "text/html; charset=utf-8")
-	htm.Header.Set("Content-Transfer-Encoding", "quoted-printable")
-	alt.Children = []*Part{txt, htm}
+	alt.Children = []*Part{bannerLeaf(b, false), bannerLeaf(b, true)}
 
 	mt, _ := root.MediaType()
 	if mt == "multipart/mixed" {

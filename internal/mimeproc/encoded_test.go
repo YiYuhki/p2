@@ -340,3 +340,67 @@ func TestEncodedFilesDecoding(t *testing.T) {
 		t.Errorf("trailing: %+v", fs)
 	}
 }
+
+// Extra uuencode blocks in uuencode-CTE parts share the message's
+// MaxEncodedFiles: each part is still extracted, but the blocks beyond
+// the budget go, undecoded, into the one overflow blob.
+func TestUUTransferExtraBlocksShareMessageBudget(t *testing.T) {
+	block := "begin 644 a\r\n!80``\r\n`\r\nend\r\n"
+	const parts, blocks = 9000, 65
+	var b strings.Builder
+	b.WriteString("From: a@b.c\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n")
+	body := strings.Repeat(block, blocks)
+	for i := 0; i < parts; i++ {
+		b.WriteString("--M\r\nContent-Type: a/b\r\nContent-Transfer-Encoding: x-uue\r\n\r\n" + body)
+	}
+	b.WriteString("--M--\r\n")
+	res, _, _ := extractText(t, b.String(), Options{})
+	overflow := 0
+	for _, a := range res.Attachments {
+		if a.Filename == OverflowEncodedName {
+			overflow++
+		}
+	}
+	if n := len(res.Attachments); n > MaxEncodedFiles+parts+1 || n < parts || overflow != 1 {
+		t.Fatalf("%d attachments, %d overflow blobs", n, overflow)
+	}
+}
+
+// The budget is per message, whatever kind of text or part holds the
+// blocks: the quarantined objects stay bounded by the parts themselves
+// plus MaxEncodedFiles plus one overflow blob.
+func TestQuarantinedObjectsPerMessageBounded(t *testing.T) {
+	block := uuencode("x.exe", []byte("MZ x"))
+	many := lf2crlf(strings.Repeat(block, MaxEncodedFiles+3))
+	var b strings.Builder
+	b.WriteString("From: a@b.c\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n")
+	leaves := 0
+	for i := 0; i < 20; i++ {
+		b.WriteString("--M\r\nContent-Type: text/plain\r\n\r\n" + many)
+		b.WriteString("--M\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: x-uuencode\r\n\r\n" + many)
+		b.WriteString("--M\r\nContent-Type: multipart/signed; boundary=S" + strings.Repeat("x", i) +
+			"; protocol=\"application/pgp-signature\"\r\n\r\n--S" + strings.Repeat("x", i) +
+			"\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: x-uue\r\n\r\n" + many +
+			"--S" + strings.Repeat("x", i) + "\r\nContent-Type: application/pgp-signature\r\n\r\n" + lf2crlf(pgpSig) +
+			"\r\n--S" + strings.Repeat("x", i) + "--\r\n")
+		leaves += 2
+	}
+	b.WriteString("--M--\r\n")
+	res, _, _ := extractText(t, b.String(), Options{})
+	if n := len(res.Attachments); n > leaves+MaxEncodedFiles+1 || n < leaves {
+		t.Fatalf("%d attachments for %d extracted leaves", n, leaves)
+	}
+	if o := res.Attachments[len(res.Attachments)-1]; o.Filename != OverflowEncodedName {
+		t.Fatalf("no overflow blob last: %q", o.Filename)
+	}
+	// A single part holding only its own file adds nothing beyond itself,
+	// even with the budget spent.
+	single := "From: a@b.c\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n--M\r\nContent-Type: text/plain\r\n\r\n" + many +
+		"--M\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: x-uue\r\n\r\n" + lf2crlf(block) + "--M--\r\n"
+	res, _, _ = extractText(t, single, Options{})
+	overflow := res.Attachments[len(res.Attachments)-1]
+	if len(res.Attachments) != MaxEncodedFiles+2 || overflow.Filename != OverflowEncodedName ||
+		strings.Count(string(overflow.Data), "begin 644") != 3 {
+		t.Fatalf("%d attachments %q", len(res.Attachments), names(res))
+	}
+}
