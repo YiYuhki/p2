@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -552,5 +553,29 @@ func TestOTPRejectsRoutedAddresses(t *testing.T) {
 	m := NewSMTPMailer(smtpclient.Options{Addr: "127.0.0.1:1"}, "otp@example.com")
 	if err := m.SendCode(context.Background(), "attacker@evil.org@example.com", "123456", time.Minute); !errors.Is(err, smtpclient.ErrInvalidRecipient) {
 		t.Fatalf("mailer sent to a routed address: %v", err)
+	}
+}
+
+// The page is the same for a recipient and for anyone else, also when a code is
+// asked for again too soon.
+func TestOTPResendRevealsNothing(t *testing.T) {
+	f := newAuthFixture(t, AuthOptions{Mode: "otp"})
+	c := browser(t)
+	nonce := regexp.MustCompile(` nonce="[^"]*"`)
+	var pages []string
+	for _, email := range []string{"alice@example.com", "carol@example.org"} {
+		for range 2 {
+			_, body := fetch(t, c, "POST", f.base+"/auth", url.Values{"email": {email}})
+			body = nonce.ReplaceAllString(body, "") // new on every page
+			pages = append(pages, strings.ReplaceAll(body, email, "EMAIL"))
+		}
+	}
+	if f.mailer.code("alice@example.com") == "" || f.mailer.code("carol@example.org") != "" {
+		t.Fatal("codes")
+	}
+	for i, p := range pages {
+		if p != pages[0] {
+			t.Errorf("page %d differs:\n%s\n%s", i, p, pages[0])
+		}
 	}
 }

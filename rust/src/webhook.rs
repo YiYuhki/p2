@@ -14,7 +14,8 @@
 //! [`Notifier::send`] queues them for a few dedicated delivery threads
 //! (bounded queue; never the Tokio blocking pool).
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -123,11 +124,13 @@ struct Delivery {
     backoff: Duration,
     transport: Box<dyn Transport>,
     dlq: Option<Box<dyn DeadLetter>>,
-    sleep: Box<dyn Fn(Duration) + Send + Sync>,
+    /// Instead of [`Delivery::pause`] (tests).
+    sleep: Option<Box<dyn Fn(Duration) + Send + Sync>>,
     /// Events queued or being delivered.
     pending: AtomicUsize,
-    /// No more attempts: dead-letter what is left.
-    closing: AtomicBool,
+    /// No more attempts: dead-letter what is left. Its waiters are woken.
+    closing: Mutex<bool>,
+    closed: Condvar,
 }
 
 /// How long [`Notifier::close`] waits for the events it gave up on to reach
@@ -183,9 +186,10 @@ impl Notifier {
                 backoff,
                 transport,
                 dlq: opts.dlq,
-                sleep: Box::new(std::thread::sleep),
+                sleep: None,
                 pending: AtomicUsize::new(0),
-                closing: AtomicBool::new(false),
+                closing: Mutex::new(false),
+                closed: Condvar::new(),
             }),
             capacity: nonzero(opts.queue_capacity, QUEUE_CAPACITY),
             workers: nonzero(opts.workers, WORKERS),
@@ -205,7 +209,7 @@ impl Notifier {
     pub fn with_sleep(mut self, sleep: Box<dyn Fn(Duration) + Send + Sync>) -> Self {
         std::sync::Arc::get_mut(&mut self.d)
             .expect("with_sleep before the first send")
-            .sleep = sleep;
+            .sleep = Some(sleep);
         self
     }
 
@@ -260,7 +264,8 @@ impl Notifier {
     /// events still being delivered.
     pub async fn close(&self, max: Duration) -> usize {
         if !self.wait(max).await {
-            self.d.closing.store(true, Ordering::Release);
+            *self.d.is_closing() = true;
+            self.d.closed.notify_all();
             self.wait(DEAD_LETTER_GRACE).await;
         }
         self.d.pending.load(Ordering::Acquire)
@@ -305,6 +310,20 @@ impl Notifier {
 }
 
 impl Delivery {
+    fn is_closing(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.closing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits for `d`, or until [`Notifier::close`] gives up.
+    fn pause(&self, d: Duration) {
+        if let Some(sleep) = &self.sleep {
+            return sleep(d);
+        }
+        let _ = self
+            .closed
+            .wait_timeout_while(self.is_closing(), d, |closing| !*closing);
+    }
+
     fn deliver(&self, mut event: Event) {
         if event.at.is_none() {
             event.at = Some(Utc::now());
@@ -317,15 +336,15 @@ impl Delivery {
         let mut slept = Duration::ZERO;
         let mut last_err = String::from("shutting down");
         for attempt in 0..=self.retries {
-            if attempt > 0 && !self.closing.load(Ordering::Acquire) {
+            if attempt > 0 {
                 if slept + delay > MAX_TOTAL_BACKOFF {
                     break;
                 }
-                (self.sleep)(delay);
+                self.pause(delay);
                 slept += delay;
                 delay = (delay * 2).min(MAX_BACKOFF);
             }
-            if self.closing.load(Ordering::Acquire) {
+            if *self.is_closing() {
                 break;
             }
             // Signed per attempt so a retry carries a fresh timestamp.
@@ -1161,5 +1180,46 @@ mod tests {
         c.url = "http://127.0.0.1:1/x".into();
         c.retries = 2;
         assert!(from_config(&c).is_some());
+    }
+
+    /// Close wakes the events waiting to be tried again, so that they reach
+    /// the dead letter.
+    #[tokio::test]
+    async fn close_wakes_retries() {
+        struct Down(std::sync::Arc<AtomicUsize>);
+        impl Transport for Down {
+            fn post(&self, _: &str, _: &[u8], _: Option<&Signature>) -> PostOutcome {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                PostOutcome::Retryable("down".into())
+            }
+        }
+        struct Dead(std::sync::Arc<AtomicUsize>);
+        impl DeadLetter for Dead {
+            fn fail(&self, _: &Event, _: &[u8], _: &str) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let (posts, dead) = (std::sync::Arc::default(), std::sync::Arc::default());
+        let opts = Options {
+            retries: 3,
+            backoff: MAX_BACKOFF,
+            dlq: Some(Box::new(Dead(std::sync::Arc::clone(&dead)))),
+            workers: 2,
+            ..Default::default()
+        };
+        let down = Box::new(Down(std::sync::Arc::clone(&posts)));
+        let n = Notifier::new("http://hook.test/", "", down, opts).unwrap();
+        let n = std::sync::Arc::new(n);
+        for _ in 0..5 {
+            assert!(n.send(Event::default()));
+        }
+        for _ in 0..1000 {
+            if posts.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(n.close(Duration::from_millis(50)).await, 0);
+        assert_eq!(dead.load(Ordering::SeqCst), 5);
     }
 }

@@ -303,9 +303,11 @@ pub(crate) async fn otp_login(st: &Portal, r: &Req, g: &Guard) -> Response {
 
     if code.is_empty() {
         // Same answer whether or not the address is eligible, so the page does
-        // not reveal who received the mail.
+        // not reveal who received the mail: nor when the code is asked for again
+        // too soon.
         page.notice = format!(
-            "입력한 주소가 이 메일의 수신자(또는 담당자)라면 인증 코드가 발송되었습니다. (유효시간 {}분)",
+            "입력한 주소가 이 메일의 수신자(또는 담당자)라면 인증 코드가 발송되었습니다. (유효시간 {}분) \
+             이미 요청했다면 앞서 받은 코드를 입력하거나 잠시 후 다시 요청하세요.",
             o.otp_ttl.as_secs() / 60
         );
         if ok {
@@ -316,9 +318,10 @@ pub(crate) async fn otp_login(st: &Portal, r: &Req, g: &Guard) -> Response {
                 .await
             {
                 Err(e) => eprintln!("portal: store otp: {e}"),
-                Ok(false) => {
-                    page.notice = "인증 코드가 이미 발송되었습니다. 잠시 후 다시 요청하세요.".into()
-                }
+                Ok(false) => eprintln!(
+                    "portal: otp already sent user={email} resource={}",
+                    g.log_id
+                ),
                 Ok(true) => {
                     let (subject, body) = code_message(&c, o.otp_ttl);
                     if let Err(e) = st.mailer.send(&email, &subject, &body).await {

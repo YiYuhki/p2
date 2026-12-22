@@ -237,6 +237,9 @@ type session struct {
 	// mu so that Logout can abort an in-flight Data's upstream I/O.
 	connMu sync.Mutex
 	upConn net.Conn
+	// cancel ends the processing of the message in an in-flight Data; guarded
+	// by connMu as well.
+	cancel context.CancelFunc
 	// loggedOut is set by Logout: a Data call still in flight must not
 	// re-dial the upstream it just lost.
 	loggedOut atomic.Bool
@@ -467,6 +470,12 @@ func (s *session) data(r io.Reader) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	s.connMu.Lock()
+	s.cancel = cancel
+	s.connMu.Unlock()
+	if s.loggedOut.Load() {
+		cancel()
+	}
 	out, err := s.b.proc.Process(ctx, env, raw)
 	if errors.Is(err, ErrHeld) {
 		s.b.log.Info("message held, not relayed", "from", s.from, "rcpt", s.rcpt)
@@ -666,13 +675,17 @@ func (s *session) closeUpstream() {
 
 // Logout ends the session. If a Data call is still running (a BDAT sequence
 // cut short by QUIT, a dropped connection or STARTTLS, or Server.Close from
-// another goroutine), it does not wait for it: it closes the upstream
-// connection, which makes Data's upstream I/O fail promptly, and Data drops
-// the connection itself.
+// another goroutine), it does not wait for it: it ends the processing of the
+// message, whose sender will not see the reply, and closes the upstream
+// connection, which makes Data's upstream I/O fail promptly; Data drops the
+// connection itself.
 func (s *session) Logout() error {
 	s.loggedOut.Store(true)
 	if !s.mu.TryLock() {
 		s.connMu.Lock()
+		if s.cancel != nil {
+			s.cancel()
+		}
 		if s.upConn != nil {
 			s.upConn.Close()
 		}

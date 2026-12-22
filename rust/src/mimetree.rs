@@ -26,10 +26,12 @@
 
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
 
 use mailparse::{parse_content_disposition, parse_content_type};
 
-use crate::paramread;
+use crate::paramread::{self, Limits};
 
 /// Maximum multipart nesting the tree descends into. A multipart nested deeper
 /// stays an opaque leaf ([`Part::is_truncated`]) and is treated as an
@@ -124,8 +126,56 @@ pub struct Part {
     verbatim: bool,
     /// A child of multipart/digest (default type message/rfc822).
     digest_child: bool,
-    /// Cached [`Part::filename`] (reset whenever a field changes).
-    fname: OnceCell<String>,
+    /// What was read from the headers (and body), see [`Cache`].
+    cache: Cache,
+    /// What is left of the allowances of the message this was parsed in (None
+    /// for parts the gateway created).
+    limits: Option<Arc<Limits>>,
+}
+
+/// What was read from the header fields of a [`Part`] once, however many checks
+/// ask for it. Reset whenever a field, or the body, changes
+/// ([`Part::touch`]).
+#[derive(Clone, Debug, Default)]
+struct Cache {
+    media: OnceCell<(String, BTreeMap<String, String>)>,
+    filename: OnceCell<String>,
+    names: OnceCell<Vec<String>>,
+    safe_names: OnceCell<Vec<String>>,
+    /// [`paramread::name_readings`] of the Content-Disposition and the
+    /// Content-Type.
+    readings: [OnceCell<Option<paramread::NameReadings>>; 2],
+    name_parts: OnceCell<Option<Vec<String>>>,
+    hides_parts: OnceCell<bool>,
+    headerless: OnceCell<Headerless>,
+}
+
+/// See [`Part::headerless_reading`].
+#[derive(Clone, Debug)]
+enum Headerless {
+    None,
+    /// Over the allowance of the message.
+    Unread,
+    Read(Box<Part>),
+}
+
+/// The fields that name a file.
+const NAME_FIELDS: [&str; 2] = ["content-disposition", "content-type"];
+
+/// Names without empty and repeated ones, in order.
+#[derive(Default)]
+struct Distinct {
+    names: Vec<String>,
+    seen: std::collections::HashSet<String>,
+}
+
+impl Distinct {
+    fn add(&mut self, n: String) {
+        if !n.is_empty() && !self.seen.contains(&n) {
+            self.seen.insert(n.clone());
+            self.names.push(n);
+        }
+    }
 }
 
 impl Default for Part {
@@ -144,7 +194,8 @@ impl Default for Part {
             opaque: None,
             verbatim: false,
             digest_child: false,
-            fname: OnceCell::new(),
+            cache: Cache::default(),
+            limits: None,
         }
     }
 }
@@ -179,8 +230,13 @@ fn find(h: &[u8], n: &[u8]) -> Option<usize> {
 
 /// Parses a raw message (bare LFs / CRs are normalized to CRLF).
 pub fn parse(raw: &[u8]) -> Part {
+    parse_within(raw, &Arc::new(Limits::new(raw.len())))
+}
+
+/// [`parse`] with the allowances of the message `raw` was found in.
+fn parse_within(raw: &[u8], limits: &Arc<Limits>) -> Part {
     let mut budget = MAX_PARTS;
-    parse_part(&crlf(raw), 0, false, &mut budget)
+    parse_part(&crlf(raw), 0, false, &mut budget, limits)
 }
 
 /// One top-level header field found by [`scan_header_fields`].
@@ -340,7 +396,13 @@ fn verbatim_part(raw: &[u8], why: Opaque) -> Part {
     }
 }
 
-fn parse_part(raw: &[u8], depth: usize, digest_child: bool, budget: &mut usize) -> Part {
+fn parse_part(
+    raw: &[u8],
+    depth: usize,
+    digest_child: bool,
+    budget: &mut usize,
+    limits: &Arc<Limits>,
+) -> Part {
     if *budget == 0 {
         return verbatim_part(raw, Opaque::Parts);
     }
@@ -401,6 +463,7 @@ fn parse_part(raw: &[u8], depth: usize, digest_child: bool, budget: &mut usize) 
         has_sep,
         digest_child,
         opaque,
+        limits: Some(limits.clone()),
         ..Default::default()
     };
     // A NUL in the header: software that drops it reads other fields than
@@ -421,13 +484,13 @@ fn parse_part(raw: &[u8], depth: usize, digest_child: bool, budget: &mut usize) 
         p.body = body.to_vec();
         return p;
     }
-    let (mt, params) = p.media_type();
-    if mt.starts_with("multipart/") {
-        if let Some(b) = params.get("boundary").filter(|b| !b.is_empty()) {
+    if p.mt().starts_with("multipart/") {
+        let digest = p.mt() == "multipart/digest";
+        let boundary = p.media().1.get("boundary").filter(|b| !b.is_empty());
+        if let Some(b) = &boundary.cloned() {
             if depth >= MAX_DEPTH {
                 p.opaque = Some(Opaque::Depth);
             } else if let Some(sp) = split_multipart(body, b, *budget) {
-                let digest = mt == "multipart/digest";
                 p.preamble = sp.preamble.map(|(s, e)| body[s..e].to_vec());
                 match sp.epilogue {
                     Some(s) => p.epilogue = body[s..].to_vec(),
@@ -441,7 +504,7 @@ fn parse_part(raw: &[u8], depth: usize, digest_child: bool, budget: &mut usize) 
                         let mut c = if k.rest {
                             verbatim_part(piece, Opaque::Parts)
                         } else {
-                            parse_part(piece, depth + 1, digest, budget)
+                            parse_part(piece, depth + 1, digest, budget, limits)
                         };
                         c.delim_tail = Some(body[k.tail.0..k.tail.1].to_vec());
                         c.no_tail_crlf = k.no_crlf;
@@ -691,7 +754,7 @@ impl Sink for CollisionSink {
     fn open(&mut self, p: &Part, boundary: &str) {
         let paramread::Delimiters { needles, ambiguous } =
             paramread::delimiters(p.raw_value("content-type"), boundary);
-        let digest = p.media_type().0 == "multipart/digest";
+        let digest = p.mt() == "multipart/digest";
         let framed = !is_blank(p.preamble.as_deref().unwrap_or_default()) || !is_blank(&p.epilogue);
         // The header ends at a line without a colon for some (Python).
         let in_header = p
@@ -853,7 +916,7 @@ impl Part {
     }
 
     fn touch(&mut self) {
-        self.fname = OnceCell::new();
+        self.cache = Cache::default();
     }
 
     /// Replaces every instance of `name` with a single field appended last.
@@ -995,6 +1058,19 @@ impl Part {
     /// it is never trusted as displayable text, unless it is a text type
     /// whatever one makes of it ([`salvaged_text_type`]).
     pub fn media_type(&self) -> (String, BTreeMap<String, String>) {
+        self.media().clone()
+    }
+
+    fn media(&self) -> &(String, BTreeMap<String, String>) {
+        self.cache.media.get_or_init(|| self.read_media_type())
+    }
+
+    /// The media type of [`Part::media_type`].
+    fn mt(&self) -> &str {
+        &self.media().0
+    }
+
+    fn read_media_type(&self) -> (String, BTreeMap<String, String>) {
         let raw = self.header("content-type").unwrap_or_default();
         if raw.trim().is_empty() {
             let mut params = BTreeMap::new();
@@ -1047,9 +1123,29 @@ impl Part {
     /// Some software may read a file name from the headers, whether or not
     /// one that means anything here.
     fn may_have_name(&self) -> bool {
-        ["content-disposition", "content-type"].iter().any(|n| {
-            paramread::name_readings(self.raw_value(n)).map_or(true, |v| !v.names.is_empty())
-        })
+        (0..NAME_FIELDS.len()).any(|i| self.name_readings(i).map_or(true, |v| !v.names.is_empty()))
+    }
+
+    /// [`paramread::name_readings`] of field `NAME_FIELDS[i]`.
+    fn name_readings(&self, i: usize) -> Option<&paramread::NameReadings> {
+        self.cache.readings[i]
+            .get_or_init(|| {
+                let raw = self.raw_value(NAME_FIELDS[i]);
+                match &self.limits {
+                    Some(l) => paramread::name_readings(raw, l),
+                    None => paramread::name_readings(raw, &Limits::new(0)),
+                }
+            })
+            .as_ref()
+    }
+
+    /// Parses `raw`, a message found in this entity, within the allowance of
+    /// the message this is in; None when that is used up.
+    fn parse_inside(&self, raw: &[u8]) -> Option<Part> {
+        match &self.limits {
+            Some(l) => l.nested(raw.len()).then(|| parse_within(raw, l)),
+            None => Some(parse(raw)),
+        }
     }
 
     /// Some software may see parts in this leaf: see
@@ -1058,34 +1154,45 @@ impl Part {
     /// Content-Type field ("Content-Type\t: x").
     fn hides_parts(&self) -> bool {
         !self.is_multipart()
-            && (paramread::hides_parts(self.raw_value("content-type"), &self.body)
-                || self.digest_child && paramread::frame_has_part(&self.body))
+            && *self.cache.hides_parts.get_or_init(|| {
+                paramread::hides_parts(self.raw_value("content-type"), &self.body)
+                    || self.digest_child && paramread::frame_has_part(&self.body)
+            })
     }
 
     /// A part without header fields whose body starts with some, as software
     /// reads it that looks for the header after the blank line (Email::MIME).
-    fn headerless_reading(&self) -> Option<Part> {
+    fn headerless_reading(&self) -> &Headerless {
         let headerless = self.fields.iter().all(|f| f.name.is_empty());
         if self.is_multipart() || self.opaque.is_some() || !headerless {
-            return None;
+            return &Headerless::None;
         }
-        let body = self.body.trim_ascii_start();
-        let head = &body[..find(body, b"\r\n\r\n").unwrap_or(body.len())];
-        paramread::frame_has_part(head).then(|| parse(body))
+        self.cache.headerless.get_or_init(|| {
+            let body = self.body.trim_ascii_start();
+            let head = &body[..find(body, b"\r\n\r\n").unwrap_or(body.len())];
+            if !paramread::frame_has_part(head) {
+                return Headerless::None;
+            }
+            match self.parse_inside(body) {
+                Some(p) => Headerless::Read(Box::new(p)),
+                None => Headerless::Unread,
+            }
+        })
     }
 
     /// Decoded (RFC 2231/2047) filename, unsanitized, or "". Only the tail of
     /// an overlong raw value is decoded (it holds the base name and
     /// extension), and the result is cached.
     pub fn filename(&self) -> String {
-        self.fname
+        self.cache
+            .filename
             .get_or_init(|| {
                 let (_, dp) = self.disposition();
                 // An empty CD filename (`filename=""`) does not hide the
                 // Content-Type name clients fall back to.
                 let raw = match dp.get("filename").filter(|n| !n.trim().is_empty()) {
                     Some(n) => n.clone(),
-                    None => self.media_type().1.remove("name").unwrap_or_default(),
+                    None => self.media().1.get("name").cloned().unwrap_or_default(),
                 };
                 crate::mimeproc::decode_header(tail_str(&raw, MAX_RAW_NAME))
             })
@@ -1096,7 +1203,16 @@ impl Part {
     /// filename and the Content-Type name (clients differ in which one they
     /// show and save under), without empty or repeated ones.
     pub fn names(&self) -> Vec<String> {
-        let mut out = vec![self.filename()];
+        self.all_names().to_vec()
+    }
+
+    fn all_names(&self) -> &[String] {
+        self.cache.names.get_or_init(|| self.read_names())
+    }
+
+    fn read_names(&self) -> Vec<String> {
+        let mut out = Distinct::default();
+        out.add(self.filename());
         // Both forms of an RFC 2231 plain+starred pair (clients show the
         // starred one).
         for name in ["content-disposition", "content-type"] {
@@ -1107,59 +1223,36 @@ impl Part {
                 .map(Field::value)
             {
                 for (p, st) in rfc2231_pairs(&raw, "") {
-                    for n in [p, st] {
-                        if !n.is_empty() && !out.contains(&n) {
-                            out.push(n);
-                        }
-                    }
+                    out.add(p);
+                    out.add(st);
                 }
             }
         }
         if self.disposition().1.contains_key("filename") {
-            if let Some(n) = self.media_type().1.remove("name") {
-                let n = crate::mimeproc::decode_header(tail_str(&n, MAX_RAW_NAME));
-                if !out.contains(&n) {
-                    out.push(n);
-                }
+            if let Some(n) = self.media().1.get("name") {
+                out.add(crate::mimeproc::decode_header(tail_str(n, MAX_RAW_NAME)));
             }
         }
         // What a naive (non-quote-aware) parameter parser reads, as some
         // clients and filters do: `name="logo.gif;.js"` is `logo.gif` there.
-        for n in self.naive_names() {
-            if !out.contains(&n) {
-                out.push(n);
-            }
-        }
+        self.naive_names().into_iter().for_each(|n| out.add(n));
         // The plain readings of every name (the bytes, whatever charset an
         // encoded word or RFC 2231 value declares).
         for name in ["content-disposition", "content-type"] {
             if let Some(raw) = self.header(name) {
-                for n in plain_param_names(&raw) {
-                    if !out.contains(&n) {
-                        out.push(n);
-                    }
-                }
+                plain_param_names(&raw).into_iter().for_each(|n| out.add(n));
             }
         }
         // Every other reading of the parameters (comments, quoted pairs,
         // odd RFC 2231 forms, unquoted special characters).
-        for name in ["content-disposition", "content-type"] {
-            let r = paramread::name_readings(self.raw_value(name)).unwrap_or_default();
-            for n in r.names {
-                let n = crate::mimeproc::decode_header(tail_str(&n, MAX_RAW_NAME));
-                if !out.contains(&n) {
-                    out.push(n);
-                }
+        for r in (0..NAME_FIELDS.len()).filter_map(|i| self.name_readings(i)) {
+            for n in &r.names {
+                out.add(crate::mimeproc::decode_header(tail_str(n, MAX_RAW_NAME)));
             }
         }
         // A uuencoded transfer encoding names the file on its begin line.
-        for n in self.uu_names() {
-            if !out.contains(&n) {
-                out.push(n);
-            }
-        }
-        out.retain(|n| !n.is_empty());
-        out
+        self.uu_names().into_iter().for_each(|n| out.add(n));
+        out.names
     }
 
     /// The names on the "begin <mode> <name>" lines of a leaf whose transfer
@@ -1206,44 +1299,46 @@ impl Part {
         });
         let ct = self.header("content-type").is_some_and(|v| {
             !cut(&v, "name*")
-                && self.media_type().1.remove("name")
-                    != parse_content_type(&v).params.remove("name")
+                && self.media().1.get("name")
+                    != parse_content_type(&v).params.remove("name").as_ref()
         });
         cd || ct
     }
 
     /// Sanitized [`Part::names`] (non-empty only).
-    fn safe_names(&self) -> Vec<String> {
-        self.names()
-            .iter()
-            .map(|n| crate::mimeproc::sanitize_filename(n))
-            .filter(|n| !n.is_empty())
-            .collect()
+    fn safe_names(&self) -> &[String] {
+        self.cache.safe_names.get_or_init(|| {
+            self.all_names()
+                .iter()
+                .map(|n| crate::mimeproc::sanitize_filename(n))
+                .filter(|n| !n.is_empty())
+                .collect()
+        })
     }
 
     /// The sections of cut names by themselves (sanitized, see
     /// [`paramread::NameReadings::parts`]): only for the blocked-extension
     /// check. None: a field has too many places to read.
-    fn name_parts(&self) -> Option<Vec<String>> {
-        let mut out = Vec::new();
-        for name in ["content-disposition", "content-type"] {
-            for n in paramread::name_readings(self.raw_value(name))?.parts {
-                let n = crate::mimeproc::decode_header(tail_str(&n, MAX_RAW_NAME));
-                let n = crate::mimeproc::sanitize_filename(&n);
-                if !n.is_empty() && !out.contains(&n) {
-                    out.push(n);
+    fn name_parts(&self) -> Option<&[String]> {
+        let read = || {
+            let mut out = Distinct::default();
+            for i in 0..NAME_FIELDS.len() {
+                for n in &self.name_readings(i)?.parts {
+                    let n = crate::mimeproc::decode_header(tail_str(n, MAX_RAW_NAME));
+                    out.add(crate::mimeproc::sanitize_filename(&n));
                 }
             }
-        }
-        Some(out)
+            Some(out.names)
+        };
+        self.cache.name_parts.get_or_init(read).as_deref()
     }
 
     /// The first name (see [`Part::safe_names`], [`Part::name_parts`]) that
     /// is blocked.
     fn blocked_name(&self, blocked: &dyn Fn(&str) -> bool) -> Option<String> {
-        let mut names = self.safe_names();
-        names.extend(self.name_parts().unwrap_or_default());
-        names.into_iter().find(|n| blocked(n))
+        let parts = self.name_parts().unwrap_or_default();
+        let mut names = self.safe_names().iter().chain(parts);
+        names.find(|n| blocked(n)).cloned()
     }
 
     /// The Content-Transfer-Encoding mechanism ("" when absent): its first
@@ -1286,7 +1381,7 @@ impl Part {
     /// Multipart (and opaque) entities, and unknown transfer encodings, are
     /// returned raw.
     pub fn decode_body(&self) -> Vec<u8> {
-        let mt = self.media_type().0;
+        let mt = self.mt();
         if self.opaque.is_some() || self.is_multipart() || mt.starts_with("multipart/") {
             return self.body.clone();
         }
@@ -1418,6 +1513,7 @@ impl Part {
         self.open_ended = src.open_ended;
         self.opaque = src.opaque;
         self.digest_child = src.digest_child;
+        self.touch();
     }
 }
 
@@ -2254,6 +2350,8 @@ pub struct ExtractResult {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ExtractError {
     Encrypted,
+    /// The time allowed was over (see [`extract_until`]).
+    TimedOut,
 }
 
 fn is_signature_type(mt: &str) -> bool {
@@ -2286,8 +2384,8 @@ const SIGNATURE_NAMES: [&str; 5] = [
 /// else in the signature slot is extracted. DLP still text-scans a kept
 /// signature ([`signature_text`]), it only does not count as uninspectable.
 fn signature_ok(p: &Part, blocked: &dyn Fn(&str) -> bool) -> bool {
-    let mt = p.media_type().0;
-    if p.is_multipart() || p.opaque.is_some() || !is_signature_type(&mt) {
+    let mt = p.mt();
+    if p.is_multipart() || p.opaque.is_some() || !is_signature_type(mt) {
         return false;
     }
     let names_ok = p.safe_names().iter().all(|n| {
@@ -2446,7 +2544,7 @@ fn signature_subpackets(b: &[u8], out: &mut String) {
 /// A detached signature that is the second child of a multipart/signed
 /// (see [`signature_ok`]): signature data, not content.
 pub fn is_detached_signature(signed: &Part, idx: usize) -> bool {
-    signed.media_type().0 == "multipart/signed"
+    signed.mt() == "multipart/signed"
         && signed.children.len() == 2
         && idx == 1
         && signature_ok(&signed.children[1], &|_| false)
@@ -2467,7 +2565,7 @@ pub fn is_pgp_control_part(enc: &Part, idx: usize) -> bool {
             .unwrap_or(false)
         && !c.is_multipart()
         && c.opaque.is_none()
-        && c.media_type().0 == "application/pgp-encrypted"
+        && c.mt() == "application/pgp-encrypted"
         && c.decode_body().len() < 1024
         && String::from_utf8_lossy(&c.decode_body()).trim() == "Version: 1"
 }
@@ -2509,9 +2607,9 @@ pub fn is_opaque_encrypted(p: &Part) -> bool {
                 return false;
             }
             let (ctl, data) = (&p.children[0], &p.children[1]);
-            ctl.media_type().0 == "application/pgp-encrypted"
+            ctl.mt() == "application/pgp-encrypted"
                 && String::from_utf8_lossy(&ctl.decode_body()).contains("Version: 1")
-                && data.media_type().0 == "application/octet-stream"
+                && data.mt() == "application/octet-stream"
                 && dearmor_pgp_message(&data.decode_body())
                     .map(|b| is_pgp_encrypted_packets(&b))
                     .unwrap_or(false)
@@ -2790,15 +2888,20 @@ fn any_blocked_name_in(p: &Part, blocked: &dyn Fn(&str) -> bool, msg_depth: usiz
     }
     if p.name_parts().is_none()
         || p.hides_parts()
-        || p.headerless_reading().is_some_and(|r| {
-            !find_collisions(&r).is_empty() || any_blocked_name_in(&r, blocked, msg_depth)
-        })
+        || match p.headerless_reading() {
+            Headerless::None => false,
+            Headerless::Unread => true,
+            Headerless::Read(r) => {
+                msg_depth >= MAX_BLOCKED_SEARCH_DEPTH
+                    || !find_collisions(r).is_empty()
+                    || any_blocked_name_in(r, blocked, msg_depth + 1)
+            }
+        }
     {
         return true;
     }
     if p.opaque.is_some()
-        || (!p.is_multipart()
-            && (p.media_type().0.starts_with("multipart/") || p.has_invalid_type()))
+        || (!p.is_multipart() && (p.mt().starts_with("multipart/") || p.has_invalid_type()))
     {
         return true;
     }
@@ -2809,8 +2912,8 @@ fn any_blocked_name_in(p: &Part, blocked: &dyn Fn(&str) -> bool, msg_depth: usiz
     {
         return true; // must be defanged (see defang_frames)
     }
-    let mt = p.media_type().0;
-    if !p.is_multipart() && mt.starts_with("message/") && !is_report_message(&mt) {
+    let mt = p.mt();
+    if !p.is_multipart() && mt.starts_with("message/") && !is_report_message(mt) {
         // An attached message: its own attachments count too. Software that
         // ignores the transfer encoding (Dovecot) reads the body as it is
         // (without a colon, as base64, it holds no header).
@@ -2820,9 +2923,11 @@ fn any_blocked_name_in(p: &Part, blocked: &dyn Fn(&str) -> bool, msg_depth: usiz
         let decoded = p.decode_body();
         let raw = (decoded != p.body && p.body.contains(&b':')).then_some(&p.body);
         return [Some(&decoded), raw].into_iter().flatten().any(|b| {
-            let inner = parse(b);
-            !find_collisions(&inner).is_empty()
-                || any_blocked_name_in(&inner, blocked, msg_depth + 1)
+            // Over the allowance: cannot be checked.
+            p.parse_inside(b).map_or(true, |inner| {
+                !find_collisions(&inner).is_empty()
+                    || any_blocked_name_in(&inner, blocked, msg_depth + 1)
+            })
         });
     }
     if !p.is_multipart()
@@ -2869,6 +2974,7 @@ pub const OVERFLOW_NAME: &str = "remaining-attachments.bin";
 struct Ctx<'a> {
     opts: &'a Options,
     blocked: &'a dyn Fn(&str) -> bool,
+    deadline: Option<Instant>,
     res: ExtractResult,
     /// Entities left in the per-message budget ([`MAX_PARTS`], shared by MIME
     /// entities and uuencoded files).
@@ -2941,9 +3047,20 @@ pub fn extract_with(
     opts: &Options,
     blocked: &dyn Fn(&str) -> bool,
 ) -> Result<ExtractResult, ExtractError> {
+    extract_until(root, opts, blocked, None)
+}
+
+/// [`extract_with`] that gives up at `deadline` (`root` is then of no use).
+pub fn extract_until(
+    root: &mut Part,
+    opts: &Options,
+    blocked: &dyn Fn(&str) -> bool,
+    deadline: Option<Instant>,
+) -> Result<ExtractResult, ExtractError> {
     let mut ctx = Ctx {
         opts,
         blocked,
+        deadline,
         res: ExtractResult::default(),
         budget: MAX_PARTS.saturating_sub(count_parts(root)),
         overflow: None,
@@ -2957,7 +3074,7 @@ pub fn extract_with(
         res.fix_boundaries(root);
         return Ok(res);
     }
-    let (mt, _) = root.media_type();
+    let mt = root.mt().to_string();
     if mt == "multipart/signed"
         && root.opaque.is_none()
         && opts.signed_passthrough
@@ -3020,7 +3137,9 @@ fn defang_frames(p: &mut Part, ctx: &mut Ctx) -> bool {
         let Some(b) = b.filter(|b| paramread::frame_has_part(b)) else {
             continue;
         };
-        let names = paramread::name_readings(b).unwrap_or_default();
+        let none = Limits::new(0);
+        let limits = p.limits.as_deref().unwrap_or(&none);
+        let names = paramread::name_readings(b, limits).unwrap_or_default();
         let blocked = names
             .names
             .iter()
@@ -3068,7 +3187,7 @@ fn defang_frames(p: &mut Part, ctx: &mut Ctx) -> bool {
 
 /// [`walk`] after the preamble and epilogue.
 fn walk_children(p: &mut Part, ctx: &mut Ctx) -> Result<bool, ExtractError> {
-    let (mt, _) = p.media_type();
+    let mt = p.mt().to_string();
     if mt == "multipart/signed" {
         if p.children.is_empty() {
             return Ok(false);
@@ -3103,19 +3222,14 @@ fn walk_children(p: &mut Part, ctx: &mut Ctx) -> Result<bool, ExtractError> {
     }
 
     let mut changed = false;
-    let mixed = p.media_type().0 == "multipart/mixed";
+    let mixed = p.mt() == "multipart/mixed";
     let kids = std::mem::take(&mut p.children);
     for (i, c) in kids.into_iter().enumerate() {
         // A text/html leaf after the first part of multipart/mixed is not the
         // message body: clients list it as an attachment (ATT00001.htm) and
         // render it in a browser, so it is quarantined like one (HTML
         // smuggling).
-        if mixed
-            && i > 0
-            && !c.is_multipart()
-            && c.opaque.is_none()
-            && c.media_type().0 == "text/html"
-        {
+        if mixed && i > 0 && !c.is_multipart() && c.opaque.is_none() && c.mt() == "text/html" {
             ctx.push(extract_leaf(&c, ctx.blocked));
             changed = true;
             continue;
@@ -3135,6 +3249,9 @@ fn walk_children(p: &mut Part, ctx: &mut Ctx) -> Result<bool, ExtractError> {
 /// Processes one child: returns the part to keep (if any) and whether anything
 /// was removed.
 fn process_child(c: Part, ctx: &mut Ctx) -> Result<(Option<Part>, bool), ExtractError> {
+    if ctx.deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(ExtractError::TimedOut);
+    }
     if is_opaque_encrypted(&c) {
         // A nested encrypted container cannot be inspected: extract it whole.
         if ctx.opts.encrypted_reject {
@@ -3266,6 +3383,7 @@ fn defang_text(p: &mut Part, ctx: &mut Ctx) -> bool {
         n = views[1..].iter().filter(|v| has_encoded_line(v)).count();
     }
     p.has_sep = true;
+    p.touch(); // the body changed
     ctx.res.defanged += n;
     true
 }
@@ -3277,7 +3395,7 @@ fn is_defang_target(p: &Part) -> bool {
         && p.opaque.is_none()
         && !p.is_uuencoded_cte()
         && p.is_decodable_cte()
-        && p.media_type().0 == "text/plain"
+        && p.mt() == "text/plain"
 }
 
 /// The readings of a text leaf's body searched for embedded files: the
@@ -3562,13 +3680,16 @@ fn is_report_message(mt: &str) -> bool {
 }
 
 fn is_attachment(p: &Part, ctx: &Ctx) -> bool {
-    let (mt, _) = p.media_type();
+    let mt = p.mt().to_string();
     if p.opaque.is_some() || mt.starts_with("multipart/") {
         return true; // opaque, or an unsplit multipart (no boundary)
     }
     if p.hides_parts()
-        || p.headerless_reading()
-            .is_some_and(|r| is_attachment(&r, ctx))
+        || match p.headerless_reading() {
+            Headerless::None => false,
+            Headerless::Unread => true,
+            Headerless::Read(r) => is_attachment(r, ctx),
+        }
     {
         return true;
     }
@@ -3643,11 +3764,11 @@ fn extracted_name(p: &Part, blocked: &dyn Fn(&str) -> bool) -> String {
     if !crate::mimeproc::sanitize_filename(&f).is_empty() {
         return f;
     }
-    p.safe_names().into_iter().next().unwrap_or_default()
+    p.safe_names().first().cloned().unwrap_or_default()
 }
 
 fn extract_leaf(p: &Part, blocked: &dyn Fn(&str) -> bool) -> Extracted {
-    let (mt, _) = p.media_type();
+    let mt = p.mt().to_string();
     let whole = p.opaque.is_some() || p.is_multipart() || mt.starts_with("multipart/");
     let mut name = extracted_name(p, blocked);
     if name.is_empty() {
@@ -3677,7 +3798,7 @@ fn extract_whole(p: &Part, blocked: &dyn Fn(&str) -> bool) -> Extracted {
     if !p.is_multipart() {
         return extract_leaf(p, blocked);
     }
-    let (mt, _) = p.media_type();
+    let mt = p.mt().to_string();
     let mut name = extracted_name(p, blocked);
     if name.is_empty() {
         name = "attachment.eml".into();
@@ -3801,7 +3922,7 @@ fn related_root_index(p: &Part) -> usize {
 fn displayed_node<'a>(root: &Part, mut path: &'a [usize]) -> &'a [usize] {
     while let Some((&last, up)) = path.split_last() {
         let parent = node(root, up);
-        if parent.media_type().0 != "multipart/related" || related_root_index(parent) != last {
+        if parent.mt() != "multipart/related" || related_root_index(parent) != last {
             break;
         }
         path = up;
@@ -3813,7 +3934,7 @@ fn displayed_node<'a>(root: &Part, mut path: &'a [usize]) -> &'a [usize] {
 fn signed_ancestor<'a>(root: &Part, path: &'a [usize]) -> Option<&'a [usize]> {
     let mut n = root;
     for (k, &i) in path.iter().enumerate() {
-        if n.media_type().0 == "multipart/signed" {
+        if n.mt() == "multipart/signed" {
             return Some(&path[..k]);
         }
         n = &n.children[i];
@@ -3852,7 +3973,7 @@ pub(crate) fn fix_boundary_collisions(root: &mut Part) -> Option<bool> {
         for path in &hits {
             for k in 0..path.len() {
                 let anc = &path[..k];
-                if node_mut(root, anc).media_type().0 == "multipart/signed"
+                if node_mut(root, anc).mt() == "multipart/signed"
                     && !signed.iter().any(|s| s == anc)
                 {
                     signed.push(anc.to_vec());
@@ -3955,7 +4076,7 @@ fn find_bodies(
     plain: &mut Option<Vec<usize>>,
     html: &mut Option<Vec<usize>>,
 ) {
-    let (mt, _) = p.media_type();
+    let mt = p.mt().to_string();
     if p.is_multipart() {
         if mt == "multipart/encrypted" || p.children.is_empty() {
             return;
@@ -4185,6 +4306,7 @@ fn append_to_text(p: &mut Part, banner: &str, is_html: bool) -> bool {
     // from UTF-16, would end the part) or open an embedded file.
     p.body = encode_qp_safe(&text);
     p.has_sep = true;
+    p.touch();
     true
 }
 
@@ -4278,7 +4400,7 @@ fn add_banner_part(root: &mut Part, b: &Banner) {
             &format!("<html><body>{}</body></html>\r\n", b.html),
         ),
     ];
-    let (mt, _) = root.media_type();
+    let mt = root.mt().to_string();
     if mt == "multipart/mixed" && root.is_multipart() {
         root.children.insert(0, alt);
         return;
@@ -4325,6 +4447,8 @@ fn take_content(root: &mut Part) -> Part {
     if inner.fields.is_empty() {
         inner.add_header("Content-Type", "text/plain; charset=us-ascii");
     }
+    inner.limits = root.limits.clone();
+    root.touch();
     inner
 }
 

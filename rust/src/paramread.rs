@@ -10,6 +10,7 @@
 //! it, its value is read in each of those ways.
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// Most characters of a boundary software is known to compare at least (RFC
 /// 2046 allows 70; Dovecot keeps 80): longer ones are compared by this prefix.
@@ -36,6 +37,53 @@ const MAX_NAME_READ: usize = 8 * 1024;
 /// Most bytes in all readings of the names in one field; one with more is not
 /// read at all.
 const MAX_NAME_READINGS: usize = 512 << 10;
+
+/// Most bytes in all readings of names in one message, and what each reading
+/// counts on top of its length. A name of 60 sections takes about 100 KB, one
+/// of five 10 KB.
+const MAX_MESSAGE_READINGS: usize = 16 << 20;
+const READING_OVERHEAD: usize = 64;
+
+/// How many times its own size, and how many bytes more, of a message is
+/// parsed again as messages inside it.
+const MAX_NESTED_PARSES: usize = 4;
+const NESTED_ALLOWANCE: usize = 1 << 20;
+
+/// What is left of the allowances of one message, shared by all its parts and
+/// the messages inside it, for work that could multiply with something else:
+/// the readings of names with the number of parts, the parsing of messages in
+/// messages with their depth. What finds one used up fails closed, as what is
+/// over a limit of its own does.
+#[derive(Debug)]
+pub(crate) struct Limits {
+    readings: AtomicUsize,
+    nested: AtomicUsize,
+}
+
+impl Limits {
+    pub(crate) fn new(size: usize) -> Self {
+        Limits {
+            readings: MAX_MESSAGE_READINGS.into(),
+            nested: (MAX_NESTED_PARSES * size + NESTED_ALLOWANCE).into(),
+        }
+    }
+
+    fn take(left: &AtomicUsize, n: usize) -> bool {
+        let l = left.load(Relaxed);
+        left.store(l.saturating_sub(n), Relaxed);
+        l >= n
+    }
+
+    /// Draws a reading of `n` bytes; false when that is too much.
+    fn reading(&self, n: usize) -> bool {
+        Self::take(&self.readings, n + READING_OVERHEAD)
+    }
+
+    /// Draws the parsing of an inner message of `n` bytes.
+    pub(crate) fn nested(&self, n: usize) -> bool {
+        Self::take(&self.nested, n)
+    }
+}
 
 /// Most beginnings of delimiter lines one boundary parameter may have. With
 /// more, any line starting with "--" may be one.
@@ -238,8 +286,14 @@ fn until(v: &[u8], stop: impl Fn(u8) -> bool) -> &[u8] {
     &v[..v.iter().position(|&b| stop(b)).unwrap_or(v.len())]
 }
 
-/// Adds the readings of the parameter value at the start of `v`.
-fn value_readings(v: &[u8], ext: bool, out: &mut Vec<Vec<u8>>) {
+/// The distinct readings of the parameter value at the start of `v`.
+fn value_readings(v: &[u8], ext: bool) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut add = |v: &[u8]| {
+        if !out.iter().any(|o| o == v) {
+            out.push(v.to_vec());
+        }
+    };
     let plain = &v[until(v, |b| !is_ws(b)).len()..];
     let bare = skip_cfws(v);
     let starts = if bare.len() == plain.len() {
@@ -266,19 +320,23 @@ fn value_readings(v: &[u8], ext: bool, out: &mut Vec<Vec<u8>>) {
             vals.push(trim(until(s, |b| b == b';')).to_vec());
         }
     }
-    for v in vals {
-        for t in [&v[..], trim(&v)] {
-            out.push(t.to_vec());
+    for (i, v) in vals.iter().enumerate() {
+        if vals[..i].contains(v) {
+            continue;
+        }
+        let trimmed = Some(trim(v)).filter(|t| t.len() < v.len());
+        for t in [Some(&v[..]), trimmed].into_iter().flatten() {
+            add(t);
             if let [b'<', inner @ .., b'>'] | [b'\'', inner @ .., b'\''] = t {
-                out.push(inner.to_vec());
+                add(inner);
             }
             if t.contains(&b'\\') {
                 let bare = t.iter().filter(|&&b| b != b'\\' && b != b'"');
-                out.push(bare.copied().collect());
+                add(&bare.copied().collect::<Vec<u8>>());
             }
             if t.windows(2).any(|w| w == b"=?") {
                 let t = String::from_utf8_lossy(t);
-                out.push(crate::mimeproc::decode_header(&t).into_bytes());
+                add(crate::mimeproc::decode_header(&t).as_bytes());
             }
             if ext {
                 // charset'language'value, percent-encoded.
@@ -287,13 +345,15 @@ fn value_readings(v: &[u8], ext: bool, out: &mut Vec<Vec<u8>>) {
                     (Some(_), Some(_), Some(v)) => v,
                     _ => t,
                 };
-                for t in [t, bare] {
-                    out.push(t.to_vec());
-                    out.push(percent_decode(t));
+                add(bare);
+                if t.contains(&b'%') {
+                    add(&percent_decode(t));
+                    add(&percent_decode(bare));
                 }
             }
         }
     }
+    out
 }
 
 fn percent_decode(v: &[u8]) -> Vec<u8> {
@@ -320,7 +380,7 @@ fn readings(raw: &[u8], name: &str, max: usize) -> Option<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     for v in unfoldings(raw) {
         for o in occurrences(&v, name, MAX_OCCURRENCES)? {
-            value_readings(&o.val[..o.val.len().min(max)], o.ext, &mut out);
+            out.extend(value_readings(&o.val[..o.val.len().min(max)], o.ext));
         }
     }
     out.sort();
@@ -538,7 +598,7 @@ fn is_strict(raw: &[u8]) -> bool {
 
 /// The names (raw: not yet decoded or sanitized) a raw Content-Type or
 /// Content-Disposition value may give the entity, see [`name_readings`].
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct NameReadings {
     /// Every reading of a "name" or "filename" parameter. The start of an
     /// unquoted value before a special character is only listed when it has
@@ -551,11 +611,44 @@ pub(crate) struct NameReadings {
     pub(crate) parts: Vec<String>,
 }
 
-/// The [`NameReadings`] of a raw field value. None: too many places to read.
-pub(crate) fn name_readings(raw: &[u8]) -> Option<NameReadings> {
+/// The start of `v` (at `pos` in the field) up to the end of the parameter
+/// value there: the ";" after it, or the end of `v` for a quoted string without
+/// an end (`open` is set to where it starts and ends). One that starts inside
+/// such a string has no end either, and whoever gets to it ended the one before
+/// at a ";": it is ended there as well, so that all of them together are not
+/// much longer than the field.
+fn own_value<'a>(v: &'a [u8], pos: usize, open: &mut (usize, usize)) -> &'a [u8] {
+    let s = skip_cfws(v);
+    let mut at = v.len() - s.len();
+    let q = pos + at;
+    if s.first() == Some(&b'"') && (q <= open.0 || q >= open.1) {
+        let mut i = 1;
+        while i < s.len() && s[i] != b'"' {
+            i += 1 + usize::from(s[i] == b'\\');
+        }
+        if i >= s.len() {
+            *open = (q, pos + v.len());
+            return v;
+        }
+        at += i + 1;
+    }
+    &v[..at + until(&v[at..], |b| b == b';').len()]
+}
+
+/// The [`NameReadings`] of a raw field value. None: too many places to read, or
+/// too much for what is left of `limits`.
+pub(crate) fn name_readings(raw: &[u8], limits: &Limits) -> Option<NameReadings> {
     let (mut all, mut cut) = (Vec::new(), Vec::new());
+    let mut size = 0;
+    let mut charge = |read: &[Vec<u8>]| {
+        read.iter().all(|v| {
+            size += v.len();
+            size <= MAX_NAME_READINGS && limits.reading(v.len())
+        })
+    };
     for v in unfoldings(raw) {
         let (mut name, mut filename) = (Vec::new(), Vec::new());
+        let mut open = (0, 0); // a quoted string without an end: what is in it
         for mut o in occurrences(&v, "name", MAX_NAME_OCCURRENCES)? {
             // Not the end of another parameter's name ("x-name").
             let file = o.at >= 4 && v[o.at - 4..o.at].eq_ignore_ascii_case(b"file");
@@ -563,29 +656,31 @@ pub(crate) fn name_readings(raw: &[u8]) -> Option<NameReadings> {
             if start > 0 && is_token(v[start - 1]) {
                 continue;
             }
-            o.val = &o.val[..o.val.len().min(MAX_NAME_READ)];
-            if o.sect.is_empty() {
-                value_readings(o.val, o.ext, &mut all);
-            } else {
-                value_readings(o.val, true, &mut cut);
-                if file {
-                    filename.push(o);
-                } else {
-                    name.push(o);
-                }
-            }
-            if [&all, &cut]
-                .into_iter()
-                .flatten()
-                .map(Vec::len)
-                .sum::<usize>()
-                > MAX_NAME_READINGS
-            {
+            let pos = v.len() - o.val.len();
+            o.val = own_value(&o.val[..o.val.len().min(MAX_NAME_READ)], pos, &mut open);
+            let read = value_readings(o.val, o.ext);
+            if !charge(&read) {
                 return None;
             }
+            if o.sect.is_empty() {
+                all.extend(read);
+            } else {
+                cut.extend_from_slice(&read);
+                let s = Section::new(&o, read);
+                if file {
+                    filename.push(s);
+                } else {
+                    name.push(s);
+                }
+            }
         }
-        for s in [name, filename].iter().filter(|s| !s.is_empty()) {
-            join_sections(s, &mut all);
+        for s in [name, filename].into_iter().filter(|s| !s.is_empty()) {
+            let (joined, again) = join_sections(s);
+            if !charge(&joined) {
+                return None;
+            }
+            all.extend(joined);
+            all.extend(again);
         }
     }
     let distinct = |v: Vec<Vec<u8>>| {
@@ -598,28 +693,31 @@ pub(crate) fn name_readings(raw: &[u8]) -> Option<NameReadings> {
         out.dedup();
         out
     };
-    let mut names = distinct(all);
-    // Starts of another reading.
-    let all = names.clone();
-    names.retain(|v| v.contains('.') || !all.iter().any(|o| o.len() > v.len() && o.starts_with(v)));
+    let all = distinct(all);
+    // Not the starts of another reading (sorted, that follows it).
+    let mut names = Vec::with_capacity(all.len());
+    let mut rest = all.into_iter().peekable();
+    while let Some(v) = rest.next() {
+        if v.contains('.') || !rest.peek().is_some_and(|o| o.starts_with(&v)) {
+            names.push(v);
+        }
+    }
     let parts = distinct(cut);
     Some(NameReadings { names, parts })
 }
 
-/// Reads the RFC 2231 sections of one parameter, in the order of the field:
-/// joined, in that order, in the order of their numbers and up to the first
-/// number missing. Each by itself is a reading of the whole value too when a
-/// number is repeated or nothing is left joined.
-fn join_sections(s: &[Occurrence], joined: &mut Vec<Vec<u8>>) {
-    struct Section {
-        /// None: not a number.
-        n: Option<u32>,
-        star: bool,
-        val: Vec<u8>,
-    }
-    let mut secs: Vec<Section> = Vec::new();
-    let mut repeated = false;
-    for o in s {
+/// One RFC 2231 section of a parameter.
+struct Section {
+    /// None: not a number.
+    n: Option<u32>,
+    star: bool,
+    val: Vec<u8>,
+    /// Every reading of it ([`value_readings`]).
+    read: Vec<Vec<u8>>,
+}
+
+impl Section {
+    fn new(o: &Occurrence, read: Vec<Vec<u8>>) -> Self {
         let (num, star) = match o.sect.strip_suffix(b"*") {
             Some(n) => (n, true),
             None => (&o.sect[..], false),
@@ -633,9 +731,18 @@ fn join_sections(s: &[Occurrence], joined: &mut Vec<Vec<u8>>) {
         } else {
             trim(until(v, |b| b == b';')).to_vec()
         };
-        repeated |= n.is_some() && secs.iter().any(|s| s.n == n);
-        secs.push(Section { n, star, val });
+        Section { n, star, val, read }
     }
+}
+
+/// Reads the RFC 2231 sections of one parameter, in the order of the field:
+/// joined, in that order, in the order of their numbers and up to the first
+/// number missing. Each by itself is a reading of the whole value too (the
+/// second list) when a number is repeated or nothing is left joined.
+fn join_sections(mut secs: Vec<Section>) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let mut joined = Vec::new();
+    let repeated = (secs.iter().enumerate())
+        .any(|(i, s)| s.n.is_some() && secs[..i].iter().any(|o| o.n == s.n));
     let join = |secs: &[Section]| {
         let mut out = Vec::new();
         for (i, s) in secs.iter().enumerate() {
@@ -659,9 +766,12 @@ fn join_sections(s: &[Occurrence], joined: &mut Vec<Vec<u8>>) {
     joined.push(join(&secs));
     let gap = (0..).zip(&secs).position(|(i, s)| s.n != Some(i));
     joined.extend(gap.map(|i| join(&secs[..i])));
-    if repeated || blank {
-        s.iter().for_each(|o| value_readings(o.val, true, joined));
-    }
+    let again = if repeated || blank {
+        secs.into_iter().flat_map(|s| s.read).collect()
+    } else {
+        Vec::new()
+    };
+    (joined, again)
 }
 
 /// Text outside the parts of a multipart (a preamble or an epilogue) with a
@@ -786,7 +896,11 @@ mod tests {
     fn hostile_fields_are_bounded() {
         for s in ["name(", "name*", "name(name)", "name=", "name\"", "name\\("] {
             let t = std::time::Instant::now();
-            assert!(name_readings(s.repeat(200_000).as_bytes()).is_none(), "{s}");
+            let l = Limits::new(0);
+            assert!(
+                name_readings(s.repeat(200_000).as_bytes(), &l).is_none(),
+                "{s}"
+            );
             assert!(t.elapsed().as_secs() < 5, "{s}: {:?}", t.elapsed());
         }
     }

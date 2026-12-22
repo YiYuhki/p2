@@ -255,3 +255,28 @@ func TestClose(t *testing.T) {
 		t.Error("nil notifier")
 	}
 }
+
+// Close wakes the events waiting to be tried again, so that they reach the
+// dead letter.
+func TestCloseWakesRetries(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	dlq := &lockedDLQ{}
+	n := NewWithOptions(srv.URL, "", Options{Timeout: 5 * time.Second, Retries: 3, Backoff: time.Hour, DeadLetter: dlq, Workers: 2}, quiet())
+	for range 5 {
+		n.Send(Event{Type: "t"})
+	}
+	for start := time.Now(); hits.Load() < 2 && time.Since(start) < 10*time.Second; {
+		time.Sleep(time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if left := n.Close(ctx); left != 0 || dlq.count() != 5 {
+		t.Errorf("%d left, %d dead letters", left, dlq.count())
+	}
+	n.Close(ctx) // again
+}

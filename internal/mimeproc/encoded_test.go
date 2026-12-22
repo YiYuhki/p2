@@ -1,6 +1,7 @@
 package mimeproc
 
 import (
+	"bytes"
 	"encoding/base64"
 	"strings"
 	"testing"
@@ -342,8 +343,9 @@ func TestEncodedFilesDecoding(t *testing.T) {
 }
 
 // Extra uuencode blocks in uuencode-CTE parts share the message's
-// MaxEncodedFiles: each part is still extracted, but the blocks beyond
-// the budget go, undecoded, into the one overflow blob.
+// MaxEncodedFiles: the blocks beyond the budget go, undecoded, into the one
+// overflow blob, and that, with the parts beyond MaxAttachments, into the last
+// attachment.
 func TestUUTransferExtraBlocksShareMessageBudget(t *testing.T) {
 	block := "begin 644 a\r\n!80``\r\n`\r\nend\r\n"
 	const parts, blocks = 9000, 65
@@ -355,14 +357,9 @@ func TestUUTransferExtraBlocksShareMessageBudget(t *testing.T) {
 	}
 	b.WriteString("--M--\r\n")
 	res, _, _ := extractText(t, b.String(), Options{})
-	overflow := 0
-	for _, a := range res.Attachments {
-		if a.Filename == OverflowEncodedName {
-			overflow++
-		}
-	}
-	if n := len(res.Attachments); n > MaxEncodedFiles+parts+1 || n < parts || overflow != 1 {
-		t.Fatalf("%d attachments, %d overflow blobs", n, overflow)
+	last := res.Attachments[len(res.Attachments)-1]
+	if n, overflow := len(res.Attachments), bytes.Count(last.Data, []byte("----- "+OverflowEncodedName)); n != MaxAttachments || last.Filename != OverflowName || overflow != 1 {
+		t.Fatalf("%d attachments, last %q, %d overflow blobs", n, last.Filename, overflow)
 	}
 }
 

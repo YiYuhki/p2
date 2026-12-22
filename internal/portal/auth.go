@@ -246,8 +246,10 @@ func (s *Server) otpLogin(w http.ResponseWriter, r *http.Request, g guard) {
 
 	if code == "" {
 		// Same answer whether or not the address is eligible, so the page
-		// does not reveal who received the mail.
-		page.Notice = fmt.Sprintf("입력한 주소가 이 메일의 수신자(또는 담당자)라면 인증 코드가 발송되었습니다. (유효시간 %d분)",
+		// does not reveal who received the mail: nor when the code is asked
+		// for again too soon.
+		page.Notice = fmt.Sprintf("입력한 주소가 이 메일의 수신자(또는 담당자)라면 인증 코드가 발송되었습니다. (유효시간 %d분) "+
+			"이미 요청했다면 앞서 받은 코드를 입력하거나 잠시 후 다시 요청하세요.",
 			int(s.opts.Auth.OTPTTL.Minutes()))
 		if eligible {
 			c := newCode()
@@ -256,7 +258,7 @@ func (s *Server) otpLogin(w http.ResponseWriter, r *http.Request, g guard) {
 			case err != nil:
 				s.log.Error("portal: store otp", "err", err)
 			case !sent:
-				page.Notice = "인증 코드가 이미 발송되었습니다. 잠시 후 다시 요청하세요."
+				s.log.Info("portal: otp already sent", "user", email, "resource", g.logID)
 			default:
 				if err := s.mailer.SendCode(r.Context(), email, c, s.opts.Auth.OTPTTL); err != nil {
 					s.log.Error("portal: send otp mail", "err", err)

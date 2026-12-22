@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -76,8 +77,9 @@ type Notifier struct {
 	sleep   func(time.Duration) // overridable in tests
 	now     func() time.Time
 	queue   chan job
-	pending atomic.Int64 // events queued or being delivered
-	closing atomic.Bool  // no more attempts: dead-letter what is left
+	pending atomic.Int64  // events queued or being delivered
+	closing chan struct{} // closed by Close: no more attempts, dead-letter what is left
+	closed  sync.Once
 }
 
 // New returns a Notifier, or nil when url is empty (disabled). timeout defaults
@@ -126,9 +128,10 @@ func NewWithOptions(url, secret string, o Options, log *slog.Logger) *Notifier {
 	}
 	n := &Notifier{
 		url: url, secret: []byte(secret), client: newClient(o.Timeout), log: log,
-		retries: o.Retries, backoff: o.Backoff, dlq: o.DeadLetter, sleep: time.Sleep, now: time.Now,
-		queue: make(chan job, o.QueueSize),
+		retries: o.Retries, backoff: o.Backoff, dlq: o.DeadLetter, now: time.Now,
+		queue: make(chan job, o.QueueSize), closing: make(chan struct{}),
 	}
+	n.sleep = n.pause
 	for range o.Workers {
 		go n.worker()
 	}
@@ -153,7 +156,7 @@ func (n *Notifier) Close(ctx context.Context) int {
 	if n == nil || n.wait(ctx) {
 		return 0
 	}
-	n.closing.Store(true)
+	n.closed.Do(func() { close(n.closing) })
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deadLetterGrace)
 	defer cancel()
 	n.wait(ctx)
@@ -205,11 +208,11 @@ func (n *Notifier) deliver(ev Event, body []byte) {
 	delay := n.backoff
 	lastErr := "shutting down"
 	for attempt := 0; attempt <= n.retries; attempt++ {
-		if attempt > 0 && !n.closing.Load() {
+		if attempt > 0 {
 			n.sleep(delay)
 			delay *= 2
 		}
-		if n.closing.Load() {
+		if n.isClosing() {
 			break
 		}
 		retryable, err := n.post(body, ev.Type)
@@ -225,6 +228,25 @@ func (n *Notifier) deliver(ev Event, body []byte) {
 		n.dlq.Fail(ev, body, lastErr)
 	}
 	n.log.Warn("webhook: giving up", "type", ev.Type, "attempts", n.retries+1, "err", lastErr)
+}
+
+// pause waits for d, or until Close gives up.
+func (n *Notifier) pause(d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-n.closing:
+	}
+}
+
+func (n *Notifier) isClosing() bool {
+	select {
+	case <-n.closing:
+		return true
+	default:
+		return false
+	}
 }
 
 // Sign returns the hex HMAC-SHA256 of "<timestamp>.<body>" under secret: the
