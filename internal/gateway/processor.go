@@ -44,7 +44,10 @@ type ProcessorOptions struct {
 	// p=reject policy. Off by default (evaluate-only; record in A-R).
 	EnforceDMARC  bool
 	StripOrigDKIM bool
-	Signer        *dkimutil.Signer // nil disables re-signing
+	// Signer re-signs inbound mail with the gateway's domain key, but only
+	// mail the gateway rewrote (which breaks the original DKIM) and whose
+	// header From passed the gateway's own DMARC evaluation. nil disables.
+	Signer *dkimutil.Signer
 	// ArcSealer, if set, seals the rewritten message with an ARC set so a
 	// downstream ARC-aware receiver can see the authentication the gateway
 	// observed despite the rewrite. nil disables it.
@@ -144,7 +147,8 @@ func (p *Processor) Process(ctx context.Context, env Envelope, raw []byte) ([]by
 		notice = "첨부파일 분리로 인해 원본 메일의 전자서명(S/MIME/PGP)이 제거되었습니다."
 		root.Header.Add("X-SecMail-Notice", "signature-removed")
 	}
-	return p.finish(ctx, log, env, queueID, root, res.Attachments, notice, auth, len(res.Attachments) > 0)
+	return p.finish(ctx, log, env, queueID, root, res.Attachments, notice, auth,
+		len(res.Attachments) > 0 || res.SignatureRemoved)
 }
 
 // quarantineWhole stores the original message as one attachment and relays
@@ -215,7 +219,13 @@ func (p *Processor) finish(ctx context.Context, log *slog.Logger, env Envelope, 
 			out = sealed
 		}
 	}
-	if p.opts.Signer != nil {
+	// Re-sign only when (a) we rewrote the message, so its original DKIM no
+	// longer verifies, and (b) our own DMARC evaluation of the header From
+	// passed. Anything else must not get d=<our domain>: a spoofed
+	// "From: ceo@<our domain>" that failed SPF/DKIM/DMARC (enforcement off)
+	// would otherwise pass DMARC downstream. Unmodified mail keeps its own
+	// signatures, and the ARC seal already covers our Authentication-Results.
+	if p.opts.Signer != nil && modified && auth.dmarcPass {
 		signed, err := p.opts.Signer.Sign(out)
 		if err != nil {
 			log.Error("dkim sign failed", "err", err)
@@ -235,7 +245,10 @@ func (p *Processor) finish(ctx context.Context, log *slog.Logger, env Envelope, 
 type authResult struct {
 	results      string
 	dmarcRejects bool
-	arcCV        string // cv for the ARC seal (none|pass|fail), "" when not validated
+	// dmarcPass: the gateway evaluated DMARC and every header From domain
+	// passed (gates DKIM re-signing).
+	dmarcPass bool
+	arcCV     string // cv for the ARC seal (none|pass|fail), "" when not validated
 }
 
 func (p *Processor) authenticate(ctx context.Context, env Envelope, raw []byte) authResult {
@@ -243,7 +256,7 @@ func (p *Processor) authenticate(ctx context.Context, env Envelope, raw []byte) 
 	var spf spfutil.Result
 	var spfOn bool
 	var dkim []dkimutil.Result
-	rejects := false
+	rejects, dmarcPass := false, false
 
 	if p.opts.VerifySPF && p.opts.SPF != nil {
 		spf = p.opts.SPF.CheckResult(ctx, env.RemoteAddr, env.Helo, env.MailFrom)
@@ -264,6 +277,7 @@ func (p *Processor) authenticate(ctx context.Context, env Envelope, raw []byte) 
 		// Enforce only an unambiguous fail under a reject policy, so a transient
 		// temperror or a quarantine policy never hard-bounces legitimate mail.
 		rejects = p.opts.EnforceDMARC && res.Verdict == "fail" && res.Policy == "reject"
+		dmarcPass = res.Verdict == "pass"
 	}
 
 	arcCV := ""
@@ -276,7 +290,7 @@ func (p *Processor) authenticate(ctx context.Context, env Envelope, raw []byte) 
 
 	joined := strings.Join(methods, "; ")
 	recordAuthMetrics(joined)
-	return authResult{results: joined, dmarcRejects: rejects, arcCV: arcCV}
+	return authResult{results: joined, dmarcRejects: rejects, dmarcPass: dmarcPass, arcCV: arcCV}
 }
 
 // headerFroms reads every From header field from a raw message (raw values,

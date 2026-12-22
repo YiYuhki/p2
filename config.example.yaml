@@ -51,7 +51,13 @@ rewrite:
 dkim:
   verify_inbound: true           # verify original signatures and record them in Authentication-Results
   strip_original: true           # rename broken original DKIM-Signature headers on rewritten mail
-  sign: true                     # re-sign rewritten mail with the gateway key
+  # Re-sign inbound mail with the gateway key ONLY when the gateway rewrote it
+  # (attachments quarantined / signature removed: the original DKIM breaks)
+  # AND the gateway's own DMARC evaluation of the header From passed (needs
+  # dmarc.verify_inbound with spf and/or dkim verify_inbound). Unmodified
+  # mail and mail whose DMARC did not pass (e.g. a spoofed own-domain From)
+  # are never signed, so d=<domain> is never lent to unauthenticated mail.
+  sign: true
   domain: example.com
   selector: secmail
   private_key_file: /etc/secmail/dkim.key   # generate with: secmail dkim-keygen

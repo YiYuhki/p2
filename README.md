@@ -41,7 +41,7 @@
 - **SPF** (`spf.verify_inbound`): 접속 IP를 MAIL FROM(널 반송경로는 HELO) 도메인의 SPF 레코드와 대조해 `spf=...`를 기록.
 - **DMARC** (`dmarc.verify_inbound`): From 헤더 도메인 기준으로 SPF·DKIM 정렬(relaxed/strict, 조직 도메인 폴백)을 평가해 `dmarc=...`를 기록. 평가만 하며 거부는 내부 서버 정책에 맡깁니다.
 - 세 결과는 하나의 `Authentication-Results`로 합쳐지고, **게이트웨이 authserv-id를 사칭한 인바운드 헤더는 제거**합니다(RFC 8601 §5). 결과는 `secmail_inbound_auth_total{method,result}` 메트릭으로도 노출.
-- 게이트웨이 키로 재서명 (relaxed/relaxed, RSA 또는 Ed25519). 키 생성: `secmail dkim-keygen -domain example.com -selector secmail`.
+- 게이트웨이 키로 재서명 (relaxed/relaxed, RSA 또는 Ed25519). 재서명은 게이트웨이가 메일을 **변경했고**(첨부 격리·서명 제거) 게이트웨이 자체 DMARC 평가가 **pass**인 경우에만 합니다(위조된 자사 도메인 From 등 미인증 메일에는 절대 서명하지 않음). 키 생성: `secmail dkim-keygen -domain example.com -selector secmail`.
 - 내부 메일 서버는 게이트웨이 IP와 게이트웨이 DKIM 서명, 그리고 `TrustedAuthservIDs`에 게이트웨이 hostname만 신뢰하도록 설정하세요.
 
 ### 3. 비동기 분석 연동 (`internal/service`, `internal/queue`)

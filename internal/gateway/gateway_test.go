@@ -194,22 +194,10 @@ func TestEndToEndAttachmentRewritten(t *testing.T) {
 	if !strings.Contains(parsed.Header.Get("X-SecMail-Original-DKIM-Signature"), "d=ext.org") {
 		t.Fatal("original DKIM signature should be preserved under a new name")
 	}
-	if n := len(parsed.Header.Values("DKIM-Signature")); n != 1 {
-		t.Fatalf("want only the gateway DKIM signature, got %d", n)
-	}
-
-	// Gateway DKIM signature must verify.
-	pubDER, _ := x509.MarshalPKIXPublicKey(h.pub)
-	vs, err := dkim.VerifyWithOptions(bytes.NewReader(got.data), &dkim.VerifyOptions{
-		LookupTXT: func(d string) ([]string, error) {
-			if d != "sel._domainkey.example.com" {
-				return nil, errors.New("unexpected lookup " + d)
-			}
-			return []string{"v=DKIM1; k=rsa; p=" + base64.StdEncoding.EncodeToString(pubDER)}, nil
-		},
-	})
-	if err != nil || len(vs) != 1 || vs[0].Err != nil {
-		t.Fatalf("gateway DKIM signature invalid: %v %+v", err, vs)
+	// No DMARC evaluation in this harness, so the rewritten mail is not
+	// re-signed with the gateway key (see TestInboundDKIMSigningGate).
+	if n := len(parsed.Header.Values("DKIM-Signature")); n != 0 {
+		t.Fatalf("unauthenticated mail must not get the gateway DKIM signature, got %d", n)
 	}
 
 	jobs := h.queue.Snapshot()
@@ -999,6 +987,101 @@ func TestRcptRefusedAfterFailedMail(t *testing.T) {
 	for _, cmd := range up.cmds {
 		if strings.HasPrefix(cmd, "RCPT") {
 			t.Fatalf("RCPT forwarded upstream without a transaction: %v", up.cmds)
+		}
+	}
+}
+
+// verifyGatewayDKIM returns the DKIM verifications of out against pub
+// published as sel._domainkey.example.com.
+func verifyGatewayDKIM(t *testing.T, out []byte, pub *rsa.PublicKey) []*dkim.Verification {
+	t.Helper()
+	pubDER, _ := x509.MarshalPKIXPublicKey(pub)
+	vs, err := dkim.VerifyWithOptions(bytes.NewReader(out), &dkim.VerifyOptions{
+		LookupTXT: func(d string) ([]string, error) {
+			if d != "sel._domainkey.example.com" {
+				return nil, errors.New("unexpected lookup " + d)
+			}
+			return []string{"v=DKIM1; k=rsa; p=" + base64.StdEncoding.EncodeToString(pubDER)}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return vs
+}
+
+type linkQ struct{}
+
+func (linkQ) Quarantine(_ context.Context, _ *model.Message, atts []*mimeproc.Extracted) ([]service.Link, error) {
+	out := make([]service.Link, len(atts))
+	for i, a := range atts {
+		out[i] = service.Link{AttachmentID: "id", Filename: a.Filename, Size: int64(len(a.Data)),
+			URL: "https://sec-mail.example.com/d/x", Status: model.StatusPending}
+	}
+	return out, nil
+}
+
+// HIGH (Rust parity): inbound mail used to be DKIM-signed with the gateway's
+// own domain key whenever a Signer was set, so a spoofed own-domain From
+// (SPF fail, no DKIM, DMARC fail, enforcement off) left with d=example.com
+// and passed DMARC downstream. Only rewritten mail whose own DMARC passed
+// is re-signed now.
+func TestInboundDKIMSigningGate(t *testing.T) {
+	res := spfResolver{txt: map[string][]string{
+		"ext.org":            {"v=spf1 ip4:203.0.113.0/24 -all"},
+		"_dmarc.ext.org":     {"v=DMARC1; p=reject"},
+		"example.com":        {"v=spf1 ip4:198.51.100.0/24 -all"},
+		"_dmarc.example.com": {"v=DMARC1; p=reject"},
+	}}
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	proc := NewProcessor(linkQ{}, ProcessorOptions{
+		Hostname: "gw.example.com", GatewayID: "test-gw", LinkTTL: time.Hour,
+		Rewrite: mimeproc.Options{KeepInlineImages: true}, StripOrigDKIM: true,
+		VerifySPF: true, VerifyDMARC: true, EnforceDMARC: false,
+		SPF: spfutil.New(res, 0), DMARC: dmarc.New(res, 0),
+		Signer: dkimutil.NewSigner("example.com", "sel", key),
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	env := Envelope{RcptTo: []string{"user@example.com"}, RemoteAddr: "203.0.113.9:2500", Helo: "mail.ext.org"}
+	withAtt := func(from string) string {
+		return strings.ReplaceAll(strings.Replace(mailWithAttachment, "From: sender@ext.org", "From: "+from, 1), "\n", "\r\n")
+	}
+	plain := func(from string) string {
+		return "From: " + from + "\r\nTo: user@example.com\r\nSubject: hi\r\n\r\nbody\r\n"
+	}
+	for _, tc := range []struct {
+		name, mailFrom, raw string
+		sign                bool
+	}{
+		// Spoofed own domain: SPF fail (IP not in example.com's SPF), no
+		// DKIM, DMARC fail, not enforced — rewritten, but must not be signed.
+		{"spoofed own-domain From, rewritten", "ceo@example.com", withAtt("ceo@example.com"), false},
+		{"spoofed own-domain From, unmodified", "ceo@example.com", plain("ceo@example.com"), false},
+		// Authenticated (SPF pass, aligned → DMARC pass) but unmodified.
+		{"authenticated, unmodified", "sender@ext.org", plain("sender@ext.org"), false},
+		// Authenticated and rewritten: re-signed, and the signature verifies.
+		{"authenticated, rewritten", "sender@ext.org", withAtt("sender@ext.org"), true},
+		// Rewritten, SPF pass for ext.org but From unaligned → DMARC fail.
+		{"unaligned From, rewritten", "sender@ext.org", withAtt("ceo@example.com"), false},
+	} {
+		env.MailFrom = tc.mailFrom
+		out, err := proc.Process(context.Background(), env, []byte(tc.raw))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		parsed, _ := mimeproc.Parse(out)
+		n := len(parsed.Header.Values("DKIM-Signature"))
+		if !tc.sign {
+			if n != 0 {
+				t.Errorf("%s: gateway DKIM signature added (%d)", tc.name, n)
+			}
+			continue
+		}
+		if n != 1 {
+			t.Fatalf("%s: want exactly the gateway signature, got %d", tc.name, n)
+		}
+		vs := verifyGatewayDKIM(t, out, &key.PublicKey)
+		if len(vs) != 1 || vs[0].Err != nil || vs[0].Domain != "example.com" {
+			t.Fatalf("%s: gateway DKIM signature invalid: %+v", tc.name, vs)
 		}
 	}
 }
