@@ -518,7 +518,11 @@ mod tests {
         let mut b = file("a.txt", b"one", b'0');
         b.extend(file("dir/", b"", b'5'));
         b.extend(file("link", b"", b'2'));
-        b.extend(file("x", format!("{} path={long}\n", 306 + 4).as_bytes(), b'x'));
+        b.extend(file(
+            "x",
+            format!("{} path={long}\n", 306 + 4).as_bytes(),
+            b'x',
+        ));
         b.extend(file("b", b"two", 0));
         b.extend(file("x", format!("{long}g\0").as_bytes(), b'L'));
         b.extend(file("c", b"three", b'0'));
@@ -549,21 +553,49 @@ mod tests {
             format!("{len} {k}={v}\n")
         };
         let pax = |recs: &[(&str, &str)], data: &[u8]| {
-            let recs: String = recs.iter().map(|(k, v)| rec(&format!("GNU.sparse.{k}"), v)).collect();
+            let recs: String = recs
+                .iter()
+                .map(|(k, v)| rec(&format!("GNU.sparse.{k}"), v))
+                .collect();
             [file("x", recs.as_bytes(), b'x'), file("s", data, b'0')].concat()
         };
         let mut data = b"2\n1000\n3\n4000\n2\n".to_vec();
         data.resize(BLOCK, 0);
         data.extend(b"abcde");
         for b in [
-            pax(&[("major", "1"), ("minor", "0"), ("name", "s"), ("realsize", "5000")], &data),
-            pax(&[("size", "5000"), ("numblocks", "2"), ("map", "1000,3,4000,2")], b"abcde"),
             pax(
-                &[("size", "5000"), ("numblocks", "2"), ("offset", "1000"), ("numbytes", "3"), ("offset", "4000"), ("numbytes", "2")],
+                &[
+                    ("major", "1"),
+                    ("minor", "0"),
+                    ("name", "s"),
+                    ("realsize", "5000"),
+                ],
+                &data,
+            ),
+            pax(
+                &[
+                    ("size", "5000"),
+                    ("numblocks", "2"),
+                    ("map", "1000,3,4000,2"),
+                ],
+                b"abcde",
+            ),
+            pax(
+                &[
+                    ("size", "5000"),
+                    ("numblocks", "2"),
+                    ("offset", "1000"),
+                    ("numbytes", "3"),
+                    ("offset", "4000"),
+                    ("numbytes", "2"),
+                ],
                 b"abcde",
             ),
         ] {
-            assert_eq!(list(&b), (vec![("s".to_string(), want.clone(), true)], true));
+            assert_eq!(
+                list(&b),
+                (vec![("s".to_string(), want.clone(), true)], true)
+            );
         }
         let mut old = header("s", 5, b'S', |h| {
             h[257..265].copy_from_slice(b"ustar  \0");

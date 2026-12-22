@@ -85,7 +85,12 @@ impl Converter {
         let dir = WorkDir::new()?;
         let input = dir.write("in.heic", data)?;
         let out = dir.path().join("out.png");
-        run(program, &[input.as_os_str(), out.as_os_str()], deadline, &|t| time("heif", t))?;
+        run(
+            program,
+            &[input.as_os_str(), out.as_os_str()],
+            deadline,
+            &|t| time("heif", t),
+        )?;
         let pictures = pictures_in(dir.path(), "out")?;
         if pictures.is_empty() {
             return Err(ToolError::Failed("no picture".into()));
@@ -107,7 +112,14 @@ impl Converter {
             text_cut: false,
             pages: Ok(Vec::new()),
         };
-        p.pages = self.render(data, with_text, deadline, time, &mut p.text, &mut p.text_cut);
+        p.pages = self.render(
+            data,
+            with_text,
+            deadline,
+            time,
+            &mut p.text,
+            &mut p.text_cut,
+        );
         p
     }
 
@@ -140,9 +152,18 @@ impl Converter {
             }
         }
         let out = dir.path().join("p");
-        let mut args = ["-scale-to", &scale, "-gray", "-png", "-f", "1", "-l", &pages]
-            .map(OsStr::new)
-            .to_vec();
+        let mut args = [
+            "-scale-to",
+            &scale,
+            "-gray",
+            "-png",
+            "-f",
+            "1",
+            "-l",
+            &pages,
+        ]
+        .map(OsStr::new)
+        .to_vec();
         args.extend([input.as_os_str(), out.as_os_str()]);
         run(program, &args, deadline, &time)?;
         pictures_in(dir.path(), "p")
@@ -157,7 +178,14 @@ fn run(
     time: &dyn Fn(Duration),
 ) -> Result<(Vec<u8>, bool), ToolError> {
     let start = std::time::Instant::now();
-    let o = run_tool(program, args, b"", MAX_TEXT, ToolLimits::default(), deadline);
+    let o = run_tool(
+        program,
+        args,
+        b"",
+        MAX_TEXT,
+        ToolLimits::default(),
+        deadline,
+    );
     time(start.elapsed());
     let o = o?;
     if !o.success {

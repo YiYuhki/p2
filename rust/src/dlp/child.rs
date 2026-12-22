@@ -94,7 +94,7 @@ const DIED: &str = "분석 프로세스 비정상 종료";
 const OUT_OF_MEMORY: &str = "분석 프로세스 메모리 한도 초과";
 const OUT_OF_CPU: &str = "분석 프로세스 CPU 시간 한도 초과";
 const OUT_OF_TIME: &str = "분석 프로세스 시간 한도 초과";
-const TOO_MUCH: &str = "분석 프로세스 출력 한도 초과";
+pub(super) const TOO_MUCH: &str = "분석 프로세스 출력 한도 초과";
 pub(super) const BAD_ANSWER: ChildError = ChildError::Failed("분석 프로세스 응답 오류");
 
 /// Asks a child to read one file; its data follows.
@@ -104,7 +104,7 @@ pub(super) struct Request {
     /// Address space (0: [`ParserLimits::memory_mb`]).
     pub memory_mb: u64,
     /// Seconds of CPU time.
-    cpu: u64,
+    pub cpu: u64,
     /// See [`pdf::Meter`].
     pub budget: i64,
     pub start: i64,
@@ -651,7 +651,11 @@ fn serve() {
         // What earlier files took is still mapped, and is used again.
         let now = memory_now().0;
         let most = (base + (req.memory_mb << 20)).max(now) + (SPARE_MB << 20);
-        set(Resource::As, most, base + ((MAX_MEMORY_MB + 2 * SPARE_MB) << 20));
+        set(
+            Resource::As,
+            most,
+            base + ((MAX_MEMORY_MB + 2 * SPARE_MB) << 20),
+        );
         let Ok(data) = read_frame(&mut r, frame::DATA) else {
             std::process::exit(2);
         };

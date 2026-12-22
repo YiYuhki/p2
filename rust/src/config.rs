@@ -384,8 +384,8 @@ pub struct Outbound {
 #[serde(default)]
 pub struct Dlp {
     pub scan_attachments: bool,
-    /// Longest one outbound message's DLP scan may take (default 60s; 0 =
-    /// the default). Past it the rest is unscanned and the message is
+    /// Longest one outbound message's DLP scan may take (0, the default:
+    /// 105s, what is safe in an SMTP session of 2 minutes). Past it the rest is unscanned and the message is
     /// treated as incomplete (strictest configured action).
     #[serde(deserialize_with = "dur::de_opt")]
     pub scan_timeout: Duration,
@@ -393,6 +393,17 @@ pub struct Dlp {
     /// memory (0: a quarter of the memory of the machine or container). What
     /// finds no room before `scan_timeout` counts as not inspected.
     pub scan_memory_mb: i64,
+    /// Child processes that read PDFs, OLE files and pictures (0: 4), the
+    /// megabytes of memory of each (0: by that of the machine), and their CPU
+    /// and waiting time for one file (0: 30s).
+    pub parser_processes: i64,
+    pub parser_memory_mb: i64,
+    #[serde(deserialize_with = "dur::de_opt")]
+    pub parser_timeout: Duration,
+    /// 7-Zip, for 7z, RAR, xz and Zstandard archives ("": looked for on PATH,
+    /// "none": none).
+    pub sevenzip_command: String,
+    pub ocr: DlpOcr,
     pub actions: DlpActions,
     pub notify_sender: bool,
     pub admins: Vec<String>,
@@ -417,6 +428,84 @@ pub struct Dlp {
     pub combine_min_pii: usize,
     /// Records of one PII type in one location that escalate (default 20).
     pub combine_bulk: usize,
+}
+
+/// Text recognition in pictures (Tesseract), and the programs that turn files
+/// into pictures. 0 or "" is the default.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct DlpOcr {
+    pub enabled: bool,
+    pub command: String,
+    pub languages: String,
+    /// Page segmentation mode.
+    pub psm: u32,
+    /// Pictures read per message, and the pixels of the smallest.
+    pub max_images: usize,
+    pub min_pixels: usize,
+    /// Per picture, and per message.
+    #[serde(deserialize_with = "dur::de_opt")]
+    pub timeout: Duration,
+    #[serde(deserialize_with = "dur::de_opt")]
+    pub total_timeout: Duration,
+    /// Pictures side by side per message.
+    pub concurrency: usize,
+    /// Programs of each kind for the whole server.
+    pub max_processes: usize,
+    /// "": looked for on PATH, "none": none (such files are uninspectable).
+    pub heif_command: String,
+    pub pdf_render_command: String,
+    pub pdf_text_command: String,
+    /// Pages rendered per PDF, and their long side in pixels.
+    pub pdf_max_pages: usize,
+    pub pdf_scale_to: usize,
+}
+
+impl Default for DlpOcr {
+    fn default() -> Self {
+        DlpOcr {
+            enabled: false,
+            command: "tesseract".into(),
+            languages: "kor+eng".into(),
+            psm: 4,
+            max_images: 20,
+            min_pixels: 150 * 60,
+            timeout: Duration::from_secs(20),
+            total_timeout: Duration::from_secs(60),
+            concurrency: 2,
+            max_processes: 4,
+            heif_command: String::new(),
+            pdf_render_command: String::new(),
+            pdf_text_command: String::new(),
+            pdf_max_pages: 10,
+            pdf_scale_to: 2400,
+        }
+    }
+}
+
+impl DlpOcr {
+    fn options(&self) -> crate::dlp::OcrOptions {
+        crate::dlp::OcrOptions {
+            enabled: self.enabled,
+            command: self.command.clone(),
+            languages: self.languages.clone(),
+            psm: self.psm,
+            max_images: self.max_images,
+            min_pixels: self.min_pixels,
+            max_pixels: 0,
+            timeout: self.timeout,
+            total_timeout: self.total_timeout,
+            concurrency: self.concurrency,
+            max_processes: self.max_processes,
+            convert: crate::dlp::ConverterOptions {
+                heif_command: self.heif_command.clone(),
+                pdf_render_command: self.pdf_render_command.clone(),
+                pdf_text_command: self.pdf_text_command.clone(),
+                scale_to: self.pdf_scale_to,
+                max_pages: self.pdf_max_pages,
+            },
+        }
+    }
 }
 
 /// A custom DLP detector (same keys as the Go `dlp.rules` entries).
@@ -462,6 +551,13 @@ impl Dlp {
             combine_pii: self.combine_pii.unwrap_or(true),
             combine_min_pii: self.combine_min_pii,
             combine_bulk: self.combine_bulk,
+            ocr: self.ocr.options(),
+            parsers: crate::dlp::ParserLimits {
+                processes: usize::try_from(self.parser_processes).unwrap_or(0),
+                memory_mb: u64::try_from(self.parser_memory_mb).unwrap_or(0),
+                timeout: self.parser_timeout,
+            },
+            sevenzip_command: self.sevenzip_command.clone(),
             ..Default::default()
         }
     }
@@ -760,6 +856,11 @@ impl Default for Dlp {
             scan_attachments: true,
             scan_timeout: crate::dlp::scan::DEFAULT_SCAN_TIMEOUT,
             scan_memory_mb: 0,
+            parser_processes: 4,
+            parser_memory_mb: 0,
+            parser_timeout: Duration::from_secs(30),
+            sevenzip_command: String::new(),
+            ocr: DlpOcr::default(),
             actions: DlpActions::default(),
             notify_sender: true,
             admins: vec![],
@@ -1437,6 +1538,8 @@ impl Config {
                 self.outbound.max_concurrent_per_sender,
             ),
             ("dlp.scan_memory_mb", self.dlp.scan_memory_mb),
+            ("dlp.parser_processes", self.dlp.parser_processes),
+            ("dlp.parser_memory_mb", self.dlp.parser_memory_mb),
         ] {
             if v < 0 {
                 errs.push(format!("{key} must not be negative"));
@@ -1848,12 +1951,38 @@ mod tests {
     }
 
     #[test]
-    fn unknown_keys_are_warned_not_fatal() {
+    fn dlp_tools_are_configured() {
         let cfg = load_str(&format!(
-            "{BASE}dlp:\n  sevenzip_command: 7z\n  ocr: {{enabled: true}}\nbogus_top: 1\n"
+            "{BASE}dlp:\n  parser_processes: 2\n  parser_memory_mb: 300\n  parser_timeout: 5s\n  sevenzip_command: none\n  ocr:\n    enabled: true\n    command: /opt/t\n    languages: eng\n    psm: 6\n    max_images: 3\n    min_pixels: 7\n    timeout: 2s\n    total_timeout: 9s\n    concurrency: 1\n    max_processes: 5\n    heif_command: none\n    pdf_render_command: /opt/r\n    pdf_text_command: /opt/x\n    pdf_max_pages: 4\n    pdf_scale_to: 900\n"
         ))
         .unwrap();
-        for k in ["dlp.sevenzip_command", "dlp.ocr", "bogus_top"] {
+        assert!(
+            !cfg.warnings.iter().any(|w| w.contains("dlp")),
+            "{:?}",
+            cfg.warnings
+        );
+        let o = cfg.dlp.scanner_options();
+        assert_eq!(
+            format!("{:?} {:?} {}", o.parsers, o.ocr, o.sevenzip_command),
+            "ParserLimits { processes: 2, memory_mb: 300, timeout: 5s } OcrOptions { enabled: true, \
+             command: \"/opt/t\", languages: \"eng\", psm: 6, max_images: 3, min_pixels: 7, \
+             max_pixels: 0, timeout: 2s, total_timeout: 9s, concurrency: 1, max_processes: 5, \
+             convert: ConverterOptions { heif_command: \"none\", pdf_render_command: \"/opt/r\", \
+             pdf_text_command: \"/opt/x\", scale_to: 900, max_pages: 4 } } none"
+        );
+        let d = load_str(BASE).unwrap().dlp.scanner_options();
+        let default = crate::dlp::OcrOptions::default();
+        assert_eq!(d.ocr.total_timeout, default.total_timeout);
+        assert_eq!((d.parsers.processes, d.parsers.timeout.as_secs()), (4, 30));
+    }
+
+    #[test]
+    fn unknown_keys_are_warned_not_fatal() {
+        let cfg = load_str(&format!(
+            "{BASE}dlp:\n  bogus: 7z\n  ocr: {{enabled: true, bogus: 1}}\nbogus_top: 1\n"
+        ))
+        .unwrap();
+        for k in ["dlp.bogus", "dlp.ocr.bogus", "bogus_top"] {
             assert!(
                 cfg.warnings.iter().any(|w| w.contains(k)),
                 "{k}: {:?}",
@@ -1928,7 +2057,7 @@ mod tests {
         // Defaults: combine on, attachments scanned.
         let d = Dlp::default().scanner_options();
         assert!(d.scan_attachments && d.combine_pii);
-        assert_eq!(d.scan_timeout, Duration::from_secs(60));
+        assert_eq!(d.scan_timeout, Duration::from_secs(105));
         // Bad rules are configuration errors.
         for bad in [
             "rules: [{id: r, pattern: '(', severity: high}]",
@@ -1982,6 +2111,8 @@ mod tests {
             ("webhook: {url: 'ftp://x'}", "webhook.url"),
             ("webhook: {url: 'http://u:p@x/'}", "webhook.url"),
             ("webhook: {url: 'http://x/', retries: -1}", "webhook.retries"),
+            ("smtp: {accepted_domains: [a.com]}\ndlp: {parser_processes: -1}", "dlp.parser_processes must not be negative"),
+            ("smtp: {accepted_domains: [a.com]}\ndlp: {parser_memory_mb: -1}", "dlp.parser_memory_mb must not be negative"),
             ("smtp: {accepted_domains: [a.com]}\ndlp: {scan_memory_mb: -1}", "dlp.scan_memory_mb must not be negative"),
             ("smtp: {accepted_domains: [a.com]}\noutbound: {max_concurrent_per_sender: -1}", "outbound.max_concurrent_per_sender must not be negative"),
             ("smtp: {accepted_domains: [a.com], max_inflight_bytes: 0}", "smtp.max_inflight_bytes must be positive"),

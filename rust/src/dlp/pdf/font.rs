@@ -17,7 +17,10 @@ fn glyph(name: &[u8]) -> Option<char> {
             let c = char::from_u32(u32::from_str_radix(code, 16).ok()?)?;
             Some((name.as_bytes(), c))
         };
-        include_str!("glyphs.txt").lines().filter_map(line).collect()
+        include_str!("glyphs.txt")
+            .lines()
+            .filter_map(line)
+            .collect()
     });
     names.get(name).copied()
 }
@@ -510,7 +513,7 @@ impl<'d> Font<'d> {
         let mut read = || {
             let m = CMap::read(map)?;
             *size = Some(m.size());
-            Ok(Some(m).filter(|m| !m.is_empty()))
+            Ok::<_, Fail>(Some(m).filter(|m| !m.is_empty()))
         };
         if self.codes == Codes::One {
             if map.kind() != Kind::Stream || enc.kind() == Kind::Name {
@@ -667,7 +670,7 @@ fn standard_widths(base: &[u8]) -> Option<Vec<f32>> {
         _ => return None,
     };
     let width = |w: &[u8]| {
-        let digit = |n, c: &u8| n << 4 | (*c as char).to_digit(16).unwrap_or(0);
+        let digit = |n: u32, c: &u8| n << 4 | (*c as char).to_digit(16).unwrap_or(0);
         w.iter().fold(0, digit) as f32 / 1000.0
     };
     Some(table.as_bytes().chunks_exact(3).map(width).collect())

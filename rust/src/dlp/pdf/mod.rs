@@ -8,6 +8,7 @@ mod image;
 mod object;
 mod text;
 
+pub(super) use image::MAX_IMAGES;
 use object::{Doc, Fail};
 
 /// What a file may still take, and what was reported about it.

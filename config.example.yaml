@@ -204,8 +204,6 @@ outbound:
 
 dlp:
   scan_attachments: true           # docx/xlsx/pptx, hwp/hwpx, pdf, zip/gzip/tar/7z/rar (nested), csv/txt, legacy doc/xls
-                                   # (Rust build: text files, zip (nested) and docx/xlsx/pptx/hwpx/odf; others -> uninspectable;
-                                   #  ocr / sevenzip_command / parser_* are Go-only and reported as ignored)
   # sevenzip_command: 7z           # 7z/rar/xz/zstd extraction (auto-detected on PATH; "none" disables)
   scan_memory_mb: 0                # decompressed attachments all scans together hold in memory; a scan without room
                                    # waits, and what it cannot read in time counts as not inspected

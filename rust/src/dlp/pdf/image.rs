@@ -182,7 +182,11 @@ fn decode(dict: &[u8], raw: &[u8], left: &mut i64) -> Option<Vec<u8>> {
     let mut filters = Vec::new();
     if let Some(c) = FILTER.captures(dict) {
         let list = c.get(1)?.as_bytes();
-        filters.extend(FILTER_NAME.captures_iter(list).filter_map(|c| Some(c.get(1)?.as_bytes())));
+        filters.extend(
+            FILTER_NAME
+                .captures_iter(list)
+                .filter_map(|c| Some(c.get(1)?.as_bytes())),
+        );
     }
     let mut data = std::borrow::Cow::Borrowed(raw);
     for (i, &f) in filters.iter().enumerate() {

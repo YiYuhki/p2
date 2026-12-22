@@ -206,7 +206,12 @@ impl Page<'_, '_> {
 }
 
 /// Decodes a page of a known size: a byte for each pixel, 0xff is white.
-pub(in crate::dlp) fn decode(b: &[u8], width: usize, height: usize, o: &Options) -> Option<Vec<u8>> {
+pub(in crate::dlp) fn decode(
+    b: &[u8],
+    width: usize,
+    height: usize,
+    o: &Options,
+) -> Option<Vec<u8>> {
     if width == 0 || width > MAX_WIDTH {
         return None;
     }
@@ -231,7 +236,8 @@ pub(in crate::dlp) fn decode(b: &[u8], width: usize, height: usize, o: &Options)
     for (y, row) in out.chunks_exact_mut(width).enumerate() {
         p.curr = row;
         p.row(y + 1 == height).ok()?;
-        p.prev = Some(std::mem::take(&mut p.curr));
+        let done: &mut [u8] = std::mem::take(&mut p.curr);
+        p.prev = Some(done);
     }
     p.finish().ok()?;
     Some(out)

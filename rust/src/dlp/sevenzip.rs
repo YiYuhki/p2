@@ -125,7 +125,7 @@ impl SevenZip {
         let start = std::time::Instant::now();
         let res = run_tool(program, &args, b"", 0, lim, &own);
         time(start.elapsed());
-        if res == Err(ToolError::Timeout) {
+        if matches!(res, Err(ToolError::Timeout)) {
             return Err(late());
         }
         // (An error may leave some files: they are read.)
@@ -335,17 +335,30 @@ mod tests {
         let head = "7-Zip\n\n--\nPath = a.7z\nType = 7z\n\n----------\n";
         let one = |b: &str| parse_listing(&format!("{head}{b}"));
         let ok = one("Path = a\nSize = 10\nFolder = -\nAttributes = A\nEncrypted = -\n\nPath = d\nFolder = +\nAttributes = D\nSize = 0\n\n");
-        assert_eq!(ok, Some(Listing { encrypted: false, files: 1, entries: 2, size: 10 }));
+        assert_eq!(
+            ok,
+            Some(Listing {
+                encrypted: false,
+                files: 1,
+                entries: 2,
+                size: 10
+            })
+        );
         assert!(one("Path = a\nEncrypted = +\n\n").unwrap().encrypted);
-        assert_eq!(one("Path = a\r\nSize = \r\n\r\nWarnings: 1\r\n").unwrap().entries, 1);
+        assert_eq!(
+            one("Path = a\r\nSize = \r\n\r\nWarnings: 1\r\n")
+                .unwrap()
+                .entries,
+            1
+        );
         for bad in [
-            "Path = a\nSize = 1\nSize = 2\n\n",             // a key repeats
-            "Path = a\nb\nSize = 1\n\n",                     // a line end in a name
-            "Path = a\nFolder = +\nAttributes = A\n\n",      // they disagree
+            "Path = a\nSize = 1\nSize = 2\n\n",         // a key repeats
+            "Path = a\nb\nSize = 1\n\n",                // a line end in a name
+            "Path = a\nFolder = +\nAttributes = A\n\n", // they disagree
             "Path = a\nSize = -5\n\n",
             "Path = a\nSize = 99999999999999999999\n\n",
             "Path = a\nFolder = x\n\n",
-            "Size = 1\n\n",                                  // no name
+            "Size = 1\n\n", // no name
             "Path = a\n\n----------\nPath = b\n\n",
         ] {
             assert_eq!(one(bad), None, "{bad:?}");

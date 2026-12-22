@@ -34,9 +34,7 @@ impl<'a> Bmp<'a> {
         let masks = [0xff_0000, 0xff00, 0xff, 0xff00_0000];
         let compression = le32(30)?;
         let plain = compression == 0
-            || compression == 3
-                && info > 40
-                && (0..4).all(|i| le32(54 + 4 * i) == Some(masks[i]));
+            || compression == 3 && info > 40 && (0..4).all(|i| le32(54 + 4 * i) == Some(masks[i]));
         if le16(26)? != 1 || !plain {
             return None;
         }
@@ -60,7 +58,10 @@ impl<'a> Bmp<'a> {
             top_down: h < 0,
             bits,
             alpha: bits == 32 && info > 40,
-            palette: palette.chunks_exact(4).map(|c| [c[2], c[1], c[0]]).collect(),
+            palette: palette
+                .chunks_exact(4)
+                .map(|c| [c[2], c[1], c[0]])
+                .collect(),
             data: &b[offset..],
         })
     }
@@ -76,7 +77,11 @@ impl<'a> Bmp<'a> {
             let y = if self.top_down { y } else { h - 1 - y };
             let line = &data[y * row..][..row];
             match self.bits {
-                24 => out.extend(line.chunks_exact(3).take(w).flat_map(|p| [p[2], p[1], p[0]])),
+                24 => out.extend(
+                    line.chunks_exact(3)
+                        .take(w)
+                        .flat_map(|p| [p[2], p[1], p[0]]),
+                ),
                 32 => out.extend(line.chunks_exact(4).take(w).flat_map(|p| {
                     let a = if self.alpha { p[3] } else { 0xff };
                     [p[2], p[1], p[0], a]

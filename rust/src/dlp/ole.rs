@@ -75,7 +75,10 @@ impl Chain {
 
 impl<'a> Ole<'a> {
     pub fn open(b: &'a [u8]) -> Res<Ole<'a>> {
-        let h = b.get(..512).filter(|h| h.starts_with(MAGIC)).ok_or(Damaged)?;
+        let h = b
+            .get(..512)
+            .filter(|h| h.starts_with(MAGIC))
+            .ok_or(Damaged)?;
         let sector = match (h[30], h[31]) {
             (9, 0) => 512,
             (12, 0) => 4096,
@@ -130,7 +133,9 @@ impl<'a> Ole<'a> {
 
     fn bytes(&self, at: u64, len: usize) -> Res<&'a [u8]> {
         let at = usize::try_from(at).map_err(|_| Damaged)?;
-        self.b.get(at..at.checked_add(len).ok_or(Damaged)?).ok_or(Damaged)
+        self.b
+            .get(at..at.checked_add(len).ok_or(Damaged)?)
+            .ok_or(Damaged)
     }
 
     /// Where a sector is. (The number after the last one is that of the
@@ -485,8 +490,23 @@ pub(crate) mod tests {
         for (at, v) in [(24, 0x3e), (26, 3), (28, 0xfffe), (30, 9u16), (32, 6)] {
             h[at..at + 2].copy_from_slice(&v.to_le_bytes());
         }
-        let words = [(44, n as u32), (48, dir_at), (56, 4096), (60, END_OF_CHAIN), (68, END_OF_CHAIN)];
-        let fats = (0..109).map(|i| (76 + 4 * i, if i < n { (fat_at + i) as u32 } else { NO_STREAM }));
+        let words = [
+            (44, n as u32),
+            (48, dir_at),
+            (56, 4096),
+            (60, END_OF_CHAIN),
+            (68, END_OF_CHAIN),
+        ];
+        let fats = (0..109).map(|i| {
+            (
+                76 + 4 * i,
+                if i < n {
+                    (fat_at + i) as u32
+                } else {
+                    NO_STREAM
+                },
+            )
+        });
         for (at, v) in words.into_iter().chain(fats) {
             h[at..at + 4].copy_from_slice(&v.to_le_bytes());
         }
@@ -510,11 +530,18 @@ pub(crate) mod tests {
     #[test]
     fn streams_in_directories() {
         let big = vec![7; 5000];
-        let b = ole_file(&[("\u{1}Ole10Native", Some(b"abc")), ("dir", None), ("x", Some(&big))], &|d| {
-            // x is in the directory.
-            d[128 * 2 + 72..][..4].fill(0xff);
-            d[128 * 2 + 76..][..4].copy_from_slice(&3u32.to_le_bytes());
-        });
+        let b = ole_file(
+            &[
+                ("\u{1}Ole10Native", Some(b"abc")),
+                ("dir", None),
+                ("x", Some(&big)),
+            ],
+            &|d| {
+                // x is in the directory.
+                d[128 * 2 + 72..][..4].fill(0xff);
+                d[128 * 2 + 76..][..4].copy_from_slice(&3u32.to_le_bytes());
+            },
+        );
         let got = list(&b).unwrap();
         let names: Vec<_> = got.iter().map(|(k, d)| (k.as_str(), d.len())).collect();
         assert_eq!(names, [("Ole10Native", 4096), ("dir/x", 5000)]);
@@ -530,21 +557,29 @@ pub(crate) mod tests {
     #[test]
     fn hwp_records_and_strings() {
         let mut rec = (0x43u32 | 0xfff << 20).to_le_bytes().to_vec();
-        let text: Vec<u8> = "\u{2}abcdefg가나\r9".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let text: Vec<u8> = "\u{2}abcdefg가나\r9"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
         rec.extend((text.len() as u32).to_le_bytes());
         rec.extend(&text);
         assert_eq!(hwp_text(&rec), " 가나\n9\n");
         rec.extend(0xfff0_0043u32.to_le_bytes());
         rec.extend(u32::MAX.to_le_bytes());
         assert_eq!(hwp_text(&rec), " 가나\n9\n");
-        let mut s: Vec<u8> = "가나다라x".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut s: Vec<u8> = "가나다라x"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
         s.extend(b"\0\0abcdef\x01abc");
         assert_eq!(strings(&s), "가나다라x\u{1f}abcdef");
     }
 
     #[test]
     fn package_objects() {
-        let mut b = b"\x20\0\0\0\x02\0label\0C:\\tmp\\a.txt\0\0\0\x03\0\x02\0\0\0a\0\x05\0\0\0hello..".to_vec();
+        let mut b =
+            b"\x20\0\0\0\x02\0label\0C:\\tmp\\a.txt\0\0\0\x03\0\x02\0\0\0a\0\x05\0\0\0hello.."
+                .to_vec();
         assert_eq!(package(&b), Some(("a.txt".into(), &b"hello"[..])));
         b.truncate(b.len() - 4);
         assert_eq!(package(&b), None);

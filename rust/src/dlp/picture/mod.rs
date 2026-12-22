@@ -96,7 +96,12 @@ pub(super) fn prepare(b: &[u8], max_pixels: usize) -> Result<Vec<u8>, String> {
     let gray = scale::to_gray(&src, w, h);
     drop(src);
     let gray = scale::improve(gray);
-    encode(&gray.pixels, gray.width, gray.height, png::ColorType::Grayscale)
+    encode(
+        &gray.pixels,
+        gray.width,
+        gray.height,
+        png::ColorType::Grayscale,
+    )
 }
 
 /// Writes 8-bit pixels as a PNG.
@@ -140,10 +145,9 @@ fn decode(b: &[u8], max_pixels: usize) -> Result<Raster, String> {
         _ => 4,
     };
     let len = match &r.pixels {
-        Pixels::Gray16(v)
-        | Pixels::Rgb16(v)
-        | Pixels::Rgba16(v)
-        | Pixels::Premultiplied16(v) => v.len(),
+        Pixels::Gray16(v) | Pixels::Rgb16(v) | Pixels::Rgba16(v) | Pixels::Premultiplied16(v) => {
+            v.len()
+        }
         Pixels::Gray8(v)
         | Pixels::Rgb8(v)
         | Pixels::Rgba8(v)
@@ -179,11 +183,17 @@ fn decode_png(b: &[u8]) -> Result<Raster, String> {
         png::ColorType::Rgba => Pixels::Rgba8(buf),
         png::ColorType::GrayscaleAlpha if wide => {
             let v = as16(buf);
-            Pixels::Rgba16(v.chunks_exact(2).flat_map(|c| [c[0], c[0], c[0], c[1]]).collect())
+            Pixels::Rgba16(
+                v.chunks_exact(2)
+                    .flat_map(|c| [c[0], c[0], c[0], c[1]])
+                    .collect(),
+            )
         }
-        png::ColorType::GrayscaleAlpha => {
-            Pixels::Rgba8(buf.chunks_exact(2).flat_map(|c| [c[0], c[0], c[0], c[1]]).collect())
-        }
+        png::ColorType::GrayscaleAlpha => Pixels::Rgba8(
+            buf.chunks_exact(2)
+                .flat_map(|c| [c[0], c[0], c[0], c[1]])
+                .collect(),
+        ),
         png::ColorType::Indexed => return Err("palette not applied".into()),
     };
     Ok(Raster {
@@ -242,7 +252,11 @@ fn decode_gif(b: &[u8]) -> Result<Raster, String> {
         let c = c.ok_or("invalid pixel value")?;
         Ok::<_, String>([c[0], c[1], c[2], 0xff])
     };
-    let px = frame.buffer.iter().map(colour).collect::<Result<Vec<_>, _>>()?;
+    let px = frame
+        .buffer
+        .iter()
+        .map(colour)
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Raster {
         width: frame.width.into(),
         height: frame.height.into(),

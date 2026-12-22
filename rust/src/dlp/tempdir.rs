@@ -203,7 +203,10 @@ mod tests {
             std::fs::write(&f, "x").unwrap();
             if old {
                 let then = SystemTime::now() - 2 * STALE;
-                File::open(tmp.join(name)).unwrap().set_modified(then).unwrap();
+                File::open(tmp.join(name))
+                    .unwrap()
+                    .set_modified(then)
+                    .unwrap();
             }
             tmp.join(name)
         };
@@ -215,7 +218,13 @@ mod tests {
         let foreign = mk("secmail-other", true, "in.pdf");
         std::os::unix::fs::symlink(&foreign, tmp.join("secmail-conv-4")).unwrap();
         assert_eq!(remove_stale_in(&tmp), 2);
-        for (dir, there) in [(&mine, true), (&dead, false), (&old, false), (&new, true), (&foreign, true)] {
+        for (dir, there) in [
+            (&mine, true),
+            (&dead, false),
+            (&old, false),
+            (&new, true),
+            (&foreign, true),
+        ] {
             assert_eq!(dir.exists(), there, "{dir:?}");
         }
         drop(lock);
@@ -232,7 +241,8 @@ mod tests {
         let sub = d.path().join("closed/in");
         std::fs::create_dir_all(&sub).unwrap();
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(sub.parent().unwrap(), std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(sub.parent().unwrap(), std::fs::Permissions::from_mode(0))
+            .unwrap();
         let path = d.path().to_path_buf();
         drop(d);
         assert!(!path.exists());

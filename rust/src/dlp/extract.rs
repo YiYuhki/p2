@@ -15,8 +15,16 @@
 
 use std::io::{Cursor, Read};
 
+use super::bunzip::Bunzip;
+use super::child::{frame, Answer, ChildError, Kind, Request, BAD_ANSWER, TOO_MUCH};
+use super::inflate::{Gzip, Inflate};
 use super::memory::{Hold, Lease, MemBudget};
+use super::ocr::{Image, ImageKind};
 use super::scan::{decode_entities, CELL, TABLE as TABLE_MARK, TEXT_EXTS};
+
+use super::sevenzip::{self, Refused};
+use super::untar::{Tar, TarData};
+use super::{ole, pdf, picture, Tools};
 
 /// Stands where a table or a worksheet starts or ends.
 const TABLE: &str = "\u{1D}";
@@ -182,65 +190,120 @@ impl TextSink for Collect {
     }
 }
 
-/// Extracts the text of a ZIP archive / ZIP-packaged document.
+/// Extracts the text of a file.
 pub fn extract(loc: &str, data: &[u8], lim: &Limits) -> Extracted {
     let mut budget = lim.message_budget(data.len() as u64);
     let mut c = Collect::default();
     let mem = MemBudget::new(u64::MAX).lease("");
-    let dl = Deadline::default();
-    let mut x = extract_budgeted(loc, data, lim, &mut budget, &dl, &mem, &mut c);
+    let cx = Context {
+        tools: &Tools::new(&Default::default()),
+        lim,
+        deadline: &Deadline::default(),
+        mem: &mem,
+    };
+    let (mut x, _) = inspect(&cx, loc, loc, data, &mut budget, &mut c);
     x.texts = c.done;
     x
 }
 
-/// [`extract`] drawing on a caller's inflate `budget` (shared by all the
-/// attachments of one message), which is reduced by what was inflated, and
-/// handing the text to `sink` as it is read. Stops (incomplete) once
-/// `deadline` has passed. The data it unpacks takes memory from `mem`.
-pub fn extract_budgeted(
+/// What the scan of a message gives to each of its files.
+#[derive(Clone, Copy)]
+pub(super) struct Context<'a> {
+    pub tools: &'a Tools,
+    pub lim: &'a Limits,
+    /// The scan stops (incomplete) once it has passed.
+    pub deadline: &'a Deadline,
+    /// Gives the memory for the data unpacked.
+    pub mem: &'a Lease,
+}
+
+/// The data is in a format [`inspect`] reads (not text).
+pub(super) fn is_container(d: &[u8]) -> bool {
+    is_zip(d)
+        || d.starts_with(ole::MAGIC)
+        || d.starts_with(b"%PDF")
+        || d.starts_with(b"\x1f\x8b")
+        || is_bzip2(d)
+        || is_tar(d)
+        || sevenzip::is_archive(d)
+}
+
+fn is_bzip2(d: &[u8]) -> bool {
+    d.len() > 4 && d.starts_with(b"BZh") && (b'1'..=b'9').contains(&d[3])
+}
+
+fn is_tar(d: &[u8]) -> bool {
+    d.len() >= 512 && &d[257..262] == b"ustar"
+}
+
+/// Reads the file `data` called `name`, handing its text to `sink` as it is
+/// read. Draws on the inflate `budget` of the message, which is reduced by what
+/// was inflated. Returns the pictures as well.
+pub(super) fn inspect<'a>(
+    cx: &Context<'a>,
     loc: &str,
+    name: &str,
     data: &[u8],
-    lim: &Limits,
     budget: &mut u64,
-    deadline: &Deadline,
-    mem: &Lease,
     sink: &mut dyn TextSink,
-) -> Extracted {
+) -> (Extracted, Vec<Image<'a>>) {
     let mut x = Extractor {
-        lim,
-        deadline,
-        mem,
+        tools: cx.tools,
+        lim: cx.lim,
+        deadline: cx.deadline,
+        mem: cx.mem,
         budget: *budget,
+        start: *budget,
+        size: data.len() as u64,
         archive_left: (data.len() as u64)
-            .saturating_mul(lim.max_ratio)
+            .saturating_mul(cx.lim.max_ratio)
             .max(ARCHIVE_RATIO_FLOOR),
         sink,
         out: Extracted::default(),
+        images: Vec::new(),
+        image_budget: MAX_IMAGE_INFLATE,
+        decoded: 0,
         unlisted: 0,
     };
-    x.zip(loc, data, 0);
+    x.file(loc, name, data, 0, true);
     if x.unlisted > 0 {
         let more = format!("{loc}: 그 밖의 검사 불가 항목 {}개", x.unlisted);
         x.out.problems.push(more);
     }
     *budget = x.budget;
-    x.out
+    (x.out, x.images)
 }
 
-struct Extractor<'a> {
+struct Extractor<'a, 's> {
+    tools: &'a Tools,
     lim: &'a Limits,
     deadline: &'a Deadline,
     /// Memory for what is unpacked.
     mem: &'a Lease,
-    /// Inflate budget left for the message.
+    /// Inflate budget left for the message, and what it was before this
+    /// attachment of `size` bytes.
     budget: u64,
+    start: u64,
+    size: u64,
     /// Inflate allowance left for this archive (its ratio cap).
     archive_left: u64,
-    sink: &'a mut dyn TextSink,
+    sink: &'s mut dyn TextSink,
     out: Extracted,
+    /// Pictures for text recognition, and PDFs to render.
+    images: Vec<Image<'a>>,
+    /// Bytes left to decompress for the pictures of PDFs, and how many of
+    /// them were decoded.
+    image_budget: i64,
+    decoded: usize,
     /// Problems past [`MAX_PROBLEMS`].
     unlisted: usize,
 }
+
+/// Bytes decompressed for the pictures of the PDFs of one attachment. Running
+/// out of it only leaves the other pictures unread.
+const MAX_IMAGE_INFLATE: i64 = 256 << 20;
+/// The largest stream of an OLE file that is read.
+const MAX_STREAM: u64 = 100 << 20;
 
 /// Problems listed for one attachment; the others are counted.
 const MAX_PROBLEMS: usize = 1000;
@@ -267,8 +330,93 @@ impl std::ops::Deref for Entry<'_> {
     }
 }
 
+/// A file that can be read more than once.
+trait Source {
+    fn open(&mut self) -> Result<Box<dyn Read + '_>, ReadErr>;
+    /// Its size, if known (it may be a lie).
+    fn size(&self) -> u64;
+    /// For an entry of a ZIP file, whose ratios are limited: its compressed
+    /// size.
+    fn compressed(&self) -> Option<u64> {
+        None
+    }
+    /// What there is before an error is read.
+    fn salvage(&self) -> bool {
+        false
+    }
+}
+
+struct ZipEntry<'z, 'd> {
+    za: &'z mut Archive<'d>,
+    i: usize,
+    size: u64,
+    compressed: u64,
+}
+
+impl<'z, 'd> ZipEntry<'z, 'd> {
+    fn new(za: &'z mut Archive<'d>, i: usize) -> Self {
+        let sizes = za.by_index_raw(i).map(|f| (f.size(), f.compressed_size()));
+        let (size, compressed) = sizes.unwrap_or_default();
+        ZipEntry {
+            za,
+            i,
+            size,
+            compressed,
+        }
+    }
+}
+
+impl Source for ZipEntry<'_, '_> {
+    fn open(&mut self) -> Result<Box<dyn Read + '_>, ReadErr> {
+        let f = self.za.by_index(self.i);
+        Ok(Box::new(f.map_err(|e| {
+            ReadErr::Broken(format!("압축 해제 실패 ({e})"))
+        })?))
+    }
+    fn size(&self) -> u64 {
+        self.size
+    }
+    fn compressed(&self) -> Option<u64> {
+        Some(self.compressed)
+    }
+}
+
+/// A compressed stream, opened by a function.
+struct Stream<'f, 'a>(&'f mut dyn FnMut() -> std::io::Result<Box<dyn Read + 'a>>);
+
+impl Source for Stream<'_, '_> {
+    fn open(&mut self) -> Result<Box<dyn Read + '_>, ReadErr> {
+        match (self.0)() {
+            Ok(r) => Ok(r),
+            Err(_) => Err(ReadErr::Broken("압축 해제 실패".into())),
+        }
+    }
+    fn size(&self) -> u64 {
+        0
+    }
+    fn salvage(&self) -> bool {
+        true
+    }
+}
+
+/// A file 7-Zip unpacked.
+struct OnDisk {
+    path: std::path::PathBuf,
+    size: u64,
+}
+
+impl Source for OnDisk {
+    fn open(&mut self) -> Result<Box<dyn Read + '_>, ReadErr> {
+        let f = std::fs::File::open(&self.path);
+        let f = f.map_err(|_| ReadErr::Broken("압축 해제 실패".into()))?;
+        Ok(Box::new(f))
+    }
+    fn size(&self) -> u64 {
+        self.size
+    }
+}
+
 type Archive<'d> = zip::ZipArchive<Cursor<&'d [u8]>>;
-type ArchiveEntry<'z, 'd> = zip::read::ZipFile<'z, Cursor<&'d [u8]>>;
 
 /// Entry name as a location label: control characters dropped, bounded.
 fn label(name: &str) -> String {
@@ -284,7 +432,7 @@ enum ReadErr {
     Limit(String),
 }
 
-impl<'a> Extractor<'a> {
+impl<'a> Extractor<'a, '_> {
     fn problem(&mut self, loc: &str, why: &str) {
         if self.out.problems.len() >= MAX_PROBLEMS {
             self.unlisted += 1;
@@ -322,12 +470,12 @@ impl<'a> Extractor<'a> {
         self.sink.end();
     }
 
-    /// Reads entry `i` within the message budget, the archive's ratio cap
-    /// and the entry's ratio cap.
-    fn read(&mut self, za: &mut Archive<'_>, i: usize) -> Result<Entry<'a>, ReadErr> {
-        let (f, allowed) = self.open(za, i)?;
-        let size = f.size();
-        let mut f = f.take(allowed + 1);
+    /// Reads a file whole, within the message budget and for one in a ZIP file
+    /// its ratio caps.
+    fn read(&mut self, src: &mut dyn Source) -> Result<Entry<'a>, ReadErr> {
+        let allowed = self.allowed(src.compressed())?;
+        let (size, salvage) = (src.size(), src.salvage());
+        let mut f = src.open()?.take(allowed + 1);
         let mut hold = self.memory(0)?;
         let mut data = Vec::new();
         // The declared size may lie: the caps are enforced on what inflates.
@@ -342,10 +490,12 @@ impl<'a> Extractor<'a> {
                 return Err(ReadErr::Limit(MEMORY_MSG.into()));
             }
             data.reserve_exact(more as usize);
-            let n = (&mut f)
-                .take(more)
-                .read_to_end(&mut data)
-                .map_err(|e| ReadErr::Broken(format!("압축 해제 실패 ({e})")))?;
+            let n = match (&mut f).take(more).read_to_end(&mut data) {
+                Err(_) if salvage && !data.is_empty() => break,
+                Err(_) if salvage => return Err(ReadErr::Broken("압축 해제 실패".into())),
+                Err(e) => return Err(ReadErr::Broken(format!("압축 해제 실패 ({e})"))),
+                Ok(n) => n,
+            };
             if (n as u64) < more {
                 break;
             }
@@ -353,7 +503,8 @@ impl<'a> Extractor<'a> {
                 return Err(ReadErr::Limit(DEADLINE_MSG.into()));
             }
         }
-        self.charge(data.len() as u64, allowed)?;
+        drop(f);
+        self.charge(data.len() as u64, allowed, src.compressed().is_some())?;
         Ok(Entry { data, _hold: hold })
     }
 
@@ -366,41 +517,46 @@ impl<'a> Extractor<'a> {
         })
     }
 
-    /// Entry `i`, and how many bytes may be inflated of it.
-    fn open<'z, 'd>(
-        &self,
-        za: &'z mut Archive<'d>,
-        i: usize,
-    ) -> Result<(ArchiveEntry<'z, 'd>, u64), ReadErr> {
+    /// How many bytes may be inflated of a file; `compressed` for an entry of a
+    /// ZIP file.
+    fn allowed(&self, compressed: Option<u64>) -> Result<u64, ReadErr> {
         if self.budget == 0 {
-            return Err(ReadErr::Limit(BUDGET_MSG.into()));
+            return Err(ReadErr::Limit(self.over_budget(1).into()));
         }
-        if self.archive_left == 0 {
+        if compressed.is_some() && self.archive_left == 0 {
             return Err(ReadErr::Limit(BOMB_MSG.into()));
         }
         if self.deadline.expired() {
             return Err(ReadErr::Limit(DEADLINE_MSG.into()));
         }
-        let f = za
-            .by_index(i)
-            .map_err(|e| ReadErr::Broken(format!("압축 해제 실패 ({e})")))?;
-        let entry = f
-            .compressed_size()
-            .saturating_mul(self.lim.max_ratio)
-            .max(RATIO_FLOOR);
-        Ok((f, entry.min(self.budget).min(self.archive_left)))
+        Ok(match compressed {
+            None => self.budget,
+            Some(n) => n
+                .saturating_mul(self.lim.max_ratio)
+                .max(RATIO_FLOOR)
+                .min(self.budget)
+                .min(self.archive_left),
+        })
+    }
+
+    /// How running out of the budget is reported, when `more` than is left
+    /// would be needed.
+    fn over_budget(&self, more: u64) -> &'static str {
+        let used = (self.start - self.budget).saturating_add(more);
+        pdf::over_budget(used as i64, self.size as i64)
     }
 
     /// Charges `n` inflated bytes of an entry that was allowed `allowed`.
-    fn charge(&mut self, n: u64, allowed: u64) -> Result<(), ReadErr> {
+    fn charge(&mut self, n: u64, allowed: u64, zipped: bool) -> Result<(), ReadErr> {
         if n > allowed {
-            if allowed == self.archive_left {
+            if zipped && allowed == self.archive_left {
                 self.archive_left = 0;
                 return Err(ReadErr::Limit(BOMB_MSG.into()));
             }
             if allowed == self.budget {
+                let why = self.over_budget(n - self.budget);
                 self.budget = 0;
-                return Err(ReadErr::Limit(BUDGET_MSG.into()));
+                return Err(ReadErr::Limit(why.into()));
             }
             // One entry inflating past RATIO_FLOOR and its own ratio:
             // bomb-like, the rest of it is not inspected.
@@ -409,33 +565,38 @@ impl<'a> Extractor<'a> {
             ));
         }
         self.budget -= n;
-        self.archive_left -= n;
+        if zipped {
+            self.archive_left -= n;
+        }
         Ok(())
     }
 
     /// Reads entry `i` piece by piece if it is a long plain text (UTF-8 or
     /// EUC-KR) that [`Self::file`] would read as such and nothing else; false
     /// if it is to be read whole.
-    fn stream(
-        &mut self,
-        za: &mut Archive<'_>,
-        i: usize,
-        loc: &str,
-        name: &str,
-    ) -> Result<bool, ReadErr> {
+    fn stream(&mut self, src: &mut dyn Source, loc: &str, name: &str) -> Result<bool, ReadErr> {
         if name.to_ascii_lowercase().ends_with("html")
             || matches!(ext_of(name).as_str(), "htm" | "xhtml")
         {
             return Ok(false);
         }
-        let (mut f, allowed) = self.open(za, i)?;
-        if f.size() < STREAM_MIN {
+        let (salvage, zipped) = (src.salvage(), src.compressed().is_some());
+        let allowed = self.allowed(src.compressed())?;
+        if !salvage && src.size() < STREAM_MIN {
             return Ok(false);
         }
+        let mut f = src.open()?;
         let mut head = vec![0; 64 << 10];
-        let n = read_full(&mut f, &mut head)?;
-        head.truncate(n);
-        if is_zip(&head)
+        let n = match read_full(&mut f, &mut head) {
+            Err(_) if salvage => return Ok(false),
+            n => n?,
+        };
+        if n < head.len() {
+            return Ok(false);
+        }
+        if is_container(&head)
+            || picture::magic(&head)
+            || picture::is_heif(&head)
             || super::scan::encrypted_payload(&head).is_some()
             || crate::mimeproc::looks_like_message(name, &head)
         {
@@ -451,7 +612,10 @@ impl<'a> Extractor<'a> {
         let (mut size, mut armor) = (0u64, Vec::new());
         let mut buf = vec![0; PIECE];
         loop {
-            let n = read_full(&mut f, &mut buf)?;
+            let n = match read_full(&mut f, &mut buf) {
+                Err(_) if salvage => return Ok(false),
+                n => n?,
+            };
             let b = &buf[..n];
             let last = n < buf.len();
             for d in [&mut utf8, &mut euc_kr] {
@@ -479,7 +643,10 @@ impl<'a> Extractor<'a> {
             }
         }
         drop(f);
-        self.charge(size, allowed)?;
+        if salvage && size < STREAM_MIN {
+            return Ok(false);
+        }
+        self.charge(size, allowed, zipped)?;
         // The readings of [`crate::mimeproc::decode_text_all`].
         let read = |encoding, skip, nuls| Reading {
             encoding,
@@ -510,15 +677,14 @@ impl<'a> Extractor<'a> {
             readings.push(read(plain, 0, Nuls::Before));
         }
         self.sink.begin(loc);
-        let done = self.stream_readings(za, i, &readings, &mut buf);
+        let done = self.stream_readings(src, &readings, &mut buf);
         self.sink.end();
         done.map(|()| true)
     }
 
     fn stream_readings(
         &mut self,
-        za: &mut Archive<'_>,
-        i: usize,
+        src: &mut dyn Source,
         readings: &[Reading],
         buf: &mut [u8],
     ) -> Result<(), ReadErr> {
@@ -527,9 +693,7 @@ impl<'a> Extractor<'a> {
                 self.sink.text("\n");
             }
             let mut d = Decoding::new(reading.encoding);
-            let mut f = za
-                .by_index(i)
-                .map_err(|e| ReadErr::Broken(format!("압축 해제 실패 ({e})")))?;
+            let mut f = src.open()?;
             read_full(&mut f, &mut buf[..reading.skip])?;
             loop {
                 let n = read_full(&mut f, buf)?;
@@ -598,19 +762,8 @@ impl<'a> Extractor<'a> {
                     .push(format!("{sub}: 암호가 설정된 압축파일"));
                 continue;
             }
-            let read = match self.stream(&mut za, i, &sub, &name) {
-                Ok(true) => continue,
-                Ok(false) => self.read(&mut za, i),
-                Err(e) => Err(e),
-            };
-            match read {
-                Ok(b) => self.file(&sub, &name, &b, depth + 1, true),
-                Err(e) => {
-                    self.read_failed(&sub, e);
-                    if self.exhausted() {
-                        return;
-                    }
-                }
+            if !self.member(&mut ZipEntry::new(&mut za, i), &sub, &name, depth) {
+                return;
             }
         }
         if n > self.lim.max_entries {
@@ -618,17 +771,40 @@ impl<'a> Extractor<'a> {
         }
     }
 
-    /// One archive member: a nested archive, a text file, or uninspectable.
+    /// A file of an archive; false when nothing more can be read.
+    fn member(&mut self, src: &mut dyn Source, loc: &str, name: &str, depth: usize) -> bool {
+        let read = match self.stream(src, loc, name) {
+            Ok(true) => return true,
+            Ok(false) => self.read(src),
+            Err(e) => Err(e),
+        };
+        match read {
+            Ok(b) => {
+                if !self.file(loc, name, &b, depth + 1, true) {
+                    self.problem(loc, NO_TEXT);
+                }
+            }
+            Err(e) => {
+                self.read_failed(loc, e);
+                return !self.exhausted();
+            }
+        }
+        true
+    }
+
+    /// One archive member: a nested archive, a text file, or uninspectable
+    /// (false: in no format that is read).
     /// A member that is a message is unpacked too, unless `unpack` is false
     /// (a message [`crate::mimeproc::parse`] has already unpacked: only its
     /// raw text is read).
-    fn file(&mut self, loc: &str, name: &str, data: &[u8], depth: usize, unpack: bool) {
-        if is_zip(data) {
-            return self.zip(loc, data, depth);
+    fn file(&mut self, loc: &str, name: &str, data: &[u8], depth: usize, unpack: bool) -> bool {
+        let known = self.binary(loc, name, data, depth);
+        if known {
+            return true;
         }
         if let Some(why) = super::scan::encrypted_payload(data) {
             self.out.encrypted.push(format!("{loc}: {why}"));
-            return;
+            return true;
         }
         if String::from_utf8_lossy(&data[..data.len().min(1 << 20)])
             .contains(super::scan::PGP_ARMOR)
@@ -646,7 +822,10 @@ impl<'a> Extractor<'a> {
         // The readings, what is joined of them and normalized, are copies.
         let _copies = match self.memory(4 * data.len()) {
             Ok(h) => h,
-            Err(e) => return self.read_failed(loc, e),
+            Err(e) => {
+                self.read_failed(loc, e);
+                return true;
+            }
         };
         // Every reading of the bytes (declared none: the heuristic and the
         // plain ones); an HTML file as the browser renders it and its source.
@@ -656,7 +835,494 @@ impl<'a> Extractor<'a> {
             other if is_msg || TEXT_EXTS.contains(&ext) => {
                 self.add_as(loc, &other.into_string(), html)
             }
-            _ => self.problem(loc, NO_TEXT),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Reads a file in a format other than text (false: it is none). A picture
+    /// with text after its header is both.
+    fn binary(&mut self, loc: &str, name: &str, data: &[u8], depth: usize) -> bool {
+        if is_zip(data) {
+            self.zip(loc, data, depth);
+        } else if data.starts_with(ole::MAGIC) {
+            self.ole(loc, data, depth);
+        } else if data.starts_with(b"%PDF") {
+            self.pdf(loc, data);
+        } else if data.starts_with(b"\x1f\x8b") {
+            self.gzip(loc, name, data, depth);
+        } else if is_bzip2(data) {
+            let inner = without_ext(name);
+            let mut open = || Ok(Box::new(Bunzip::new(data)) as Box<dyn Read>);
+            self.compressed(loc, inner, &mut Stream(&mut open), depth);
+        } else if is_tar(data) {
+            self.tar(loc, data, depth);
+        } else if sevenzip::is_archive(data) {
+            self.seven_zip(loc, name, data, depth);
+        } else if picture::is_picture(data) {
+            self.image(loc, data, ImageKind::Raster, "");
+            return !looks_like_text(name, data);
+        } else if picture::is_heif(data) {
+            self.image(loc, data, ImageKind::Heif, NO_HEIF);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Keeps a picture for text recognition, or a PDF to render.
+    fn image(&mut self, loc: &str, data: &[u8], kind: ImageKind, reason: &str) {
+        if kind == ImageKind::Raster && self.images.len() >= pdf::MAX_IMAGES {
+            return;
+        }
+        match self.memory(data.len()) {
+            Ok(hold) => self.images.push(Image {
+                location: loc.to_string(),
+                data: data.to_vec(),
+                kind,
+                reason: reason.to_string(),
+                hold: Some(hold),
+            }),
+            Err(e) => self.read_failed(loc, e),
+        }
+    }
+
+    fn too_deep(&mut self, loc: &str, depth: usize) -> bool {
+        let deep = depth >= self.lim.max_depth;
+        if deep {
+            self.limit(loc, DEPTH_MSG);
+        }
+        deep
+    }
+
+    fn gzip(&mut self, loc: &str, name: &str, data: &[u8], depth: usize) {
+        if self.too_deep(loc, depth) {
+            return;
+        }
+        let Ok((_, inner)) = Gzip::new(data) else {
+            return self.problem(loc, "손상된 gzip 파일");
+        };
+        let inner = if inner.is_empty() {
+            without_ext(name)
+        } else {
+            &inner
+        };
+        let mut open = || Ok(Box::new(Gzip::new(data)?.0) as Box<dyn Read>);
+        self.compressed(loc, inner, &mut Stream(&mut open), depth);
+    }
+
+    /// The file in a compressed stream.
+    fn compressed(&mut self, loc: &str, name: &str, src: &mut dyn Source, depth: usize) {
+        if self.too_deep(loc, depth) {
+            return;
+        }
+        let sub = format!("{loc} > {}", label(name));
+        if !name.to_ascii_lowercase().ends_with(".tar") {
+            self.member(src, &sub, name, depth);
+            return;
+        }
+        match self.read(src) {
+            Ok(b) => self.tar(&sub, &b, depth + 1),
+            Err(e) => self.read_failed(&sub, e),
+        }
+    }
+
+    fn tar(&mut self, loc: &str, data: &[u8], depth: usize) {
+        if self.too_deep(loc, depth) {
+            return;
+        }
+        let mut tar = Tar::new(data);
+        let mut files = 0;
+        loop {
+            if self.deadline.expired() {
+                return self.limit(loc, DEADLINE_MSG);
+            }
+            let f = match tar.next() {
+                Ok(Some(f)) => f,
+                Ok(None) => return,
+                Err(_) => return self.problem(loc, "손상된 tar 파일"),
+            };
+            if f.size == 0 {
+                continue;
+            }
+            files += 1;
+            if files > self.lim.max_entries {
+                return self.limit(loc, "압축파일 내 파일 수 한도 초과 (일부 미검사)");
+            }
+            let sub = format!("{loc} > {}", label(&f.name));
+            let name = f.name.trim_end_matches('/').rsplit('/').next();
+            let name = name.unwrap_or("").to_string();
+            let known = match f.data {
+                // As it is in the archive, which is in memory.
+                TarData::Plain(b) => {
+                    let n = b.len() as u64;
+                    let taken = self.allowed(None).and_then(|a| self.charge(n, a, false));
+                    if let Err(e) = taken {
+                        return self.read_failed(&sub, e);
+                    }
+                    self.file(&sub, &name, b, depth + 1, true)
+                }
+                TarData::Read(r) => {
+                    let mut once = Some(Box::new(r) as Box<dyn Read>);
+                    let gone = || std::io::Error::from(std::io::ErrorKind::NotFound);
+                    let mut open = || once.take().ok_or_else(gone);
+                    match self.read(&mut Stream(&mut open)) {
+                        Ok(b) => self.file(&sub, &name, &b, depth + 1, true),
+                        Err(e) => {
+                            self.read_failed(&sub, e);
+                            if self.exhausted() {
+                                return;
+                            }
+                            true
+                        }
+                    }
+                }
+            };
+            if !known {
+                self.problem(&sub, NO_TEXT);
+            }
+        }
+    }
+
+    /// An archive 7-Zip unpacks.
+    fn seven_zip(&mut self, loc: &str, name: &str, data: &[u8], depth: usize) {
+        let tools = self.tools;
+        if tools.seven_zip.program.is_some() && self.too_deep(loc, depth) {
+            return;
+        }
+        let max = sevenzip::Bounds {
+            files: self.lim.max_entries,
+            budget: self.budget,
+        };
+        let time = |t| tools.time("archive", t);
+        let unpacked = tools
+            .seven_zip
+            .unpack(name, data, &max, self.deadline, time)
+            .and_then(|u| Ok((u.files(&max)?, u)));
+        let (files, _dir) = match unpacked {
+            Ok(u) => u,
+            Err(e) => {
+                return match e {
+                    Refused::Problem(why) => self.problem(loc, why),
+                    Refused::Limit(why) => self.limit(loc, why),
+                    Refused::Encrypted => self.encrypted(loc, "암호가 설정된 압축파일"),
+                    Refused::Budget(n) => self.limit(loc, self.over_budget(n)),
+                    Refused::Deadline => {
+                        self.deadline.expired();
+                        self.limit(loc, "압축 해제 대기 취소 (검사 불가)")
+                    }
+                }
+            }
+        };
+        for (name, path) in files {
+            let sub = format!("{loc} > {}", label(&name));
+            let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+            let base = name.rsplit('/').next().unwrap_or(&name);
+            if !self.member(&mut OnDisk { path, size }, &sub, base, depth) {
+                return;
+            }
+        }
+    }
+
+    fn encrypted(&mut self, loc: &str, why: &str) {
+        if self.out.encrypted.len() < MAX_PROBLEMS {
+            self.out.encrypted.push(format!("{loc}: {why}"));
+        }
+    }
+
+    /// The request to a parser child to read a file of this attachment.
+    fn request(&self, kind: Kind) -> Request {
+        let o = &self.tools.ocr;
+        Request {
+            kind,
+            budget: self.budget as i64,
+            start: self.start as i64,
+            size: self.size as i64,
+            ocr: o.enabled,
+            max_decoded: o.max_images,
+            min_pixels: o.min_pixels,
+            image_budget: self.image_budget,
+            decoded: self.decoded,
+            images: self.images.len(),
+            max_stream: MAX_STREAM,
+            ..Default::default()
+        }
+    }
+
+    /// Takes over what a child used and reported. None if it failed, which is
+    /// reported.
+    fn answered(&mut self, loc: &str, res: Result<Answer, ChildError>) -> Option<Answer> {
+        let why = match res {
+            Ok(a) => {
+                self.budget = self.budget.min(a.budget.max(0) as u64);
+                self.image_budget = self.image_budget.min(a.image_budget);
+                self.decoded = self.decoded.max(a.decoded);
+                for why in &a.limits {
+                    self.limit(loc, why);
+                }
+                for why in a.problems.iter().chain(&a.error) {
+                    self.problem(loc, why);
+                }
+                return Some(a);
+            }
+            Err(ChildError::Failed(why)) => format!("{why} (검사 불가)"),
+            Err(ChildError::Deadline) => DEADLINE_MSG.into(),
+            // (There was no memory for its output.)
+            Err(ChildError::Stopped) => MEMORY_MSG.into(),
+        };
+        self.deadline.expired();
+        self.limit(loc, &why);
+        None
+    }
+
+    /// The text of a PDF as it is read by position, then with the values that
+    /// it splits joined, and its pictures.
+    fn pdf(&mut self, loc: &str, data: &[u8]) {
+        let Ok(mut held) = self.memory(0) else {
+            return self.limit(loc, MEMORY_MSG);
+        };
+        let mut pictures = self.image_budget.max(0) as u64 + data.len() as u64 + (64 << 20);
+        let most = 3 * self.budget + pictures + (64 << 20);
+        let (tools, mem, deadline) = (self.tools, self.mem, self.deadline);
+        let mut joined = String::new();
+        let req = self.request(Kind::Pdf);
+        let (images, sink) = (&mut self.images, &mut *self.sink);
+        let mut render: Option<(String, bool)> = None;
+        let text = |b| String::from_utf8(b).map_err(|_| BAD_ANSWER);
+        sink.begin(loc);
+        let start = std::time::Instant::now();
+        let mut frame = |kind, mut b: Vec<u8>| {
+            match kind {
+                frame::TEXT => sink.text(&super::scan::normalize_cells(&text(b)?)),
+                frame::JOINED => {
+                    let n = joined.len() + b.len();
+                    if n > joined.capacity() {
+                        let more = (n - joined.len()).max(joined.len()).max(64 << 10);
+                        // (Copied while it grows.)
+                        if !held.grow(2 * (joined.len() + more) as u64, deadline) {
+                            return Err(ChildError::Stopped);
+                        }
+                        joined.reserve_exact(more);
+                    }
+                    joined.push_str(&text(b)?);
+                }
+                frame::IMAGE if b.len() >= 4 => {
+                    let data = b.split_off(4);
+                    let number = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+                    let size = data.len() as u64;
+                    let left = pictures.checked_sub(size);
+                    pictures = left.ok_or(ChildError::Failed(TOO_MUCH))?;
+                    if images.len() < pdf::MAX_IMAGES {
+                        let hold = mem.hold(size, deadline).ok_or(ChildError::Stopped)?;
+                        images.push(Image {
+                            location: format!("{loc} > 이미지 {number}"),
+                            data,
+                            kind: ImageKind::Raster,
+                            reason: String::new(),
+                            hold: Some(hold),
+                        });
+                    }
+                }
+                frame::RENDER if !b.is_empty() => {
+                    let need_text = b.remove(0) != 0;
+                    match &mut render {
+                        Some((_, need)) => *need |= need_text,
+                        None => render = Some((text(b)?, need_text)),
+                    }
+                }
+                _ => return Err(BAD_ANSWER),
+            }
+            Ok(())
+        };
+        let res = tools.parsers.call(&req, data, most, deadline, &mut frame);
+        tools.time("parser_pdf", start.elapsed());
+        // (What a child that failed has read counts.)
+        if !joined.is_empty() {
+            sink.text("\n");
+            sink.text(&super::scan::normalize_cells(&joined));
+        }
+        sink.end();
+        drop(held);
+        if self.answered(loc, res).is_some() {
+            if let Some((why, need_text)) = render {
+                self.image(loc, data, ImageKind::Pdf { need_text }, &why);
+            }
+        }
+    }
+
+    /// A compound file: HWP 5, an old Office document, an encrypted new one, or
+    /// an embedded object.
+    fn ole(&mut self, loc: &str, data: &[u8], depth: usize) {
+        if let Err(e) = self.allowed(None) {
+            return self.read_failed(loc, e);
+        }
+        let req = self.request(Kind::Ole);
+        let (tools, mem, deadline) = (self.tools, self.mem, self.deadline);
+        let mut streams: Vec<(String, Vec<u8>, Hold<'_>)> = Vec::new();
+        let mut frame = |kind, mut b: Vec<u8>| {
+            let at = b
+                .iter()
+                .position(|&c| c == 0)
+                .filter(|_| kind == frame::STREAM);
+            let data = b.split_off(at.ok_or(BAD_ANSWER)? + 1);
+            b.pop();
+            let hold = mem.hold(data.len() as u64, deadline);
+            let hold = hold.ok_or(ChildError::Stopped)?;
+            let key = String::from_utf8(b).map_err(|_| BAD_ANSWER)?;
+            streams.push((key, data, hold));
+            Ok(())
+        };
+        let start = std::time::Instant::now();
+        let most = self.budget + (64 << 20);
+        let res = tools.parsers.call(&req, data, most, deadline, &mut frame);
+        tools.time("parser_ole", start.elapsed());
+        let Some(a) = self.answered(loc, res) else {
+            return;
+        };
+        if a.error.is_some() || a.over {
+            return;
+        }
+        // (Of two streams of the same name the last counts.)
+        let get = |key: &str| streams.iter().rev().find(|s| s.0 == key).map(|s| &s.1[..]);
+        if get("EncryptedPackage").is_some() {
+            return self.encrypted(loc, "암호가 설정된 문서");
+        }
+        if let Some(header) = get("FileHeader").filter(|h| ole::is_hwp(h)) {
+            return self.hwp(loc, header, &streams, depth);
+        }
+        // Files embedded in a stream are read like any file, and the runs of
+        // text pulled out of every other stream.
+        self.sink.begin(loc);
+        for (key, b, _) in &streams {
+            if self.deadline.expired() {
+                self.limit(loc, DEADLINE_MSG);
+                break;
+            }
+            if key.ends_with("Ole10Native") {
+                if let Some((name, inner)) = ole::package(b) {
+                    self.embedded(&format!("{loc} > {}", label(&name)), &name, inner, depth);
+                    continue;
+                }
+            }
+            if is_container(b) {
+                self.embedded(&format!("{loc} > {}", label(key)), key, b, depth);
+                continue;
+            }
+            match self.memory(2 * b.len()) {
+                Ok(_hold) => {
+                    let text = ole::strings(b) + "\n";
+                    self.sink.text(&super::scan::normalize_cells(&text));
+                }
+                Err(e) => {
+                    self.read_failed(loc, e);
+                    break;
+                }
+            }
+        }
+        self.sink.end();
+    }
+
+    /// A file embedded in a document.
+    fn embedded(&mut self, loc: &str, name: &str, b: &[u8], depth: usize) {
+        if self.too_deep(loc, depth) {
+            return;
+        }
+        if !b.is_empty() && !self.file(loc, name, b, depth + 1, true) {
+            self.problem(loc, NO_OBJECT);
+        }
+    }
+
+    /// The text of an HWP 5 document (BodyText/SectionN), and its pictures and
+    /// objects (BinData/...).
+    fn hwp(
+        &mut self,
+        loc: &str,
+        header: &[u8],
+        streams: &[(String, Vec<u8>, Hold<'_>)],
+        depth: usize,
+    ) {
+        let Some(h) = ole::Hwp::new(header) else {
+            return self.problem(loc, "손상된 HWP 문서");
+        };
+        if h.encrypted {
+            return self.encrypted(loc, "암호가 설정된 HWP 문서");
+        }
+        if h.distribution {
+            // The real text is encrypted in ViewText/, BodyText only holds a
+            // stub: scanning that would give a false "clean".
+            return self.problem(loc, "배포용(보호) HWP 문서 (검사 불가)");
+        }
+        let of = |prefix: &'static str| streams.iter().filter(move |s| s.0.starts_with(prefix));
+        self.sink.begin(loc);
+        let mut failed = None;
+        for (_, b, _) in of("BodyText/Section") {
+            let body = match self.hwp_stream(b, h.compressed) {
+                Ok(b) => b,
+                Err(ReadErr::Broken(_)) => {
+                    self.problem(loc, "HWP 본문 해제 실패");
+                    continue;
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            };
+            match self.memory(3 * body.len()) {
+                Ok(_hold) => {
+                    let text = ole::hwp_text(&body);
+                    self.sink.text(&super::scan::normalize_cells(&text));
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        self.sink.end();
+        if let Some(e) = failed {
+            return self.read_failed(loc, e);
+        }
+        for (key, b, _) in of("BinData/") {
+            let sub = format!("{loc} > {}", label(key));
+            match self.hwp_stream(b, h.compressed) {
+                Ok(d) => self.hwp_binary(&sub, key, &d, depth),
+                // (Not compressed after all.)
+                Err(ReadErr::Broken(_)) => self.hwp_binary(&sub, key, b, depth),
+                Err(e) => return self.read_failed(loc, e),
+            }
+        }
+    }
+
+    fn hwp_stream<'b>(
+        &mut self,
+        b: &'b [u8],
+        compressed: bool,
+    ) -> Result<std::borrow::Cow<'b, [u8]>, ReadErr> {
+        if !compressed {
+            return Ok(b.into());
+        }
+        let mut open = || Ok(Box::new(Inflate::new(b)) as Box<dyn Read>);
+        let b = self.read(&mut Stream(&mut open))?;
+        // (Its memory is held for the document already, about.)
+        Ok(b.data.into())
+    }
+
+    /// A picture or object of an HWP document. What is in no known format is
+    /// skipped (it may be a drawing).
+    fn hwp_binary(&mut self, loc: &str, name: &str, b: &[u8], depth: usize) {
+        if picture::is_picture(b) {
+            self.image(loc, b, ImageKind::Raster, "");
+        } else if b.get(4..).is_some_and(|b| b.starts_with(ole::MAGIC)) {
+            // An OLE object: a length, then the compound file.
+            self.embedded(loc, name, &b[4..], depth);
+        } else if is_container(b) {
+            self.embedded(loc, name, b, depth);
+        } else if looks_like_text("", b) {
+            self.add_as(
+                loc,
+                &crate::mimeproc::decode_text_all(b, None).into_string(),
+                false,
+            );
         }
     }
 
@@ -699,7 +1365,9 @@ impl<'a> Extractor<'a> {
             }
             let sub = format!("{loc} > 첨부 {}", label(&a.filename));
             let name = a.filename.rsplit(' ').next().unwrap_or("").to_string();
-            self.file(&sub, &name, &a.data, depth + 1, !a.expanded);
+            if !self.file(&sub, &name, &a.data, depth + 1, !a.expanded) {
+                self.problem(&sub, NO_TEXT);
+            }
         }
     }
 
@@ -716,7 +1384,7 @@ impl<'a> Extractor<'a> {
             if za.by_index_raw(i).ok()?.size() > MAX_MARKER {
                 return None;
             }
-            Some(self.read(za, i).ok()?.data)
+            Some(self.read(&mut ZipEntry::new(za, i)).ok()?.data)
         };
         if let Some(b) = marker("[Content_Types].xml") {
             let t = String::from_utf8_lossy(&b);
@@ -768,7 +1436,7 @@ impl<'a> Extractor<'a> {
                         .is_ok_and(|n| n.to_ascii_lowercase().ends_with("/sharedstrings.xml"))
             });
             if is_table {
-                table = Some((i, self.read(za, i)));
+                table = Some((i, self.read(&mut ZipEntry::new(za, i))));
                 break;
             }
         }
@@ -815,7 +1483,7 @@ impl<'a> Extractor<'a> {
             let sub = format!("{loc} > {}", label(&raw_name));
             let b = match table.take_if(|(t, _)| *t == i) {
                 Some((_, b)) => b,
-                None => self.read(za, i),
+                None => self.read(&mut ZipEntry::new(za, i)),
             };
             let b = match b {
                 Ok(b) => b,
@@ -828,7 +1496,8 @@ impl<'a> Extractor<'a> {
                 }
             };
             if xml {
-                let mut expand = Expansion::of(b.len() as u64, self.budget);
+                let mut expand =
+                    Expansion::of(b.len() as u64, self.budget, self.over_budget(self.budget));
                 let sink = &mut *self.sink;
                 let sheet = b.windows(9).any(|w| w == b"sheetData");
                 if sheet {
@@ -850,12 +1519,16 @@ impl<'a> Extractor<'a> {
                 if let Some(why) = expand.hit {
                     self.limit(loc, why);
                 }
+            } else if is_preview(&name) && (is_image(&b) || is_media(&b) || b.is_empty()) {
+                // A picture of what the document shows.
+            } else if picture::is_picture(&b) {
+                self.image(&sub, &b, ImageKind::Raster, "");
             } else if is_media_folder(&name) && (is_image(&b) || is_media(&b)) {
-                // Pictures and audio/video in the package's own media
-                // folders (identified by magic bytes, not by name): no OCR /
-                // speech-to-text in this build.
-            } else {
-                self.file(&sub, &raw_name, &b, depth + 1, true);
+                // Audio, video and vector pictures in the package's own media
+                // folders (identified by magic bytes, not by name) hold no
+                // text that is read.
+            } else if !self.file(&sub, &raw_name, &b, depth + 1, true) {
+                self.problem(&sub, NO_OBJECT);
             }
         }
         if n > self.lim.max_entries {
@@ -935,6 +1608,12 @@ fn count_of(data: &[u8], what: &[u8; 4]) -> usize {
     data.windows(4).filter(|w| w == what).count()
 }
 
+/// A file name without its extension.
+fn without_ext(name: &str) -> &str {
+    let base = name.rfind('/').map_or(0, |i| i + 1);
+    name[base..].rfind('.').map_or(name, |i| &name[..base + i])
+}
+
 /// The lower-case extension of a file name, or "".
 fn ext_of(name: &str) -> String {
     let name = name.to_ascii_lowercase();
@@ -943,14 +1622,15 @@ fn ext_of(name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// A file embedded in a document in no format that is read.
+const NO_OBJECT: &str = "검사할 수 없는 내장 개체";
+const NO_HEIF: &str = "HEIC/AVIF 이미지 (변환 도구 없음, 검사 불가)";
 /// A file of an archive in no format that is read.
 const NO_TEXT: &str = "텍스트로 해석할 수 없는 파일";
 /// No memory became free before the deadline.
 const MEMORY_MSG: &str = "검사 메모리 대기 시간 초과 (나머지 미검사)";
 /// Archives nested deeper than [`Limits::max_depth`].
-const DEPTH_MSG: &str = "압축 중첩 한도 초과 (나머지 미검사)";
-/// The message's inflate budget ran out.
-const BUDGET_MSG: &str = "메일 전체 압축 해제 한도 초과 (나머지 미검사)";
+const DEPTH_MSG: &str = "압축·문서 중첩 한도 초과 (검사 생략)";
 /// A sheet's text grew too far past its XML (see [`Expansion`]).
 const EXPANSION_MSG: &str = "시트 문자열 확장 한도 초과 (나머지 미검사)";
 /// An archive inflated past its ratio cap.
@@ -1056,6 +1736,28 @@ fn is_media(d: &[u8]) -> bool {
         || at(0, &[0, 0, 1, 0xba])
 }
 
+/// The (lowercased) part is a preview of the document or of an object in it.
+fn is_preview(lower_name: &str) -> bool {
+    [
+        "docprops/thumbnail",
+        "thumbnails/",
+        "preview/prvimage",
+        "objectreplacements/",
+    ]
+    .iter()
+    .any(|p| lower_name.starts_with(p))
+}
+
+/// Mostly printable bytes and no NULs in the first 8 KiB, or a name for text.
+fn looks_like_text(name: &str, b: &[u8]) -> bool {
+    if TEXT_EXTS.contains(&ext_of(name).as_str()) {
+        return true;
+    }
+    let b = &b[..b.len().min(8192)];
+    let printable = |c: &&u8| **c >= 0x20 || b"\n\r\t".contains(c);
+    !b.is_empty() && !b.contains(&0) && b.iter().filter(printable).count() * 100 / b.len() > 95
+}
+
 /// The (lowercased) part lives in a package's own media / picture folder:
 /// OOXML `*/media/` and the `docProps/thumbnail.*` preview, ODF
 /// `Pictures/`, `ObjectReplacements/`, `Thumbnails/`, HWPX `BinData/`,
@@ -1155,7 +1857,7 @@ impl Expansion {
     /// Small sheets may always grow by this much.
     const FLOOR: u64 = 1 << 20;
 
-    fn of(xml: u64, budget: u64) -> Self {
+    fn of(xml: u64, budget: u64, over_budget: &'static str) -> Self {
         let free = xml.max(Self::FLOOR);
         let cap = (xml * Self::RATIO).saturating_sub(free);
         Expansion {
@@ -1166,7 +1868,7 @@ impl Expansion {
             why: if cap <= budget {
                 EXPANSION_MSG
             } else {
-                BUDGET_MSG
+                over_budget
             },
         }
     }
@@ -1249,7 +1951,7 @@ fn shared_strings(b: &[u8], stop: &dyn Fn() -> bool) -> StringTable {
         !stop()
     };
     let mut out = XmlOut::new(&mut emit);
-    xml_text_shared(&mut out, b, None, &mut Expansion::of(0, 0));
+    xml_text_shared(&mut out, b, None, &mut Expansion::of(0, 0, ""));
     out.flush();
     table
 }

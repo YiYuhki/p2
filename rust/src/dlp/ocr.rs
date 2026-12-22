@@ -131,11 +131,12 @@ pub(super) enum ImageKind {
 #[derive(Debug)]
 pub(super) struct Image<'a> {
     pub location: String,
-    pub data: Cow<'a, [u8]>,
+    pub data: Vec<u8>,
     pub kind: ImageKind,
     /// Reported when it cannot be converted.
     pub reason: String,
-    /// Its memory.
+    /// Its memory, held until it was read.
+    #[allow(dead_code)]
     pub hold: Option<Hold<'a>>,
 }
 
@@ -262,7 +263,10 @@ pub(super) fn read_images<'a>(
         ));
         todo.truncate(o.max_images);
     }
-    let results: Vec<_> = todo.iter().map(|_| Mutex::new(Err(OcrError::Timeout))).collect();
+    let results: Vec<_> = todo
+        .iter()
+        .map(|_| Mutex::new(Err(OcrError::Timeout)))
+        .collect();
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..o.concurrency.min(todo.len()) {
@@ -312,12 +316,14 @@ fn convert<'a>(
     // The pictures of PDFs that are rendered page by page are redundant.
     let mut rendered = HashSet::new();
     if o.enabled && conv.pdf_render.is_some() {
-        let pdfs = images.iter().filter(|i| matches!(i.kind, ImageKind::Pdf { .. }));
+        let pdfs = images
+            .iter()
+            .filter(|i| matches!(i.kind, ImageKind::Pdf { .. }));
         rendered.extend(pdfs.map(|i| i.location.clone()));
     }
     let mut out = Vec::new();
     // Takes memory for converted pictures until the end of the scan.
-    let mut add = |out: &mut Vec<Image<'a>>, name: &dyn Fn(usize) -> String, files: Vec<Vec<u8>>| {
+    let add = |out: &mut Vec<Image<'a>>, name: &dyn Fn(usize) -> String, files: Vec<Vec<u8>>| {
         let size = files.iter().map(|f| f.len() as u64).sum();
         let Some(mut hold) = mem.hold(size, deadline).map(Some) else {
             return false;
@@ -325,7 +331,7 @@ fn convert<'a>(
         for (i, data) in files.into_iter().enumerate() {
             out.push(Image {
                 location: name(i),
-                data: data.into(),
+                data,
                 kind: ImageKind::Raster,
                 reason: String::new(),
                 hold: hold.take(),
@@ -362,7 +368,8 @@ fn convert<'a>(
                     }
                 };
                 if files.is_empty() || !add(&mut out, &name, files) {
-                    rep.uninspectable.push(format!("{loc}: HEIC/AVIF 변환 실패"));
+                    rep.uninspectable
+                        .push(format!("{loc}: HEIC/AVIF 변환 실패"));
                 }
             }
             ImageKind::Pdf { need_text } => {
@@ -390,15 +397,18 @@ fn convert<'a>(
                         drop(pages);
                         continue;
                     }
-                    Ok(pages) if add(&mut out, &name, pages) => None,
-                    Ok(_) => Some(String::new()),
+                    Ok(pages) => (!add(&mut out, &name, pages)).then(String::new),
                     Err(ToolError::Timeout) => Some(String::new()),
                     Err(ToolError::Failed(e)) => Some(e.to_lowercase()),
                 };
                 match failed {
                     Some(e) if p.text.is_empty() => {
                         let password = e.contains("password");
-                        let why = if password { "암호가 설정된 PDF" } else { &im.reason };
+                        let why = if password {
+                            "암호가 설정된 PDF"
+                        } else {
+                            &im.reason
+                        };
                         note_unreadable(rep, loc, why);
                     }
                     Some(_) => {}
@@ -443,7 +453,10 @@ pub(super) fn repair(s: &str) -> String {
         run.replace(['O', 'o'], "0").replace(['I', 'l', '|'], "1")
     });
     let s = DASH.replace_all(&s, "$1-$2");
-    s.split('\n').map(join_hangul).collect::<Vec<_>>().join("\n")
+    s.split('\n')
+        .map(join_hangul)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Joins three or more single syllables separated by single spaces ("주 민 등
@@ -484,7 +497,11 @@ mod tests {
             ("주 민 등 록 번 호", "주민등록번호"),
             ("그 사람 이 나", "그 사람 이 나"),
         ] {
-            let want = if s.ends_with(": 1") { "주민등록번 호: 1" } else { want };
+            let want = if s.ends_with(": 1") {
+                "주민등록번 호: 1"
+            } else {
+                want
+            };
             assert_eq!(repair(s), want, "{s}");
         }
     }
@@ -496,7 +513,10 @@ mod tests {
             languages: languages.into(),
             ..Default::default()
         };
-        assert!(o("no-such-program", "").check().unwrap_err().contains("not usable"));
+        assert!(o("no-such-program", "")
+            .check()
+            .unwrap_err()
+            .contains("not usable"));
         if find_program("tesseract").is_some() {
             let e = o("", "eng+xyz").check().unwrap_err();
             assert!(e.contains("\"xyz\" not installed"), "{e}");

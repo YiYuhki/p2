@@ -139,11 +139,18 @@ impl Drop for Group {
 }
 
 /// Starts `program` in a group of its own with pipes and nothing else of ours.
-pub(super) fn start(program: &Path, args: &[&OsStr], env: &[(&str, &str)]) -> std::io::Result<Group> {
+pub(super) fn start(
+    program: &Path,
+    args: &[&OsStr],
+    env: &[(&str, &str)],
+) -> std::io::Result<Group> {
     Command::new(program)
         .args(args)
         .env_clear()
-        .envs([("PATH", "/usr/local/bin:/usr/bin:/bin"), ("LC_ALL", "C.UTF-8")])
+        .envs([
+            ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            ("LC_ALL", "C.UTF-8"),
+        ])
         .env(CHILD_ENV, "1")
         .envs(env.iter().copied())
         .current_dir("/")
@@ -163,8 +170,14 @@ pub(super) fn unblock(fd: impl AsFd) -> std::io::Result<()> {
 }
 
 /// Waits until one of the pipes is ready, at most `time`.
-pub(super) fn wait_ready(fds: &[(BorrowedFd<'_>, PollFlags)], time: Duration) -> std::io::Result<()> {
-    let mut fds: Vec<_> = fds.iter().map(|&(fd, f)| PollFd::from_borrowed_fd(fd, f)).collect();
+pub(super) fn wait_ready(
+    fds: &[(BorrowedFd<'_>, PollFlags)],
+    time: Duration,
+) -> std::io::Result<()> {
+    let mut fds: Vec<_> = fds
+        .iter()
+        .map(|&(fd, f)| PollFd::from_borrowed_fd(fd, f))
+        .collect();
     // (Rounded up: a wait of 0 would be repeated.)
     let time = Timespec {
         tv_sec: time.as_secs().min(3600) as i64,
@@ -172,7 +185,7 @@ pub(super) fn wait_ready(fds: &[(BorrowedFd<'_>, PollFlags)], time: Duration) ->
     };
     match poll(&mut fds, Some(&time)) {
         Err(rustix::io::Errno::INTR) => Ok(()),
-        res => Ok(drop(res?)),
+        res => res.map(|_| ()).map_err(Into::into),
     }
 }
 
@@ -344,7 +357,12 @@ pub(super) fn find_tool(command: &str, names: &[&str], fall_back: bool) -> Optio
         "" => names.iter().find_map(|n| find_program(n)),
         c => {
             let own = find_program(c);
-            own.or_else(|| names.iter().filter(|_| fall_back).find_map(|n| find_program(n)))
+            own.or_else(|| {
+                names
+                    .iter()
+                    .filter(|_| fall_back)
+                    .find_map(|n| find_program(n))
+            })
         }
     }
 }
@@ -428,16 +446,28 @@ mod tests {
     fn tools_run_within_their_limits() {
         let o = sh("cat; echo no >&2; env | sort", b"hello\n", 1 << 20, 20_000).unwrap();
         let s = String::from_utf8(o.out).unwrap();
-        assert!(o.success && s.starts_with("hello\n") && o.err == b"no\n", "{s}");
+        assert!(
+            o.success && s.starts_with("hello\n") && o.err == b"no\n",
+            "{s}"
+        );
         assert!(!s.contains("HOME") && !s.contains(CHILD_ENV), "{s}");
         let input = vec![b'x'; 3 << 20];
         let o = sh("cat", &input, 2 << 20, 20_000).unwrap();
         assert!(o.success && o.overflow && o.out.len() == 2 << 20);
-        let o = sh("ulimit -v; ulimit -t; ulimit -f; ulimit -c", b"", 100, 20_000).unwrap();
+        let o = sh(
+            "ulimit -v; ulimit -t; ulimit -f; ulimit -c",
+            b"",
+            100,
+            20_000,
+        )
+        .unwrap();
         let s = String::from_utf8(o.out).unwrap();
         assert!(s.starts_with("204800\n1\n") && s.ends_with("\n0\n"), "{s}");
         assert!(!sh("exit 3", &input, 100, 20_000).unwrap().success);
-        assert!(!sh("while :; do :; done", b"", 100, 20_000).unwrap().success, "CPU time");
+        assert!(
+            !sh("while :; do :; done", b"", 100, 20_000).unwrap().success,
+            "CPU time"
+        );
     }
 
     #[test]
@@ -464,7 +494,9 @@ mod tests {
     fn slots_are_given_back() {
         let s = Slots::new(1);
         let a = s.take(&Deadline::default()).unwrap();
-        assert!(s.take(&Deadline::after(Duration::from_millis(20))).is_none());
+        assert!(s
+            .take(&Deadline::after(Duration::from_millis(20)))
+            .is_none());
         std::thread::scope(|t| {
             t.spawn(|| assert!(s.take(&Deadline::after(Duration::from_secs(20))).is_some()));
             std::thread::sleep(Duration::from_millis(20));

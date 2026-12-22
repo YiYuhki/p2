@@ -146,7 +146,7 @@ pub struct Options {
     pub limits: super::extract::Limits,
     /// Longest one message's [`Scanner::scan_message`] may take (zero: no
     /// limit). Past it the scan stops and the message is reported
-    /// incomplete (escalated to the strictest action). Default 60 s.
+    /// incomplete (escalated to the strictest action). Default 105 s.
     pub scan_timeout: std::time::Duration,
     /// Bytes of decompressed data all scans of this scanner together hold in
     /// memory (0: [`super::memory::default_scan_memory`]). A scan that finds
@@ -155,6 +155,14 @@ pub struct Options {
     pub combine_pii: bool,
     pub combine_min_pii: usize,
     pub combine_bulk: usize,
+    /// Text recognition and the programs for it.
+    pub ocr: super::OcrOptions,
+    /// The child processes that parse PDFs, OLE files and pictures.
+    pub parsers: super::ParserLimits,
+    /// 7-Zip: "" to look for it, "none" for none.
+    pub sevenzip_command: String,
+    /// Records how long programs and parsers ran, by "tool".
+    pub timer: Option<prometheus::HistogramVec>,
 }
 
 impl Default for Options {
@@ -170,12 +178,17 @@ impl Default for Options {
             combine_pii: false,
             combine_min_pii: 0,
             combine_bulk: 0,
+            ocr: Default::default(),
+            parsers: Default::default(),
+            sevenzip_command: String::new(),
+            timer: None,
         }
     }
 }
 
-/// Default [`Options::scan_timeout`].
-pub const DEFAULT_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Default [`Options::scan_timeout`]: an SMTP session has 2 minutes, less some
+/// for what follows the scan.
+pub const DEFAULT_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(105);
 
 pub struct Scanner {
     detectors: Vec<Detector>,
@@ -183,6 +196,8 @@ pub struct Scanner {
     rules: usize,
     opts: Options,
     memory: std::sync::Arc<super::memory::MemBudget>,
+    tools: super::Tools,
+    setup: super::Setup,
 }
 
 /// One detector's aggregated matches in one location.
@@ -459,12 +474,29 @@ impl Scanner {
             0 => super::memory::default_scan_memory(super::memory::system_memory()),
             n => n,
         };
+        let tools = super::Tools::new(&opts);
+        let setup = super::Setup {
+            system_memory_mb: super::memory::system_memory() >> 20,
+            scan_memory_mb: memory >> 20,
+            parsers: tools.parsers.lim,
+            heif: super::shown(&tools.converter.heif),
+            pdf_render: super::shown(&tools.converter.pdf_render),
+            pdf_text: super::shown(&tools.converter.pdf_text),
+            archive_7z: super::shown(&tools.seven_zip.program),
+        };
         Ok(Scanner {
             detectors: ds,
             rules,
             opts,
             memory: super::memory::MemBudget::new(memory),
+            tools,
+            setup,
         })
+    }
+
+    /// What it works with.
+    pub fn setup(&self) -> &super::Setup {
+        &self.setup
     }
 
     /// [`Options::scan_timeout`].
@@ -1112,10 +1144,11 @@ impl Scanner {
         let compressed: u64 = parsed
             .attachments
             .iter()
-            .filter(|a| super::extract::is_zip(&a.data))
+            .filter(|a| super::extract::is_container(&a.data))
             .map(|a| a.data.len() as u64)
             .sum();
         let mut inflate = self.opts.limits.message_budget(compressed);
+        let mut images = Vec::new();
         for att in &parsed.attachments {
             if !self.opts.scan_attachments || dl.expired() {
                 break;
@@ -1135,26 +1168,30 @@ impl Scanner {
                 // Armored PGP (.asc/.pgp text): encrypted, and scanned as text.
                 rep.encrypted.push(format!("{loc}: PGP 암호화 메시지"));
             }
-            if super::extract::is_zip(&att.data) {
-                // ZIP archives and OOXML documents (docx/xlsx/pptx, ...).
+            let binary = super::extract::is_container(&att.data)
+                || super::picture::is_picture(&att.data)
+                || super::picture::is_heif(&att.data);
+            if binary {
+                // Archives, documents and pictures.
                 let mut sink = ScanSink {
                     s: self,
                     deadline: &dl,
                     open: Vec::new(),
                     findings: &mut rep.findings,
                 };
-                let x = super::extract::extract_budgeted(
-                    &loc,
-                    &att.data,
-                    &self.opts.limits,
-                    &mut inflate,
-                    &dl,
-                    &mem,
-                    &mut sink,
-                );
+                let cx = super::extract::Context {
+                    tools: &self.tools,
+                    lim: &self.opts.limits,
+                    deadline: &dl,
+                    mem: &mem,
+                };
+                let name = att.filename.rsplit('/').next().unwrap_or("");
+                let (x, found) =
+                    super::extract::inspect(&cx, &loc, name, &att.data, &mut inflate, &mut sink);
                 rep.uninspectable.extend(x.problems);
                 rep.incomplete.extend(x.incomplete);
                 rep.encrypted.extend(x.encrypted);
+                images.extend(found);
                 continue;
             }
             let lname = att.filename.to_ascii_lowercase();
@@ -1188,9 +1225,19 @@ impl Scanner {
                 }
                 None => rep
                     .uninspectable
-                    .push(format!("{loc}: 텍스트로 해석할 수 없는 첨부")),
+                    .push(format!("{loc}: 검사할 수 없는 형식 ({})", att.content_type)),
             }
         }
+        super::ocr::read_images(
+            &self.tools,
+            images,
+            &mem,
+            &dl,
+            &mut rep,
+            &mut |rep: &mut Report, loc: &str, text: &str| {
+                rep.findings.extend(scan(loc, &normalize_text(text, false)));
+            },
+        );
         rep.uninspectable.extend(parsed.uninspectable);
         rep.encrypted.extend(parsed.encrypted);
         rep.incomplete.extend(parsed.incomplete);

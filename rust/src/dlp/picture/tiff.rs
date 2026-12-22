@@ -112,9 +112,9 @@ impl<'a> Tiff<'a> {
         for e in dir.chunks_exact(12) {
             let tag = int(&e[..2], big) as u16;
             match tag {
-                WIDTH | HEIGHT | BITS | COMPRESSION | PHOTOMETRIC | FILL_ORDER
-                | ROWS_PER_STRIP | T4_OPTIONS | T6_OPTIONS | PREDICTOR | TILE_WIDTH
-                | TILE_HEIGHT | EXTRA_SAMPLES => {
+                WIDTH | HEIGHT | BITS | COMPRESSION | PHOTOMETRIC | FILL_ORDER | ROWS_PER_STRIP
+                | T4_OPTIONS | T6_OPTIONS | PREDICTOR | TILE_WIDTH | TILE_HEIGHT
+                | EXTRA_SAMPLES => {
                     t.values.insert(tag, numbers(b, big, e, SMALL)?);
                 }
                 STRIP_OFFSETS | STRIP_SIZES | TILE_OFFSETS | TILE_SIZES => {
@@ -250,7 +250,11 @@ impl<'a> Tiff<'a> {
                     let line = line.get(..2 * cols)?;
                     for (o, s) in out16[at..][..cols].iter_mut().zip(line.chunks_exact(2)) {
                         let v = int(s, self.big) as u16;
-                        *o = if self.mode == Mode::GrayInverted { !v } else { v };
+                        *o = if self.mode == Mode::GrayInverted {
+                            !v
+                        } else {
+                            v
+                        };
                     }
                     continue;
                 }
@@ -263,7 +267,11 @@ impl<'a> Tiff<'a> {
                     } else {
                         line[c]
                     };
-                    *o = if self.mode == Mode::GrayInverted { !v } else { v };
+                    *o = if self.mode == Mode::GrayInverted {
+                        !v
+                    } else {
+                        v
+                    };
                 }
             }
         }
@@ -308,9 +316,8 @@ impl<'a> Tiff<'a> {
                 let white = self.first(PHOTOMETRIC) != 0;
                 for row in page.chunks_exact(w) {
                     let byte = |p: &[u8]| {
-                        let bit = |n, (i, &c): (usize, &u8)| {
-                            n | u8::from((c != 0) == white) << (7 - i)
-                        };
+                        let bit =
+                            |n, (i, &c): (usize, &u8)| n | u8::from((c != 0) == white) << (7 - i);
                         p.iter().enumerate().fold(0, bit)
                     };
                     out.extend(row.chunks(8).map(byte));
@@ -376,7 +383,11 @@ impl<'a> Tiff<'a> {
                     for x in (2 * samples..row).step_by(2) {
                         let v = |i: usize| int(&line[i..i + 2], self.big) as u16;
                         let v = v(x).wrapping_add(v(x - 2 * samples));
-                        let v = if self.big { v.to_be_bytes() } else { v.to_le_bytes() };
+                        let v = if self.big {
+                            v.to_be_bytes()
+                        } else {
+                            v.to_le_bytes()
+                        };
                         line[x..x + 2].copy_from_slice(&v);
                     }
                 }

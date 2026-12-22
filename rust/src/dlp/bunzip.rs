@@ -81,10 +81,7 @@ impl Tree {
             code = code << 1 | r.read(1) as u32;
             let i = code.wrapping_sub(self.first[l]);
             if code >= self.first[l] && i < self.count[l] {
-                return self
-                    .symbols
-                    .get((self.index[l] + i) as usize)
-                    .copied();
+                return self.symbols.get((self.index[l] + i) as usize).copied();
             }
         }
         None
@@ -224,7 +221,11 @@ impl<'a> Bunzip<'a> {
         for i in 0..16u32 {
             if ranges >> (15 - i) & 1 != 0 {
                 let bits = r.read(16);
-                mtf.extend((0..16u32).filter(|k| bits >> (15 - k) & 1 != 0).map(|k| (16 * i + k) as u8));
+                mtf.extend(
+                    (0..16u32)
+                        .filter(|k| bits >> (15 - k) & 1 != 0)
+                        .map(|k| (16 * i + k) as u8),
+                );
             }
         }
         if mtf.is_empty() {

@@ -110,7 +110,11 @@ fn jpeg_frame(b: &[u8]) -> Option<(usize, usize)> {
     for (i, c) in b[6..].chunks_exact(3).enumerate() {
         let (h, v) = (c[1] >> 4, c[1] & 15);
         let known = |x| matches!(x, 1 | 2 | 4);
-        if c[2] > 3 || !known(h) || !known(v) || b[6..].chunks_exact(3).take(i).any(|o| o[0] == c[0]) {
+        if c[2] > 3
+            || !known(h)
+            || !known(v)
+            || b[6..].chunks_exact(3).take(i).any(|o| o[0] == c[0])
+        {
             return None;
         }
         let ok = match (n, i) {

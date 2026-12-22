@@ -21,7 +21,10 @@ use super::font::Font;
 use super::object::{interpret, Doc, Fail, Kind, Ptr, Res, Value};
 use super::{Meter, Output};
 use crate::dlp::detectors::{builtin, valid_iban, Detector};
-use crate::dlp::scan::{card_spans, number_spans, CELL, JOINED};
+use crate::dlp::scan::{card_spans, number_spans, CELL};
+
+/// [`crate::dlp::scan::JOINED`].
+const JOINED: &str = "\u{1E}";
 
 /// What the positions of two consecutive strings put between them.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -498,10 +501,19 @@ fn plain_hyphens(s: String) -> String {
     }
     s.chars()
         .map(|c| match c {
-            '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}'
+            '\u{a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{202f}'
+            | '\u{205f}'
             | '\u{3000}' => ' ',
-            '\u{ad}' | '\u{2010}'..='\u{2015}' | '\u{2043}' | '\u{2212}' | '\u{fe58}'
-            | '\u{fe63}' | '\u{ff0d}' => '-',
+            '\u{ad}'
+            | '\u{2010}'..='\u{2015}'
+            | '\u{2043}'
+            | '\u{2212}'
+            | '\u{fe58}'
+            | '\u{fe63}'
+            | '\u{ff0d}' => '-',
             c => c,
         })
         .collect()

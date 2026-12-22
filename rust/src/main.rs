@@ -17,6 +17,8 @@ use secmail::processor::{AuthOptions, InboundProcessor, Options as ProcOptions};
 use secmail::smtpclient::Options as SmtpOptions;
 
 fn main() {
+    // The parsers of DLP run in children of this program.
+    secmail::dlp::run_child();
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("validate-config") {
         std::process::exit(match validate_config(&args[2..]) {
@@ -52,6 +54,42 @@ fn validate_config(args: &[String]) -> Result<(), String> {
     }
     println!("{path}: OK");
     Ok(())
+}
+
+/// The scanner of outgoing mail, and what it works with for the log.
+fn dlp_scanner(cfg: &Config, metrics: &Metrics) -> Result<Arc<secmail::dlp::Scanner>, String> {
+    let n = secmail::dlp::remove_stale_temp();
+    if n > 0 {
+        tracing::warn!(
+            directories = n,
+            "removed attachments a crashed process left in the temporary directory"
+        );
+    }
+    let mut opts = cfg.dlp.scanner_options();
+    if opts.ocr.enabled {
+        opts.ocr.check().map_err(|e| format!("dlp.ocr: {e}"))?;
+        let languages = &cfg.dlp.ocr.languages;
+        tracing::info!(engine = "tesseract", languages = %languages, "dlp OCR enabled");
+    }
+    opts.timer = Some(metrics.external_tool_seconds.clone());
+    let scanner = secmail::dlp::Scanner::new(opts).map_err(|e| format!("dlp: {e}"))?;
+    let s = scanner.setup();
+    tracing::info!(
+        system_memory_mb = s.system_memory_mb,
+        scan_memory_mb = s.scan_memory_mb,
+        parser_processes = s.parsers.processes,
+        parser_memory_mb = s.parsers.memory_mb,
+        parser_timeout = ?s.parsers.timeout,
+        "dlp limits"
+    );
+    tracing::info!(
+        heif = %s.heif,
+        pdf_render = %s.pdf_render,
+        pdf_text = %s.pdf_text,
+        archive_7z = %s.archive_7z,
+        "dlp converters"
+    );
+    Ok(Arc::new(scanner))
 }
 
 /// Normalizes a listen spec like ":2525" to a bindable address.
@@ -494,10 +532,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
     let mut outbound_task: Option<tokio::task::JoinHandle<std::io::Result<()>>> = None;
     let mut outbound_svc: Option<Arc<secmail::outbound::Service>> = None;
     if cfg.outbound.enabled {
-        let scanner = Arc::new(
-            secmail::dlp::Scanner::new(cfg.dlp.scanner_options())
-                .map_err(|e| format!("dlp: {e}"))?,
-        );
+        let scanner = dlp_scanner(&cfg, &metrics)?;
         let out_svc = Arc::new(
             secmail::outbound::Service::new(
                 scanner,
