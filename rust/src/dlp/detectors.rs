@@ -394,7 +394,7 @@ pub fn valid_card(v: &str) -> bool {
         // Amex.
         34 | 37 => n == 15,
         // Diners.
-        30 | 36 | 38 => n >= 14,
+        30 | 36 | 38 | 39 => n >= 14,
         // JCB, UnionPay, Discover.
         35 | 62 | 65 => n >= 16,
         _ => n >= 16 && (p4 == 6011 || (644..=649).contains(&p3)),

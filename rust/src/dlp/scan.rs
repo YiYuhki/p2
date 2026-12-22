@@ -1887,7 +1887,7 @@ fn is_separator_tolerant(id: &str) -> bool {
 pub const CELL: char = '\u{1F}';
 
 /// Card digit-group layouts: printed 4-4-4-4 (+3 for 19-digit numbers),
-/// Amex 4-6-5 (34/37), Diners 4-6-4 (30/36/38).
+/// Amex 4-6-5 (34/37), Diners 4-6-4 (30/36/38/39).
 const CARD_LAYOUTS: &[&[usize]] = &[&[4, 4, 4, 4, 3], &[4, 4, 4, 4], &[4, 6, 5], &[4, 6, 4]];
 
 /// Byte spans of card-number candidates in `s`: 13-19 contiguous digits, or
@@ -1958,7 +1958,7 @@ fn card_spans(s: &str) -> Vec<(usize, usize)> {
                 let prefix_ok = match l[..] {
                     [4, 6, 5] => d.starts_with("34") || d.starts_with("37"),
                     [4, 6, 4] => {
-                        matches!(&d[..2], "30" | "36" | "38")
+                        matches!(&d[..2], "30" | "36" | "38" | "39")
                     }
                     _ => true,
                 };

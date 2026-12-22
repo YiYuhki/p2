@@ -294,7 +294,7 @@ func validCard(v string) bool {
 		ok = n == 16
 	case p2 == 34 || p2 == 37:
 		ok = n == 15
-	case p2 == 36 || p2 == 38 || p2 == 30:
+	case p2 == 30 || p2 == 36 || p2 == 38 || p2 == 39:
 		ok = n >= 14
 	case p2 == 35 || p2 == 62 || p2 == 65 || p4 == 6011 || (p3 >= 644 && p3 <= 649):
 		ok = n >= 16
@@ -393,7 +393,7 @@ func cardsInRun(text string, gs [][2]int, emit func(int, int, bool)) {
 			switch {
 			case k == 3 && pat[2] == 5 && d[:2] != "34" && d[:2] != "37":
 				continue // 4-6-5 is Amex only
-			case k == 3 && pat[2] == 4 && d[:2] != "30" && d[:2] != "36" && d[:2] != "38":
+			case k == 3 && pat[2] == 4 && d[:2] != "30" && d[:2] != "36" && d[:2] != "38" && d[:2] != "39":
 				continue // 4-6-4 is Diners only
 			}
 			own := map[string]bool{}

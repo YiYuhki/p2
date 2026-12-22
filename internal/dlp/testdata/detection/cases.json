@@ -1769,5 +1769,23 @@
   "none": [
    "credit_card"
   ]
+ },
+ {
+  "name": "Diners 39, contiguous",
+  "kind": "body",
+  "head": "결제 카드 39123456789010\n",
+  "action": "hold",
+  "counts": {
+   "credit_card": 1
+  }
+ },
+ {
+  "name": "Diners 39, printed 4-6-4",
+  "kind": "body",
+  "head": "결제 카드 3912-345678-9010\n",
+  "action": "hold",
+  "counts": {
+   "credit_card": 1
+  }
  }
 ]
