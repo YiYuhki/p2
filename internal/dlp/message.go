@@ -98,12 +98,13 @@ func (x *extractor) message(loc string, data []byte, depth int, declared bool) {
 			return false
 		}
 		body := p.DecodeBody()
-		if !x.charge(loc, int64(len(body))) {
+		if !x.charge(loc, int64(len(body))) || !x.hold(loc, int64(len(body))) {
 			return false
 		}
+		defer x.drop(int64(len(body)))
 		mt, params := p.MediaType()
 		name := p.Filename()
-		sub := loc + " > " + name
+		sub := under(loc, name)
 		if name == "" {
 			sub = loc + " > 파트 " + strconv.Itoa(leaves)
 		}

@@ -92,6 +92,10 @@ type BackendOptions struct {
 	// default 8. Over a cap DATA is tempfailed so the sender retries later.
 	MaxConcurrentData      int
 	MaxConcurrentDataPerIP int
+	// MaxConcurrentDataPerSender caps it per envelope sender (0: no cap). A
+	// message over it waits for its turn before it takes one of the slots of
+	// MaxConcurrentData, and is tempfailed after dataSlotWait.
+	MaxConcurrentDataPerSender int
 }
 
 type Backend struct {
@@ -102,15 +106,26 @@ type Backend struct {
 	dataSem chan struct{}
 	ipMu    sync.Mutex
 	ipData  map[string]int
+
+	senderMu   sync.Mutex
+	senderData map[string]*senderSlots
+}
+
+// senderSlots are the processing slots of one envelope sender, kept while
+// users messages hold or wait for one.
+type senderSlots struct {
+	sem   chan struct{}
+	users int
 }
 
 const (
 	defaultMaxConcurrentData      = 32
 	defaultMaxConcurrentDataPerIP = 8
-	// dataSlotWait is how long a message waits for a free global processing
-	// slot before DATA is tempfailed.
-	dataSlotWait = 30 * time.Second
 )
+
+// dataSlotWait is how long a message waits for a free processing slot before
+// DATA is tempfailed. (Tests lower it.)
+var dataSlotWait = 30 * time.Second
 
 func NewBackend(proc MessageProcessor, opts BackendOptions, log *slog.Logger) *Backend {
 	if opts.Name == "" {
@@ -123,15 +138,58 @@ func NewBackend(proc MessageProcessor, opts BackendOptions, log *slog.Logger) *B
 		opts.MaxConcurrentDataPerIP = defaultMaxConcurrentDataPerIP
 	}
 	return &Backend{proc: proc, opts: opts, log: log.With("direction", opts.Name),
-		dataSem: make(chan struct{}, opts.MaxConcurrentData), ipData: map[string]int{}}
+		dataSem: make(chan struct{}, opts.MaxConcurrentData), ipData: map[string]int{},
+		senderData: map[string]*senderSlots{}}
 }
 
 var errBusy = &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 3, 2},
 	Message: "Too many messages in progress, please retry later"}
 
-// acquireData reserves a processing slot for one message from client key ip.
-// It returns a release func, or errBusy when a cap is reached.
-func (b *Backend) acquireData(ip string) (func(), error) {
+// senderKey is the mailbox an envelope sender stands for: a tag
+// ("user+tag@") does not make another one.
+func senderKey(from string) string {
+	from = strings.ToLower(from)
+	at := strings.LastIndexByte(from, '@')
+	if plus := strings.IndexByte(from, '+'); plus > 0 && plus < at {
+		return from[:plus] + from[at:]
+	}
+	return from
+}
+
+// acquireSender waits for one of the slots of sender until timeout; nil when
+// there is none.
+func (b *Backend) acquireSender(sender string, timeout <-chan time.Time) func() {
+	if b.opts.MaxConcurrentDataPerSender <= 0 {
+		return func() {}
+	}
+	key := senderKey(sender)
+	b.senderMu.Lock()
+	s := b.senderData[key]
+	if s == nil {
+		s = &senderSlots{sem: make(chan struct{}, b.opts.MaxConcurrentDataPerSender)}
+		b.senderData[key] = s
+	}
+	s.users++
+	b.senderMu.Unlock()
+	leave := func() {
+		b.senderMu.Lock()
+		if s.users--; s.users == 0 {
+			delete(b.senderData, key)
+		}
+		b.senderMu.Unlock()
+	}
+	select {
+	case s.sem <- struct{}{}:
+		return func() { <-s.sem; leave() }
+	case <-timeout:
+		leave()
+		return nil
+	}
+}
+
+// acquireData reserves a processing slot for one message of sender from client
+// key ip. It returns a release func, or errBusy when a cap is reached.
+func (b *Backend) acquireData(ip, sender string) (func(), error) {
 	b.ipMu.Lock()
 	if b.ipData[ip] >= b.opts.MaxConcurrentDataPerIP {
 		b.ipMu.Unlock()
@@ -148,10 +206,16 @@ func (b *Backend) acquireData(ip string) (func(), error) {
 	}
 	t := time.NewTimer(dataSlotWait)
 	defer t.Stop()
+	releaseSender := b.acquireSender(sender, t.C)
+	if releaseSender == nil {
+		releaseIP()
+		return nil, errBusy
+	}
 	select {
 	case b.dataSem <- struct{}{}:
-		return func() { <-b.dataSem; releaseIP() }, nil
+		return func() { <-b.dataSem; releaseSender(); releaseIP() }, nil
 	case <-t.C:
+		releaseSender()
 		releaseIP()
 		return nil, errBusy
 	}
@@ -459,9 +523,9 @@ func (s *session) data(r io.Reader) error {
 		_, env.TLS = s.conn.TLSConnectionState()
 	}
 
-	release, err := s.b.acquireData(clientKeyString(s.remote))
+	release, err := s.b.acquireData(clientKeyString(s.remote), s.from)
 	if err != nil {
-		s.b.log.Warn("data processing limit reached", "remote", s.remote)
+		s.b.log.Warn("data processing limit reached", "remote", s.remote, "from", s.from)
 		s.abortUpstream()
 		s.resetState()
 		return err

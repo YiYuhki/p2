@@ -3,6 +3,7 @@ package dlp
 import (
 	"bufio"
 	"cmp"
+	"container/heap"
 	"math"
 	"slices"
 	"strings"
@@ -719,6 +720,8 @@ func (p *pdfPlace) advance(raw, text string, runes int) {
 // pdfFont is a font with its encoding and glyph widths.
 type pdfFont struct {
 	f        *pdf.Font
+	cost     int          // steps the parser's encoder takes per byte; 0: a few
+	bytes    *[256]string // what it makes of each byte, where that is all there is to it
 	loaded   bool
 	uni      *pdfCMap          // /ToUnicode, when decode uses it
 	named    *[256]bool        // the codes uni decides; nil: all
@@ -925,23 +928,35 @@ func standardWidths(base string) []float32 {
 
 // ---- character codes ----
 
+// pdfDecodeStep is the number of codes decoded between two checks.
+const pdfDecodeStep = 1 << 10
+
 // decode maps the character codes of raw to text. The parser's encoders are
 // used where they apply; they do not read the /ToUnicode map of a font
 // whose encoding only holds made-up glyph names (Ghostscript's Type 3
 // fonts), miscount its ranges past the low byte, and leave the Korean
-// predefined CMaps undecoded.
-func (f *pdfFont) decode(raw string) string {
-	if f.uni == nil && f.legacy == nil {
-		return f.f.Encoder().Decode(raw)
-	}
+// predefined CMaps undecoded. more is asked on the way whether to go on, with
+// the length of the text so far.
+func (f *pdfFont) decode(raw string, more func(n int) bool) string {
 	if f.legacy != nil {
 		if s, err := f.legacy.NewDecoder().String(raw); err == nil {
 			return s
 		}
 		return raw
 	}
+	if f.uni == nil && f.bytes == nil {
+		return f.f.Encoder().Decode(raw)
+	}
 	var sb strings.Builder
-	for len(raw) > 0 {
+	for i := 1; len(raw) > 0; i++ {
+		if i%pdfDecodeStep == 0 && !more(sb.Len()) {
+			break
+		}
+		if f.uni == nil {
+			sb.WriteString(f.byByte(raw[0]))
+			raw = raw[1:]
+			continue
+		}
 		n := f.uni.codeLen(raw)
 		if f.codes == 1 {
 			n = 1
@@ -949,7 +964,7 @@ func (f *pdfFont) decode(raw string) string {
 		s, ok := f.uni.lookup(raw[:n])
 		switch {
 		case f.named != nil && !f.named[raw[0]]:
-			sb.WriteString(f.f.Encoder().Decode(raw[:1]))
+			sb.WriteString(f.byByte(raw[0]))
 		case ok:
 			sb.WriteString(s)
 		case n == 1 && raw[0] >= ' ' && raw[0] < 0x7f:
@@ -962,10 +977,36 @@ func (f *pdfFont) decode(raw string) string {
 	return sb.String()
 }
 
+// byByte is what the parser's encoder makes of the byte c. For a font with
+// /Differences it goes through all of them.
+func (f *pdfFont) byByte(c byte) string {
+	if f.bytes == nil {
+		return f.f.Encoder().Decode(string([]byte{c}))
+	}
+	if f.bytes[c] == "" {
+		f.bytes[c] = f.f.Encoder().Decode(string([]byte{c}))
+	}
+	return f.bytes[c]
+}
+
 // loadEncoding decides how decode reads the font's codes.
 func (f *pdfFont) loadEncoding(v pdf.Value) {
 	enc := v.Key("Encoding")
 	tu := v.Key("ToUnicode")
+	if enc.Kind() == pdf.Dict {
+		f.bytes = &[256]string{}
+	}
+	var m *pdfCMap
+	defer func() {
+		// The parser reads the map itself for these encodings, and looks
+		// through all of it for every code.
+		if f.uni == nil && f.legacy == nil && tu.Kind() == pdf.Stream && (enc.IsNull() || enc.Name() == "Identity-H") {
+			if m == nil {
+				m = readPDFCMap(tu)
+			}
+			f.cost = 1 + m.entries + m.declared
+		}
+	}()
 	if f.codes == 1 {
 		if tu.Kind() != pdf.Stream || enc.Kind() == pdf.Name {
 			return
@@ -992,11 +1033,13 @@ func (f *pdfFont) loadEncoding(v pdf.Value) {
 				return
 			}
 		}
-		f.uni = readPDFCMap(tu)
+		m = readPDFCMap(tu)
+		f.uni = m.mapping()
 		return
 	}
 	if tu.Kind() == pdf.Stream {
-		f.uni = readPDFCMap(tu)
+		m = readPDFCMap(tu)
+		f.uni = m.mapping()
 	}
 	if f.uni != nil || enc.Kind() != pdf.Name {
 		return
@@ -1011,10 +1054,127 @@ func (f *pdfFont) loadEncoding(v pdf.Value) {
 
 // pdfCMap is a /ToUnicode map.
 type pdfCMap struct {
-	spaces [][2]string
+	spaces [4]pdfSpans // code space ranges, by the length of their codes
 	chars  map[string]string
 	ranges []pdfCMapRange
+	spans  [4]pdfSpans // ranges, by the length of their first code
 	memo   map[string]string
+
+	spaceN   int
+	entries  int  // code space ranges, characters and ranges read
+	declared int  // and as many as the map says there are
+	over     bool // it holds more than the limits
+}
+
+// Bounds on what is kept of a /ToUnicode map. A map has a few code space
+// ranges, and there are 65536 codes of two bytes.
+const (
+	maxPDFSpaces = 1 << 10
+	maxPDFRanges = 1 << 17
+)
+
+// pdfSpans finds the first (in the order they were added) of many ranges of
+// strings that holds one, by binary search.
+type pdfSpans struct {
+	lo, hi []string
+	id     []int
+	from   []pdfSpan // sorted; built by the first find
+}
+
+// pdfSpan starts at a string (or right after it): id is the first of the
+// ranges that hold what follows, up to the next span, or -1.
+type pdfSpan struct {
+	at    string
+	after bool
+	id    int
+}
+
+func (s *pdfSpans) add(lo, hi string, id int) {
+	if lo <= hi {
+		s.lo, s.hi, s.id = append(s.lo, lo), append(s.hi, hi), append(s.id, id)
+	}
+}
+
+func (p pdfSpan) compare(q pdfSpan) int {
+	if c := strings.Compare(p.at, q.at); c != 0 || p.after == q.after {
+		return c
+	}
+	if p.after {
+		return 1
+	}
+	return -1
+}
+
+func (s *pdfSpans) build() {
+	type edge struct {
+		pdfSpan
+		i     int
+		start bool
+	}
+	edges := make([]edge, 0, 2*len(s.lo))
+	for i := range s.lo {
+		edges = append(edges, edge{pdfSpan{at: s.lo[i]}, i, true}, edge{pdfSpan{at: s.hi[i], after: true}, i, false})
+	}
+	slices.SortFunc(edges, func(a, b edge) int { return a.compare(b.pdfSpan) })
+	// The open ranges, the first added on top; closed ones are removed when
+	// they get there.
+	var open intHeap
+	closed := make([]bool, len(s.lo))
+	for k, e := range edges {
+		if e.start {
+			heap.Push(&open, e.i)
+		} else {
+			closed[e.i] = true
+		}
+		if k+1 < len(edges) && edges[k+1].compare(e.pdfSpan) == 0 {
+			continue
+		}
+		for len(open) > 0 && closed[open[0]] {
+			heap.Pop(&open)
+		}
+		sp := pdfSpan{at: e.at, after: e.after, id: -1}
+		if len(open) > 0 {
+			sp.id = s.id[open[0]]
+		}
+		s.from = append(s.from, sp)
+	}
+	s.lo, s.hi, s.id = nil, nil, nil
+}
+
+// find returns the id of the first range that holds v, or -1.
+func (s *pdfSpans) find(v string) int {
+	if len(s.lo) > 0 {
+		s.build()
+	}
+	i, ok := slices.BinarySearchFunc(s.from, pdfSpan{at: v}, pdfSpan.compare)
+	if !ok {
+		i--
+	}
+	if i < 0 {
+		return -1
+	}
+	return s.from[i].id
+}
+
+type intHeap []int
+
+func (h intHeap) Len() int           { return len(h) }
+func (h intHeap) Less(i, j int) bool { return h[i] < h[j] }
+func (h intHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *intHeap) Push(v any)        { *h = append(*h, v.(int)) }
+func (h *intHeap) Pop() any {
+	o := *h
+	v := o[len(o)-1]
+	*h = o[:len(o)-1]
+	return v
+}
+
+// mapping is m, or nil when it maps nothing.
+func (m *pdfCMap) mapping() *pdfCMap {
+	if len(m.chars) == 0 && len(m.ranges) == 0 {
+		return nil
+	}
+	return m
 }
 
 type pdfCMapRange struct {
@@ -1025,7 +1185,7 @@ type pdfCMapRange struct {
 // maxPDFCMapMemo bounds the codes remembered per map.
 const maxPDFCMapMemo = 1 << 16
 
-// readPDFCMap reads a /ToUnicode map, nil when it maps nothing. Only the
+// readPDFCMap reads a /ToUnicode map (see mapping). Only the
 // strings between the begin... and end... operators matter; everything else
 // in the PostScript program is skipped.
 func readPDFCMap(v pdf.Value) *pdfCMap {
@@ -1035,6 +1195,7 @@ func readPDFCMap(v pdf.Value) *pdfCMap {
 	m := &pdfCMap{chars: map[string]string{}, memo: map[string]string{}}
 	var args []pdfCMapArg
 	var list *pdfCMapArg // the open array
+	number := 0          // the last one read
 	add := func(s string) {
 		if list != nil {
 			list.each = append(list.each, s)
@@ -1064,6 +1225,13 @@ func readPDFCMap(v pdf.Value) *pdfCMap {
 			for err == nil && c != '\n' && c != '\r' {
 				c, err = r.ReadByte()
 			}
+		case isDigitByte(c):
+			for number = 0; err == nil && isDigitByte(c); c, err = r.ReadByte() {
+				number = min(number*10+int(c-'0'), 1<<40)
+			}
+			if err == nil {
+				_ = r.UnreadByte()
+			}
 		case isASCIILetter(c):
 			word := []byte{c}
 			for {
@@ -1078,12 +1246,12 @@ func readPDFCMap(v pdf.Value) *pdfCMap {
 				_ = r.UnreadByte()
 			}
 			if m.define(string(word), args) || strings.HasPrefix(string(word), "begin") {
-				args, list = args[:0], nil
+				if word[0] == 'b' {
+					m.declared = min(m.declared+number, 1<<40)
+				}
+				args, list, number = args[:0], nil, 0
 			}
 		}
-	}
-	if len(m.chars) == 0 && len(m.ranges) == 0 {
-		return nil
 	}
 	return m
 }
@@ -1125,19 +1293,35 @@ func (m *pdfCMap) define(op string, args []pdfCMapArg) bool {
 	case "endcodespacerange":
 		for ; len(args) >= 2; args = args[2:] {
 			lo, hi := args[0].s, args[1].s
-			if len(lo) > 0 && len(lo) <= 4 && len(lo) == len(hi) {
-				m.spaces = append(m.spaces, [2]string{lo, hi})
+			m.entries++
+			if len(lo) == 0 || len(lo) > len(m.spaces) || len(lo) != len(hi) {
+				continue
 			}
+			if m.spaceN++; m.spaceN > maxPDFSpaces {
+				m.over = true
+				break
+			}
+			m.spaces[len(lo)-1].add(lo, hi, 0)
 		}
 	case "endbfchar":
 		for ; len(args) >= 2; args = args[2:] {
+			m.entries++
 			if _, dup := m.chars[args[0].s]; !dup {
 				m.chars[args[0].s] = args[1].s
 			}
 		}
 	case "endbfrange":
 		for ; len(args) >= 3; args = args[3:] {
-			m.ranges = append(m.ranges, pdfCMapRange{lo: args[0].s, hi: args[1].s, dst: args[2]})
+			m.entries++
+			r := pdfCMapRange{lo: args[0].s, hi: args[1].s, dst: args[2]}
+			if len(m.ranges) >= maxPDFRanges {
+				m.over = true
+				break
+			}
+			if n := len(r.lo); n > 0 && n <= len(m.spans) {
+				m.spans[n-1].add(r.lo, r.hi, len(m.ranges))
+			}
+			m.ranges = append(m.ranges, r)
 		}
 	default:
 		return false
@@ -1148,10 +1332,8 @@ func (m *pdfCMap) define(op string, args []pdfCMapArg) bool {
 // codeLen is the length of the code raw starts with.
 func (m *pdfCMap) codeLen(raw string) int {
 	for n := 1; n <= 4 && n <= len(raw); n++ {
-		for _, s := range m.spaces {
-			if len(s[0]) == n && s[0] <= raw[:n] && raw[:n] <= s[1] {
-				return n
-			}
+		if m.spaces[n-1].find(raw[:n]) >= 0 {
+			return n
 		}
 	}
 	return 1
@@ -1165,11 +1347,8 @@ func (m *pdfCMap) lookup(code string) (string, bool) {
 	if c, ok := m.chars[code]; ok {
 		s = pdfUTF16(c, 0)
 	} else {
-		for _, r := range m.ranges {
-			if len(r.lo) != len(code) || r.lo > code || code > r.hi {
-				continue
-			}
-			d := 0
+		if i := m.spans[len(code)-1].find(code); i >= 0 {
+			r, d := m.ranges[i], 0
 			for i := range len(code) {
 				d = d<<8 + int(code[i]) - int(r.lo[i])
 			}
@@ -1178,7 +1357,6 @@ func (m *pdfCMap) lookup(code string) (string, bool) {
 			} else if d >= 0 && d < len(r.dst.each) {
 				s = pdfUTF16(r.dst.each[d], 0)
 			}
-			break
 		}
 	}
 	if len(m.memo) < maxPDFCMapMemo {

@@ -38,7 +38,7 @@ func attachmentsMail(files map[string][]byte) string {
 // without a record. Long text is now scanned in overlapping chunks.
 func TestLongExtractedTextScannedInChunks(t *testing.T) {
 	lim := smallLimits()
-	size := max(lim.MaxTextPerFile, 2*builtinOverlap) // the chunk size
+	size := max(lim.MaxTextPerFile, 2*builtinOverlap()) // the chunk size
 	pad := strings.Repeat("lorem ipsum dolor sit amet\n", 2*size/27)
 	texts, _ := ExtractText("x", "a.txt", []byte(pad+testRRN+"\n"), lim)
 	found := false
@@ -50,7 +50,7 @@ func TestLongExtractedTextScannedInChunks(t *testing.T) {
 	}
 	// A value spanning a chunk end or the ownership boundary in the middle
 	// of the overlap is matched whole, and counted once.
-	for _, edge := range []int{size, size - builtinOverlap/2} {
+	for _, edge := range []int{size, size - builtinOverlap()/2} {
 		for off := -20; off < 40; off += 7 {
 			data := strings.Repeat("a", edge-off) + " " + testRRN + "\n" + strings.Repeat("b", size)
 			rep := scanWith(t, lim, attachmentsMail(map[string][]byte{"b.txt": []byte(data)}))

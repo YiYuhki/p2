@@ -10,6 +10,7 @@ mod columns;
 mod context;
 pub mod detectors;
 pub mod extract;
+pub mod memory;
 pub mod scan;
 
 pub use detectors::{Detector, Severity};

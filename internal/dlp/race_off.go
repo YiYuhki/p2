@@ -2,4 +2,5 @@
 
 package dlp
 
+// raceEnabled: built with the race detector (tests).
 const raceEnabled = false

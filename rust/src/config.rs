@@ -374,6 +374,10 @@ pub struct Outbound {
     pub allowed_clients: Vec<String>,
     pub sender_domains: Vec<String>,
     pub next_hop: Upstream,
+    /// Messages of one envelope sender processed at once, so that one sender
+    /// cannot take all of `smtp.max_concurrent_data` (0: a quarter of it).
+    /// Others wait, up to 30 s, then get 451.
+    pub max_concurrent_per_sender: i64,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -385,6 +389,10 @@ pub struct Dlp {
     /// treated as incomplete (strictest configured action).
     #[serde(deserialize_with = "dur::de_opt")]
     pub scan_timeout: Duration,
+    /// Megabytes of decompressed attachments all scans together hold in
+    /// memory (0: a quarter of the memory of the machine or container). What
+    /// finds no room before `scan_timeout` counts as not inspected.
+    pub scan_memory_mb: i64,
     pub actions: DlpActions,
     pub notify_sender: bool,
     pub admins: Vec<String>,
@@ -450,6 +458,7 @@ impl Dlp {
             } else {
                 self.scan_timeout
             },
+            scan_memory: u64::try_from(self.scan_memory_mb).unwrap_or(0) << 20,
             combine_pii: self.combine_pii.unwrap_or(true),
             combine_min_pii: self.combine_min_pii,
             combine_bulk: self.combine_bulk,
@@ -596,6 +605,7 @@ impl Default for Outbound {
                 timeout: Duration::from_secs(60),
                 ..Default::default()
             },
+            max_concurrent_per_sender: 0,
         }
     }
 }
@@ -749,6 +759,7 @@ impl Default for Dlp {
         Dlp {
             scan_attachments: true,
             scan_timeout: crate::dlp::scan::DEFAULT_SCAN_TIMEOUT,
+            scan_memory_mb: 0,
             actions: DlpActions::default(),
             notify_sender: true,
             admins: vec![],
@@ -1420,6 +1431,17 @@ impl Config {
         {
             errs.push("internal_api.admin_token must differ from internal_api.token".into());
         }
+        for (key, v) in [
+            (
+                "outbound.max_concurrent_per_sender",
+                self.outbound.max_concurrent_per_sender,
+            ),
+            ("dlp.scan_memory_mb", self.dlp.scan_memory_mb),
+        ] {
+            if v < 0 {
+                errs.push(format!("{key} must not be negative"));
+            }
+        }
         if self.smtp.max_inflight_bytes <= 0 {
             errs.push("smtp.max_inflight_bytes must be positive".into());
         } else {
@@ -1884,7 +1906,7 @@ mod tests {
         let ob =
             "outbound: {enabled: true, allowed_clients: [10.0.0.1], next_hop: {addr: 'n:25'}}\n";
         let cfg = load_str(&format!(
-            "{BASE}{ob}dlp:\n  notify_from: d@a.com\n  admins: [s@a.com]\n  scan_attachments: false\n  scan_timeout: 15s\n  disabled: [jwt]\n\
+            "{BASE}{ob}dlp:\n  notify_from: d@a.com\n  admins: [s@a.com]\n  scan_attachments: false\n  scan_timeout: 15s\n  scan_memory_mb: 64\n  disabled: [jwt]\n\
              \x20 min_counts: {{kr_mobile: 3}}\n  combine_pii: false\n  combine_min_pii: 3\n  combine_bulk: 50\n\
              \x20 rules:\n    - id: codename\n      name: 프로젝트 코드명\n      pattern: 'PRJ-(ORION-\\d{{3}})'\n      severity: high\n"
         ))
@@ -1892,6 +1914,7 @@ mod tests {
         let o = cfg.dlp.scanner_options();
         assert!(!o.scan_attachments && !o.combine_pii);
         assert_eq!(o.scan_timeout, Duration::from_secs(15));
+        assert_eq!(o.scan_memory, 64 << 20);
         assert_eq!((o.combine_min_pii, o.combine_bulk), (3, 50));
         assert_eq!(o.disabled, vec!["jwt".to_string()]);
         assert_eq!(o.min_counts["kr_mobile"], 3);
@@ -1959,6 +1982,8 @@ mod tests {
             ("webhook: {url: 'ftp://x'}", "webhook.url"),
             ("webhook: {url: 'http://u:p@x/'}", "webhook.url"),
             ("webhook: {url: 'http://x/', retries: -1}", "webhook.retries"),
+            ("smtp: {accepted_domains: [a.com]}\ndlp: {scan_memory_mb: -1}", "dlp.scan_memory_mb must not be negative"),
+            ("smtp: {accepted_domains: [a.com]}\noutbound: {max_concurrent_per_sender: -1}", "outbound.max_concurrent_per_sender must not be negative"),
             ("smtp: {accepted_domains: [a.com], max_inflight_bytes: 0}", "smtp.max_inflight_bytes must be positive"),
             (
                 "smtp: {accepted_domains: [a.com], max_message_bytes: 1000, max_inflight_bytes: 999}",

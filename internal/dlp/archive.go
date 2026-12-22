@@ -69,12 +69,11 @@ func (x *extractor) gzip(loc, name string, data []byte, depth int) {
 		x.problem(loc, "손상된 gzip 파일")
 		return
 	}
-	defer zr.Close()
 	inner := zr.Name
 	if inner == "" {
 		inner = strings.TrimSuffix(name, filepath.Ext(name))
 	}
-	x.decompressStream(loc, inner, zr, depth)
+	x.decompressStream(loc, inner, func() (io.ReadCloser, error) { return gzip.NewReader(bytes.NewReader(data)) }, depth)
 }
 
 func (x *extractor) bzip2(loc, name string, data []byte, depth int) {
@@ -83,26 +82,25 @@ func (x *extractor) bzip2(loc, name string, data []byte, depth int) {
 		return
 	}
 	inner := strings.TrimSuffix(name, filepath.Ext(name))
-	x.decompressStream(loc, inner, bzip2.NewReader(bytes.NewReader(data)), depth)
+	x.decompressStream(loc, inner, func() (io.ReadCloser, error) {
+		return io.NopCloser(bzip2.NewReader(bytes.NewReader(data))), nil
+	}, depth)
 }
 
 // decompressStream reads one decompressed stream within the inflate budget
 // and recurses. A ".tar" inner name (or tar magic) is handled as a tar.
-func (x *extractor) decompressStream(loc, inner string, r io.Reader, depth int) {
-	b, ok, err := x.read(loc, r)
-	if !ok {
-		return
-	}
-	if err != nil && len(b) == 0 {
-		x.problem(loc, "압축 해제 실패")
-		return
-	}
-	sub := loc + " > " + inner
-	if strings.HasSuffix(strings.ToLower(inner), ".tar") || isTar(b) {
-		x.tar(sub, b, depth+1)
-		return
-	}
-	x.file(sub, inner, b, depth+1)
+func (x *extractor) decompressStream(loc, inner string, open opener, depth int) {
+	sub := under(loc, inner)
+	x.member(sub, inner, open, func(b []byte, err error) {
+		switch {
+		case err != nil && len(b) == 0:
+			x.problem(loc, "압축 해제 실패")
+		case strings.HasSuffix(strings.ToLower(inner), ".tar") || isTar(b):
+			x.tar(sub, b, depth+1)
+		default:
+			x.file(sub, inner, b, depth+1)
+		}
+	})
 }
 
 // ---- tar ----
@@ -116,7 +114,8 @@ func (x *extractor) tar(loc string, data []byte, depth int) {
 		x.tooDeep(loc)
 		return
 	}
-	tr := tar.NewReader(bytes.NewReader(data))
+	br := bytes.NewReader(data)
+	tr := tar.NewReader(br)
 	examined := 0
 	for {
 		if x.cancelled(loc) {
@@ -130,22 +129,41 @@ func (x *extractor) tar(loc string, data []byte, depth int) {
 			x.problem(loc, "손상된 tar 파일")
 			return
 		}
-		if h.Typeflag != tar.TypeReg || h.Size == 0 {
+		if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeGNUSparse || h.Size == 0 {
 			continue
 		}
 		if examined++; examined > x.lim.MaxEntries {
 			x.tooMany(loc, "압축파일")
 			return
 		}
-		b, ok, err := x.read(loc, tr)
-		if !ok {
-			return
-		}
-		if err != nil && len(b) == 0 {
+		sub, name := under(loc, h.Name), filepath.Base(h.Name)
+		if at := len(data) - br.Len(); !sparse(h) && h.Size <= int64(br.Len()) {
+			// The data as it is in the archive, which is in memory.
+			b := data[at : at+int(h.Size)]
+			if x.exhausted(sub) || !x.charge(sub, h.Size) {
+				return
+			}
+			x.file(sub, name, b, depth+1)
 			continue
 		}
-		x.file(loc+" > "+h.Name, filepath.Base(h.Name), b, depth+1)
+		if x.whole(sub, func() (io.ReadCloser, error) { return io.NopCloser(tr), nil }, func(b []byte, err error) {
+			if err == nil || len(b) > 0 {
+				x.file(sub, name, b, depth+1)
+			}
+		}) {
+			return
+		}
 	}
+}
+
+// sparse reports an entry whose data is not simply what follows its header.
+func sparse(h *tar.Header) bool {
+	for k := range h.PAXRecords {
+		if strings.HasPrefix(k, "GNU.sparse.") {
+			return true
+		}
+	}
+	return h.Typeflag == tar.TypeGNUSparse
 }
 
 // ---- 7z / RAR / xz / zstd via the 7-Zip CLI ----
@@ -163,19 +181,34 @@ func (x *extractor) sevenZip(loc, name string, data []byte, depth int) {
 		x.tooDeep(loc)
 		return
 	}
-	release, err := at.acquire()
+	// The extracted files are read without a slot: they may be archives that
+	// need one themselves.
+	out, remove, ok := x.unpack(at, loc, name, data)
+	if remove != nil {
+		defer remove()
+	}
+	if ok {
+		x.walkExtracted(loc, out, depth)
+	}
+}
+
+// unpack extracts an archive into the directory out within one of the slots
+// for 7-Zip processes; remove (when not nil) deletes it.
+func (x *extractor) unpack(at *ArchiveTools, loc, name string, data []byte) (out string, remove func(), ok bool) {
+	release, err := at.acquire(x.ctx)
 	if err != nil {
-		x.problem(loc, "압축 해제 대기 취소")
-		return
+		if !x.cancelled(loc) {
+			x.limit(loc, "압축 해제 대기 취소 (검사 불가)")
+		}
+		return "", nil, false
 	}
 	defer release()
 
-	dir, in, err := workDir(archiveName(name), data)
+	dir, in, remove, err := workDir(archiveName(name), data)
 	if err != nil {
 		x.problem(loc, "임시 파일 생성 실패")
-		return
+		return "", nil, false
 	}
-	defer os.RemoveAll(dir)
 
 	ctx, cancel := context.WithTimeout(x.ctx, at.Timeout)
 	defer cancel()
@@ -189,32 +222,32 @@ func (x *extractor) sevenZip(loc, name string, data []byte, depth int) {
 	ls, err := at.list(ctx, in)
 	if ls.encrypted {
 		x.locked(loc, "암호가 설정된 압축파일")
-		return
+		return "", remove, false
 	}
 	if err != nil {
 		if x.cancelled(loc) {
-			return
+			return "", remove, false
 		}
 		if ctx.Err() != nil {
 			x.limit(loc, "압축 해제 시간 초과 (일부 미검사)")
 		} else {
 			x.problem(loc, "압축파일 목록 확인 실패 (검사 불가)")
 		}
-		return
+		return "", remove, false
 	}
 	if ls.files > x.lim.MaxEntries || ls.entries > maxArchiveEntries(x.lim) {
 		x.limit(loc, "압축파일 내 파일 수 한도 초과 (검사 생략)")
-		return
+		return "", remove, false
 	}
 	if x.budget <= 0 || ls.totalSize > x.budget {
 		x.overBudget(loc, ls.totalSize)
-		return
+		return "", remove, false
 	}
 	lim := DefaultProcLimits
 	if mb := int((x.budget + 1<<20 - 1) >> 20); lim.OutputFileMB <= 0 || mb < lim.OutputFileMB {
 		lim.OutputFileMB = mb
 	}
-	out := filepath.Join(dir, "out")
+	out = filepath.Join(dir, "out")
 	// -p (empty password), stdin from /dev/null: never wait for a prompt.
 	defer metrics.Time("archive")()
 	cmd := sandboxCmd(ctx, lim, nil, at.SevenZip, "x", "-p", "-y", "-bd", "-snl-", "-o"+out, in)
@@ -223,9 +256,9 @@ func (x *extractor) sevenZip(loc, name string, data []byte, depth int) {
 		if !x.cancelled(loc) {
 			x.limit(loc, "압축 해제 시간 초과 (일부 미검사)")
 		}
-		return
+		return "", remove, false
 	}
-	x.walkExtracted(loc, out, depth)
+	return out, remove, true
 }
 
 // maxArchiveEntries bounds all entries (directories included) of one archive.
@@ -286,30 +319,33 @@ func (x *extractor) walkExtracted(loc, root string, depth int) {
 		if err != nil || info.Size() == 0 {
 			return nil
 		}
-		f, err := os.Open(p)
-		if err != nil {
-			return nil
-		}
-		b, ok, err := x.read(loc, f)
-		f.Close()
-		if !ok {
+		rel, _ := filepath.Rel(root, p)
+		sub, name := under(loc, rel), filepath.Base(p)
+		if stop, _ := x.entry(sub, name, func() (io.ReadCloser, error) { return os.Open(p) },
+			func(b []byte, _ error) { x.file(sub, name, b, depth+1) }); stop {
 			return filepath.SkipAll
 		}
-		if err != nil {
-			return nil
-		}
-		rel, _ := filepath.Rel(root, p)
-		x.file(loc+" > "+rel, filepath.Base(p), b, depth+1)
 		return nil
 	})
 }
 
-func (at *ArchiveTools) acquire() (func(), error) {
-	if at.sem == nil {
+func (at *ArchiveTools) acquire(ctx context.Context) (func(), error) {
+	return acquireSlot(ctx, at.sem)
+}
+
+// acquireSlot takes a slot of sem (nil: no limit) and returns what gives it
+// back. Nothing may wait for another slot, or read what it unpacked, while
+// it holds one: nested files would wait for themselves.
+func acquireSlot(ctx context.Context, sem chan struct{}) (func(), error) {
+	if sem == nil {
 		return func() {}, nil
 	}
-	at.sem <- struct{}{}
-	return func() { <-at.sem }, nil
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // archiveListing summarises `7z l -slt` output.

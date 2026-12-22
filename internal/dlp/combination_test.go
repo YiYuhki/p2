@@ -193,7 +193,7 @@ func TestSheetRowsReadAsDisplayed(t *testing.T) {
 }
 
 func stringsOf(sst string) *stringTable {
-	return sharedStrings([]byte(sst), func() bool { return false })
+	return sharedStrings(strings.NewReader(sst), func() bool { return false })
 }
 
 // sheetText reads a worksheet with budget left; it returns its text and what
@@ -204,7 +204,7 @@ func sheetText(t *testing.T, sheet string, table *stringTable, budget int64) (st
 	var sb strings.Builder
 	out := x.xmlOut("a", nil, len(sheet))
 	out.write = func(s string) bool { sb.WriteString(s); return true }
-	xmlTextShared(out, []byte(sheet), table)
+	xmlTextShared(out, strings.NewReader(sheet), table)
 	return sb.String(), x.problems
 }
 
@@ -248,14 +248,14 @@ func TestSheetReadingStopsWithContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	x := &extractor{ctx: ctx, lim: DefaultLimits(), overlap: minChunkOverlap, budget: 1 << 30, start: 1 << 30, size: 1}
-	table := sharedStrings([]byte(strings.Repeat("<si/>", 100_000)), func() bool { return x.cancelled("a") })
+	table := sharedStrings(strings.NewReader(strings.Repeat("<si/>", 100_000)), func() bool { return x.cancelled("a") })
 	if len(table.ends) > xmlStopEvery {
 		t.Errorf("read %d strings", len(table.ends))
 	}
 	n := 0
 	out := x.xmlOut("a", nil, 1)
 	out.write = func(string) bool { n++; return true }
-	xmlText(out, []byte(strings.Repeat("<p>x</p>", 100_000)))
+	xmlText(out, strings.NewReader(strings.Repeat("<p>x</p>", 100_000)))
 	if n > 2*xmlStopEvery || !x.truncated {
 		t.Errorf("%d writes, truncated %v", n, x.truncated)
 	}

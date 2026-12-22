@@ -171,6 +171,10 @@ portal:
 - `MAIL FROM` 도메인은 `sender_domains`(기본값 `smtp.accepted_domains`)만 허용합니다.
 - `next_hop`은 인터넷으로 배달할 수 있는 MTA여야 합니다. secmail은 자체 발송 큐를 두지 않고, next hop이 수락해야만 250으로 응답합니다.
 - 발신 메일은 수정하지 않으므로 내부 서버의 DKIM 서명이 그대로 유지됩니다.
+- **메모리**: 압축을 푼 첨부가 차지하는 메모리는 `dlp.scan_memory_mb`(기본: 메모리의 1/4), 파서 자식 프로세스는 `dlp.parser_processes` × `dlp.parser_memory_mb`(기본: 합쳐서 메모리의 절반 이하, 2GB 미만 서버에서는 1GB)로 제한됩니다. 서버 메모리는 cgroup(컨테이너) 한도까지 고려해 계산하고, 시작할 때 `dlp limits` 로그로 남깁니다. 컨테이너에는 메모리 한도를 지정하고 2GB 이상을 권장합니다. `GOMEMLIMIT`을 지정하지 않으면 메모리의 절반을 Go 힙의 목표 상한으로 씁니다.
+- **읽기 전용 루트**(`read_only: true`)로 실행할 수 있습니다. 파서 자식 프로세스는 파일을 쓰지 않지만, 7-Zip·poppler·libheif용으로 `/tmp`(또는 `TMPDIR`)에 쓰기 가능한 볼륨이 필요합니다. 여기에는 풀어 놓은 첨부가 잠시 저장되므로 다른 사용자가 읽을 수 없는 곳이어야 합니다. tmpfs를 쓰면 그 내용이 메모리를 차지합니다(첨부 하나당 최대 512MB, 중첩 7z는 단계마다). 비정상 종료로 남은 디렉터리(`secmail-conv-*`)는 다음 시작 때 삭제됩니다.
+- 파서 자식 프로세스를 쓰려면 `/proc`이 마운트되어 있고 실행 파일을 다시 실행할 수 있어야 합니다(seccomp·AppArmor 프로필에서 `execve` 허용). 막혀 있으면 PDF·hwp·doc·이미지가 모두 검사 불가로 처리됩니다.
+- 한 발신자의 메일은 동시에 `outbound.max_concurrent_per_sender`통(기본: `smtp.max_concurrent_data`의 1/4)까지 처리합니다. 넘친 메일은 최대 30초 기다린 뒤 `451`을 받으므로, 한 계정이 대량 발송하는 서버라면 이 값을 늘리세요.
 
 ### Postfix (content_filter + 재주입)
 
@@ -241,7 +245,7 @@ Internal API 리스너(`internal_api.listen`, 기본 8081)에서 다음을 인�
 | `secmail_outbound_messages_total{action}` | 발신 DLP 동작(allow/notify/hold/block/exempt) |
 | `secmail_dlp_findings_total{severity}` | DLP 탐지 건수(high/medium/low) |
 | `secmail_dlp_scan_seconds` | 발신 메일 검사 소요시간 히스토그램 |
-| `secmail_external_tool_seconds{tool}` | OCR/변환/압축해제 소요시간(ocr/pdf/heif/archive) |
+| `secmail_external_tool_seconds{tool}` | OCR/변환/압축해제 소요시간(ocr/pdf/heif/archive)과 파서 자식 프로세스(parser_pdf/parser_ole/parser_image) |
 | `secmail_holds_total{event}` | 보류 이벤트: 생성(`created`), 종결(`released`, `released_partial` 일부 수신자 거부, `relay_unknown` 릴레이 결과 불명, `rejected`, `expired`), 중단된 승인의 재개(`release_reopened`, 다시 대기). 대기 건수 = 생성 − 종결 5종 합 |
 | `secmail_portal_requests_total{outcome}` | 포털 토큰 조회 결과(ok/notfound/throttled/denied/error) — notfound·throttled 급증은 토큰 열거 신호 |
 | `secmail_inbound_auth_total{method,result}` | 인바운드 인증 결과(spf/dkim × pass/fail/none/…) — fail·none 급증은 스푸핑 신호 |

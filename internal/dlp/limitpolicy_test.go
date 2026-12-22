@@ -104,7 +104,7 @@ func TestInflatePaddingEscalates(t *testing.T) {
 	none := func(string) func(string, int, int, bool) { return func(string, int, int, bool) {} }
 	z = paddedZip(t, 9<<20, zip.Store)
 	ex := extract(context.Background(), "첨부 logs.zip", "logs.zip", z, lim,
-		attachmentBudget(lim, len(z), lim.MaxMessageInflate), builtinOverlap, extractImageOpts, none)
+		attachmentBudget(lim, len(z), lim.MaxMessageInflate), builtinOverlap(), extractImageOpts, none)
 	if !ex.Truncated || !ex.OverBudget || !strings.Contains(strings.Join(ex.Problems, " "), "압축 해제 한도") {
 		t.Fatalf("padding past the message cap: truncated=%v %v", ex.Truncated, ex.Problems)
 	}
@@ -113,7 +113,7 @@ func TestInflatePaddingEscalates(t *testing.T) {
 	z = paddedZip(t, 7<<20, zip.Store)
 	var found bool
 	ex = extract(context.Background(), "첨부 logs.zip", "logs.zip", z, lim,
-		attachmentBudget(lim, len(z), lim.MaxMessageInflate), builtinOverlap, extractImageOpts,
+		attachmentBudget(lim, len(z), lim.MaxMessageInflate), builtinOverlap(), extractImageOpts,
 		func(loc string) func(string, int, int, bool) {
 			return func(text string, _, _ int, _ bool) {
 				found = found || strings.Contains(loc, "list.csv") && strings.Contains(text, "900101-1234567")

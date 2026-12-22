@@ -787,6 +787,59 @@ func TestDataProcessingPerIPCap(t *testing.T) {
 	}
 }
 
+// One sender could take every slot for outgoing mail with a few messages that
+// take long to scan.
+func TestDataProcessingPerSenderCap(t *testing.T) {
+	defer func(d time.Duration) { dataSlotWait = d }(dataSlotWait)
+	dataSlotWait = 200 * time.Millisecond
+	up := &upstream{}
+	bp := blockProc{started: make(chan struct{}, 8), release: make(chan struct{})}
+	be := NewBackend(bp, BackendOptions{
+		RecipientDomains:           []string{"example.com"},
+		Upstream:                   UpstreamOptions{Addr: serve(t, up), Timeout: 5 * time.Second},
+		MaxConcurrentData:          4,
+		MaxConcurrentDataPerSender: 2,
+	}, slog.New(slog.DiscardHandler))
+	addr := serve(t, be)
+	send := func(from string) error {
+		c, err := smtp.Dial(addr)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		return c.SendMail(from, []string{"u@example.com"}, strings.NewReader("Subject: x\r\n\r\nhi\r\n"))
+	}
+	done := make(chan error, 8)
+	for _, from := range []string{"evil@ext.org", "Evil+1@ext.org"} {
+		go func() { done <- send(from) }()
+		<-bp.started
+	}
+	// Its third message waits without a slot, then is refused for now.
+	var se *smtp.SMTPError
+	if err := send("evil@ext.org"); !errors.As(err, &se) || se.Code != 451 {
+		t.Fatalf("a third message of one sender: want 451, got %v", err)
+	}
+	// Others have their turn.
+	for _, from := range []string{"a@ext.org", "b@ext.org"} {
+		go func() { done <- send(from) }()
+		<-bp.started
+	}
+	close(bp.release)
+	for range 4 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := send("evil@ext.org"); err != nil {
+		t.Fatalf("after that: %v", err)
+	}
+	be.senderMu.Lock()
+	defer be.senderMu.Unlock()
+	if len(be.senderData) != 0 {
+		t.Errorf("senders kept: %v", be.senderData)
+	}
+}
+
 // Regression: rate limiting keyed on the full IPv6 address; a /64 owner could
 // rotate addresses to escape it.
 func TestClientKeyStringIPv6Prefix(t *testing.T) {

@@ -133,6 +133,10 @@ pub struct Options {
     /// limit). Past it the scan stops and the message is reported
     /// incomplete (escalated to the strictest action). Default 60 s.
     pub scan_timeout: std::time::Duration,
+    /// Bytes of decompressed data all scans of this scanner together hold in
+    /// memory (0: [`super::memory::default_scan_memory`]). A scan that finds
+    /// no room waits, until its timeout.
+    pub scan_memory: u64,
     pub combine_pii: bool,
     pub combine_min_pii: usize,
     pub combine_bulk: usize,
@@ -147,6 +151,7 @@ impl Default for Options {
             scan_attachments: true,
             limits: super::extract::Limits::default(),
             scan_timeout: DEFAULT_SCAN_TIMEOUT,
+            scan_memory: 0,
             combine_pii: false,
             combine_min_pii: 0,
             combine_bulk: 0,
@@ -160,6 +165,7 @@ pub const DEFAULT_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_
 pub struct Scanner {
     detectors: Vec<Detector>,
     opts: Options,
+    memory: std::sync::Arc<super::memory::MemBudget>,
 }
 
 /// One detector's aggregated matches in one location.
@@ -258,7 +264,7 @@ impl Report {
 }
 
 /// Text is matched in windows of this many bytes (plus [`SCAN_OVERLAP`]).
-const SCAN_WINDOW: usize = 4 << 20;
+const SCAN_WINDOW: usize = 1 << 20;
 /// Bytes shared by consecutive windows: far longer than any match plus the
 /// context detectors look at, so a match spanning a window boundary is seen
 /// whole, with its context, in one of them.
@@ -419,9 +425,14 @@ impl Scanner {
                 sep_context: vec![],
             });
         }
+        let memory = match opts.scan_memory {
+            0 => super::memory::default_scan_memory(super::memory::system_memory()),
+            n => n,
+        };
         Ok(Scanner {
             detectors: ds,
             opts,
+            memory: super::memory::MemBudget::new(memory),
         })
     }
 
@@ -957,6 +968,15 @@ impl Scanner {
     /// as uninspectable, opaque encrypted parts as encrypted.
     pub fn scan_message(&self, raw: &[u8]) -> Report {
         let mut rep = Report::default();
+        let dl = super::extract::Deadline::after(self.opts.scan_timeout);
+        let mem = self.memory.lease();
+        // The decoded parts, and the readings of a body.
+        let Some(_copies) = mem.hold(4 * raw.len() as u64, &dl) else {
+            let why = "검사 메모리 대기 시간 초과: 미검사".to_string();
+            rep.uninspectable.push(why.clone());
+            rep.incomplete.push(why);
+            return rep;
+        };
         let parsed = match crate::mimeproc::parse(raw) {
             Ok(p) => p,
             Err(_) => {
@@ -969,7 +989,6 @@ impl Scanner {
                 return rep;
             }
         };
-        let dl = super::extract::Deadline::after(self.opts.scan_timeout);
         let scan = |loc: &str, text: &str| {
             let mut t = self.text_scan_until(Some(&dl));
             t.push(text);
@@ -1035,6 +1054,7 @@ impl Scanner {
                     &self.opts.limits,
                     &mut inflate,
                     &dl,
+                    &mem,
                     &mut sink,
                 );
                 rep.uninspectable.extend(x.problems);

@@ -336,6 +336,9 @@ pub struct BackendOptions {
     pub data_timeout: Duration,
     /// Concurrent DATA phases per client IP (0 -> [`DEFAULT_MAX_DATA_PER_IP`]).
     pub max_data_per_ip: usize,
+    /// Concurrent DATA phases per envelope sender (0 -> no limit). One over it
+    /// waits for its turn before it takes a slot of `max_concurrent_data`.
+    pub max_data_per_sender: usize,
     /// Message bytes in flight; share one budget between listeners for a
     /// global cap (None -> a private [`DEFAULT_MAX_INFLIGHT_BYTES`] budget).
     pub inflight: Option<ByteBudget>,
@@ -480,7 +483,66 @@ pub struct Backend {
     max_per_ip: usize,
     data_per_ip: ConnCounts,
     max_data_per_ip: usize,
+    data_per_sender: SenderSlots,
     inflight: ByteBudget,
+}
+
+/// The slots of the envelope senders with messages in DATA (or waiting), and
+/// how many messages those are.
+type SenderSlots = Arc<Mutex<HashMap<String, (Arc<Semaphore>, usize)>>>;
+
+/// The mailbox an envelope sender stands for: a tag ("user+tag@") does not
+/// make another one.
+fn sender_key(from: &str) -> String {
+    let from = from.to_lowercase();
+    match (from.find('+'), from.rfind('@')) {
+        (Some(plus), Some(at)) if plus > 0 && plus < at => {
+            format!("{}{}", &from[..plus], &from[at..])
+        }
+        _ => from,
+    }
+}
+
+/// A slot of a sender (or the wait for one), given back when dropped.
+struct SenderSlot {
+    slots: SenderSlots,
+    key: String,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl SenderSlot {
+    /// Waits for one of `max` slots of `from`.
+    async fn take(slots: &SenderSlots, max: usize, from: &str) -> Self {
+        let key = sender_key(from);
+        let sem = {
+            let mut m = slots.lock().unwrap_or_else(|e| e.into_inner());
+            let e = m
+                .entry(key.clone())
+                .or_insert_with(|| (Arc::new(Semaphore::new(max)), 0));
+            e.1 += 1;
+            e.0.clone()
+        };
+        let mut slot = SenderSlot {
+            slots: slots.clone(),
+            key,
+            permit: None,
+        };
+        slot.permit = sem.acquire_owned().await.ok();
+        slot
+    }
+}
+
+impl Drop for SenderSlot {
+    fn drop(&mut self) {
+        self.permit = None;
+        let mut m = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = m.get_mut(&self.key) {
+            e.1 -= 1;
+            if e.1 == 0 {
+                m.remove(&self.key);
+            }
+        }
+    }
 }
 
 fn or_default<T: PartialEq + Default>(v: T, d: T) -> T {
@@ -538,6 +600,7 @@ impl Backend {
             max_per_ip,
             data_per_ip: Arc::new(Mutex::new(HashMap::new())),
             max_data_per_ip,
+            data_per_sender: Default::default(),
             inflight,
         }
     }
@@ -1021,12 +1084,18 @@ impl Backend {
                             continue;
                         }
                     };
-                    let _data_permit = match timeout(
-                        DATA_SLOT_WAIT,
-                        self.data_sem.clone().acquire_owned(),
-                    )
-                    .await
-                    {
+                    let slot = async {
+                        let sender = match self.opts.max_data_per_sender {
+                            0 => None,
+                            max => {
+                                let slots = &self.data_per_sender;
+                                Some(SenderSlot::take(slots, max, &txn.from).await)
+                            }
+                        };
+                        let permit = self.data_sem.clone().acquire_owned().await;
+                        permit.map(|p| (sender, p))
+                    };
+                    let _data_permit = match timeout(DATA_SLOT_WAIT, slot).await {
                         Ok(Ok(p)) => p,
                         _ => {
                             txn.abort().await;
@@ -1858,6 +1927,53 @@ mod tests {
             552
         );
         drop(idle);
+    }
+
+    /// One sender could take every slot for outgoing mail with a few messages
+    /// that take long to scan: its next one waits without a slot.
+    #[tokio::test]
+    async fn one_sender_does_not_take_every_data_slot() {
+        let (up, rec) = fake_upstream().await;
+        let mut o = inbound(up);
+        o.max_concurrent_data = 3;
+        o.max_data_per_sender = 2;
+        let addr = start(o).await;
+        let start_data = |from: &'static str| {
+            let addr = addr.clone();
+            async move {
+                let (mut r, mut w) = session(&addr).await;
+                let mail = format!("MAIL FROM:<{from}>");
+                assert_eq!(cmd(&mut r, &mut w, &mail).await, 250);
+                assert_eq!(cmd(&mut r, &mut w, "RCPT TO:<user@example.com>").await, 250);
+                w.write_all(b"DATA\r\n").await.unwrap();
+                (r, w)
+            }
+        };
+        let short = Duration::from_millis(200);
+        let mut busy = Vec::new();
+        for from in ["evil@ext.org", "Evil+1@ext.org"] {
+            let (mut r, w) = start_data(from).await;
+            assert_eq!(read_reply(&mut r).await.0, 354);
+            busy.push((r, w));
+        }
+        let (mut r3, mut w3) = start_data("evil@ext.org").await;
+        assert!(timeout(short, read_reply(&mut r3)).await.is_err());
+        // Others have their turn.
+        for _ in 0..2 {
+            let (mut r, mut w) = start_data("a@ext.org").await;
+            assert_eq!(read_reply(&mut r).await.0, 354);
+            w.write_all(b"Subject: hi\r\n\r\nhello\r\n.\r\n")
+                .await
+                .unwrap();
+            assert_eq!(read_reply(&mut r).await.0, 250);
+        }
+        drop(busy.pop());
+        assert_eq!(read_reply(&mut r3).await.0, 354);
+        w3.write_all(b"Subject: hi\r\n\r\nhello\r\n.\r\n")
+            .await
+            .unwrap();
+        assert_eq!(read_reply(&mut r3).await.0, 250);
+        assert_eq!(rec.data.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]

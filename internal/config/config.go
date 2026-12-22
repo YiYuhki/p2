@@ -113,6 +113,22 @@ type OutboundConfig struct {
 	SenderDomains   []string       `yaml:"sender_domains"`
 	NextHop         UpstreamConfig `yaml:"next_hop"`
 	MaxMessageBytes int64          `yaml:"max_message_bytes"`
+	// MaxConcurrentPerSender caps the messages of one envelope sender scanned
+	// at once, so that one sender cannot take all of smtp.max_concurrent_data.
+	// Others wait, up to 30 s, then get 451. 0: a quarter of those slots.
+	MaxConcurrentPerSender int `yaml:"max_concurrent_per_sender"`
+}
+
+// SenderSlots is MaxConcurrentPerSender with its default for a listener that
+// processes slots messages at once (0: 32).
+func (o OutboundConfig) SenderSlots(slots int) int {
+	if o.MaxConcurrentPerSender > 0 {
+		return o.MaxConcurrentPerSender
+	}
+	if slots <= 0 {
+		slots = 32
+	}
+	return max(slots/4, 1)
 }
 
 // DLP actions, from least to most strict.
@@ -204,6 +220,17 @@ type DLPConfig struct {
 	// PATH, "none" = disabled). Non-encrypted archives are unpacked and their
 	// contents scanned; encrypted ones follow actions.encrypted.
 	SevenZipCommand string `yaml:"sevenzip_command"`
+	// ScanMemoryMB bounds the decompressed attachments all scans together hold
+	// in memory; a scan that finds no room waits, and what it cannot read
+	// before its deadline counts as not inspected. 0: a quarter of the memory
+	// of the machine or container.
+	ScanMemoryMB int `yaml:"scan_memory_mb"`
+	// PDFs, OLE documents and images are read in child processes: how many at
+	// once (default 4), the address space of each (0: by the memory of the
+	// machine, 256-1024 MB) and the time for one file (default 30s).
+	ParserProcesses int           `yaml:"parser_processes"`
+	ParserMemoryMB  int           `yaml:"parser_memory_mb"`
+	ParserTimeout   time.Duration `yaml:"parser_timeout"`
 	// Digest emails a periodic summary of currently-held mail to reviewers.
 	Digest DigestConfig `yaml:"digest"`
 }
@@ -531,10 +558,12 @@ func Default() Config {
 			ScanAttachments: true,
 			Actions: DLPActions{High: ActionHold, Medium: ActionNotify, Low: ActionAllow,
 				Uninspectable: ActionNotify, Encrypted: ActionHold},
-			NotifySender:  true,
-			HoldTTL:       72 * time.Hour,
-			CombineMinPII: 2,
-			CombineBulk:   20,
+			NotifySender:    true,
+			HoldTTL:         72 * time.Hour,
+			CombineMinPII:   2,
+			CombineBulk:     20,
+			ParserProcesses: 4,
+			ParserTimeout:   30 * time.Second,
 			OCR: DLPOCRConfig{Command: "tesseract", Languages: "kor+eng", PSM: 4, MaxImages: 20,
 				MinPixels: 150 * 60, Timeout: 20 * time.Second, TotalTimeout: 60 * time.Second,
 				Concurrency: 2, MaxProcesses: 4, PDFMaxPages: 10, PDFScaleTo: 2400},
@@ -788,6 +817,10 @@ func (c *Config) checkRanges() []error {
 		{"smtp.max_line_length", c.SMTP.MaxLineLength},
 		{"smtp.max_connections", c.SMTP.MaxConnections},
 		{"smtp.max_connections_per_ip", c.SMTP.MaxConnectionsPerIP},
+		{"outbound.max_concurrent_per_sender", c.Outbound.MaxConcurrentPerSender},
+		{"dlp.scan_memory_mb", c.DLP.ScanMemoryMB},
+		{"dlp.parser_processes", c.DLP.ParserProcesses},
+		{"dlp.parser_memory_mb", c.DLP.ParserMemoryMB},
 	} {
 		if l.v < 0 {
 			errs = append(errs, fmt.Errorf("%s must not be negative", l.key))

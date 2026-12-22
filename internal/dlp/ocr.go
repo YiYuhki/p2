@@ -119,6 +119,11 @@ func imageSize(b []byte) (int, int, error) {
 	return cfg.Width, cfg.Height, err
 }
 
+// tooManyPixels reports w*h > most, also where the product overflows.
+func tooManyPixels(w, h, most int) bool {
+	return w > most || h > most || w > 0 && h > most/w
+}
+
 // prepare decodes any supported format and returns a grayscale PNG sized
 // for OCR: very small images are upscaled, very large ones downscaled.
 func prepare(b []byte, maxPixels int) ([]byte, error) {
@@ -126,7 +131,7 @@ func prepare(b []byte, maxPixels int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if w*h > maxPixels {
+	if tooManyPixels(w, h, maxPixels) {
 		return nil, errTooLarge
 	}
 	src, _, err := image.Decode(bytes.NewReader(b))
@@ -179,18 +184,16 @@ func (t *Tesseract) Recognize(ctx context.Context, img []byte) (string, error) {
 	if maxPx == 0 {
 		maxPx = 60_000_000
 	}
-	if t.sem != nil {
-		select {
-		case t.sem <- struct{}{}:
-			defer func() { <-t.sem }()
-		case <-ctx.Done():
-			return "", ctx.Err()
-		}
-	}
-	pngData, err := prepare(img, maxPx)
+	// (Before the slot: this waits for memory and a parser child.)
+	pngData, err := prepareIsolated(ctx, img, maxPx)
 	if err != nil {
 		return "", err
 	}
+	release, err := acquireSlot(ctx, t.sem)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	cmdName, lang, psm := t.Command, t.Languages, t.PSM
 	if cmdName == "" {
 		cmdName = "tesseract"
@@ -206,15 +209,15 @@ func (t *Tesseract) Recognize(ctx context.Context, img []byte) (string, error) {
 	defer metrics.Time("ocr")()
 	cmd := sandboxCmd(ctx, DefaultProcLimits, nil, cmdName, "stdin", "stdout", "-l", lang, "--psm", fmt.Sprint(psm))
 	cmd.Stdin = bytes.NewReader(pngData)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	stdout, stderr := &cappedBuffer{max: maxToolOutput}, &cappedBuffer{max: 64 << 10}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		return "", fmt.Errorf("tesseract: %v: %s", err, strings.TrimSpace(stderr.String()))
+		return "", fmt.Errorf("tesseract: %v: %s", err, strings.TrimSpace(stderr.buf.String()))
 	}
-	return stdout.String(), nil
+	return stdout.buf.String(), nil
 }
 
 // CheckTesseract verifies the binary and language data are installed.
