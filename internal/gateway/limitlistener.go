@@ -19,6 +19,15 @@ type LimitListener struct {
 	// SessionTimeout, so a client trickling bytes (slow-loris) cannot keep a
 	// slot forever even though each command resets the idle timeout.
 	SessionTimeout time.Duration
+	// RejectBanner is written to a connection refused by a cap before it is
+	// closed. nil writes the SMTP 421 greeting; an empty non-nil slice
+	// writes nothing (an HTTP or TLS listener, where any bytes sent before
+	// the handshake would be garbage to the client).
+	RejectBanner []byte
+	// PerIPExempt lists client networks the per-IP cap does not apply to
+	// (e.g. the reverse proxies in front of the portal, which carry every
+	// user's connections). They still count toward the total cap.
+	PerIPExempt []netip.Prefix
 
 	max      int
 	perIP    int
@@ -53,6 +62,9 @@ func (l *LimitListener) Accept() (net.Conn, error) {
 			}
 		}
 		ip := clientKey(c.RemoteAddr())
+		if l.exempt(c.RemoteAddr()) {
+			ip = ""
+		}
 		if !l.reserveIP(ip) {
 			if l.sem != nil {
 				<-l.sem
@@ -69,8 +81,27 @@ func (l *LimitListener) Accept() (net.Conn, error) {
 	}
 }
 
+// exempt reports whether a's address is in PerIPExempt.
+func (l *LimitListener) exempt(a net.Addr) bool {
+	if len(l.PerIPExempt) == 0 {
+		return false
+	}
+	ap, err := netip.ParseAddrPort(a.String())
+	if err != nil {
+		return false
+	}
+	ip := ap.Addr().Unmap().WithZone("")
+	for _, p := range l.PerIPExempt {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// reserveIP takes a slot for ip; "" (an exempt client) is never limited.
 func (l *LimitListener) reserveIP(ip string) bool {
-	if l.perIP <= 0 {
+	if l.perIP <= 0 || ip == "" {
 		return true
 	}
 	l.mu.Lock()
@@ -83,7 +114,7 @@ func (l *LimitListener) reserveIP(ip string) bool {
 }
 
 func (l *LimitListener) release(ip string) {
-	if l.perIP > 0 {
+	if l.perIP > 0 && ip != "" {
 		l.mu.Lock()
 		if l.perIPCnt[ip]--; l.perIPCnt[ip] <= 0 {
 			delete(l.perIPCnt, ip)
@@ -99,8 +130,15 @@ func (l *LimitListener) reject(c net.Conn, reason string) {
 	if l.log != nil {
 		l.log.Warn("connection rejected: limit reached", "reason", reason, "remote", c.RemoteAddr().String())
 	}
-	// Best-effort SMTP greeting so a well-behaved client backs off.
-	_, _ = c.Write([]byte("421 4.7.0 Too many concurrent connections, try again later\r\n"))
+	banner := l.RejectBanner
+	if banner == nil {
+		// Best-effort SMTP greeting so a well-behaved client backs off.
+		banner = []byte("421 4.7.0 Too many concurrent connections, try again later\r\n")
+	}
+	if len(banner) > 0 {
+		_ = c.SetWriteDeadline(time.Now().Add(time.Second))
+		_, _ = c.Write(banner)
+	}
 	_ = c.Close()
 }
 

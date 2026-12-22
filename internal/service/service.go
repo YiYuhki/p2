@@ -88,6 +88,19 @@ func (s *Service) IsBlockedFilename(name string) bool {
 	return ext != "" && (*s.blockedExt.Load())[ext]
 }
 
+// blockedExtOf returns the first blocked extension among the names e
+// carries (its Filename and every other name in its MIME headers, any of
+// which a client may use), or "".
+func (s *Service) blockedExtOf(e *mimeproc.Extracted) string {
+	blocked := *s.blockedExt.Load()
+	for _, n := range append([]string{e.Filename}, e.Names...) {
+		if ext := fileExt(n); ext != "" && blocked[ext] {
+			return ext
+		}
+	}
+	return ""
+}
+
 // fileExt returns the lower-cased extension of name without the dot ("" if none).
 // Trailing dots and whitespace are stripped first so a name like "evil.exe."
 // (which Windows and many mail clients save/execute as "evil.exe") is classified
@@ -155,7 +168,7 @@ func (s *Service) Quarantine(ctx context.Context, msg *model.Message, extracted 
 		tok := token.New()
 		a.TokenHash = token.Hash(tok)
 
-		if ext := fileExt(e.Filename); ext != "" && (*s.blockedExt.Load())[ext] {
+		if ext := s.blockedExtOf(e); ext != "" {
 			// Refused by file-type policy: block without analysis.
 			a.Status, a.ThreatName, a.AnalyzedAt = model.StatusMalicious, "차단된 파일 형식 (."+ext+")", &now
 			a.VerdictDetail, _ = json.Marshal(map[string]string{"reason": store.BlockedExtensionReason, "ext": ext})

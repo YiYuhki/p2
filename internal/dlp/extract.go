@@ -462,6 +462,12 @@ func (x *extractor) file(loc, name string, data []byte, depth int) (known bool) 
 	case isHEIF(data):
 		x.images = append(x.images, Image{Location: loc, Data: data, Kind: KindHEIF,
 			Reason: "HEIC/AVIF 이미지 (변환 도구 없음, 검사 불가)"})
+	case looksLikeMessage(ext, data):
+		// A message attached as a plain file (octet-stream, text/plain, an
+		// .eml in an archive): scan it as text, as a reader of the raw file
+		// sees it, and unpack it as a message so encoded parts are decoded.
+		x.add(loc, decodeText(data))
+		x.message(loc, data, depth)
 	case isTextLike(ext, data):
 		t := decodeText(data)
 		if ext == ".tsv" {
@@ -470,8 +476,6 @@ func (x *extractor) file(loc, name string, data []byte, depth int) (known bool) 
 			t = strings.ReplaceAll(t, "\t", cellSep)
 		}
 		x.add(loc, t)
-	case ext == ".eml" || bytes.HasPrefix(data, []byte("From:")) || bytes.HasPrefix(data, []byte("Received:")):
-		x.add(loc, decodeText(data))
 	default:
 		// Executables, media, unknown binaries: no text to inspect.
 		if depth == 0 {

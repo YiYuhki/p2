@@ -51,7 +51,10 @@ var (
 
 // Extracted is an attachment removed from the tree.
 type Extracted struct {
-	Filename    string
+	Filename string
+	// Names holds every name the part carries (see Part.Filenames),
+	// Filename's source first; file-type policy checks all of them.
+	Names       []string
 	ContentType string
 	Data        []byte
 }
@@ -153,8 +156,12 @@ func blockedOrConflicting(p *Part, opts Options, msgDepth int) bool {
 		return true
 	}
 	if !p.IsMultipart() {
-		if n := p.Filename(); n != "" && opts.Blocked != nil && opts.Blocked(n) {
-			return true
+		if opts.Blocked != nil {
+			for _, n := range p.Filenames() {
+				if opts.Blocked(n) {
+					return true
+				}
+			}
 		}
 		mt, _ := p.MediaType()
 		if !strings.HasPrefix(mt, "message/") || reportMessageType[mt] {
@@ -243,8 +250,10 @@ func validEncrypted(p *Part) bool {
 		default:
 			return false // signed-data / certs-only carry readable content
 		}
-		if n := strings.ToLower(p.Filename()); n != "" && !strings.HasSuffix(n, ".p7m") {
-			return false
+		for _, n := range p.Filenames() {
+			if !strings.HasSuffix(strings.ToLower(n), ".p7m") {
+				return false
+			}
 		}
 		return IsSMIMEEnveloped(p.DecodeBody())
 	}
@@ -347,7 +356,7 @@ func extractRaw(p *Part) *Extracted {
 	if err != nil {
 		b = p.Body
 	}
-	return &Extracted{Filename: "ambiguous-part.eml", ContentType: "message/rfc822", Data: b}
+	return &Extracted{Filename: "ambiguous-part.eml", Names: p.Filenames(), ContentType: "message/rfc822", Data: b}
 }
 
 // replaceContent makes dst carry src's content while keeping dst's
@@ -381,7 +390,7 @@ func clearContentHeaders(p *Part) {
 func isAttachment(p *Part, opts Options) bool {
 	mt, _ := p.MediaType()
 	disp := p.Disposition()
-	name := p.Filename()
+	names := p.Filenames()
 
 	switch {
 	case disp == "attachment":
@@ -391,10 +400,13 @@ func isAttachment(p *Part, opts Options) bool {
 		// message/external-body reassemble or fetch content in the client.
 		return true
 	}
-	if opts.KeepInlineImages && keepInlineImage(p, mt, name, opts.inline) {
+	if opts.KeepInlineImages && keepInlineImage(p, mt, names, opts.inline) {
 		return false
 	}
-	if name != "" {
+	// Any name, in either header, makes the part an attachment: a client
+	// may show it under the Content-Type name even when the disposition is
+	// inline with an empty filename.
+	if len(names) > 0 {
 		return true
 	}
 	if strings.HasPrefix(mt, "text/") || reportMessageType[mt] {
@@ -426,7 +438,7 @@ var reportMessageType = map[string]bool{
 // validImage), and at most maxInlineBytes are validated per message (budget;
 // nil: no message context, one allowance for this part); anything else is
 // extracted like any attachment.
-func keepInlineImage(p *Part, mt, name string, budget *inlineBudget) bool {
+func keepInlineImage(p *Part, mt string, names []string, budget *inlineBudget) bool {
 	if p.Header.Get("Content-Id") == "" {
 		return false
 	}
@@ -442,8 +454,10 @@ func keepInlineImage(p *Part, mt, name string, budget *inlineBudget) bool {
 			return false
 		}
 	}
-	if name != "" && !rasterExt[strings.ToLower(path.Ext(name))] {
-		return false
+	for _, name := range names {
+		if !rasterExt[strings.ToLower(path.Ext(name))] {
+			return false
+		}
 	}
 	b := p.DecodeBody()
 	if budget == nil {
@@ -756,7 +770,7 @@ func extractLeaf(p *Part) *Extracted {
 			}
 		}
 	}
-	return &Extracted{Filename: name, ContentType: mt, Data: p.DecodeBody()}
+	return &Extracted{Filename: name, Names: p.Filenames(), ContentType: mt, Data: p.DecodeBody()}
 }
 
 // ---- banner ----

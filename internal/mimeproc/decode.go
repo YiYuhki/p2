@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"mime/quotedprintable"
+	"net/url"
 	"path"
 	"strings"
 	"unicode"
@@ -97,7 +98,9 @@ func DecodeHeader(v string) string {
 	return v
 }
 
-// Filename returns the sanitised filename of a part, or "" if none.
+// Filename returns the sanitised filename of a part, or "" if none: the
+// Content-Disposition filename, else the Content-Type name. A part may carry
+// other names as well (see Filenames).
 func (p *Part) Filename() string {
 	name := ""
 	if cd := p.Header.Get("Content-Disposition"); cd != "" {
@@ -111,6 +114,56 @@ func (p *Part) Filename() string {
 		_, params := p.MediaType()
 		name = params["name"]
 	}
+	return cleanFilename(name)
+}
+
+// Filenames returns every distinct non-empty sanitised name a client could
+// show or save the part under, Filename first: the Content-Disposition
+// filename and the Content-Type name, each as a strict parser reads it
+// (RFC 2231 decoded) and as a lenient one does (raw filename* / name*
+// values, the last of repeated parameters). A part with any of them is an
+// attachment, and file-type checks must consider all of them: a client may
+// prefer the Content-Type name (e.g. when the disposition's filename is
+// empty or sanitises to nothing).
+func (p *Part) Filenames() []string {
+	var out []string
+	add := func(raw string) {
+		n := cleanFilename(raw)
+		if n == "" {
+			return
+		}
+		for _, o := range out {
+			if o == n {
+				return
+			}
+		}
+		out = append(out, n)
+	}
+	add(p.Filename())
+	for _, f := range [...]struct{ field, key string }{{"Content-Disposition", "filename"}, {"Content-Type", "name"}} {
+		for _, v := range p.Header.Values(f.field) {
+			if _, params, err := mime.ParseMediaType(v); err == nil {
+				add(params[f.key])
+			}
+			loose := looseParams(v)
+			add(loose[f.key])
+			if v := loose[f.key+"*"]; v != "" {
+				// RFC 2231 charset'lang'value: keep the value part.
+				if i := strings.LastIndexByte(v, '\''); i >= 0 {
+					v = v[i+1:]
+				}
+				add(v)
+				if u, err := url.PathUnescape(v); err == nil {
+					add(u)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// cleanFilename decodes and sanitises a raw filename parameter.
+func cleanFilename(name string) string {
 	if name == "" {
 		return ""
 	}

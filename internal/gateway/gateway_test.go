@@ -512,6 +512,45 @@ func TestDMARCEnforceRejects(t *testing.T) {
 	}
 }
 
+// With enforce_dmarc only a policy that is still reject after pct= sampling
+// refuses the message: pct=0 makes every failing message quarantine (relayed),
+// pct=100 and an absent pct reject all of them.
+func TestDMARCEnforcePct(t *testing.T) {
+	for _, tc := range []struct {
+		rec    string
+		reject bool
+	}{
+		{"v=DMARC1; p=reject", true},
+		{"v=DMARC1; p=reject; pct=100", true},
+		{"v=DMARC1; p=reject; pct=0", false},
+		{"v=DMARC1; p=quarantine; pct=100", false},
+	} {
+		res := spfResolver{txt: map[string][]string{
+			"ext.org":        {"v=spf1 ip4:198.51.100.0/24 -all"}, // SPF fail
+			"_dmarc.ext.org": {tc.rec},
+		}}
+		proc := NewProcessor(stubQ{}, ProcessorOptions{
+			Hostname: "gw.example.com", GatewayID: "test-gw", LinkTTL: time.Hour,
+			VerifySPF: true, VerifyDMARC: true, EnforceDMARC: true,
+			SPF:   spfutil.New(res, 0),
+			DMARC: dmarc.New(res, 0),
+		}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		raw := "From: sender@ext.org\r\nTo: user@example.com\r\nSubject: hi\r\n\r\nbody\r\n"
+		for range 20 {
+			_, err := proc.Process(context.Background(), Envelope{
+				MailFrom: "sender@ext.org", RcptTo: []string{"user@example.com"}, RemoteAddr: "203.0.113.9:2500", Helo: "mail.ext.org",
+			}, []byte(raw))
+			var se *smtp.SMTPError
+			if got := errors.As(err, &se) && se.Code == 550; got != tc.reject {
+				t.Fatalf("%q: rejected=%v (err %v), want %v", tc.rec, got, err, tc.reject)
+			}
+			if !tc.reject && err != nil {
+				t.Fatalf("%q: %v", tc.rec, err)
+			}
+		}
+	}
+}
+
 func TestDMARCEnforceOffRelays(t *testing.T) {
 	res := spfResolver{txt: map[string][]string{
 		"ext.org":        {"v=spf1 ip4:198.51.100.0/24 -all"},

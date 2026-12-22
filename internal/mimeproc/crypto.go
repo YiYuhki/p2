@@ -383,10 +383,12 @@ func IsDetachedSignature(sig *Part) bool {
 	default:
 		return false
 	}
-	switch strings.ToLower(sig.Filename()) {
-	case "", "smime.p7s", "signature.asc", "openpgp_signature.asc", "openpgp_signature":
-	default:
-		return false
+	for _, n := range sig.Filenames() { // every name a client may use
+		switch strings.ToLower(n) {
+		case "smime.p7s", "signature.asc", "openpgp_signature.asc", "openpgp_signature":
+		default:
+			return false
+		}
 	}
 	b := sig.DecodeBody()
 	if pgp {

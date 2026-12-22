@@ -682,3 +682,26 @@ func TestVerdictNoticeSkipsInvalidRecipients(t *testing.T) {
 		t.Fatalf("notice: %v", got)
 	}
 }
+
+// Every name a part carries is checked against the blocked extensions, not
+// only the one shown as its Filename (a client may save it under another).
+func TestBlockedExtensionAnyName(t *testing.T) {
+	s, _, q, _, _ := newSvc(t)
+	s.SetBlockedExtensions([]string{"hta"})
+	links, err := s.Quarantine(context.Background(), &model.Message{}, []*mimeproc.Extracted{
+		{Filename: "notes.txt", Names: []string{"notes.txt", "evil.hta"}, ContentType: "text/plain", Data: []byte("x")},
+		{Filename: "notes.txt", Names: []string{"notes.txt"}, ContentType: "text/plain", Data: []byte("y")},
+	})
+	if err != nil || len(links) != 2 {
+		t.Fatalf("quarantine: %v %d", err, len(links))
+	}
+	if links[0].Status != model.StatusMalicious {
+		t.Fatalf("part also named evil.hta: status %v, want MALICIOUS", links[0].Status)
+	}
+	if links[1].Status != model.StatusPending {
+		t.Fatalf("plain notes.txt: status %v, want PENDING", links[1].Status)
+	}
+	if jobs := q.Snapshot(); len(jobs) != 1 {
+		t.Fatalf("only the unblocked part is queued, got %d", len(jobs))
+	}
+}

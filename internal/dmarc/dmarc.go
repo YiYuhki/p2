@@ -6,7 +6,9 @@ package dmarc
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,6 +32,7 @@ type Signature struct {
 type Evaluator struct {
 	resolver Resolver
 	timeout  time.Duration
+	sample   func(pct int) bool // pct= sampling (inSample; replaced in tests)
 }
 
 // New returns an Evaluator. A nil resolver uses the system resolver; a zero
@@ -41,7 +44,7 @@ func New(resolver Resolver, timeout time.Duration) *Evaluator {
 	if resolver == nil {
 		resolver = net.DefaultResolver
 	}
-	return &Evaluator{resolver: resolver, timeout: timeout}
+	return &Evaluator{resolver: resolver, timeout: timeout, sample: inSample}
 }
 
 // Evaluate computes the DMARC result for the From-header domain given the SPF
@@ -51,7 +54,11 @@ func New(resolver Resolver, timeout time.Duration) *Evaluator {
 type Result struct {
 	AuthResults string // RFC 8601 fragment, e.g. "dmarc=fail header.from=ex.org"
 	Verdict     string // pass | fail | none | temperror
-	Policy      string // none | quarantine | reject ("" when no record)
+	// Policy is the policy to apply: the published p= for a pass, and for a
+	// fail the policy after pct= sampling (RFC 7489 §6.6.4: a failing
+	// message outside the pct% sample gets the next-lower policy, reject →
+	// quarantine → none). "" when there is no record.
+	Policy string // none | quarantine | reject
 }
 
 // Evaluate returns only the Authentication-Results fragment.
@@ -98,7 +105,41 @@ func (e *Evaluator) EvaluateResult(ctx context.Context, fromDomain, spfResult, s
 	if isTemp(spfResult) || anyTemp(dkim) {
 		return Result{AuthResults: frag("temperror"), Verdict: "temperror", Policy: policy}
 	}
-	return Result{AuthResults: frag("fail"), Verdict: "fail", Policy: policy}
+	return Result{AuthResults: frag("fail"), Verdict: "fail", Policy: sampled(policy, pctOf(rec), e.sample)}
+}
+
+// sampled applies pct= sampling to the policy of a failing message: with
+// probability pct/100 the policy stands, otherwise the next-lower one
+// applies (RFC 7489 §6.6.4). sample(pct) reports whether this message is
+// in the sample.
+func sampled(policy string, pct int, sample func(int) bool) string {
+	if policy == "none" || pct >= 100 || sample(pct) {
+		return policy
+	}
+	if policy == "reject" {
+		return "quarantine"
+	}
+	return "none"
+}
+
+// inSample draws a message into a pct% sample at random.
+func inSample(pct int) bool { return pct > 0 && rand.IntN(100) < pct }
+
+// pctOf parses the pct= tag: an integer 0-100, default 100. An invalid value
+// is ignored (the default applies), as RFC 7489 §6.3 requires of tags with
+// invalid values.
+func pctOf(rec string) int {
+	for _, tag := range strings.Split(rec, ";") {
+		kv := strings.SplitN(strings.TrimSpace(tag), "=", 2)
+		if len(kv) == 2 && strings.EqualFold(strings.TrimSpace(kv[0]), "pct") {
+			n, err := strconv.Atoi(strings.TrimSpace(kv[1]))
+			if err != nil || n < 0 || n > 100 {
+				return 100
+			}
+			return n
+		}
+	}
+	return 100
 }
 
 // policyOf parses the p= tag (none|quarantine|reject); unknown/absent → none.

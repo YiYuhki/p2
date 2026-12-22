@@ -302,7 +302,9 @@ type DMARCConfig struct {
 	VerifyInbound bool          `yaml:"verify_inbound"`
 	Timeout       time.Duration `yaml:"timeout"` // DNS budget for the policy lookup (default 5s)
 	// Enforce rejects (550) a message that DMARC-fails under a published
-	// p=reject policy. Off by default (evaluate-only, record in A-R).
+	// p=reject policy that still applies after pct= sampling (RFC 7489
+	// §6.6.4: outside the pct% sample a failing message gets quarantine,
+	// which is relayed). Off by default (evaluate-only, record in A-R).
 	Enforce bool `yaml:"enforce"`
 }
 

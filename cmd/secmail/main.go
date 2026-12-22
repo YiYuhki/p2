@@ -505,7 +505,11 @@ func run(cfgPath, components string, log *slog.Logger) error {
 			}
 			portalTLS = &tls.Config{GetCertificate: rl.GetCertificate, MinVersion: tls.VersionTLS12}
 		}
-		shutdowns = append(shutdowns, serveHTTP(&wg, errCh, log, "portal", cfg.Portal.Listen, p.Handler(), portalTLS))
+		stop, err := serveHTTP(&wg, errCh, log, "portal", cfg.Portal.Listen, p.Handler(), portalTLS, proxies)
+		if err != nil {
+			return err
+		}
+		shutdowns = append(shutdowns, stop)
 	}
 
 	// ---- internal API for the analyzer ----
@@ -517,7 +521,11 @@ func run(cfgPath, components string, log *slog.Logger) error {
 		if outSvc != nil && cfg.InternalAPI.AdminToken != "" {
 			api.EnableDLPAdmin(cfg.InternalAPI.AdminToken, outSvc)
 		}
-		shutdowns = append(shutdowns, serveHTTP(&wg, errCh, log, "internal-api", cfg.InternalAPI.Listen, api.Handler(), nil))
+		stop, err := serveHTTP(&wg, errCh, log, "internal-api", cfg.InternalAPI.Listen, api.Handler(), nil, nil)
+		if err != nil {
+			return err
+		}
+		shutdowns = append(shutdowns, stop)
 	}
 
 	// ---- background workers ----
@@ -721,36 +729,77 @@ func certReloader(ctx context.Context, wg *sync.WaitGroup, log *slog.Logger, com
 	return rl, nil
 }
 
-// serveHTTP serves h on addr, over TLS when tlsConf is set (its
-// GetCertificate supplies the certificate).
-func serveHTTP(wg *sync.WaitGroup, errCh chan<- error, log *slog.Logger, name, addr string, h http.Handler, tlsConf *tls.Config) func(context.Context) error {
-	srv := &http.Server{
-		Addr:              addr,
+// HTTP listener limits for the portal and the internal API.
+const (
+	// httpReadHeaderTimeout and httpReadTimeout bound how long a request's
+	// headers, and its headers plus body, may take to arrive: a client that
+	// sends headers and Content-Length and then never sends the body
+	// (slow-POST) loses the connection after httpReadTimeout. Response
+	// streaming is not limited (WriteTimeout is deliberately unset), so large
+	// file downloads are unaffected.
+	httpReadHeaderTimeout = 10 * time.Second
+	httpReadTimeout       = 30 * time.Second
+	httpIdleTimeout       = 120 * time.Second
+	// httpMaxConnsPerIP caps the concurrent connections of one client (an
+	// IPv4 address or an IPv6 /64), so a single host cannot hold every
+	// connection the process can serve within the timeouts above.
+	httpMaxConnsPerIP = 64
+)
+
+// newHTTPServer returns the http.Server used for the portal and the
+// internal API, with readTimeout as its ReadTimeout.
+func newHTTPServer(h http.Handler, readTimeout time.Duration) *http.Server {
+	return &http.Server{
 		Handler:           h,
-		ReadHeaderTimeout: 10 * time.Second,
-		// ReadTimeout bounds a slow request body (e.g. a slow-POST attack)
-		// without limiting response streaming, so large file downloads are
-		// unaffected. WriteTimeout is deliberately unset for that reason.
-		ReadTimeout: 30 * time.Second,
-		IdleTimeout: 120 * time.Second,
+		ReadHeaderTimeout: min(httpReadHeaderTimeout, readTimeout),
+		ReadTimeout:       readTimeout,
+		IdleTimeout:       httpIdleTimeout,
 	}
-	tlsEnabled := tlsConf != nil
+}
+
+// limitHTTPListener wraps ln with the per-client connection cap. Clients in
+// exempt (the portal's trusted reverse proxies, which carry everyone's
+// connections) are not capped. A refused connection is closed without a
+// reply (it may be about to start a TLS handshake).
+func limitHTTPListener(ln net.Listener, log *slog.Logger, exempt []netip.Prefix) net.Listener {
+	ll := gateway.NewLimitListener(ln, 0, httpMaxConnsPerIP, log)
+	ll.RejectBanner = []byte{}
+	ll.PerIPExempt = exempt
+	return ll
+}
+
+// serveHTTP serves h on addr, over TLS when tlsConf is set (its
+// GetCertificate supplies the certificate), behind the per-client connection
+// cap (see limitHTTPListener).
+func serveHTTP(wg *sync.WaitGroup, errCh chan<- error, log *slog.Logger, name, addr string, h http.Handler, tlsConf *tls.Config, exempt []netip.Prefix) (func(context.Context) error, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	srv := newHTTPServer(h, httpReadTimeout)
 	srv.TLSConfig = tlsConf
+	serveHTTPOn(wg, errCh, log, name, srv, limitHTTPListener(ln, log, exempt))
+	return srv.Shutdown, nil
+}
+
+// serveHTTPOn serves srv on ln in the background, over TLS when
+// srv.TLSConfig is set.
+func serveHTTPOn(wg *sync.WaitGroup, errCh chan<- error, log *slog.Logger, name string, srv *http.Server, ln net.Listener) {
+	tlsEnabled := srv.TLSConfig != nil
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		log.Info(name+" listening", "addr", addr, "tls", tlsEnabled)
+		log.Info(name+" listening", "addr", ln.Addr().String(), "tls", tlsEnabled, "max_conns_per_ip", httpMaxConnsPerIP)
 		var err error
 		if tlsEnabled {
-			err = srv.ListenAndServeTLS("", "")
+			err = srv.ServeTLS(ln, "", "")
 		} else {
-			err = srv.ListenAndServe()
+			err = srv.Serve(ln)
 		}
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("%s: %w", name, err)
 		}
 	}()
-	return srv.Shutdown
 }
 
 // dnsblGate adapts a dnsbl.Checker to gateway.ConnGate: a listed client IP is

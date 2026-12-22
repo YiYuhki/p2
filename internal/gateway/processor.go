@@ -278,7 +278,8 @@ func (p *Processor) authenticate(ctx context.Context, env Envelope, raw []byte) 
 			res = p.evaluateDMARC(ctx, fromHeaderDomains(froms), spf, sigs)
 		}
 		methods = append(methods, res.AuthResults)
-		// Enforce only an unambiguous fail under a reject policy, so a transient
+		// Enforce only an unambiguous fail under a reject policy (as left by
+		// pct= sampling, see dmarc.Result.Policy), so a transient
 		// temperror or a quarantine policy never hard-bounces legitimate mail.
 		// A header block we cannot fully read (oversized or malformed) is a
 		// permerror treated as fail: a From field could hide in it.
