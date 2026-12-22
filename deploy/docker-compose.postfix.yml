@@ -9,6 +9,7 @@
 #   SECMAIL_INTERNAL_TOKEN=$(openssl rand -hex 32) \
 #   SECMAIL_ADMIN_TOKEN=$(openssl rand -hex 32) \
 #   S3_SECRET_KEY=$(openssl rand -hex 24) \
+#   SECMAIL_REDIS_PASSWORD=$(openssl rand -hex 32) \
 #   docker compose -f deploy/docker-compose.postfix.yml up --build
 #
 # The secrets have no defaults: compose refuses to start until they are set.
@@ -65,6 +66,7 @@ services:
       SECMAIL_SESSION_SECRET: ${SECMAIL_SESSION_SECRET:?set SECMAIL_SESSION_SECRET (e.g. openssl rand -hex 32)}
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:-secmail}
       S3_SECRET_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY (e.g. openssl rand -hex 24)}
+      SECMAIL_REDIS_PASSWORD: ${SECMAIL_REDIS_PASSWORD:?set SECMAIL_REDIS_PASSWORD (e.g. openssl rand -hex 32)}
       # The only client allowed on the outbound (DLP) listener :10025.
       MAIL_CONTAINER_IP: 172.29.0.10
     volumes:
@@ -147,6 +149,7 @@ services:
     entrypoint: ["/usr/local/bin/mock-analyzer", "-redis", "redis:6379"]
     environment:
       SECMAIL_INTERNAL_TOKEN: ${SECMAIL_INTERNAL_TOKEN:?set SECMAIL_INTERNAL_TOKEN}
+      SECMAIL_REDIS_PASSWORD: ${SECMAIL_REDIS_PASSWORD:?set SECMAIL_REDIS_PASSWORD}
     depends_on: [redis, secmail]
     restart: unless-stopped
 
@@ -164,6 +167,11 @@ services:
 
   redis:
     image: redis:7-alpine
+    environment:
+      SECMAIL_REDIS_PASSWORD: ${SECMAIL_REDIS_PASSWORD:?set SECMAIL_REDIS_PASSWORD}
+    # The queue carries jobs and verdicts: require a password ($$ defers
+    # expansion to the container shell, so it is not baked into the config).
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$SECMAIL_REDIS_PASSWORD\""]
 
   s3:
     image: rustfs/rustfs:latest

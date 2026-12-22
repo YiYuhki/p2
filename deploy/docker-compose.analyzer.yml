@@ -17,6 +17,8 @@ services:
     command: ["-redis", "redis:6379", "-yara-dir", "/rules/yara", "-api-base", "http://secmail:8081"]
     environment:
       SECMAIL_INTERNAL_TOKEN: ${SECMAIL_INTERNAL_TOKEN:-demo-internal-token-change-me}
-      SECMAIL_REDIS_PASSWORD: demo-redis-password-change-me
+      # The stack's Redis password (base stack: its demo default; postfix
+      # stack: the required SECMAIL_REDIS_PASSWORD).
+      SECMAIL_REDIS_PASSWORD: ${SECMAIL_REDIS_PASSWORD:-demo-redis-password-change-me}
     depends_on: [redis, secmail]
     restart: unless-stopped
