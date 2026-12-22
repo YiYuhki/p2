@@ -12,6 +12,21 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// redisPrefix returns a unique key prefix and removes every key under it
+// when the test ends.
+func redisPrefix(t *testing.T, rdb *redis.Client) string {
+	t.Helper()
+	prefix := "test-" + uuid.NewString()[:8]
+	t.Cleanup(func() {
+		ctx := context.Background()
+		keys, _ := rdb.Keys(ctx, prefix+":*").Result()
+		if len(keys) > 0 {
+			rdb.Del(ctx, keys...)
+		}
+	})
+	return prefix
+}
+
 func TestRedisTicketsAndCodes(t *testing.T) {
 	addr := os.Getenv("SECMAIL_TEST_REDIS")
 	if addr == "" {
@@ -19,8 +34,8 @@ func TestRedisTicketsAndCodes(t *testing.T) {
 	}
 	ctx := context.Background()
 	rdb := redis.NewClient(&redis.Options{Addr: addr})
-	defer rdb.Close()
-	prefix := "test-" + uuid.NewString()[:8]
+	t.Cleanup(func() { rdb.Close() })
+	prefix := redisPrefix(t, rdb)
 
 	tk := NewRedisTickets(rdb, prefix)
 	ticket, err := tk.Issue(ctx, "att-1", time.Minute)
@@ -58,14 +73,13 @@ func TestRedisTicketsAndCodes(t *testing.T) {
 		codes.Check(ctx, email2, "000000", 3)
 	}
 	if ok, _ := codes.Check(ctx, email2, "333333", 3); ok {
-		t.Fatal("code survived max attempts")
+		t.Fatal("network accepted after max attempts")
 	}
-	rdb.Del(ctx, prefix+":otp:"+hashKey(email), prefix+":otp:rl:"+hashKey(email),
-		prefix+":otp:"+hashKey(email2), prefix+":otp:rl:"+hashKey(email2))
 }
 
 // TestRedisCodesAtomic: parallel wrong guesses must not exceed the attempt
-// budget, and a miss must neither recreate a destroyed code nor drop its TTL.
+// budgets (per network and per code), and a miss must neither recreate a
+// destroyed code nor drop its TTL.
 func TestRedisCodesAtomic(t *testing.T) {
 	addr := os.Getenv("SECMAIL_TEST_REDIS")
 	if addr == "" {
@@ -73,34 +87,50 @@ func TestRedisCodesAtomic(t *testing.T) {
 	}
 	ctx := context.Background()
 	rdb := redis.NewClient(&redis.Options{Addr: addr})
-	defer rdb.Close()
-	prefix := "test-" + uuid.NewString()[:8]
+	t.Cleanup(func() { rdb.Close() })
+	prefix := redisPrefix(t, rdb)
 	codes := NewRedisCodes(rdb, prefix)
 	email := "w@example.com"
 	key := prefix + ":otp:" + hashKey(email)
-	defer rdb.Del(ctx, key, prefix+":otp:rl:"+hashKey(email))
 
 	if ok, err := codes.Put(ctx, email, "123456", time.Minute, time.Millisecond); !ok || err != nil {
 		t.Fatalf("put: %v %v", ok, err)
 	}
-	codes.Check(ctx, email, "000000", 5)
+	codes.CheckFrom(ctx, email, "192.0.2.1", "000000", 5)
 	if ttl := rdb.TTL(ctx, key).Val(); ttl <= 0 {
 		t.Fatalf("TTL lost after a miss: %v", ttl)
 	}
 
+	// Parallel guesses from one network: exactly 5 are counted.
 	var wg sync.WaitGroup
-	for i := 0; i < 50; i++ {
+	for i := 0; i < 30; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			codes.Check(ctx, email, "999999", 5)
+			codes.CheckFrom(ctx, email, "198.51.100.1", "999999", 5)
+		}()
+	}
+	wg.Wait()
+	if n, _ := rdb.HGet(ctx, key, "total").Int(); n != 6 {
+		t.Fatalf("total wrong guesses = %d, want 6 (1 + 5 from the flooding network)", n)
+	}
+
+	// Parallel guesses from many networks: the code dies at the total cap.
+	for i := 0; i < 2*otpMaxCodeGuesses; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			codes.CheckFrom(ctx, email, "2001:db8:"+strconv.Itoa(i)+"::/64", "999999", 5)
 		}()
 	}
 	wg.Wait()
 	if n := rdb.Exists(ctx, key).Val(); n != 0 {
-		t.Fatal("code survived (or was recreated after) the attempt budget")
+		t.Fatal("code survived (or was recreated after) the total guess budget")
 	}
-	if ok, _ := codes.Check(ctx, email, "123456", 5); ok {
+	if fa, _ := rdb.Get(ctx, prefix+":otp:fa:"+hashKey(email)).Int(); fa != otpMaxCodeGuesses {
+		t.Fatalf("counted %d wrong guesses, want %d", fa, otpMaxCodeGuesses)
+	}
+	if ok, _ := codes.CheckFrom(ctx, email, "203.0.113.1", "123456", 5); ok {
 		t.Fatal("right code accepted after the budget was exhausted")
 	}
 	if n := rdb.Exists(ctx, key).Val(); n != 0 {
@@ -116,8 +146,8 @@ func TestRedisCodesLockoutAcrossResends(t *testing.T) {
 	}
 	ctx := context.Background()
 	rdb := redis.NewClient(&redis.Options{Addr: addr})
-	defer rdb.Close()
-	codes := NewRedisCodes(rdb, "test-"+uuid.NewString()[:8])
+	t.Cleanup(func() { rdb.Close() })
+	codes := NewRedisCodes(rdb, redisPrefix(t, rdb))
 	email := "lock@example.com"
 	put := func() {
 		t.Helper()
@@ -146,7 +176,8 @@ func TestRedisCodesLockoutAcrossResends(t *testing.T) {
 
 // Regression (L4, redis store): reaching the per-address failure limit locked
 // every client out for an hour, so anyone could lock the real recipient out.
-// Only networks that failed themselves are refused; code issuance slows down.
+// Only networks that failed themselves are refused, and (L2) codes are still
+// issued at the normal resend interval.
 func TestRedisCodesAddressLockSparesCleanClient(t *testing.T) {
 	addr := os.Getenv("SECMAIL_TEST_REDIS")
 	if addr == "" {
@@ -154,15 +185,8 @@ func TestRedisCodesAddressLockSparesCleanClient(t *testing.T) {
 	}
 	ctx := context.Background()
 	rdb := redis.NewClient(&redis.Options{Addr: addr})
-	defer rdb.Close()
-	prefix := "test-" + uuid.NewString()[:8]
-	t.Cleanup(func() {
-		keys, _ := rdb.Keys(ctx, prefix+":*").Result()
-		if len(keys) > 0 {
-			rdb.Del(ctx, keys...)
-		}
-	})
-	codes := NewRedisCodes(rdb, prefix)
+	t.Cleanup(func() { rdb.Close() })
+	codes := NewRedisCodes(rdb, redisPrefix(t, rdb))
 	email := "victim@example.com"
 	for i := 0; i < otpLockPerAddress; i++ {
 		rdb.Del(ctx, codes.prefix+"rl:"+hashKey(email)) // skip the resend throttle
@@ -172,7 +196,7 @@ func TestRedisCodesAddressLockSparesCleanClient(t *testing.T) {
 		codes.CheckFrom(ctx, email, "2001:db8:"+strconv.Itoa(i)+"::/64", "000000", 99)
 	}
 	rdb.Del(ctx, codes.prefix+"rl:"+hashKey(email))
-	if ok, err := codes.Put(ctx, email, "123456", time.Minute, time.Millisecond); err != nil || !ok {
+	if ok, err := codes.Put(ctx, email, "123456", time.Minute, time.Second); err != nil || !ok {
 		t.Fatalf("put after lock: %v %v", ok, err)
 	}
 	if ok, _ := codes.CheckFrom(ctx, email, "2001:db8:3::/64", "123456", 99); ok {
@@ -181,7 +205,21 @@ func TestRedisCodesAddressLockSparesCleanClient(t *testing.T) {
 	if ok, _ := codes.CheckFrom(ctx, email, "198.51.100.20", "123456", 99); !ok {
 		t.Fatal("clean network must still log in with the right code")
 	}
-	if ttl := rdb.TTL(ctx, codes.prefix+"rl:"+hashKey(email)).Val(); ttl < otpLockedResendAfter-time.Minute {
-		t.Fatalf("locked address resend throttle = %v, want ~%v", ttl, otpLockedResendAfter)
+	if ttl := rdb.TTL(ctx, codes.prefix+"rl:"+hashKey(email)).Val(); ttl > time.Second {
+		t.Fatalf("locked address resend throttle = %v, want the normal 1s", ttl)
 	}
+}
+
+// Regression (L2, redis store): see TestOTPWrongGuessesDoNotBurnCodeForOthers.
+func TestRedisCodesWrongGuessesDoNotBurnCode(t *testing.T) {
+	addr := os.Getenv("SECMAIL_TEST_REDIS")
+	if addr == "" {
+		t.Skip("SECMAIL_TEST_REDIS not set")
+	}
+	rdb := redis.NewClient(&redis.Options{Addr: addr})
+	t.Cleanup(func() { rdb.Close() })
+	codes := NewRedisCodes(rdb, redisPrefix(t, rdb))
+	testOTPWrongGuessesDoNotBurnCode(t, codes, func(email string) {
+		rdb.Del(context.Background(), codes.prefix+"rl:"+hashKey(email))
+	})
 }

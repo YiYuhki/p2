@@ -137,6 +137,11 @@ func (s *Service) Decide(rep *dlp.Report) string {
 	if len(rep.Uninspectable) > 0 {
 		act = stricter(act, actions.Uninspectable)
 	}
+	if rep.Escalated {
+		// Part of the message could not be scanned under every
+		// interpretation: never milder than a high-severity finding.
+		act = stricter(act, stricter(actions.High, actions.Uninspectable))
+	}
 	if rep.HasEncrypted() {
 		enc := actions.Encrypted
 		if enc == "" {
@@ -212,6 +217,9 @@ var errBlocked = func(rep *dlp.Report) error {
 	if len(rep.Uninspectable) > 0 {
 		ids = append(ids, "uninspectable")
 	}
+	if rep.Escalated {
+		ids = append(ids, "incomplete")
+	}
 	if rep.HasEncrypted() {
 		ids = append(ids, "encrypted")
 	}
@@ -240,7 +248,7 @@ func (s *Service) Process(ctx context.Context, env gateway.Envelope, raw []byte)
 	scanStart := s.now()
 	rep := s.scanner.ScanMessage(ctx, raw)
 	metrics.DLPScanSeconds.Observe(s.now().Sub(scanStart).Seconds())
-	if len(rep.Findings) == 0 && len(rep.Uninspectable) == 0 && !rep.HasEncrypted() {
+	if len(rep.Findings) == 0 && len(rep.Uninspectable) == 0 && !rep.HasEncrypted() && !rep.Escalated {
 		metrics.OutboundMessages.WithLabelValues("allow").Inc()
 		return raw, nil
 	}

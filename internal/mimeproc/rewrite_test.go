@@ -226,7 +226,7 @@ Content-Type: application/pkcs7-signature; name=smime.p7s
 Content-Disposition: attachment; filename=smime.p7s
 Content-Transfer-Encoding: base64
 
-MIAGCSqGSIb3DQEHAqCAMIACAQEx
+` + smimeSig + `
 --S--
 `)
 	res, out := rewrite(t, raw, Options{})

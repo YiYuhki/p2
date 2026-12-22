@@ -101,13 +101,18 @@ func HasPGPArmor(b []byte) bool {
 // section 6 / RFC 9580 section 6). The CRC-24 checksum is verified when
 // present. ok is false for a missing or malformed block.
 func Dearmor(b []byte) (data []byte, ok bool) {
+	return dearmor(b, armorMessageBegin, armorMessageEnd)
+}
+
+// dearmor decodes the first armored block between the begin and end lines.
+func dearmor(b []byte, begin, end string) (data []byte, ok bool) {
 	s := string(b)
-	i := strings.Index(s, armorMessageBegin)
+	i := strings.Index(s, begin)
 	if i < 0 {
 		return nil, false
 	}
-	s = s[i+len(armorMessageBegin):]
-	j := strings.Index(s, armorMessageEnd)
+	s = s[i+len(begin):]
+	j := strings.Index(s, end)
 	if j < 0 {
 		return nil, false
 	}
@@ -184,6 +189,7 @@ func crc24(b []byte) uint32 {
 // OpenPGP packet tags (RFC 9580 section 5).
 const (
 	pgpTagPKESK  = 1
+	pgpTagSig    = 2
 	pgpTagSKESK  = 3
 	pgpTagSED    = 9
 	pgpTagMarker = 10
@@ -359,7 +365,10 @@ const maxSignatureBytes = 64 << 10
 
 // IsDetachedSignature reports whether sig is a genuine detached signature
 // part (the second child of multipart/signed): PGP or CMS, small, with a
-// signature-like name (or none) and an armored / DER body.
+// signature-like name (or none) and a body that really is a detached
+// signature (see IsCMSDetachedSignature and IsPGPDetachedSignature). A part
+// that fails any check is not a signature and must be handled as an
+// ordinary part: it may carry anything.
 func IsDetachedSignature(sig *Part) bool {
 	if sig.IsMultipart() || conflictingContentHeaders(sig) || len(sig.Body) > maxSignatureBytes {
 		return false
@@ -380,9 +389,149 @@ func IsDetachedSignature(sig *Part) bool {
 	}
 	b := sig.DecodeBody()
 	if pgp {
-		return bytes.HasPrefix(bytes.TrimSpace(b), []byte("-----BEGIN PGP SIGNATURE-----"))
+		return IsPGPDetachedSignature(b)
 	}
-	return len(b) > 0 && b[0] == 0x30 // DER SEQUENCE (CMS ContentInfo)
+	return IsCMSDetachedSignature(b)
+}
+
+const (
+	armorSignatureBegin = "-----BEGIN PGP SIGNATURE-----"
+	armorSignatureEnd   = "-----END PGP SIGNATURE-----"
+)
+
+// IsPGPDetachedSignature reports whether b is exactly one ASCII-armored
+// "PGP SIGNATURE" block (nothing but whitespace around it, a valid CRC-24
+// when present) whose packets are all signature packets (tag 2). An armored
+// signed message (one-pass signature + literal data + signature) or any
+// other packet means the block carries content, so it is not a detached
+// signature.
+func IsPGPDetachedSignature(b []byte) bool {
+	t := bytes.TrimSpace(b)
+	if !bytes.HasPrefix(t, []byte(armorSignatureBegin)) || !bytes.HasSuffix(t, []byte(armorSignatureEnd)) ||
+		bytes.Count(t, []byte(armorSignatureBegin)) != 1 {
+		return false
+	}
+	data, ok := dearmor(t, armorSignatureBegin, armorSignatureEnd)
+	if !ok {
+		return false
+	}
+	n := 0
+	for len(data) > 0 {
+		tag, body, size, ok := pgpPacket(data)
+		// A partial body length (body == nil) is not allowed for signatures.
+		if !ok || tag != pgpTagSig || len(body) < 2 || body[0] < 3 || body[0] > 6 {
+			return false
+		}
+		n++
+		data = data[size:]
+	}
+	return n > 0
+}
+
+var oidSignedDataDER = []byte{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02} // 1.2.840.113549.1.7.2
+
+// berElem is one BER/DER element: its identifier octet and content octets.
+type berElem struct {
+	tag     byte
+	content []byte
+}
+
+// maxBERDepth bounds the nesting followed when resolving indefinite lengths.
+const maxBERDepth = 32
+
+// berElement reads the element at the start of b and returns it with the
+// number of bytes it occupies. Indefinite lengths (constructed encodings
+// only) are resolved by walking the nested elements up to the
+// end-of-contents octets.
+func berElement(b []byte, depth int) (berElem, int, bool) {
+	tag, length, hdr, indef, ok := berHeader(b)
+	if !ok || depth > maxBERDepth {
+		return berElem{}, 0, false
+	}
+	if !indef {
+		if length > len(b)-hdr {
+			return berElem{}, 0, false
+		}
+		return berElem{tag, b[hdr : hdr+length]}, hdr + length, true
+	}
+	if tag&0x20 == 0 { // indefinite length requires a constructed encoding
+		return berElem{}, 0, false
+	}
+	pos := hdr
+	for {
+		if len(b)-pos >= 2 && b[pos] == 0 && b[pos+1] == 0 {
+			return berElem{tag, b[hdr:pos]}, pos + 2, true
+		}
+		_, n, ok := berElement(b[pos:], depth+1)
+		if !ok {
+			return berElem{}, 0, false
+		}
+		pos += n
+	}
+}
+
+// berChildren splits the content of a constructed element into its
+// elements; all of it must be consumed.
+func berChildren(content []byte, depth int) ([]berElem, bool) {
+	var out []berElem
+	for len(content) > 0 {
+		e, n, ok := berElement(content, depth+1)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, e)
+		content = content[n:]
+	}
+	return out, true
+}
+
+// IsCMSDetachedSignature reports whether b is a CMS ContentInfo (RFC 5652)
+// whose contentType is signed-data, with nothing before or after it, and
+// whose SignedData is detached: encapContentInfo holds only the
+// eContentType, no eContent [0]. The SignedData must also have the
+// structure RFC 5652 section 5.1 prescribes: version, digestAlgorithms,
+// encapContentInfo, optional certificates [0] and crls [1], and a
+// non-empty signerInfos SET. Both DER and BER (indefinite lengths) are
+// accepted.
+func IsCMSDetachedSignature(b []byte) bool {
+	ci, n, ok := berElement(b, 0)
+	if !ok || n != len(b) || ci.tag != 0x30 {
+		return false
+	}
+	ciKids, ok := berChildren(ci.content, 0)
+	if !ok || len(ciKids) != 2 || ciKids[0].tag != 0x06 || !bytes.Equal(ciKids[0].content, oidSignedDataDER) ||
+		ciKids[1].tag != 0xA0 {
+		return false
+	}
+	wrap, ok := berChildren(ciKids[1].content, 1)
+	if !ok || len(wrap) != 1 || wrap[0].tag != 0x30 {
+		return false
+	}
+	sd, ok := berChildren(wrap[0].content, 2)
+	if !ok || len(sd) < 4 {
+		return false
+	}
+	if sd[0].tag != 0x02 || sd[1].tag != 0x31 || sd[2].tag != 0x30 {
+		return false
+	}
+	encap, ok := berChildren(sd[2].content, 3)
+	if !ok || len(encap) != 1 || encap[0].tag != 0x06 || len(encap[0].content) == 0 {
+		return false // eContent present (or malformed): not detached
+	}
+	last := sd[len(sd)-1]
+	if last.tag != 0x31 || len(last.content) == 0 {
+		return false
+	}
+	// Between encapContentInfo and signerInfos: at most certificates [0]
+	// and crls [1], in that order.
+	next := byte(0xA0)
+	for _, e := range sd[3 : len(sd)-1] {
+		if e.tag < next || e.tag > 0xA1 {
+			return false
+		}
+		next = e.tag + 1
+	}
+	return true
 }
 
 // ConflictingContentHeaders reports duplicate Content-Type,

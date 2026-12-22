@@ -597,3 +597,21 @@ func TestExemptSenderRequiresMatchingFromHeader(t *testing.T) {
 		t.Fatal("mixed From must not be exempt")
 	}
 }
+
+// Regression (H1): a scan cut short by the ambiguous-header budget (or a
+// cancelled context) gets at least the high-severity action, not merely the
+// uninspectable one, so exhausting the budget with decoys does not pay.
+func TestEscalatedReportGetsStrictAction(t *testing.T) {
+	e := setup(t, nil) // high=hold, uninspectable=notify
+	rep := &dlp.Report{Uninspectable: []string{"모호한 MIME 헤더 해석 한도 초과"}, Escalated: true}
+	if got := e.svc.Decide(rep); got != config.ActionHold {
+		t.Fatalf("escalated report: want hold (actions.high), got %s", got)
+	}
+	if got := e.svc.Decide(&dlp.Report{Uninspectable: rep.Uninspectable}); got != config.ActionNotify {
+		t.Fatalf("plain uninspectable: want notify, got %s", got)
+	}
+	e = setup(t, func(o *Options) { o.Actions.Uninspectable = config.ActionBlock })
+	if got := e.svc.Decide(rep); got != config.ActionBlock {
+		t.Fatalf("escalated report: want block (stricter uninspectable), got %s", got)
+	}
+}

@@ -162,12 +162,14 @@ Content-Transfer-Encoding: base64
 // Regression (M5): every S/MIME-signed outbound message was flagged
 // uninspectable because the detached signature part is binary.
 func TestDetachedSignaturesNotUninspectable(t *testing.T) {
+	smimeSig := base64.StdEncoding.EncodeToString(readSigFixture(t, "smime-detached.p7s"))
+	pgpSig := string(readSigFixture(t, "pgp-detached.asc"))
 	for name, sig := range map[string]string{
 		"smime": "Content-Type: application/pkcs7-signature; name=smime.p7s\nContent-Transfer-Encoding: base64\nContent-Disposition: attachment; filename=smime.p7s\n\n" +
-			base64.StdEncoding.EncodeToString(smimeContentInfo(t, oidSignedData)) + "\n",
+			smimeSig + "\n",
 		"x-smime": "Content-Type: application/x-pkcs7-signature; name=smime.p7s\nContent-Transfer-Encoding: base64\n\n" +
-			base64.StdEncoding.EncodeToString(smimeContentInfo(t, oidSignedData)) + "\n",
-		"pgp": "Content-Type: application/pgp-signature; name=signature.asc\n\n-----BEGIN PGP SIGNATURE-----\n\niQEzBAEBCAAdFiEE\n-----END PGP SIGNATURE-----\n",
+			smimeSig + "\n",
+		"pgp": "Content-Type: application/pgp-signature; name=signature.asc\n\n" + pgpSig,
 	} {
 		raw := `From: a@corp.example
 Content-Type: multipart/signed; protocol="application/pkcs7-signature"; micalg=sha-256; boundary="S"

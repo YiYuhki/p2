@@ -131,6 +131,13 @@ type Report struct {
 	// Encrypted lists parts that need a password to open. They are separated
 	// so the policy can apply a distinct action (dlp.actions.encrypted).
 	Encrypted []string `json:"encrypted,omitempty"`
+	// Escalated is set when the scan could not cover every interpretation
+	// of the message (the ambiguous-header budget ran out, or the scan was
+	// cancelled). The policy then applies the stricter of dlp.actions.high
+	// and dlp.actions.uninspectable: an attacker who exhausts the budget
+	// with decoys must not get a milder outcome than a detected leak.
+	// Uninspectable always holds an entry saying why.
+	Escalated bool `json:"escalated,omitempty"`
 }
 
 // HasEncrypted reports whether any part needed a password.
@@ -345,9 +352,17 @@ func (s *Scanner) ScanMessage(ctx context.Context, raw []byte) *Report {
 		rep.Findings = append(rep.Findings, s.ScanText("메일 원문", decodeText(raw))...)
 		return rep
 	}
-	var images []Image
-	s.scanEntity(rep, root, "", 0, &images)
-	s.ocrImages(ctx, rep, images)
+	st := newScanState(ctx, len(raw))
+	s.scanEntity(rep, root, "", 0, st)
+	if st.truncated {
+		rep.Uninspectable = append(rep.Uninspectable, "모호한 MIME 헤더 해석 한도 초과: 일부 해석 미검사 (엄격한 조치 적용)")
+		rep.Escalated = true
+	}
+	if st.stopped {
+		rep.Uninspectable = append(rep.Uninspectable, "검사 시간 초과 또는 취소: 일부 파트 미검사 (엄격한 조치 적용)")
+		rep.Escalated = true
+	}
+	s.ocrImages(ctx, rep, st.images)
 	s.escalate(rep)
 	sort.SliceStable(rep.Findings, func(i, j int) bool { return rep.Findings[i].Sev() > rep.Findings[j].Sev() })
 	return rep
@@ -453,26 +468,117 @@ func (s *Scanner) escalate(rep *Report) {
 	}
 }
 
-func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, depth int, images *[]Image) {
+// scanState is shared by every entity of one ScanMessage call, nested
+// attached messages included, so the work spent on ambiguous parts is
+// bounded per message rather than per entity.
+type scanState struct {
+	ctx    context.Context
+	images []Image
+	// altLeft and altBytes bound the alternative interpretations of
+	// ambiguous parts (count, and bytes re-scanned) across the message.
+	altLeft  int
+	altBytes int
+	// Once that budget is spent, the last-value interpretation of each
+	// further ambiguous part is still scanned from this smaller reserve.
+	lastLeft  int
+	lastBytes int
+	// noted holds ambiguous parts already reported, so a part re-walked
+	// under an enclosing part's alternative interpretation is reported
+	// once.
+	noted map[ambiguousKey]bool
+	// truncated is set when an interpretation was skipped for lack of
+	// budget, stopped when ctx ended the scan early.
+	truncated, stopped bool
+}
+
+type ambiguousKey struct {
+	prefix string
+	data   *byte
+	n      int
+}
+
+const (
+	// maxAmbiguousInterpretations bounds how many alternative header
+	// interpretations of ambiguous parts are scanned per message.
+	maxAmbiguousInterpretations = 32
+	// ambiguousFloorBytes is the re-scan allowance on top of twice the
+	// message size, so small messages are never truncated needlessly.
+	ambiguousFloorBytes = 256 << 10
+	// ambiguousWalkCost is charged per interpretation on top of its size,
+	// so tiny parts cannot be re-scanned without limit.
+	ambiguousWalkCost = 1 << 10
+)
+
+func newScanState(ctx context.Context, size int) *scanState {
+	budget := 2*size + ambiguousFloorBytes
+	return &scanState{ctx: ctx,
+		altLeft: maxAmbiguousInterpretations, altBytes: budget,
+		lastLeft: maxAmbiguousInterpretations, lastBytes: budget,
+		noted: map[ambiguousKey]bool{}}
+}
+
+// done reports whether the scan must stop because ctx ended.
+func (st *scanState) done() bool {
+	if !st.stopped && st.ctx.Err() != nil {
+		st.stopped = true
+	}
+	return st.stopped
+}
+
+// take charges one interpretation of a part of n bytes to the main budget
+// or, for the last-value interpretation, to the reserve. It reports false
+// (and marks the scan truncated) when neither can pay.
+func (st *scanState) take(n int, last bool) bool {
+	cost := n + ambiguousWalkCost
+	if st.altLeft > 0 && st.altBytes >= cost {
+		st.altLeft--
+		st.altBytes -= cost
+		return true
+	}
+	if last && st.lastLeft > 0 && st.lastBytes >= cost {
+		st.lastLeft--
+		st.lastBytes -= cost
+		return true
+	}
+	st.truncated = true
+	return false
+}
+
+func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, depth int, st *scanState) {
+	if st.done() {
+		return
+	}
 	if subj := root.Header.Get("Subject"); subj != "" {
 		rep.Findings = append(rep.Findings, s.ScanText(prefix+"제목", mimeproc.DecodeHeader(subj))...)
 	}
 	bodyN := 0
-	altBudget := maxAmbiguousInterpretations
 	var walk func(p *mimeproc.Part)
 	walk = func(p *mimeproc.Part) {
+		if st.done() {
+			return
+		}
 		if mimeproc.ConflictingContentHeaders(p) {
 			// Duplicate Content-Type / -Transfer-Encoding / -Disposition
 			// fields with different values: the recipient's client may pick
-			// any of them. Scan every interpretation, and report the part as
-			// ambiguous so the uninspectable policy applies as well.
-			rep.Uninspectable = append(rep.Uninspectable, prefix+"모호한 MIME 헤더 (Content-* 중복 값 불일치): 모든 해석으로 검사")
-			for _, h := range contentInterpretations(p) {
-				if altBudget <= 0 {
-					rep.Uninspectable = append(rep.Uninspectable, prefix+"모호한 MIME 헤더 해석 한도 초과")
-					break
+			// any of them. Scan every distinct interpretation (the first
+			// values are the parse below), and report the part as ambiguous
+			// so the uninspectable policy applies as well.
+			k := ambiguousKey{prefix: prefix, n: len(p.Raw)}
+			if len(p.Raw) > 0 {
+				k.data = &p.Raw[0]
+			}
+			if !st.noted[k] {
+				st.noted[k] = true
+				rep.Uninspectable = append(rep.Uninspectable, prefix+"모호한 MIME 헤더 (Content-* 중복 값 불일치): 모든 해석으로 검사")
+			}
+			alts, last, complete := contentInterpretations(p)
+			if !complete {
+				st.truncated = true
+			}
+			for i, h := range alts {
+				if !st.take(len(p.Raw), last && i == 0) {
+					break // the others cost as much (take marked the scan truncated)
 				}
-				altBudget--
 				ap, err := mimeproc.ParseEntity(h, p.Raw)
 				if err != nil {
 					rep.Findings = append(rep.Findings, s.ScanText(prefix+"모호한 파트", decodeText(p.Raw))...)
@@ -485,8 +591,13 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 			mt, _ := p.MediaType()
 			if mt == "multipart/signed" && len(p.Children) == 2 && mimeproc.IsDetachedSignature(p.Children[1]) {
 				// A genuine detached signature carries no content of its
-				// own: only the signed content is scanned.
+				// own: only the signed content is scanned. The text of a
+				// PGP armor (headers such as "Comment:") is scanned too;
+				// the base64 packet data cannot match a detector.
 				walk(p.Children[0])
+				if smt, _ := p.Children[1].MediaType(); smt == "application/pgp-signature" {
+					rep.Findings = append(rep.Findings, s.ScanText(prefix+"서명", string(p.Children[1].DecodeBody()))...)
+				}
 				return
 			}
 			for _, c := range p.Children {
@@ -534,7 +645,7 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 				rep.Findings = append(rep.Findings, s.ScanText(prefix+"첨부 "+label, decodeText(p.DecodeBody()))...)
 				return
 			}
-			s.scanEntity(rep, inner, prefix+"첨부 "+label+" > ", depth+1, images)
+			s.scanEntity(rep, inner, prefix+"첨부 "+label+" > ", depth+1, st)
 		default:
 			if !s.opts.ScanAttachments {
 				return
@@ -571,7 +682,7 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 			}
 			rep.Uninspectable = append(rep.Uninspectable, ex.Problems...)
 			rep.Encrypted = append(rep.Encrypted, ex.Encrypted...)
-			*images = append(*images, ex.Images...)
+			st.images = append(st.images, ex.Images...)
 			if ex.Unknown && len(data) > 0 {
 				rep.Uninspectable = append(rep.Uninspectable, loc+": 검사할 수 없는 형식 ("+mt+")")
 			}
@@ -584,47 +695,70 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 	}
 }
 
-// maxAmbiguousInterpretations bounds how many alternative header
-// interpretations of ambiguous parts are scanned per message entity.
-const maxAmbiguousInterpretations = 32
+// maxInterpretationCandidates bounds the header combinations examined for
+// one ambiguous part.
+const maxInterpretationCandidates = 4096
 
-// contentInterpretations returns one header per combination of the distinct
-// Content-Type, Content-Transfer-Encoding and Content-Disposition values of
-// p, except the combination the parser already used (the first values).
-func contentInterpretations(p *mimeproc.Part) []textproto.Header {
+// contentInterpretations returns one header per distinct interpretation of
+// the Content-Type, Content-Transfer-Encoding and Content-Disposition values
+// of p, except the one the parser already used (the first values).
+// Interpretations are compared by what the scanner actually uses (media
+// type, boundary, charset, transfer encoding, disposition type and
+// filename), so variants that differ only in other parameters count once.
+// When the last-value interpretation (what many other clients use) differs
+// from the first, it comes first and last is true. complete is false when
+// more than maxAmbiguousInterpretations distinct interpretations exist (or
+// too many combinations to examine): the caller must treat the scan as
+// truncated.
+func contentInterpretations(p *mimeproc.Part) (out []textproto.Header, last, complete bool) {
 	keys := []string{"Content-Type", "Content-Transfer-Encoding", "Content-Disposition"}
 	opts := make([][]string, len(keys))
+	lastIdx := make([]int, len(keys))
 	for i, k := range keys {
-		seen := map[string]bool{}
+		pos := map[string]int{}
 		for _, v := range p.Header.Values(k) {
-			if v = strings.TrimSpace(v); !seen[v] {
-				seen[v] = true
+			v = strings.TrimSpace(v)
+			x, ok := pos[v]
+			if !ok {
+				x = len(opts[i])
+				pos[v] = x
 				opts[i] = append(opts[i], v)
 			}
+			lastIdx[i] = x
 		}
 		if len(opts[i]) == 0 {
 			opts[i] = []string{""}
 		}
 	}
-	var out []textproto.Header
-	idx := make([]int, len(keys))
-	for {
-		first := true
-		for _, j := range idx {
-			first = first && j == 0
+	build := func(idx []int) textproto.Header {
+		h := p.Header.Copy()
+		for i, k := range keys {
+			h.Del(k)
+			if v := opts[i][idx[i]]; v != "" {
+				h.Set(k, v)
+			}
 		}
-		if !first {
-			h := p.Header.Copy()
-			for i, k := range keys {
-				h.Del(k)
-				if v := opts[i][idx[i]]; v != "" {
-					h.Set(k, v)
-				}
-			}
-			out = append(out, h)
-			if len(out) >= maxAmbiguousInterpretations {
-				return out
-			}
+		return h
+	}
+	seen := map[string]bool{interpretationKey(p.Header): true}
+	add := func(h textproto.Header) bool {
+		k := interpretationKey(h)
+		if seen[k] {
+			return true
+		}
+		if len(out) >= maxAmbiguousInterpretations {
+			return false
+		}
+		seen[k] = true
+		out = append(out, h)
+		return true
+	}
+	add(build(lastIdx))
+	last = len(out) == 1
+	idx := make([]int, len(keys))
+	for n := 0; ; n++ {
+		if n >= maxInterpretationCandidates || !add(build(idx)) {
+			return out, last, false
 		}
 		i := 0
 		for ; i < len(idx); i++ {
@@ -634,9 +768,19 @@ func contentInterpretations(p *mimeproc.Part) []textproto.Header {
 			idx[i] = 0
 		}
 		if i == len(idx) {
-			return out
+			return out, last, true
 		}
 	}
+}
+
+// interpretationKey summarises what the scanner derives from a header for
+// decoding and classification.
+func interpretationKey(h textproto.Header) string {
+	p := &mimeproc.Part{Header: h}
+	mt, params := p.MediaType()
+	cte := strings.ToLower(strings.TrimSpace(h.Get("Content-Transfer-Encoding")))
+	return strings.Join([]string{mt, params["boundary"], strings.ToLower(strings.TrimSpace(params["charset"])),
+		cte, p.Disposition(), p.Filename()}, "\x00")
 }
 
 // notePGPBlocks records inline ASCII-armored PGP messages in a text body:

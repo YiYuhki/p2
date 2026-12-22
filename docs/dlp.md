@@ -56,7 +56,7 @@
 - 암호화된 zip 항목
 - 열람 암호가 걸린 Office·PDF·HWP 문서 (열람 암호 없이 편집·인쇄만 제한된 PDF는 poppler로 검사됨)
 - 한글 **배포용 문서**
-- `Content-Type`·`Content-Transfer-Encoding`·`Content-Disposition`이 서로 다른 값으로 중복된 파트 (수신 클라이언트가 어느 값을 쓸지 알 수 없음). 이런 파트는 가능한 모든 해석으로 검사한 뒤 검사 불가로도 보고합니다.
+- `Content-Type`·`Content-Transfer-Encoding`·`Content-Disposition`이 서로 다른 값으로 중복된 파트 (수신 클라이언트가 어느 값을 쓸지 알 수 없음). 이런 파트는 가능한 모든 해석으로 검사한 뒤 검사 불가로도 보고합니다. 해석은 실제로 쓰이는 값(미디어 타입·boundary·charset·전송 인코딩·disposition·파일명)이 다른 것만 따로 셉니다. 대체 해석 검사량은 메일 한 통 전체(첨부 메일 포함)에서 32개, 메일 크기의 2배(+256KB)로 제한되며, 한도를 넘어도 각 모호한 파트의 첫 값·마지막 값 해석은 별도 예비 한도 안에서 검사합니다. 그래도 건너뛴 해석이 있거나 검사가 시간 초과로 중단되면 `dlp.actions.high`와 `dlp.actions.uninspectable` 중 **더 엄격한 동작**을 적용합니다(미끼 파트로 한도를 소진시켜 통과하는 것을 막기 위함).
 - OCR 한도(이미지 수·시간·PDF 페이지 수)를 넘긴 이미지
 - 변환 도구가 설치되지 않은 환경의 HEIC/AVIF 사진, JBIG2/JPEG2000 스캔 PDF (Docker 이미지에는 모두 포함)
 
@@ -129,7 +129,7 @@ Go로 바로 디코딩하는 형식과, 외부 도구로 변환한 뒤 OCR하는
 - 관리자는 검토 화면에서 발신자에게 확인한 뒤 승인·반려합니다.
 - HWP 열람 암호·배포용 문서처럼 형식이 비공개라 열 수 없는 것도 이 정책을 따릅니다.
 - **암호화 메일**도 이 정책을 따릅니다: PGP/MIME(`multipart/encrypted`), 본문에 넣은 `-----BEGIN PGP MESSAGE-----` 블록, `.gpg/.pgp/.asc` 암호문 첨부, S/MIME `application/pkcs7-mime`(enveloped-data / authEnveloped-data, `.p7m`). 형식만 흉내 낸 것은 인정하지 않습니다. PGP는 armor를 풀고(CRC 확인) 첫 패킷이 PKESK/SKESK이고 그 뒤가 암호화 데이터 패킷(SEIPD/AEAD/SED)이어야 하며, S/MIME은 CMS ContentInfo의 첫 요소가 enveloped-data/authEnveloped-data OID여야 합니다. PGP armor인데 암호화가 아닌 것(literal/압축 데이터 등)은 **검사 불가**로 보고됩니다.
-- 서명만 된 메일(`multipart/signed`)의 분리 서명 파트(`application/pkcs7-signature`, `application/pgp-signature`)와 PGP/MIME 제어 파트(`Version: 1`)는 검사 불가로 보고하지 않습니다. 서명된 본문은 평소처럼 검사합니다.
+- 서명만 된 메일(`multipart/signed`)의 분리 서명 파트(`application/pkcs7-signature`, `application/pgp-signature`)와 PGP/MIME 제어 파트(`Version: 1`)는 검사 불가로 보고하지 않습니다. 서명된 본문은 평소처럼 검사합니다. 분리 서명은 구조까지 확인합니다: S/MIME은 CMS ContentInfo가 signed-data OID이고 앞뒤에 다른 데이터가 없으며 encapContentInfo에 내용(eContent)이 없는 **분리형**이어야 하고(DER/BER 모두 허용), PGP는 파트 전체가 `PGP SIGNATURE` armor 블록 하나이고(CRC 확인) 서명 패킷(tag 2)만 들어 있어야 합니다(armor 헤더 텍스트는 검사). 이 조건을 만족하지 않는 "서명" 파트는 일반 첨부처럼 텍스트 검사·추출하며, 수신 메일에서도 일반 첨부로 처리합니다(서명 통과 대상 아님).
 
 메일 한 통의 최종 동작은 발견 항목들의 등급별 동작 중 **가장 엄격한 것**입니다.
 

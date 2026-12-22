@@ -380,11 +380,85 @@ func TestOTPLockoutAcrossResends(t *testing.T) {
 	if ok, _ := c.CheckFrom(ctx, email, "192.0.2.77", "123456", 3); !ok {
 		t.Fatal("client with no failures must not be locked out by others")
 	}
-	// Instead, code issuance for the locked address is slowed down.
-	if ok, _ := c.Put(ctx, email, "654321", time.Minute, 0); ok {
-		t.Fatal("locked address must get codes at most once per otpLockedResendAfter")
+	// Code issuance keeps the normal resend interval (L2: a longer
+	// address-wide throttle let an attacker delay the victim's codes).
+	if ok, _ := c.Put(ctx, email, "654321", time.Minute, 0); !ok {
+		t.Fatal("locked address must still get codes at the normal resend interval")
 	}
 	if clientNet("2001:db8:1:2::1") != clientNet("2001:db8:1:2:ffff::2") {
 		t.Fatal("IPv6 clients are keyed by /64")
+	}
+}
+
+// Regression (L2): five wrong guesses from anywhere destroyed the pending
+// code, so an attacker could burn every code the victim was sent. Now only
+// the guessing network is cut off from that code; the code dies only after
+// otpMaxCodeGuesses wrong guesses in total.
+func TestOTPWrongGuessesDoNotBurnCodeForOthers(t *testing.T) {
+	c := NewMemoryCodes()
+	testOTPWrongGuessesDoNotBurnCode(t, c, func(email string) {
+		c.mu.Lock()
+		delete(c.sentAt, email) // skip the resend throttle
+		c.mu.Unlock()
+	})
+}
+
+func testOTPWrongGuessesDoNotBurnCode(t *testing.T, c CodeStore, skipThrottle func(email string)) {
+	t.Helper()
+	ctx := context.Background()
+	const maxAttempts = 3
+	put := func(email string) {
+		t.Helper()
+		skipThrottle(email)
+		if ok, err := c.Put(ctx, email, "123456", time.Minute, time.Minute); err != nil || !ok {
+			t.Fatalf("put %s: %v %v", email, ok, err)
+		}
+	}
+	attacker, victim := "198.51.100.1", clientNet("2001:db8:aa::1")
+
+	// One network exhausting its attempts is cut off, even with the right
+	// code; the victim's network still logs in with the same code.
+	email := "burn@example.com"
+	put(email)
+	for i := 0; i < maxAttempts+5; i++ {
+		c.CheckFrom(ctx, email, attacker, "000000", maxAttempts)
+	}
+	if ok, _ := c.CheckFrom(ctx, email, attacker, "123456", maxAttempts); ok {
+		t.Fatal("network over its per-code attempts must be refused")
+	}
+	if ok, _ := c.CheckFrom(ctx, email, victim, "123456", maxAttempts); !ok {
+		t.Fatal("another network's failures must not burn the victim's code")
+	}
+
+	// Total guesses per code across networks are capped: the code is
+	// destroyed after otpMaxCodeGuesses wrong guesses.
+	email = "total@example.com"
+	put(email)
+	for i := 0; i < otpMaxCodeGuesses-1; i++ {
+		c.CheckFrom(ctx, email, clientNet("2001:db8:"+strconv.Itoa(i)+"::1"), "000000", maxAttempts)
+	}
+	if ok, _ := c.CheckFrom(ctx, email, victim, "123456", maxAttempts); !ok {
+		t.Fatal("code must survive below the total guess cap")
+	}
+	put(email)
+	for i := 0; i < otpMaxCodeGuesses; i++ {
+		c.CheckFrom(ctx, email, clientNet("2001:db8:1:"+strconv.Itoa(i)+"::1"), "000000", maxAttempts)
+	}
+	if ok, _ := c.CheckFrom(ctx, email, victim, "123456", maxAttempts); ok {
+		t.Fatal("code must be destroyed after the total guess cap")
+	}
+	// The address is now over otpLockPerAddress: a fresh network gets one
+	// guess and is then cut off, a clean network still logs in, and a new
+	// code is issued at the normal interval.
+	put(email)
+	fresh := "203.0.113.9"
+	if ok, _ := c.CheckFrom(ctx, email, fresh, "000000", maxAttempts); ok {
+		t.Fatal("wrong code accepted")
+	}
+	if ok, _ := c.CheckFrom(ctx, email, fresh, "123456", maxAttempts); ok {
+		t.Fatal("over the address limit, a network that failed must be refused")
+	}
+	if ok, _ := c.CheckFrom(ctx, email, victim, "123456", maxAttempts); !ok {
+		t.Fatal("clean network must log in")
 	}
 }
