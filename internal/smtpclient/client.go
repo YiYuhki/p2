@@ -92,38 +92,81 @@ func Send(o Options, from string, to []string, msg []byte) error {
 	return nil
 }
 
+// RcptFailure is one recipient the server permanently refused (5xx RCPT).
+type RcptFailure struct {
+	Rcpt string
+	Err  string
+}
+
+// SendPartial is Send, except that recipients the server permanently refuses
+// at RCPT (a 5xx reply) are skipped and returned instead of failing the whole
+// delivery: the message goes to the accepted recipients. If no recipient is
+// accepted, or a recipient gets a temporary (4xx) refusal, nothing is sent
+// and an error is returned (with failed listing the permanent refusals).
+func SendPartial(o Options, from string, to []string, msg []byte) (failed []RcptFailure, err error) {
+	c, err := Dial(o)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	failed, err = sendMailPartial(c, from, to, msg, true)
+	if err != nil {
+		return failed, err
+	}
+	_ = c.Quit()
+	return failed, nil
+}
+
+// ErrNoRecipients is returned by SendPartial when every recipient was
+// permanently refused.
+var ErrNoRecipients = errors.New("smtp: all recipients refused")
+
 // sendMail is smtp.Client.SendMail with failures classified by whether the
 // server could have accepted the message.
 func sendMail(c *smtp.Client, from string, to []string, msg []byte) error {
+	_, err := sendMailPartial(c, from, to, msg, false)
+	return err
+}
+
+func sendMailPartial(c *smtp.Client, from string, to []string, msg []byte, partial bool) ([]RcptFailure, error) {
+	var failed []RcptFailure
 	var opts *smtp.MailOptions
 	if !isASCII(from) || !allASCII(to) {
 		opts = &smtp.MailOptions{UTF8: true}
 	}
 	if err := c.Mail(from, opts); err != nil {
-		return err
+		return nil, err
 	}
 	for _, addr := range to {
 		if err := c.Rcpt(addr, nil); err != nil {
-			return err
+			var se *smtp.SMTPError
+			if partial && errors.As(err, &se) && se.Code >= 500 && se.Code < 600 {
+				failed = append(failed, RcptFailure{Rcpt: addr, Err: err.Error()})
+				continue
+			}
+			return failed, err
 		}
+	}
+	if len(failed) == len(to) && len(to) > 0 {
+		return failed, ErrNoRecipients
 	}
 	w, err := c.Data()
 	if err != nil {
-		return err
+		return failed, err
 	}
 	// Until Close sends the terminating "." the server cannot accept the
 	// message, so a write error here is a definite failure.
 	if _, err := w.Write(NormalizeCRLF(msg)); err != nil {
-		return err
+		return failed, err
 	}
 	if err := w.Close(); err != nil {
 		var se *smtp.SMTPError
 		if errors.As(err, &se) {
-			return err // a definite reply: not accepted
+			return failed, err // a definite reply: not accepted
 		}
-		return &ResultUnknownError{Err: err}
+		return failed, &ResultUnknownError{Err: err}
 	}
-	return nil
+	return failed, nil
 }
 
 // NormalizeCRLF turns every bare CR and bare LF into CRLF. The DATA writer

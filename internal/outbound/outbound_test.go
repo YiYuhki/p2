@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,9 +35,12 @@ import (
 // ---- fake next hop MTA ----
 
 type sink struct {
-	mu   sync.Mutex
-	msgs []string
-	rcpt [][]string
+	// refuse makes RCPT refuse nouser@ (550) and busy@ (451), switched on
+	// after submission so only the release relay sees it.
+	refuse atomic.Bool
+	mu     sync.Mutex
+	msgs   []string
+	rcpt   [][]string
 }
 
 type sinkSession struct {
@@ -49,6 +53,12 @@ func (x *sinkSession) Reset()                               { x.to = nil }
 func (x *sinkSession) Logout() error                        { return nil }
 func (x *sinkSession) Mail(string, *smtp.MailOptions) error { return nil }
 func (x *sinkSession) Rcpt(to string, _ *smtp.RcptOptions) error {
+	if x.s.refuse.Load() && strings.HasPrefix(to, "nouser@") {
+		return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 1, 1}, Message: "no such user"}
+	}
+	if x.s.refuse.Load() && strings.HasPrefix(to, "busy@") {
+		return &smtp.SMTPError{Code: 451, EnhancedCode: smtp.EnhancedCode{4, 3, 0}, Message: "try later"}
+	}
 	x.to = append(x.to, to)
 	return nil
 }
@@ -248,7 +258,9 @@ func TestReleaseFailureReopensHold(t *testing.T) {
 	e := setup(t, nil)
 	e.send("kim@example.com", []string{"partner@ext.org"}, mail("x", "AKIAIOSFODNN7EXAMPLE"))
 	holds, _ := e.store.ListHolds(context.Background(), model.HoldHeld, 10, store.Page{})
-	e.svc.relay = func(string, []string, []byte) error { return errors.New("next hop down") }
+	e.svc.relay = func(string, []string, []byte) ([]smtpclient.RcptFailure, error) {
+		return nil, errors.New("next hop down")
+	}
 	if err := e.svc.Release(context.Background(), holds[0].ID, "sec"); err == nil {
 		t.Fatal("expected relay error")
 	}
@@ -325,8 +337,8 @@ func TestReleaseResultUnknownKeepsReleased(t *testing.T) {
 		t.Fatalf("holds %d", len(holds))
 	}
 	hop := smtpclient.Options{Addr: fakeNextHop(t, ""), Timeout: 5 * time.Second}
-	e.svc.relay = func(from string, to []string, msg []byte) error {
-		return smtpclient.Send(hop, from, to, msg)
+	e.svc.relay = func(from string, to []string, msg []byte) ([]smtpclient.RcptFailure, error) {
+		return smtpclient.SendPartial(hop, from, to, msg)
 	}
 	err := e.svc.Release(ctx, holds[0].ID, "sec")
 	if err == nil || !smtpclient.IsResultUnknown(err) || !strings.Contains(err.Error(), RelayUnknown) {
@@ -706,4 +718,60 @@ func testPNG(t *testing.T) []byte {
 		t.Fatal(err)
 	}
 	return b.Bytes()
+}
+
+// A release where the next hop permanently refuses one recipient delivers to
+// the others and finishes the hold (RELEASED with the failure recorded and
+// told to the sender) instead of reopening it to fail on every release.
+func TestReleasePartialRecipientFailure(t *testing.T) {
+	e := setup(t, nil)
+	ctx := context.Background()
+	if err := e.send("kim@example.com", []string{"partner@ext.org", "nouser@ext.org"}, mail("x", "AKIAIOSFODNN7EXAMPLE")); err != nil {
+		t.Fatal(err)
+	}
+	holds, _ := e.store.ListHolds(ctx, model.HoldHeld, 10, store.Page{})
+	if len(holds) != 1 {
+		t.Fatalf("holds %d", len(holds))
+	}
+	e.next.refuse.Store(true)
+	if err := e.svc.Release(ctx, holds[0].ID, "sec"); err != nil {
+		t.Fatalf("partial release: %v", err)
+	}
+	if e.next.count() != 1 || len(e.next.rcpt[0]) != 1 || e.next.rcpt[0][0] != "partner@ext.org" {
+		t.Fatalf("accepted recipient not delivered: %+v", e.next.rcpt)
+	}
+	h, _ := e.store.GetHold(ctx, holds[0].ID)
+	if h.Status != model.HoldReleased || !strings.HasPrefix(h.Reason, ReleasedWithFailures) ||
+		!strings.Contains(h.Reason, "nouser@ext.org") || strings.Contains(h.Reason, "partner@") {
+		t.Fatalf("hold: %s %q", h.Status, h.Reason)
+	}
+	if r, err := e.svc.storage.Get(ctx, h.StorageKey); err == nil {
+		r.Close()
+		t.Fatal("stored copy must be deleted after delivery")
+	}
+	e.box.waitFor(t, "kim@example.com", "일부 수신자에게는 전달되지 않았습니다")
+	e.box.waitFor(t, "kim@example.com", "nouser@ext.org")
+	if err := e.svc.Release(ctx, holds[0].ID, "sec"); !errors.Is(err, ErrNotHeld) {
+		t.Fatalf("second release: %v", err)
+	}
+}
+
+// All recipients refused, or a temporary refusal: nothing is delivered and
+// the hold is reopened for a later retry.
+func TestReleaseAllRefusedOrTemporaryReopens(t *testing.T) {
+	for _, rcpt := range [][]string{{"nouser@ext.org"}, {"partner@ext.org", "busy@ext.org", "nouser@ext.org"}} {
+		e := setup(t, nil)
+		ctx := context.Background()
+		if err := e.send("kim@example.com", rcpt, mail("x", "AKIAIOSFODNN7EXAMPLE")); err != nil {
+			t.Fatal(err)
+		}
+		holds, _ := e.store.ListHolds(ctx, model.HoldHeld, 10, store.Page{})
+		e.next.refuse.Store(true)
+		if err := e.svc.Release(ctx, holds[0].ID, "sec"); err == nil {
+			t.Fatalf("%v: want an error", rcpt)
+		}
+		if h, _ := e.store.GetHold(ctx, holds[0].ID); h.Status != model.HoldHeld || e.next.count() != 0 {
+			t.Fatalf("%v: hold %s, delivered %d", rcpt, h.Status, e.next.count())
+		}
+	}
 }

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/emersion/go-message/textproto"
 	"github.com/emersion/go-smtp"
@@ -87,8 +88,10 @@ func (s *Service) scanContext(ctx context.Context) (context.Context, context.Can
 	return context.WithTimeout(ctx, budget)
 }
 
-// Relayer delivers a released message (smtpclient.Send in production).
-type Relayer func(from string, to []string, msg []byte) error
+// Relayer delivers a released message (smtpclient.SendPartial in
+// production). failed lists recipients the next hop permanently refused while
+// the others were delivered (err == nil).
+type Relayer func(from string, to []string, msg []byte) (failed []smtpclient.RcptFailure, err error)
 
 type Service struct {
 	scanner  *dlp.Scanner
@@ -131,8 +134,8 @@ func New(sc *dlp.Scanner, st store.Store, obj storage.Storage, n notify.Sender, 
 	s := &Service{scanner: sc, store: st, storage: obj, notifier: n, opts: opts,
 		log: log.With("component", "dlp")}
 	s.dyn.Store(policyFrom(opts))
-	s.relay = func(from string, to []string, msg []byte) error {
-		return smtpclient.Send(opts.NextHop, from, to, msg)
+	s.relay = func(from string, to []string, msg []byte) ([]smtpclient.RcptFailure, error) {
+		return smtpclient.SendPartial(opts.NextHop, from, to, msg)
 	}
 	return s
 }
@@ -440,8 +443,9 @@ func (s *Service) Release(ctx context.Context, id, by string) error {
 		return err
 	}
 	raw, err := s.load(ctx, h)
+	var failed []smtpclient.RcptFailure
 	if err == nil {
-		err = s.relay(h.MailFrom, h.RcptTo, raw)
+		failed, err = s.relay(h.MailFrom, h.RcptTo, raw)
 	}
 	if err != nil && smtpclient.IsResultUnknown(err) {
 		// The next hop may already have accepted the message: never reopen
@@ -463,10 +467,49 @@ func (s *Service) Release(ctx context.Context, id, by string) error {
 		return fmt.Errorf("relay held message: %w", err)
 	}
 	s.storage.Delete(ctx, h.StorageKey) // keep only masked findings after delivery
-	metrics.Holds.WithLabelValues("released").Inc()
-	s.log.Info("hold released", "hold", id, "by", by)
-	go s.sendDecisionNotice(context.WithoutCancel(ctx), h, model.HoldReleased, by, "")
+	reason := ""
+	if len(failed) > 0 {
+		// Delivered to the accepted recipients; the permanently refused ones
+		// would fail on every retry, so the hold is finished as released with
+		// failures (recorded on the hold and told to the sender) instead of
+		// being reopened forever.
+		reason = deliveryFailures(failed)
+		if rs, ok := s.store.(holdReasonSetter); ok {
+			if rerr := rs.SetHoldReason(context.WithoutCancel(ctx), id, reason); rerr != nil {
+				s.log.Error("record hold recipient failures", "hold", id, "err", rerr)
+			}
+		}
+		metrics.Holds.WithLabelValues("released_partial").Inc()
+		s.log.Warn("hold released with recipient failures", "hold", id, "by", by, "failed", len(failed))
+	} else {
+		metrics.Holds.WithLabelValues("released").Inc()
+		s.log.Info("hold released", "hold", id, "by", by)
+	}
+	go s.sendDecisionNotice(context.WithoutCancel(ctx), h, model.HoldReleased, by, reason)
 	return nil
+}
+
+// ReleasedWithFailures prefixes the reason of a RELEASED hold some of whose
+// recipients were permanently refused by the next hop.
+const ReleasedWithFailures = "released with failures"
+
+func deliveryFailures(failed []smtpclient.RcptFailure) string {
+	var b strings.Builder
+	b.WriteString(ReleasedWithFailures + ": ")
+	for i, f := range failed {
+		if i > 0 {
+			b.WriteString("; ")
+		}
+		b.WriteString(f.Rcpt + " (" + f.Err + ")")
+	}
+	r := b.String()
+	if len(r) > 1000 {
+		r = r[:1000]
+		for len(r) > 0 && !utf8.ValidString(r) {
+			r = r[:len(r)-1]
+		}
+	}
+	return r
 }
 
 // Reject discards a held message.

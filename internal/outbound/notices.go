@@ -114,6 +114,9 @@ func (s *Service) sendDecisionNotice(ctx context.Context, h *model.Hold, st mode
 	switch st {
 	case model.HoldReleased:
 		what = "보안 담당자가 승인하여 메일이 발송되었습니다."
+		if strings.HasPrefix(reason, ReleasedWithFailures) {
+			what = "보안 담당자가 승인하여 메일이 발송되었으나, 일부 수신자에게는 전달되지 않았습니다(수신 서버 거부)."
+		}
 	case model.HoldRejected:
 		what = "보안 담당자가 발송을 반려했습니다. 메일은 전달되지 않았습니다."
 	case model.HoldExpired:
