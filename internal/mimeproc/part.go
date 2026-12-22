@@ -134,21 +134,35 @@ func (ps *parser) parseEntity(h textproto.Header, body []byte, depth int, count 
 	if boundary == "" {
 		return nil, fmt.Errorf("mimeproc: %s without boundary", mt)
 	}
-	if i := bytes.Index(body, []byte("--"+boundary)); i > 0 {
-		pre := bytes.TrimRight(body[:i], "\r\n")
-		p.Preamble = pre[:len(pre):len(pre)]
+	split := func(boundary string) error {
+		p.Children, p.Preamble = nil, nil
+		if i := bytes.Index(body, []byte("--"+boundary)); i > 0 {
+			pre := bytes.TrimRight(body[:i], "\r\n")
+			p.Preamble = pre[:len(pre):len(pre)]
+		}
+		return ps.splitMultipart(body, boundary, func(ch textproto.Header, pb []byte) error {
+			if *count++; *count > maxParts {
+				return ErrTooManyParts
+			}
+			child, err := ps.parseEntity(ch, pb, depth+1, count)
+			if err != nil {
+				return err
+			}
+			p.Children = append(p.Children, child)
+			return nil
+		})
 	}
-	err := ps.splitMultipart(body, boundary, func(ch textproto.Header, pb []byte) error {
-		if *count++; *count > maxParts {
-			return ErrTooManyParts
+	err := split(boundary)
+	if err != nil && !errors.Is(err, ErrTooManyParts) && !errors.Is(err, ErrTooDeep) {
+		// A repeated boundary parameter (boundary="A"; boundary="Z"): the
+		// last value is used above, but clients that keep the first one
+		// read the body split on that. Fall back to it rather than fail
+		// the whole message. The part is reported as conflicting (see
+		// conflictingContentHeaders).
+		if fb := firstParam(h.Get("Content-Type"), "boundary"); fb != "" && fb != boundary {
+			err = split(fb)
 		}
-		child, err := ps.parseEntity(ch, pb, depth+1, count)
-		if err != nil {
-			return err
-		}
-		p.Children = append(p.Children, child)
-		return nil
-	})
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -427,6 +441,44 @@ func NewBoundary() string {
 
 // looseParams extracts key=value pairs from a header that
 // mime.ParseMediaType rejected (unquoted spaces, raw 8-bit bytes, ...).
+// firstParam returns the first value of parameter key in a header value, or
+// "" (see repeatedParams).
+func firstParam(v, key string) string {
+	for _, s := range strings.Split(v, ";")[1:] {
+		k, val, ok := strings.Cut(s, "=")
+		if ok && strings.ToLower(strings.TrimSpace(k)) == key {
+			return strings.Trim(strings.TrimSpace(val), `"`)
+		}
+	}
+	return ""
+}
+
+// repeatedParams reports whether header value v repeats a parameter with
+// different values. mime.ParseMediaType rejects any repeat, and the lenient
+// fallback keeps the last value, while other clients keep the first.
+func repeatedParams(v string) bool {
+	if !strings.Contains(v, ";") {
+		return false
+	}
+	if _, _, err := mime.ParseMediaType(v); err == nil {
+		return false
+	}
+	seen := map[string]string{}
+	for _, s := range strings.Split(v, ";")[1:] {
+		k, val, ok := strings.Cut(s, "=")
+		if !ok {
+			continue
+		}
+		k = strings.ToLower(strings.TrimSpace(k))
+		val = strings.Trim(strings.TrimSpace(val), `"`)
+		if prev, dup := seen[k]; dup && prev != val {
+			return true
+		}
+		seen[k] = val
+	}
+	return false
+}
+
 func looseParams(v string) map[string]string {
 	out := map[string]string{}
 	segs := strings.Split(v, ";")

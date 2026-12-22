@@ -43,30 +43,43 @@ func refEntity(h textproto.Header, body []byte, depth int, count *int) (*Part, e
 	if boundary == "" {
 		return nil, fmt.Errorf("no boundary")
 	}
-	if i := bytes.Index(body, []byte("--"+boundary)); i > 0 {
-		p.Preamble = bytes.TrimRight(body[:i], "\r\n")
+	split := func(boundary string) error {
+		p.Children, p.Preamble = nil, nil
+		if i := bytes.Index(body, []byte("--"+boundary)); i > 0 {
+			p.Preamble = bytes.TrimRight(body[:i], "\r\n")
+		}
+		mr := textproto.NewMultipartReader(bytes.NewReader(body), boundary)
+		for {
+			part, err := mr.NextPart()
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			pb, err := io.ReadAll(part)
+			if err != nil {
+				return err
+			}
+			if *count++; *count > maxParts {
+				return ErrTooManyParts
+			}
+			child, err := refEntity(part.Header, pb, depth+1, count)
+			if err != nil {
+				return err
+			}
+			p.Children = append(p.Children, child)
+		}
 	}
-	mr := textproto.NewMultipartReader(bytes.NewReader(body), boundary)
-	for {
-		part, err := mr.NextPart()
-		if err == io.EOF {
-			break
+	err := split(boundary)
+	if err != nil && err != ErrTooManyParts && err != ErrTooDeep {
+		// Same fallback as parseEntity: the first of repeated boundary values.
+		if fb := firstParam(h.Get("Content-Type"), "boundary"); fb != "" && fb != boundary {
+			err = split(fb)
 		}
-		if err != nil {
-			return nil, err
-		}
-		pb, err := io.ReadAll(part)
-		if err != nil {
-			return nil, err
-		}
-		if *count++; *count > maxParts {
-			return nil, ErrTooManyParts
-		}
-		child, err := refEntity(part.Header, pb, depth+1, count)
-		if err != nil {
-			return nil, err
-		}
-		p.Children = append(p.Children, child)
+	}
+	if err != nil {
+		return nil, err
 	}
 	if len(p.Children) == 0 {
 		return nil, fmt.Errorf("no parts")
@@ -117,6 +130,8 @@ var parseCorpus = []string{
 	"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nBad Header\r\n\r\na\r\n--x--\r\n",
 	"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: multipart/alternative; boundary=y\r\n\r\n--y\r\n\r\nin\r\n--y--\r\n--x--\r\n",
 	"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\nA: b\n\nlf\r\n--x--\r\n",
+	"Content-Type: multipart/mixed; boundary=x; boundary=z\r\n\r\n--x\r\n\r\nfirst\r\n--x--\r\n",
+	"Content-Type: multipart/mixed; boundary=x; boundary=z\r\n\r\n--z\r\n\r\nlast\r\n--z--\r\n",
 }
 
 func TestParseMatchesMultipartReader(t *testing.T) {
@@ -243,5 +258,30 @@ func TestFilenameRFC2231ContinuationsIsFast(t *testing.T) {
 	}
 	if len(got) > maxFilenameBytes || !strings.HasSuffix(got, ".exe") {
 		t.Fatalf("got len=%d %q", len(got), got)
+	}
+}
+
+// A repeated boundary parameter whose last value matches nothing made the
+// whole message unparseable; the first value is tried as a fallback, and the
+// part is reported as conflicting either way.
+func TestRepeatedBoundaryParameter(t *testing.T) {
+	raw := "From: a@corp.example\r\nContent-Type: multipart/mixed; boundary=\"A\"; boundary=\"Z\"\r\n\r\n" +
+		"--A\r\nContent-Type: text/plain\r\n\r\nhello\r\n--A--\r\n"
+	root, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(root.Children) != 1 {
+		t.Fatalf("children = %d, want 1", len(root.Children))
+	}
+	if !ConflictingContentHeaders(root) {
+		t.Fatal("repeated parameter with different values must be conflicting")
+	}
+	same, err := Parse([]byte(strings.Replace(raw, `boundary="Z"`, `boundary="A"`, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ConflictingContentHeaders(same) {
+		t.Fatal("a parameter repeated with the same value is not conflicting")
 	}
 }

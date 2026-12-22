@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"image"
+	"image/png"
 	"io"
 	"log/slog"
 	"net"
@@ -614,4 +616,94 @@ func TestEscalatedReportGetsStrictAction(t *testing.T) {
 	if got := e.svc.Decide(rep); got != config.ActionBlock {
 		t.Fatalf("escalated report: want block (stricter uninspectable), got %s", got)
 	}
+}
+
+// ctxStorage fails like a real backend once the request context has ended.
+type ctxStorage struct{ storage.Storage }
+
+func (c ctxStorage) Put(ctx context.Context, key string, r io.Reader, n int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Storage.Put(ctx, key, r, n)
+}
+
+// slowOCR blocks until the scan context ends.
+type slowOCR struct{}
+
+func (slowOCR) Recognize(ctx context.Context, _ []byte) (string, error) {
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+// Regression (L1): a scan that ran into the session deadline escalated to
+// hold, but the hold was then stored with the same expired context, so it
+// failed with 451 and the client's retry did the same again. The scan now
+// ends before the session deadline and the decision is applied on a fresh
+// context.
+func TestHoldAppliedAfterScanTimeout(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	obj, _ := storage.NewFS(t.TempDir())
+	st := store.NewMemory()
+	opts := Options{Actions: config.DLPActions{High: config.ActionHold, Medium: config.ActionNotify,
+		Low: config.ActionAllow, Uninspectable: config.ActionHold}, HoldTTL: time.Hour,
+		PublicBaseURL: "https://sec.example.com", OwnDomains: []string{"example.com"}}
+	newSvc := func(sc *dlp.Scanner) *Service {
+		return New(sc, st, ctxStorage{obj}, &mailbox{}, opts, log)
+	}
+	envl := gateway.Envelope{MailFrom: "kim@example.com", RcptTo: []string{"partner@ext.org"}}
+	held := func() int {
+		hs, _ := st.ListHolds(context.Background(), model.HoldHeld, 100, store.Page{})
+		return len(hs)
+	}
+
+	// The session context is already over: the scan stops at once
+	// (escalated) and the hold is still created.
+	sc, err := dlp.NewScanner(dlp.Options{ScanAttachments: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	msg := strings.ReplaceAll(mail("hi", "hello"), "\n", "\r\n")
+	if _, err := newSvc(sc).Process(ctx, envl, []byte(msg)); !errors.Is(err, gateway.ErrHeld) {
+		t.Fatalf("expired session: want held, got %v", err)
+	}
+	if held() != 1 {
+		t.Fatal("hold not stored")
+	}
+
+	// A scan that would outlast the session deadline (OCR blocking) is cut
+	// short before it, leaving time to store the hold.
+	sc, err = dlp.NewScanner(dlp.Options{ScanAttachments: true,
+		OCR: dlp.OCROptions{Engine: slowOCR{}, TotalTimeout: time.Hour, Timeout: time.Hour}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = newSvc(sc).Process(ctx, envl, []byte(strings.ReplaceAll(withAttachment("scan.png", testPNG(t)), "\n", "\r\n")))
+	if !errors.Is(err, gateway.ErrHeld) {
+		t.Fatalf("scan timeout: want held, got %v", err)
+	}
+	if took := time.Since(start); took >= 400*time.Millisecond {
+		t.Fatalf("scan was not cut short before the session deadline: %v", took)
+	}
+	if held() != 2 {
+		t.Fatal("hold not stored after scan timeout")
+	}
+}
+
+func testPNG(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewGray(image.Rect(0, 0, 400, 200))
+	for i := range img.Pix {
+		img.Pix[i] = byte(i * 7)
+	}
+	var b bytes.Buffer
+	if err := png.Encode(&b, img); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
 }

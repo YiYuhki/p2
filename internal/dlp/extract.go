@@ -31,7 +31,7 @@ type Limits struct {
 	MaxDepth       int   // nested archives / attached messages
 	MaxEntries     int   // files inside one archive
 	MaxInflate     int64 // total decompressed bytes per top-level attachment
-	MaxTextPerFile int   // bytes of extracted text kept per file
+	MaxTextPerFile int   // extracted text is scanned in chunks of this size
 }
 
 func DefaultLimits() Limits {
@@ -46,6 +46,7 @@ type extractor struct {
 	problems  []string
 	encrypted []string
 	unknown   bool // the top-level file matched no readable format
+	truncated bool // a limit left part of the attachment unread
 }
 
 // Extracted is everything pulled out of one attachment.
@@ -63,13 +64,18 @@ type Extracted struct {
 	// extractor can read (media, executables, unknown binaries): nothing in
 	// it was inspected, so the caller reports it as uninspectable.
 	Unknown bool
+	// Truncated is set when a limit (inflate budget, entry count, nesting)
+	// left part of the attachment unread. Problems says where; the caller
+	// escalates, since hiding data past a limit must not pay.
+	Truncated bool
 }
 
 // Extract walks an attachment (recursively for archives and documents).
 func Extract(location, filename string, data []byte, lim Limits) Extracted {
 	x := &extractor{lim: lim, budget: lim.MaxInflate}
 	x.file(location, filename, data, 0)
-	return Extracted{Texts: x.texts, Images: x.images, Problems: x.problems, Encrypted: x.encrypted, Unknown: x.unknown}
+	return Extracted{Texts: x.texts, Images: x.images, Problems: x.problems, Encrypted: x.encrypted,
+		Unknown: x.unknown, Truncated: x.truncated}
 }
 
 // ExtractText returns the text found in an attachment and a list of parts
@@ -96,18 +102,59 @@ func isHEIF(b []byte) bool {
 	return false
 }
 
+// chunkOverlap is repeated at the start of the next chunk of a long text, so
+// a value spanning a chunk boundary is still matched whole.
+const chunkOverlap = 1 << 10
+
+// add records extracted text. Text longer than MaxTextPerFile is split into
+// overlapping chunks (cut at UTF-8 boundaries) rather than cut off: nothing
+// after a cap may go unscanned. The total is bounded by the inflate budget
+// and the attachment size.
 func (x *extractor) add(loc, s string) {
 	if strings.TrimSpace(s) == "" {
 		return
 	}
-	if len(s) > x.lim.MaxTextPerFile {
-		s = s[:x.lim.MaxTextPerFile]
+	size := max(x.lim.MaxTextPerFile, 2*chunkOverlap)
+	for len(s) > size {
+		end := size
+		for end > 0 && !utf8.RuneStart(s[end]) {
+			end--
+		}
+		x.texts = append(x.texts, Text{Location: loc, Content: s[:end]})
+		next := end - chunkOverlap
+		for next > 0 && !utf8.RuneStart(s[next]) {
+			next--
+		}
+		s = s[next:]
 	}
 	x.texts = append(x.texts, Text{Location: loc, Content: s})
 }
 
 func (x *extractor) problem(loc, why string) {
 	x.problems = append(x.problems, loc+": "+why)
+}
+
+// limit records that a limit left part of loc unread (see
+// Extracted.Truncated).
+func (x *extractor) limit(loc, why string) {
+	x.truncated = true
+	x.problem(loc, why)
+}
+
+// inflate reads a decompressed stream within the inflate budget. ok is false
+// (and the extraction marked truncated) when the budget ran out.
+func (x *extractor) inflate(loc string, r io.Reader) (b []byte, ok bool, err error) {
+	if x.budget <= 0 {
+		x.limit(loc, "압축 해제 한도 초과")
+		return nil, false, nil
+	}
+	b, err = io.ReadAll(io.LimitReader(r, x.budget+1))
+	x.budget -= int64(len(b))
+	if x.budget < 0 {
+		x.limit(loc, "압축 해제 한도 초과 (압축폭탄 의심)")
+		return nil, false, err
+	}
+	return b, true, err
 }
 
 // locked records a part that requires a password to open.
@@ -143,6 +190,11 @@ func (x *extractor) file(loc, name string, data []byte, depth int) {
 		x.sevenZip(loc, name, data, depth)
 	case isImage(data):
 		x.addImage(loc, data)
+		if isTextLike(ext, data) {
+			// An image header in front of text (or a .txt that starts
+			// like one): scan the text as well.
+			x.add(loc, decodeText(data))
+		}
 	case isHEIF(data):
 		x.images = append(x.images, Image{Location: loc, Data: data, Kind: KindHEIF,
 			Reason: "HEIC/AVIF 이미지 (변환 도구 없음, 검사 불가)"})
@@ -219,6 +271,7 @@ func utf16le(b []byte) string {
 
 func (x *extractor) readZipEntry(f *zip.File) ([]byte, error) {
 	if x.budget <= 0 {
+		x.truncated = true
 		return nil, fmt.Errorf("압축 해제 한도 초과")
 	}
 	rc, err := f.Open()
@@ -229,6 +282,7 @@ func (x *extractor) readZipEntry(f *zip.File) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(rc, x.budget+1))
 	x.budget -= int64(len(b))
 	if x.budget < 0 {
+		x.truncated = true
 		return nil, fmt.Errorf("압축 해제 한도 초과 (zip bomb 의심)")
 	}
 	return b, err
@@ -241,16 +295,16 @@ func (x *extractor) zip(loc string, data []byte, depth int) {
 		return
 	}
 	if isOfficeZip(zr) {
-		x.officeZip(loc, zr)
+		x.officeZip(loc, zr, depth)
 		return
 	}
 	if depth >= x.lim.MaxDepth {
-		x.problem(loc, "압축 중첩 한도 초과")
+		x.limit(loc, "압축 중첩 한도 초과")
 		return
 	}
 	for i, f := range zr.File {
 		if i >= x.lim.MaxEntries {
-			x.problem(loc, "압축파일 내 파일 수 한도 초과")
+			x.limit(loc, "압축파일 내 파일 수 한도 초과")
 			return
 		}
 		if f.FileInfo().IsDir() {
@@ -285,14 +339,23 @@ func isOfficeZip(zr *zip.Reader) bool {
 
 // officeZip extracts text from the XML parts of docx/xlsx/pptx, HWPX and
 // ODF documents.
-func (x *extractor) officeZip(loc string, zr *zip.Reader) {
+func (x *extractor) officeZip(loc string, zr *zip.Reader, depth int) {
 	var sb strings.Builder
 	for i, f := range zr.File {
 		n := strings.ToLower(f.Name)
-		if i < x.lim.MaxEntries && isMediaPath(n) {
-			if b, err := x.readZipEntry(f); err == nil && isImage(b) {
-				x.addImage(loc+" > "+f.Name, b)
+		if isMediaPath(n) && !f.FileInfo().IsDir() {
+			if i >= x.lim.MaxEntries {
+				x.limit(loc, "문서 내 파일 수 한도 초과")
+				break
 			}
+			b, err := x.readZipEntry(f)
+			if err != nil {
+				x.problem(loc+" > "+f.Name, err.Error())
+				continue
+			}
+			// Pictures go to OCR; anything else in a media folder (a text
+			// file, an archive) is classified like any other file.
+			x.file(loc+" > "+f.Name, f.Name, b, depth+1)
 			continue
 		}
 		if !strings.HasSuffix(n, ".xml") || strings.Contains(n, "_rels/") ||
@@ -308,9 +371,6 @@ func (x *extractor) officeZip(loc string, zr *zip.Reader) {
 		}
 		xmlText(&sb, b)
 		sb.WriteByte('\n')
-		if sb.Len() > x.lim.MaxTextPerFile {
-			break
-		}
 	}
 	x.add(loc, sb.String())
 }
@@ -361,7 +421,11 @@ func (x *extractor) ole(loc string, data []byte) {
 	streams := map[string][]byte{}
 	var order []string
 	for f, err := doc.Next(); err == nil; f, err = doc.Next() {
-		if f.Size <= 0 || f.Size > 100<<20 {
+		if f.Size <= 0 {
+			continue
+		}
+		if f.Size > 100<<20 {
+			x.limit(loc, "문서 스트림이 너무 큼")
 			continue
 		}
 		b, err := io.ReadAll(io.LimitReader(f, f.Size))
@@ -415,8 +479,11 @@ func (x *extractor) hwp(loc string, fh []byte, streams map[string][]byte, order 
 		b := streams[k]
 		if compressed {
 			r := flate.NewReader(bytes.NewReader(b))
-			d, err := io.ReadAll(io.LimitReader(r, 100<<20))
+			d, ok, err := x.inflate(loc, r)
 			r.Close()
+			if !ok {
+				break
+			}
 			if err != nil && len(d) == 0 {
 				x.problem(loc, "HWP 본문 해제 실패")
 				continue
@@ -436,13 +503,19 @@ func (x *extractor) hwp(loc string, fh []byte, streams map[string][]byte, order 
 		b := streams[k]
 		if compressed {
 			r := flate.NewReader(bytes.NewReader(b))
-			if d, err := io.ReadAll(io.LimitReader(r, 50<<20)); err == nil || len(d) > 0 {
+			d, ok, err := x.inflate(loc, r)
+			r.Close()
+			if !ok {
+				break
+			}
+			if err == nil || len(d) > 0 {
 				b = d
 			}
-			r.Close()
 		}
 		if isImage(b) {
 			x.addImage(loc+" > "+k, b)
+		} else if isTextLike("", b) {
+			x.add(loc+" > "+k, decodeText(b))
 		}
 	}
 }
@@ -568,7 +641,10 @@ func (x *extractor) pdf(loc string, data []byte) bool {
 	if err != nil {
 		return fallback("PDF 텍스트 추출 실패")
 	}
-	b, _ := io.ReadAll(io.LimitReader(tr, int64(x.lim.MaxTextPerFile)))
+	b, _ := io.ReadAll(io.LimitReader(tr, x.lim.MaxInflate))
+	if int64(len(b)) >= x.lim.MaxInflate {
+		x.limit(loc, "PDF 텍스트가 너무 김 (일부 미검사)")
+	}
 	x.add(loc, string(b))
 	return true
 }

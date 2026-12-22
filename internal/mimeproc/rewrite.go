@@ -167,7 +167,8 @@ func blockedOrConflicting(p *Part, opts Options, msgDepth int) bool {
 }
 
 // conflictingContentHeaders reports duplicate Content-Type,
-// Content-Transfer-Encoding or Content-Disposition fields whose values differ.
+// Content-Transfer-Encoding or Content-Disposition fields whose values differ,
+// or a field that repeats a parameter with different values.
 // The parser uses the first; other MUAs use the last, so such a part could
 // look harmless here and carry an attachment to the recipient.
 func conflictingContentHeaders(p *Part) bool {
@@ -177,6 +178,11 @@ func conflictingContentHeaders(p *Part) bool {
 			if strings.TrimSpace(v) != strings.TrimSpace(vals[0]) {
 				return true
 			}
+		}
+		// One field repeating a parameter with different values
+		// (boundary="A"; boundary="Z") is just as ambiguous.
+		if len(vals) > 0 && repeatedParams(vals[0]) {
+			return true
 		}
 	}
 	return false

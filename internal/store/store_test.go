@@ -30,12 +30,9 @@ func conformance(t *testing.T, s Store) {
 	if err := s.CreateMessage(ctx, msg, []*model.Attachment{a1, a2}); err != nil {
 		t.Fatal(err)
 	}
-	// Leave nothing that will later expire in a shared test database.
-	t.Cleanup(func() {
-		for _, a := range []*model.Attachment{a1, a2} {
-			_ = s.MarkExpired(context.Background(), a.ID, now)
-		}
-	})
+	// Leave nothing behind in a shared test database (attachments and
+	// download events go with the message).
+	purge(t, s, "mail_messages", msg.ID)
 
 	m, err := s.GetMessage(ctx, msg.ID)
 	if err != nil || len(m.RcptTo) != 2 || m.RcptTo[1] != "u2@example.com" {
@@ -124,11 +121,7 @@ func holdConformance(t *testing.T, s Store) {
 			t.Fatal(err)
 		}
 	}
-	// Leave no expired HELD hold behind: shared test databases would
-	// otherwise accumulate them past ListExpiredHolds' limit.
-	t.Cleanup(func() {
-		_ = s.DecideHold(context.Background(), h2.ID, model.HoldExpired, "test", "cleanup", now)
-	})
+	purge(t, s, "dlp_holds", h1.ID, h2.ID)
 	g, err := s.GetHoldByTokenHash(ctx, h1.TokenHash)
 	if err != nil || g.ID != h1.ID || g.RcptTo[0] != "x@ext.org" || g.Status != model.HoldHeld {
 		t.Fatalf("hold by token: %+v %v", g, err)
@@ -175,6 +168,7 @@ func holdConformance(t *testing.T, s Store) {
 	if err := s.RecordDLPEvent(ctx, ev); err != nil {
 		t.Fatal(err)
 	}
+	purge(t, s, "dlp_events", ev.ID)
 	evs, err := s.ListDLPEvents(ctx, EventFilter{}, 10, Page{})
 	if err != nil || len(evs) == 0 || evs[0].ID != ev.ID || evs[0].HoldID != h1.ID {
 		t.Fatalf("events: %+v %v", evs, err)
@@ -243,13 +237,12 @@ func paginationConformance(t *testing.T, s Store) {
 			RcptTo: []string{"x@ext.org"}, Findings: json.RawMessage(`{}`), CreatedAt: at, ExpiresAt: at.Add(time.Hour)}); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() {
-			_ = s.DecideHold(context.Background(), hid, model.HoldExpired, "test", "cleanup", at)
-		})
+		purge(t, s, "dlp_holds", hid)
 		if err := s.RecordDLPEvent(ctx, &model.DLPEvent{ID: eid, MailFrom: "a@ex.org", RcptTo: []string{"x@ext.org"},
 			Action: "notify", Severity: "low", Findings: json.RawMessage(`{}`), At: at}); err != nil {
 			t.Fatal(err)
 		}
+		purge(t, s, "dlp_events", eid)
 	}
 
 	// walk pages the full list and returns every id seen; it fails on any
@@ -308,32 +301,46 @@ func paginationConformance(t *testing.T, s Store) {
 	assertAllPresent(t, "events", got, mine)
 
 	// Filter check (also exercises the dynamic WHERE against a real DB). My
-	// events were all recorded with action "notify".
-	notify, err := s.ListDLPEvents(ctx, EventFilter{Action: "notify"}, 500, Page{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	n := 0
-	for _, e := range notify {
-		if mine[e.ID] {
-			n++
-			if e.Action != "notify" {
-				t.Fatalf("action filter returned %q", e.Action)
+	// events were all recorded with action "notify". Paged, so other rows in
+	// a shared store cannot push mine past a limit.
+	filtered := func(action string) []string {
+		return walk(func(p Page) ([]string, []time.Time, bool) {
+			evs, err := s.ListDLPEvents(ctx, EventFilter{Action: action}, 100, p)
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
+			ids, ts := make([]string, len(evs)), make([]time.Time, len(evs))
+			for i, e := range evs {
+				if e.Action != action {
+					t.Fatalf("action filter %q returned %q", action, e.Action)
+				}
+				ids[i], ts[i] = e.ID, e.At
+			}
+			return ids, ts, len(evs) == 100
+		})
 	}
-	if n != 5 {
-		t.Fatalf("action filter dropped my rows: got %d of 5", n)
-	}
-	blocked, err := s.ListDLPEvents(ctx, EventFilter{Action: "block"}, 500, Page{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range blocked {
-		if mine[e.ID] {
+	assertAllPresent(t, "notify filter", filtered("notify"), mine)
+	for _, id := range filtered("block") {
+		if mine[id] {
 			t.Fatal("block filter returned a notify row")
 		}
 	}
+}
+
+// purge deletes rows a test created from a Postgres store when the test
+// ends (attachments and download events cascade from mail_messages). The
+// memory store needs nothing.
+func purge(t *testing.T, s Store, table string, ids ...string) {
+	t.Helper()
+	p, ok := s.(*Postgres)
+	if !ok {
+		return
+	}
+	t.Cleanup(func() {
+		if _, err := p.pool.Exec(context.Background(), `DELETE FROM `+table+` WHERE id = ANY($1::uuid[])`, ids); err != nil {
+			t.Errorf("purge %s: %v", table, err)
+		}
+	})
 }
 
 func assertAllPresent(t *testing.T, what string, got []string, mine map[string]bool) {

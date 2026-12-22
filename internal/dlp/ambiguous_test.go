@@ -164,3 +164,55 @@ func TestForgedSignaturePartScanned(t *testing.T) {
 		}
 	}
 }
+
+// Regression (M2): every ambiguous part examined up to 4096 header
+// combinations, each a full header copy and parse, and deduplication meant
+// the budgets never limited that work: a 1 MB message with 8 parts of 4100
+// Content-Type fields that differ only in an unused parameter took seconds.
+// Field values are now parsed once, deduplicated and capped per field before
+// they are combined.
+func TestAmbiguousManyFieldValuesFast(t *testing.T) {
+	probe := func(param string) string {
+		var b strings.Builder
+		b.WriteString("From: a@corp.example\nContent-Type: multipart/mixed; boundary=\"M\"\n\n")
+		for p := 0; p < 8; p++ {
+			b.WriteString("--M\n")
+			for i := 0; i < 4100; i++ {
+				fmt.Fprintf(&b, "Content-Type: text/plain; "+param+"\n", p, i)
+			}
+			b.WriteString("Content-Transfer-Encoding: 7bit\nContent-Transfer-Encoding: base64\n\n")
+			b.WriteString(base64.StdEncoding.EncodeToString([]byte("주민번호 900101-1234567\n")) + "\n")
+		}
+		b.WriteString("--M--\n")
+		return strings.ReplaceAll(b.String(), "\n", "\r\n")
+	}
+	limit := 300 * time.Millisecond
+	if raceEnabled {
+		limit *= 10
+	}
+	for _, tc := range []struct {
+		param    string
+		escalate bool
+	}{
+		{"x=%d-%d", false},        // one effective value: nothing dropped
+		{"name=f%d-%d.txt", true}, // thousands of distinct names: capped, escalated
+	} {
+		raw := probe(tc.param)
+		if len(raw) < 1<<20 {
+			t.Fatalf("probe is %d bytes, want >= 1 MB", len(raw))
+		}
+		start := time.Now()
+		rep := newScanner(t).ScanMessage(context.Background(), []byte(raw))
+		took := time.Since(start)
+		t.Logf("%s: scan of %d bytes took %v", tc.param, len(raw), took)
+		if took > limit {
+			t.Errorf("%s: scan took %v, want < %v", tc.param, took, limit)
+		}
+		if rep.Escalated != tc.escalate {
+			t.Errorf("%s: escalated = %v, want %v: %v", tc.param, rep.Escalated, tc.escalate, rep.Uninspectable)
+		}
+		if _, ok := ids(rep.Findings)["kr_rrn"]; !ok {
+			t.Errorf("%s: base64 interpretation not scanned: %+v", tc.param, rep.Findings)
+		}
+	}
+}

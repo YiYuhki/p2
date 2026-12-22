@@ -5,6 +5,7 @@ import (
 	"encoding/asn1"
 	"encoding/base64"
 	"strings"
+	"unicode/utf8"
 )
 
 // This file holds the structural checks that decide whether a blob really is
@@ -538,3 +539,129 @@ func IsCMSDetachedSignature(b []byte) bool {
 // Content-Transfer-Encoding or Content-Disposition fields with different
 // values on p itself.
 func ConflictingContentHeaders(p *Part) bool { return conflictingContentHeaders(p) }
+
+// SignatureText returns the text a content scanner must cover in the
+// decoded body b of a detached signature part. A genuine signature still
+// carries data chosen by the signer (CMS certificates, CRLs and signed
+// attributes; PGP notation and other subpackets), so it is never trusted to
+// be empty. For PGP the result holds the armor text, every subpacket's data
+// and the printable runs of the packet bytes; for CMS the content of every
+// primitive BER element (also inside OCTET / BIT STRINGs that hold DER) and
+// the printable runs of the whole encoding. Each piece is on its own line,
+// so length octets cannot run into the digits of a value.
+func SignatureText(b []byte) string {
+	var out strings.Builder
+	if data, ok := dearmor(b, armorSignatureBegin, armorSignatureEnd); ok {
+		out.Write(b)
+		out.WriteByte('\n')
+		for rest := data; len(rest) > 0; {
+			tag, body, n, ok := pgpPacket(rest)
+			if !ok {
+				break
+			}
+			if tag == pgpTagSig {
+				pgpSubpacketText(&out, body)
+			}
+			rest = rest[n:]
+		}
+		writePrintable(&out, data)
+		return out.String()
+	}
+	berText(&out, b, 0)
+	writePrintable(&out, b)
+	return out.String()
+}
+
+// berText writes the content of every primitive element in b, recursing
+// into constructed elements and into OCTET / BIT STRINGs whose content
+// parses as BER. Anything that does not parse is written as is.
+func berText(out *strings.Builder, b []byte, depth int) {
+	elems, ok := berChildren(b, depth)
+	if !ok || depth > maxBERDepth {
+		writePrintable(out, b)
+		return
+	}
+	for _, e := range elems {
+		if e.tag&0x20 != 0 {
+			berText(out, e.content, depth+1)
+			continue
+		}
+		writePrintable(out, e.content)
+		inner := e.content
+		if e.tag == 0x03 && len(inner) > 0 {
+			inner = inner[1:] // unused-bits octet
+		}
+		if (e.tag == 0x03 || e.tag == 0x04) && len(inner) > 1 && inner[0]&0x20 != 0 {
+			if _, ok := berChildren(inner, depth+1); ok {
+				berText(out, inner, depth+1)
+			}
+		}
+	}
+}
+
+// pgpSubpacketText writes the data of each hashed and unhashed subpacket of
+// a v4/v5/v6 signature packet body (RFC 9580 section 5.2.3).
+func pgpSubpacketText(out *strings.Builder, body []byte) {
+	if len(body) < 1 {
+		return
+	}
+	var pos, lenBytes int
+	switch body[0] {
+	case 4, 5:
+		pos, lenBytes = 4, 2
+	case 6:
+		pos, lenBytes = 4, 4
+	default:
+		return // v3: no subpackets
+	}
+	for area := 0; area < 2; area++ {
+		if pos+lenBytes > len(body) {
+			return
+		}
+		n := 0
+		for _, c := range body[pos : pos+lenBytes] {
+			n = n<<8 | int(c)
+		}
+		pos += lenBytes
+		if n < 0 || pos+n > len(body) {
+			return
+		}
+		sp := body[pos : pos+n]
+		pos += n
+		for len(sp) > 0 {
+			var l, hdr int
+			switch o := int(sp[0]); {
+			case o < 192:
+				l, hdr = o, 1
+			case o < 255 && len(sp) >= 2:
+				l, hdr = (o-192)<<8+int(sp[1])+192, 2
+			case o == 255 && len(sp) >= 5:
+				l, hdr = int(sp[1])<<24|int(sp[2])<<16|int(sp[3])<<8|int(sp[4]), 5
+			default:
+				writePrintable(out, sp)
+				return
+			}
+			if l < 1 || hdr+l > len(sp) {
+				writePrintable(out, sp)
+				return
+			}
+			writePrintable(out, sp[hdr+1:hdr+l]) // after the type octet
+			sp = sp[hdr+l:]
+		}
+	}
+}
+
+// writePrintable writes b with control characters and invalid UTF-8
+// replaced by line breaks, followed by a line break.
+func writePrintable(out *strings.Builder, b []byte) {
+	for len(b) > 0 {
+		r, n := utf8.DecodeRune(b)
+		if (r == utf8.RuneError && n == 1) || r < 0x20 || r == 0x7f {
+			out.WriteByte('\n')
+		} else {
+			out.Write(b[:n])
+		}
+		b = b[n:]
+	}
+	out.WriteByte('\n')
+}

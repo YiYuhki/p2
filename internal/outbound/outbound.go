@@ -54,6 +54,37 @@ type Options struct {
 	Webhook  *webhook.Notifier
 	NextHop  smtpclient.Options // relay target when a hold is released
 	Location *time.Location
+	// ScanTimeout caps one message's DLP scan. 0 = only the session
+	// deadline (less scanDeadlineMargin) applies.
+	ScanTimeout time.Duration
+}
+
+const (
+	// scanDeadlineMargin is kept free of the session deadline after the
+	// scan (at most a quarter of the remaining time), so a decision reached
+	// on a scan that ran out of time can still be applied.
+	scanDeadlineMargin = 15 * time.Second
+	// postScanTimeout bounds applying the decision (storing a hold, the
+	// audit record). It runs on a context detached from the session's: an
+	// escalated hold must not fail because the scan used up the deadline,
+	// or the client's retry would hit the same wall (451 loop).
+	postScanTimeout = 30 * time.Second
+)
+
+// scanContext returns the context for the DLP scan: it ends before ctx
+// (see scanDeadlineMargin) and after at most ScanTimeout.
+func (s *Service) scanContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	budget, limited := s.opts.ScanTimeout, s.opts.ScanTimeout > 0
+	if dl, ok := ctx.Deadline(); ok {
+		rem := time.Until(dl)
+		if b := max(rem-min(scanDeadlineMargin, rem/4), 0); !limited || b < budget {
+			budget, limited = b, true
+		}
+	}
+	if !limited {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, budget)
 }
 
 // Relayer delivers a released message (smtpclient.Send in production).
@@ -246,7 +277,9 @@ func (s *Service) Process(ctx context.Context, env gateway.Envelope, raw []byte)
 		}
 	}
 	scanStart := s.now()
-	rep := s.scanner.ScanMessage(ctx, raw)
+	sctx, scancel := s.scanContext(ctx)
+	rep := s.scanner.ScanMessage(sctx, raw)
+	scancel()
 	metrics.DLPScanSeconds.Observe(s.now().Sub(scanStart).Seconds())
 	if len(rep.Findings) == 0 && len(rep.Uninspectable) == 0 && !rep.HasEncrypted() && !rep.Escalated {
 		metrics.OutboundMessages.WithLabelValues("allow").Inc()
@@ -282,18 +315,21 @@ func (s *Service) Process(ctx context.Context, env gateway.Envelope, raw []byte)
 		Action: action, Severity: rep.MaxSeverity().String(), Findings: findings, At: s.now().UTC()}
 	log := s.log.With("from", env.MailFrom, "rcpt", env.RcptTo, "action", action, "findings", rep.Summary())
 
+	// Apply the decision on a fresh context (see postScanTimeout).
+	actx, acancel := context.WithTimeout(context.WithoutCancel(ctx), postScanTimeout)
+	defer acancel()
 	var hold *model.Hold
 	var reviewURL string
 	if action == config.ActionHold && !dryRun {
 		var err error
-		hold, reviewURL, err = s.createHold(ctx, env, subject, raw, findings)
+		hold, reviewURL, err = s.createHold(actx, env, subject, raw, findings)
 		if err != nil {
 			log.Error("create hold failed", "err", err)
 			return nil, errTemp
 		}
 		ev.HoldID = hold.ID
 	}
-	if err := s.store.RecordDLPEvent(ctx, ev); err != nil {
+	if err := s.store.RecordDLPEvent(actx, ev); err != nil {
 		// Audit only; the decision itself does not depend on it.
 		log.Error("record dlp event", "err", err)
 	}

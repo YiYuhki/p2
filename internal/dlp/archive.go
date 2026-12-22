@@ -60,7 +60,7 @@ func SetArchiveTools(command string, maxProcs int) {
 
 func (x *extractor) gzip(loc, name string, data []byte, depth int) {
 	if depth >= x.lim.MaxDepth {
-		x.problem(loc, "압축 중첩 한도 초과")
+		x.limit(loc, "압축 중첩 한도 초과")
 		return
 	}
 	zr, err := gzip.NewReader(bytes.NewReader(data))
@@ -78,7 +78,7 @@ func (x *extractor) gzip(loc, name string, data []byte, depth int) {
 
 func (x *extractor) bzip2(loc, name string, data []byte, depth int) {
 	if depth >= x.lim.MaxDepth {
-		x.problem(loc, "압축 중첩 한도 초과")
+		x.limit(loc, "압축 중첩 한도 초과")
 		return
 	}
 	inner := strings.TrimSuffix(name, filepath.Ext(name))
@@ -89,13 +89,13 @@ func (x *extractor) bzip2(loc, name string, data []byte, depth int) {
 // and recurses. A ".tar" inner name (or tar magic) is handled as a tar.
 func (x *extractor) decompressStream(loc, inner string, r io.Reader, depth int) {
 	if x.budget <= 0 {
-		x.problem(loc, "압축 해제 한도 초과")
+		x.limit(loc, "압축 해제 한도 초과")
 		return
 	}
 	b, err := io.ReadAll(io.LimitReader(r, x.budget+1))
 	x.budget -= int64(len(b))
 	if x.budget < 0 {
-		x.problem(loc, "압축 해제 한도 초과 (압축폭탄 의심)")
+		x.limit(loc, "압축 해제 한도 초과 (압축폭탄 의심)")
 		return
 	}
 	if err != nil && len(b) == 0 {
@@ -118,13 +118,13 @@ func isTar(b []byte) bool {
 
 func (x *extractor) tar(loc string, data []byte, depth int) {
 	if depth >= x.lim.MaxDepth {
-		x.problem(loc, "압축 중첩 한도 초과")
+		x.limit(loc, "압축 중첩 한도 초과")
 		return
 	}
 	tr := tar.NewReader(bytes.NewReader(data))
 	for i := 0; ; i++ {
 		if i >= x.lim.MaxEntries {
-			x.problem(loc, "압축파일 내 파일 수 한도 초과")
+			x.limit(loc, "압축파일 내 파일 수 한도 초과")
 			return
 		}
 		h, err := tr.Next()
@@ -139,13 +139,13 @@ func (x *extractor) tar(loc string, data []byte, depth int) {
 			continue
 		}
 		if x.budget <= 0 {
-			x.problem(loc, "압축 해제 한도 초과")
+			x.limit(loc, "압축 해제 한도 초과")
 			return
 		}
 		b, err := io.ReadAll(io.LimitReader(tr, x.budget+1))
 		x.budget -= int64(len(b))
 		if x.budget < 0 {
-			x.problem(loc, "압축 해제 한도 초과 (압축폭탄 의심)")
+			x.limit(loc, "압축 해제 한도 초과 (압축폭탄 의심)")
 			return
 		}
 		if err != nil && len(b) == 0 {
@@ -167,7 +167,7 @@ func (x *extractor) sevenZip(loc, name string, data []byte, depth int) {
 		return
 	}
 	if depth >= x.lim.MaxDepth {
-		x.problem(loc, "압축 중첩 한도 초과")
+		x.limit(loc, "압축 중첩 한도 초과")
 		return
 	}
 	release, err := at.acquire()
@@ -207,11 +207,11 @@ func (x *extractor) sevenZip(loc, name string, data []byte, depth int) {
 		return
 	}
 	if ls.files > x.lim.MaxEntries || ls.entries > maxArchiveEntries(x.lim) {
-		x.problem(loc, "압축파일 내 파일 수 한도 초과")
+		x.limit(loc, "압축파일 내 파일 수 한도 초과")
 		return
 	}
 	if x.budget <= 0 || ls.totalSize > x.budget {
-		x.problem(loc, "압축 해제 한도 초과 (압축폭탄 의심)")
+		x.limit(loc, "압축 해제 한도 초과 (압축폭탄 의심)")
 		return
 	}
 	lim := DefaultProcLimits
@@ -269,11 +269,11 @@ func (x *extractor) walkExtracted(loc, root string, depth int) {
 		return nil
 	})
 	if over {
-		x.problem(loc, "압축파일 내 파일 수 한도 초과")
+		x.limit(loc, "압축파일 내 파일 수 한도 초과")
 		return
 	}
 	if x.budget <= 0 || total > x.budget {
-		x.problem(loc, "압축 해제 한도 초과 (압축폭탄 의심)")
+		x.limit(loc, "압축 해제 한도 초과 (압축폭탄 의심)")
 		return
 	}
 
@@ -282,7 +282,7 @@ func (x *extractor) walkExtracted(loc, root string, depth int) {
 			return nil
 		}
 		if x.budget <= 0 {
-			x.problem(loc, "압축 해제 한도 초과")
+			x.limit(loc, "압축 해제 한도 초과")
 			return filepath.SkipAll
 		}
 		info, err := d.Info()
@@ -300,7 +300,7 @@ func (x *extractor) walkExtracted(loc, root string, depth int) {
 		}
 		x.budget -= int64(len(b))
 		if x.budget < 0 {
-			x.problem(loc, "압축 해제 한도 초과 (압축폭탄 의심)")
+			x.limit(loc, "압축 해제 한도 초과 (압축폭탄 의심)")
 			return filepath.SkipAll
 		}
 		rel, _ := filepath.Rel(root, p)

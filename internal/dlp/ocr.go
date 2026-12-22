@@ -87,8 +87,18 @@ type Image struct {
 	NeedText bool
 }
 
-// isImage recognises the formats we can decode by magic number.
+// isImage reports a raster image: a known signature whose header also
+// decodes. The signature alone is too loose ("BM", "GIF8", "II*\x00"): text
+// starting with those bytes must still be scanned as text.
 func isImage(b []byte) bool {
+	if !imageMagic(b) {
+		return false
+	}
+	_, _, err := imageSize(b)
+	return err == nil
+}
+
+func imageMagic(b []byte) bool {
 	switch {
 	case bytes.HasPrefix(b, []byte("\x89PNG\r\n\x1a\n")),
 		bytes.HasPrefix(b, []byte{0xFF, 0xD8, 0xFF}),

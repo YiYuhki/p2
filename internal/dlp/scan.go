@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"mime"
 	"regexp"
 	"sort"
 	"strings"
@@ -131,8 +132,9 @@ type Report struct {
 	// Encrypted lists parts that need a password to open. They are separated
 	// so the policy can apply a distinct action (dlp.actions.encrypted).
 	Encrypted []string `json:"encrypted,omitempty"`
-	// Escalated is set when the scan could not cover every interpretation
-	// of the message (the ambiguous-header budget ran out, or the scan was
+	// Escalated is set when the scan could not cover the whole message
+	// (the ambiguous-header budget ran out, an attachment limit left content
+	// unread, the MIME structure could not be parsed, or the scan was
 	// cancelled). The policy then applies the stricter of dlp.actions.high
 	// and dlp.actions.uninspectable: an attacker who exhausts the budget
 	// with decoys must not get a milder outcome than a detected leak.
@@ -348,7 +350,10 @@ func (s *Scanner) ScanMessage(ctx context.Context, raw []byte) *Report {
 	rep := &Report{}
 	root, err := mimeproc.Parse(raw)
 	if err != nil {
-		rep.Uninspectable = append(rep.Uninspectable, "메일 구조 해석 실패: 원문 전체를 텍스트로 검사")
+		// Encoded parts (base64, quoted-printable) are not decoded by a raw
+		// text scan, so this is not a full inspection: escalate.
+		rep.Uninspectable = append(rep.Uninspectable, "메일 구조 해석 실패: 원문 전체를 텍스트로 검사 (엄격한 조치 적용)")
+		rep.Escalated = true
 		rep.Findings = append(rep.Findings, s.ScanText("메일 원문", decodeText(raw))...)
 		return rep
 	}
@@ -356,6 +361,10 @@ func (s *Scanner) ScanMessage(ctx context.Context, raw []byte) *Report {
 	s.scanEntity(rep, root, "", 0, st)
 	if st.truncated {
 		rep.Uninspectable = append(rep.Uninspectable, "모호한 MIME 헤더 해석 한도 초과: 일부 해석 미검사 (엄격한 조치 적용)")
+		rep.Escalated = true
+	}
+	if st.limited {
+		rep.Uninspectable = append(rep.Uninspectable, "첨부 압축·문서 한도 초과: 일부 내용 미검사 (엄격한 조치 적용)")
 		rep.Escalated = true
 	}
 	if st.stopped {
@@ -486,9 +495,13 @@ type scanState struct {
 	// under an enclosing part's alternative interpretation is reported
 	// once.
 	noted map[ambiguousKey]bool
+	// interp caches contentInterpretations per part, for the same reason.
+	interp map[ambiguousKey]interpretations
 	// truncated is set when an interpretation was skipped for lack of
-	// budget, stopped when ctx ended the scan early.
-	truncated, stopped bool
+	// budget, stopped when ctx ended the scan early, limited when an
+	// attachment limit (inflate budget, entries, nesting) left content
+	// unread.
+	truncated, stopped, limited bool
 }
 
 type ambiguousKey struct {
@@ -514,7 +527,7 @@ func newScanState(ctx context.Context, size int) *scanState {
 	return &scanState{ctx: ctx,
 		altLeft: maxAmbiguousInterpretations, altBytes: budget,
 		lastLeft: maxAmbiguousInterpretations, lastBytes: budget,
-		noted: map[ambiguousKey]bool{}}
+		noted: map[ambiguousKey]bool{}, interp: map[ambiguousKey]interpretations{}}
 }
 
 // done reports whether the scan must stop because ctx ended.
@@ -571,12 +584,16 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 				st.noted[k] = true
 				rep.Uninspectable = append(rep.Uninspectable, prefix+"모호한 MIME 헤더 (Content-* 중복 값 불일치): 모든 해석으로 검사")
 			}
-			alts, last, complete := contentInterpretations(p)
-			if !complete {
+			in, ok := st.interp[k]
+			if !ok {
+				in = contentInterpretations(p, st)
+				st.interp[k] = in
+			}
+			if !in.complete {
 				st.truncated = true
 			}
-			for i, h := range alts {
-				if !st.take(len(p.Raw), last && i == 0) {
+			for i, h := range in.alts {
+				if st.done() || !st.take(len(p.Raw), in.last && i == 0) {
 					break // the others cost as much (take marked the scan truncated)
 				}
 				ap, err := mimeproc.ParseEntity(h, p.Raw)
@@ -590,14 +607,15 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 		if p.IsMultipart() {
 			mt, _ := p.MediaType()
 			if mt == "multipart/signed" && len(p.Children) == 2 && mimeproc.IsDetachedSignature(p.Children[1]) {
-				// A genuine detached signature carries no content of its
-				// own: only the signed content is scanned. The text of a
-				// PGP armor (headers such as "Comment:") is scanned too;
-				// the base64 packet data cannot match a detector.
+				// A genuine detached signature is not reported as
+				// uninspectable, but it still carries data the signer
+				// chose (CMS certificates, CRLs and attributes, PGP
+				// subpackets and armor headers): scan the strings inside
+				// it and the part as transmitted.
 				walk(p.Children[0])
-				if smt, _ := p.Children[1].MediaType(); smt == "application/pgp-signature" {
-					rep.Findings = append(rep.Findings, s.ScanText(prefix+"서명", string(p.Children[1].DecodeBody()))...)
-				}
+				sig := p.Children[1]
+				rep.Findings = append(rep.Findings, s.ScanText(prefix+"서명", mimeproc.SignatureText(sig.DecodeBody()))...)
+				rep.Findings = append(rep.Findings, s.ScanText(prefix+"서명 (원문)", decodeText(sig.Body))...)
 				return
 			}
 			for _, c := range p.Children {
@@ -681,6 +699,7 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 				rep.Findings = append(rep.Findings, s.ScanText(t.Location, t.Content)...)
 			}
 			rep.Uninspectable = append(rep.Uninspectable, ex.Problems...)
+			st.limited = st.limited || ex.Truncated
 			rep.Encrypted = append(rep.Encrypted, ex.Encrypted...)
 			st.images = append(st.images, ex.Images...)
 			if ex.Unknown && len(data) > 0 {
@@ -695,9 +714,54 @@ func (s *Scanner) scanEntity(rep *Report, root *mimeproc.Part, prefix string, de
 	}
 }
 
-// maxInterpretationCandidates bounds the header combinations examined for
-// one ambiguous part.
-const maxInterpretationCandidates = 4096
+// maxDistinctFieldValues bounds the distinct effective values kept per
+// Content-* field of one ambiguous part: the first, the last and the
+// earliest others. With three fields the combinations examined are at most
+// maxDistinctFieldValues^3 = 64, each a few string comparisons.
+const maxDistinctFieldValues = 4
+
+// interpretations is the result of contentInterpretations for one part.
+type interpretations struct {
+	alts     []textproto.Header
+	last     bool
+	complete bool
+}
+
+// fieldValue is one distinct effective value of a Content-* field: the raw
+// value to put in an alternative header, and what the scanner derives from
+// it (compared by contentInterpretations).
+type fieldValue struct {
+	raw  string
+	key  string // per-field effective key
+	name string // Content-Type name / Content-Disposition filename parameter
+}
+
+// contentFieldKeys are the fields whose duplicates make a part ambiguous.
+var contentFieldKeys = [3]string{"Content-Type", "Content-Transfer-Encoding", "Content-Disposition"}
+
+// effectiveValue parses one value of field i once and returns what the
+// scanner uses from it.
+func effectiveValue(i int, v string) fieldValue {
+	var h textproto.Header
+	if v != "" {
+		h.Set(contentFieldKeys[i], v)
+	}
+	p := &mimeproc.Part{Header: h}
+	switch i {
+	case 0:
+		mt, params := p.MediaType()
+		return fieldValue{raw: v, key: mt + "\x00" + params["boundary"] + "\x00" +
+			strings.ToLower(strings.TrimSpace(params["charset"])), name: params["name"]}
+	case 1:
+		return fieldValue{raw: v, key: strings.ToLower(strings.TrimSpace(v))}
+	default:
+		_, params, err := mime.ParseMediaType(v)
+		if err != nil {
+			params = looseParamsFirst(v, false)
+		}
+		return fieldValue{raw: v, key: p.Disposition(), name: params["filename"]}
+	}
+}
 
 // contentInterpretations returns one header per distinct interpretation of
 // the Content-Type, Content-Transfer-Encoding and Content-Disposition values
@@ -705,82 +769,166 @@ const maxInterpretationCandidates = 4096
 // Interpretations are compared by what the scanner actually uses (media
 // type, boundary, charset, transfer encoding, disposition type and
 // filename), so variants that differ only in other parameters count once.
-// When the last-value interpretation (what many other clients use) differs
-// from the first, it comes first and last is true. complete is false when
-// more than maxAmbiguousInterpretations distinct interpretations exist (or
-// too many combinations to examine): the caller must treat the scan as
-// truncated.
-func contentInterpretations(p *mimeproc.Part) (out []textproto.Header, last, complete bool) {
-	keys := []string{"Content-Type", "Content-Transfer-Encoding", "Content-Disposition"}
-	opts := make([][]string, len(keys))
-	lastIdx := make([]int, len(keys))
-	for i, k := range keys {
+// A value with a repeated parameter (boundary="A"; boundary="Z") is read
+// both ways: the parser keeps the last, other clients the first.
+//
+// Each field value is parsed once and deduplicated on its effective key;
+// at most maxDistinctFieldValues are kept per field (the first, the last
+// and the earliest others), and only those are combined. When the
+// last-value interpretation (what many other clients use) differs from the
+// first, it comes first and last is true. complete is false when values
+// were dropped or more than maxAmbiguousInterpretations interpretations
+// exist: the caller must treat the scan as truncated. The alternative
+// headers hold only the three fields, which is all the scanner reads from
+// a part's header.
+func contentInterpretations(p *mimeproc.Part, st *scanState) interpretations {
+	res := interpretations{complete: true}
+	var vals [3][]fieldValue
+	var lastIdx [3]int
+	for i, k := range contentFieldKeys {
 		pos := map[string]int{}
-		for _, v := range p.Header.Values(k) {
-			v = strings.TrimSpace(v)
-			x, ok := pos[v]
-			if !ok {
-				x = len(opts[i])
-				pos[v] = x
-				opts[i] = append(opts[i], v)
+		add := func(fv fieldValue) int {
+			if x, ok := pos[fv.key+"\x00"+fv.name]; ok {
+				return x
 			}
-			lastIdx[i] = x
+			if len(vals[i]) >= maxDistinctFieldValues-1 {
+				res.complete = false // dropped (one slot stays free for the last value)
+				return -1
+			}
+			pos[fv.key+"\x00"+fv.name] = len(vals[i])
+			vals[i] = append(vals[i], fv)
+			return len(vals[i]) - 1
 		}
-		if len(opts[i]) == 0 {
-			opts[i] = []string{""}
+		var lastFV fieldValue
+		for n, v := range p.Header.Values(k) {
+			if n%256 == 255 && st.done() {
+				res.complete = false
+				return res
+			}
+			v = strings.TrimSpace(v)
+			lastFV = effectiveValue(i, v)
+			lastIdx[i] = add(lastFV)
+			if alt, ok := firstParamValue(v); ok {
+				add(effectiveValue(i, alt))
+			}
+		}
+		if lastIdx[i] < 0 {
+			// The last value was not kept: give it the reserved slot.
+			vals[i] = append(vals[i], lastFV)
+			lastIdx[i] = len(vals[i]) - 1
+		}
+		if len(vals[i]) == 0 {
+			vals[i] = []fieldValue{effectiveValue(i, "")}
 		}
 	}
-	build := func(idx []int) textproto.Header {
-		h := p.Header.Copy()
-		for i, k := range keys {
-			h.Del(k)
-			if v := opts[i][idx[i]]; v != "" {
+	comboKey := func(idx [3]int) string {
+		ct, cte, cd := vals[0][idx[0]], vals[1][idx[1]], vals[2][idx[2]]
+		name := cd.name
+		if name == "" {
+			name = ct.name
+		}
+		return ct.key + "\x00" + cte.key + "\x00" + cd.key + "\x00" + name
+	}
+	build := func(idx [3]int) textproto.Header {
+		var h textproto.Header
+		for i, k := range contentFieldKeys {
+			if v := vals[i][idx[i]].raw; v != "" {
 				h.Set(k, v)
 			}
 		}
 		return h
 	}
-	seen := map[string]bool{interpretationKey(p.Header): true}
-	add := func(h textproto.Header) bool {
-		k := interpretationKey(h)
+	// The interpretation the parser used is the first value of each field
+	// (its effective key is that of index 0, before any repeated-parameter
+	// variant).
+	seen := map[string]bool{comboKey([3]int{}): true}
+	add := func(idx [3]int) bool {
+		k := comboKey(idx)
 		if seen[k] {
 			return true
 		}
-		if len(out) >= maxAmbiguousInterpretations {
+		if len(res.alts) >= maxAmbiguousInterpretations {
 			return false
 		}
 		seen[k] = true
-		out = append(out, h)
+		res.alts = append(res.alts, build(idx))
 		return true
 	}
-	add(build(lastIdx))
-	last = len(out) == 1
-	idx := make([]int, len(keys))
-	for n := 0; ; n++ {
-		if n >= maxInterpretationCandidates || !add(build(idx)) {
-			return out, last, false
-		}
-		i := 0
-		for ; i < len(idx); i++ {
-			if idx[i]++; idx[i] < len(opts[i]) {
-				break
+	add(lastIdx)
+	res.last = len(res.alts) == 1
+	for a := range vals[0] {
+		for b := range vals[1] {
+			for c := range vals[2] {
+				if !add([3]int{a, b, c}) {
+					res.complete = false
+					return res
+				}
 			}
-			idx[i] = 0
-		}
-		if i == len(idx) {
-			return out, last, true
 		}
 	}
+	return res
 }
 
-// interpretationKey summarises what the scanner derives from a header for
-// decoding and classification.
-func interpretationKey(h textproto.Header) string {
-	p := &mimeproc.Part{Header: h}
-	mt, params := p.MediaType()
-	cte := strings.ToLower(strings.TrimSpace(h.Get("Content-Transfer-Encoding")))
-	return strings.Join([]string{mt, params["boundary"], strings.ToLower(strings.TrimSpace(params["charset"])),
-		cte, p.Disposition(), p.Filename()}, "\x00")
+// firstParamValue returns v rewritten with the first value of every
+// repeated parameter, when v repeats a parameter with different values (the
+// parser keeps the last one; other clients the first).
+func firstParamValue(v string) (string, bool) {
+	if !strings.Contains(v, ";") {
+		return "", false
+	}
+	if _, _, err := mime.ParseMediaType(v); err == nil {
+		return "", false // no repeated parameter
+	}
+	first, last := looseParamsFirst(v, true), looseParamsFirst(v, false)
+	differs := false
+	for k, fv := range first {
+		if last[k] != fv {
+			differs = true
+		}
+	}
+	if !differs {
+		return "", false
+	}
+	mt := strings.TrimSpace(strings.SplitN(v, ";", 2)[0])
+	out := mime.FormatMediaType(mt, first)
+	if out == "" {
+		// Not representable canonically: write it out loosely.
+		var b strings.Builder
+		b.WriteString(mt)
+		keys := make([]string, 0, len(first))
+		for k := range first {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			b.WriteString("; " + k + "=\"" + strings.ReplaceAll(first[k], "\"", "") + "\"")
+		}
+		out = b.String()
+	}
+	return out, true
+}
+
+// looseParamsFirst splits "type; k=v; k=v" like mimeproc's lenient parser,
+// keeping the first (or the last) value of a repeated parameter.
+func looseParamsFirst(v string, first bool) map[string]string {
+	out := map[string]string{}
+	segs := strings.Split(v, ";")
+	for _, s := range segs[1:] {
+		k, val, ok := strings.Cut(s, "=")
+		if !ok {
+			continue
+		}
+		k = strings.ToLower(strings.TrimSpace(k))
+		val = strings.Trim(strings.TrimSpace(val), `"`)
+		if k == "" {
+			continue
+		}
+		if _, dup := out[k]; dup && first {
+			continue
+		}
+		out[k] = val
+	}
+	return out
 }
 
 // notePGPBlocks records inline ASCII-armored PGP messages in a text body:

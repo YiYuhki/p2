@@ -174,11 +174,10 @@ func TestRedisCodesLockoutAcrossResends(t *testing.T) {
 	}
 }
 
-// Regression (L4, redis store): reaching the per-address failure limit locked
-// every client out for an hour, so anyone could lock the real recipient out.
-// Only networks that failed themselves are refused, and (L2) codes are still
-// issued at the normal resend interval.
-func TestRedisCodesAddressLockSparesCleanClient(t *testing.T) {
+// Regression (M1, redis store): see TestOTPAddressLockdown. Also checks that
+// the lockdown window slides and that issuing and guessing stay atomic under
+// parallel requests.
+func TestRedisCodesAddressLockdown(t *testing.T) {
 	addr := os.Getenv("SECMAIL_TEST_REDIS")
 	if addr == "" {
 		t.Skip("SECMAIL_TEST_REDIS not set")
@@ -187,26 +186,52 @@ func TestRedisCodesAddressLockSparesCleanClient(t *testing.T) {
 	rdb := redis.NewClient(&redis.Options{Addr: addr})
 	t.Cleanup(func() { rdb.Close() })
 	codes := NewRedisCodes(rdb, redisPrefix(t, rdb))
-	email := "victim@example.com"
-	for i := 0; i < otpLockPerAddress; i++ {
-		rdb.Del(ctx, codes.prefix+"rl:"+hashKey(email)) // skip the resend throttle
-		if ok, err := codes.Put(ctx, email, "123456", time.Minute, time.Minute); err != nil || !ok {
-			t.Fatalf("put %d: %v %v", i, ok, err)
-		}
-		codes.CheckFrom(ctx, email, "2001:db8:"+strconv.Itoa(i)+"::/64", "000000", 99)
+	skip := func(email string) { rdb.Del(ctx, codes.prefix+"rl:"+hashKey(email)) }
+	testOTPAddressLockdown(t, codes, skip)
+
+	email := "par@example.com"
+	fa := codes.prefix + "fa:" + hashKey(email)
+	rdb.Set(ctx, fa, otpLockPerAddress, 2*time.Second)
+	// Parallel issue requests: exactly one code, throttled for
+	// otpLockedResendAfter.
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	issued := 0
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if ok, _ := codes.Put(ctx, email, "123456", time.Minute, time.Millisecond); ok {
+				mu.Lock()
+				issued++
+				mu.Unlock()
+			}
+		}()
 	}
-	rdb.Del(ctx, codes.prefix+"rl:"+hashKey(email))
-	if ok, err := codes.Put(ctx, email, "123456", time.Minute, time.Second); err != nil || !ok {
-		t.Fatalf("put after lock: %v %v", ok, err)
+	wg.Wait()
+	if issued != 1 {
+		t.Fatalf("issued %d codes in parallel, want 1", issued)
 	}
-	if ok, _ := codes.CheckFrom(ctx, email, "2001:db8:3::/64", "123456", 99); ok {
-		t.Fatal("network that failed must stay locked out")
+	if ttl := rdb.PTTL(ctx, codes.prefix+"rl:"+hashKey(email)).Val(); ttl < otpLockedResendAfter-time.Minute {
+		t.Fatalf("locked resend throttle = %v", ttl)
 	}
-	if ok, _ := codes.CheckFrom(ctx, email, "198.51.100.20", "123456", 99); !ok {
-		t.Fatal("clean network must still log in with the right code")
+	// Parallel wrong guesses from many networks: exactly 5 counted.
+	for i := 0; i < 40; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			codes.CheckFrom(ctx, email, "2001:db8:"+strconv.Itoa(i)+"::/64", "999999", 5)
+		}()
 	}
-	if ttl := rdb.TTL(ctx, codes.prefix+"rl:"+hashKey(email)).Val(); ttl > time.Second {
-		t.Fatalf("locked address resend throttle = %v, want the normal 1s", ttl)
+	wg.Wait()
+	if n, _ := rdb.Get(ctx, fa).Int(); n != otpLockPerAddress+5 {
+		t.Fatalf("counted %d failures, want %d", n, otpLockPerAddress+5)
+	}
+	if rdb.Exists(ctx, codes.prefix+hashKey(email)).Val() != 0 {
+		t.Fatal("locked code survived maxAttempts wrong guesses")
+	}
+	if ttl := rdb.TTL(ctx, fa).Val(); ttl < otpLockWindow-time.Minute {
+		t.Fatalf("lockdown not extended by failures: TTL %v", ttl)
 	}
 }
 

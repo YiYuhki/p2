@@ -46,7 +46,7 @@
 | pdf | 텍스트 레이어 추출 |
 | zip, **gzip, tar, tar.gz** | Go 표준 라이브러리로 해제 |
 | **7z, RAR, xz, zstd** | 7-Zip CLI로 해제 (`sevenzip_command`, 자동 탐지) |
-| 압축파일 공통 | 최대 3단계 중첩, 파일 500개, 해제 200MB 한도 (압축폭탄 방지) |
+| 압축파일 공통 | 첨부 1개당 최대 3단계 중첩, 파일 500개, 해제 200MB 한도 (압축폭탄 방지). 한도 때문에 읽지 못한 내용이 있으면 검사 불가로 보고하고 `actions.high`와 `actions.uninspectable` 중 **더 엄격한 동작**을 적용합니다. 긴 추출 텍스트는 잘라내지 않고 10MB 단위(경계 겹침)로 나누어 모두 검사합니다. |
 | doc, xls, ppt (구형) | 스트림에서 문자열 추출 |
 | 첨부된 메일(.eml) | 재귀 검사 |
 | **이미지** (png/jpg/gif/bmp/tiff/webp) | **OCR** (아래 참고) |
@@ -56,7 +56,8 @@
 - 암호화된 zip 항목
 - 열람 암호가 걸린 Office·PDF·HWP 문서 (열람 암호 없이 편집·인쇄만 제한된 PDF는 poppler로 검사됨)
 - 한글 **배포용 문서**
-- `Content-Type`·`Content-Transfer-Encoding`·`Content-Disposition`이 서로 다른 값으로 중복된 파트 (수신 클라이언트가 어느 값을 쓸지 알 수 없음). 이런 파트는 가능한 모든 해석으로 검사한 뒤 검사 불가로도 보고합니다. 해석은 실제로 쓰이는 값(미디어 타입·boundary·charset·전송 인코딩·disposition·파일명)이 다른 것만 따로 셉니다. 대체 해석 검사량은 메일 한 통 전체(첨부 메일 포함)에서 32개, 메일 크기의 2배(+256KB)로 제한되며, 한도를 넘어도 각 모호한 파트의 첫 값·마지막 값 해석은 별도 예비 한도 안에서 검사합니다. 그래도 건너뛴 해석이 있거나 검사가 시간 초과로 중단되면 `dlp.actions.high`와 `dlp.actions.uninspectable` 중 **더 엄격한 동작**을 적용합니다(미끼 파트로 한도를 소진시켜 통과하는 것을 막기 위함).
+- `Content-Type`·`Content-Transfer-Encoding`·`Content-Disposition`이 서로 다른 값으로 중복된 파트 (수신 클라이언트가 어느 값을 쓸지 알 수 없음). 이런 파트는 가능한 모든 해석으로 검사한 뒤 검사 불가로도 보고합니다. 한 필드 안에서 매개변수가 서로 다른 값으로 반복된 경우(`boundary="A"; boundary="Z"`)도 같습니다: 마지막 값(파서 기본)과 첫 값 양쪽으로 해석하며, 마지막 값으로 구조를 읽을 수 없으면 첫 값으로 읽습니다. 해석은 실제로 쓰이는 값(미디어 타입·boundary·charset·전송 인코딩·disposition·파일명)이 다른 것만 따로 셉니다. 각 필드 값은 한 번만 해석해 중복을 없애고, 필드마다 서로 다른 값은 최대 4개(첫 값·마지막 값·그 밖의 앞쪽 값)만 조합합니다(조합 최대 64개). 버린 값이 있으면 엄격한 조치를 적용합니다. 대체 해석 검사량은 메일 한 통 전체(첨부 메일 포함)에서 32개, 메일 크기의 2배(+256KB)로 제한되며, 한도를 넘어도 각 모호한 파트의 첫 값·마지막 값 해석은 별도 예비 한도 안에서 검사합니다. 그래도 건너뛴 해석이 있거나 검사가 시간 초과로 중단되면 `dlp.actions.high`와 `dlp.actions.uninspectable` 중 **더 엄격한 동작**을 적용합니다(미끼 파트로 한도를 소진시켜 통과하는 것을 막기 위함).
+- MIME 구조를 해석할 수 없는 메일: 원문 전체를 텍스트로만 검사하고(base64 등 인코딩된 파트는 디코딩되지 않음) 엄격한 조치를 적용합니다.
 - OCR 한도(이미지 수·시간·PDF 페이지 수)를 넘긴 이미지
 - 변환 도구가 설치되지 않은 환경의 HEIC/AVIF 사진, JBIG2/JPEG2000 스캔 PDF (Docker 이미지에는 모두 포함)
 
@@ -129,7 +130,7 @@ Go로 바로 디코딩하는 형식과, 외부 도구로 변환한 뒤 OCR하는
 - 관리자는 검토 화면에서 발신자에게 확인한 뒤 승인·반려합니다.
 - HWP 열람 암호·배포용 문서처럼 형식이 비공개라 열 수 없는 것도 이 정책을 따릅니다.
 - **암호화 메일**도 이 정책을 따릅니다: PGP/MIME(`multipart/encrypted`), 본문에 넣은 `-----BEGIN PGP MESSAGE-----` 블록, `.gpg/.pgp/.asc` 암호문 첨부, S/MIME `application/pkcs7-mime`(enveloped-data / authEnveloped-data, `.p7m`). 형식만 흉내 낸 것은 인정하지 않습니다. PGP는 armor를 풀고(CRC 확인) 첫 패킷이 PKESK/SKESK이고 그 뒤가 암호화 데이터 패킷(SEIPD/AEAD/SED)이어야 하며, S/MIME은 CMS ContentInfo의 첫 요소가 enveloped-data/authEnveloped-data OID여야 합니다. PGP armor인데 암호화가 아닌 것(literal/압축 데이터 등)은 **검사 불가**로 보고됩니다.
-- 서명만 된 메일(`multipart/signed`)의 분리 서명 파트(`application/pkcs7-signature`, `application/pgp-signature`)와 PGP/MIME 제어 파트(`Version: 1`)는 검사 불가로 보고하지 않습니다. 서명된 본문은 평소처럼 검사합니다. 분리 서명은 구조까지 확인합니다: S/MIME은 CMS ContentInfo가 signed-data OID이고 앞뒤에 다른 데이터가 없으며 encapContentInfo에 내용(eContent)이 없는 **분리형**이어야 하고(DER/BER 모두 허용), PGP는 파트 전체가 `PGP SIGNATURE` armor 블록 하나이고(CRC 확인) 서명 패킷(tag 2)만 들어 있어야 합니다(armor 헤더 텍스트는 검사). 이 조건을 만족하지 않는 "서명" 파트는 일반 첨부처럼 텍스트 검사·추출하며, 수신 메일에서도 일반 첨부로 처리합니다(서명 통과 대상 아님).
+- 서명만 된 메일(`multipart/signed`)의 분리 서명 파트(`application/pkcs7-signature`, `application/pgp-signature`)와 PGP/MIME 제어 파트(`Version: 1`)는 검사 불가로 보고하지 않습니다. 서명된 본문은 평소처럼 검사합니다. 분리 서명은 구조까지 확인합니다: S/MIME은 CMS ContentInfo가 signed-data OID이고 앞뒤에 다른 데이터가 없으며 encapContentInfo에 내용(eContent)이 없는 **분리형**이어야 하고(DER/BER 모두 허용), PGP는 파트 전체가 `PGP SIGNATURE` armor 블록 하나이고(CRC 확인) 서명 패킷(tag 2)만 들어 있어야 합니다. 진짜 분리 서명도 내용은 **텍스트로 검사**합니다: 인증서·CRL·서명 속성(CMS)이나 notation 등 서브패킷(PGP)에 임의의 데이터를 넣을 수 있기 때문입니다. CMS는 모든 BER 원시 요소의 내용(DER을 담은 OCTET/BIT STRING 내부 포함)과 인코딩 전체의 출력 가능 문자열, PGP는 armor 텍스트·각 서브패킷 데이터·패킷 바이트의 출력 가능 문자열, 그리고 파트 원문(base64)을 검사합니다. 이 조건을 만족하지 않는 "서명" 파트는 일반 첨부처럼 텍스트 검사·추출하며, 수신 메일에서도 일반 첨부로 처리합니다(서명 통과 대상 아님).
 
 메일 한 통의 최종 동작은 발견 항목들의 등급별 동작 중 **가장 엄격한 것**입니다.
 
