@@ -205,7 +205,7 @@ impl InboundProcessor {
         let ip = host_ip(&env.remote_addr)
             .map(|i| i.to_string())
             .unwrap_or_default();
-        let helo = sanitize_header_value(if env.helo.is_empty() {
+        let helo = received_name(if env.helo.is_empty() {
             "unknown"
         } else {
             &env.helo
@@ -493,8 +493,19 @@ fn claims_authserv_id(v: &str, id: &str) -> bool {
             .contains(id)
 }
 
-fn sanitize_header_value(s: &str) -> String {
-    s.chars().filter(|&c| !(c < ' ' || c == '\u{7f}')).collect()
+/// The name a client gave itself, for the Received field: what has a meaning
+/// there (comments, quotes, the ";" before the date, white space) becomes "?",
+/// as in Postfix. An address literal stays as it is.
+fn received_name(s: &str) -> String {
+    let literal = crate::authres::literal_ip(s).is_some();
+    s.chars()
+        .map(|c| match c {
+            '(' | ')' | '<' | '>' | '"' | '\\' | ';' | '@' => '?',
+            ':' if !literal => '?',
+            c if c.is_control() || c.is_whitespace() => '?',
+            c => c,
+        })
+        .collect()
 }
 
 /// Removes the header fields for which `drop(lowercase_name, unfolded_value)`
@@ -561,13 +572,15 @@ fn from_header_domains(raw: &[u8]) -> Vec<String> {
 /// only real addr-spec domains count: an address-like string inside a
 /// display name ("bob@yahoo.com via Contact Form" <noreply@site.net>) is
 /// not the author. Only when a value does not parse into clean addr-specs
-/// is every "@domain" in its raw (and decoded) text taken instead, so
-/// malformed headers fail closed. An empty vector when no domain could be
-/// found. Err as soon as more than [`MAX_FROM_DOMAINS`] distinct domains
+/// is what follows every "@" in its raw (and decoded) text taken instead
+/// ([`lenient_domains`]), so malformed headers fail closed. An empty vector
+/// when there is no address (system mail). Err when something that cannot be a
+/// domain is in the place of one, and as soon as more than [`MAX_FROM_DOMAINS`] distinct domains
 /// are seen or a value is longer than [`MAX_FROM_VALUE`], so the work is
 /// linear in the header block whatever it holds.
 fn from_field_domains(fields: &[HeaderField]) -> Result<Vec<String>, &'static str> {
     const TOO_MANY: &str = "too many From domains";
+    const UNREADABLE: &str = "unreadable From address";
     let mut out: Vec<String> = Vec::new();
     // Adds a domain; false once there are too many.
     let mut push = |d: String| {
@@ -580,32 +593,150 @@ fn from_field_domains(fields: &[HeaderField]) -> Result<Vec<String>, &'static st
         if value.len() > MAX_FROM_VALUE {
             return Err("From field too long");
         }
-        match structured_from_domains(value) {
-            Some(ds) => {
-                for d in ds {
+        if let Some(ds) = structured_from_domains(value) {
+            for d in ds {
+                if !push(d) {
+                    return Err(TOO_MANY);
+                }
+            }
+            continue;
+        }
+        let decoded = crate::mimeproc::decode_header(value);
+        // Comments removed first (a fold or comment may stand around every
+        // "." and "@"); then as it is, as an address may be in what only some
+        // software takes for a comment.
+        let texts = [
+            (crate::paramread::strip_comments(value), true),
+            (crate::paramread::strip_comments(&decoded), true),
+            (value.as_str().into(), false),
+            (decoded.as_str().into(), false),
+        ];
+        let (mut found, mut unreadable) = (Vec::<String>::new(), false);
+        for (text, stripped) in &texts {
+            for r in lenient_domains(text) {
+                let d = match r {
+                    Read::Domain(d) => d,
+                    Read::Nothing => {
+                        unreadable |= stripped;
+                        continue;
+                    }
+                    Read::Invalid if *stripped => return Err(UNREADABLE),
+                    Read::Invalid => continue,
+                };
+                // Not again the start of one read in full ("victim" of
+                // "victim(x).com").
+                let start = |o: &String| o.strip_prefix(&d).is_some_and(|r| r.starts_with('.'));
+                if !found.iter().any(start) {
+                    found.push(d.clone());
                     if !push(d) {
                         return Err(TOO_MANY);
                     }
                 }
             }
-            None => {
-                let decoded = crate::mimeproc::decode_header(value);
-                for text in [value.as_str(), decoded.as_str()] {
-                    for (i, _) in text.match_indices('@') {
-                        let d: String = text[i + 1..]
-                            .trim_start()
-                            .chars()
-                            .take_while(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
-                            .collect();
-                        if !push(d.trim_matches('.').to_ascii_lowercase()) {
-                            return Err(TOO_MANY);
-                        }
-                    }
-                }
-            }
+        }
+        if found.is_empty() && unreadable {
+            return Err(UNREADABLE);
         }
     }
     Ok(out)
+}
+
+/// What follows an "@" ([`lenient_domains`]).
+enum Read {
+    Domain(String),
+    /// No domain, but something else than the end of the address.
+    Nothing,
+    /// What cannot be a domain, though a client shows it as one.
+    Invalid,
+}
+
+/// What follows each "@" in a From value that does not parse, read as
+/// leniently as mail software does: white space around the dots, quotes,
+/// backslashes, invisible characters and the brackets of a literal left out,
+/// and the ideographic full stops read as dots. In a quoted string (mostly a
+/// display name) nothing is held against the value. Linear.
+fn lenient_domains(text: &str) -> Vec<Read> {
+    let quotes: Vec<usize> = {
+        let (mut out, mut esc) = (Vec::new(), false);
+        for (i, b) in text.bytes().enumerate() {
+            match b {
+                _ if esc => esc = false,
+                b'\\' => esc = true,
+                b'"' => out.push(i),
+                _ => {}
+            }
+        }
+        out
+    };
+    let quoted = |at: usize| {
+        let before = quotes.partition_point(|&q| q < at);
+        before % 2 == 1 && before < quotes.len()
+    };
+    let mut out = Vec::new();
+    for (at, _) in text.match_indices('@') {
+        let mut d = String::new();
+        let mut rest = text[at + 1..].chars().peekable();
+        let mut end = None;
+        while let Some(c) = rest.next() {
+            match c {
+                '.' | '\u{3002}' | '\u{ff0e}' | '\u{ff61}' => d.push('.'),
+                _ if c.is_alphanumeric() || matches!(c, '-' | '_') => d.push(c),
+                '"' | '\\' => {}
+                '[' | ']' | ':' if d.is_empty() || text[at + 1..].trim_start().starts_with('[') => {
+                    if c == ':' {
+                        d.push(c);
+                    }
+                }
+                _ if c.is_whitespace() => {
+                    while rest.next_if(|c| c.is_whitespace()).is_some() {}
+                    let dot = |c: &char| matches!(c, '.' | '\u{3002}' | '\u{ff0e}' | '\u{ff61}');
+                    if !d.is_empty() && !d.ends_with('.') && !rest.peek().is_some_and(dot) {
+                        break;
+                    }
+                }
+                _ if crate::mimeproc::is_format_char(c) => {}
+                _ => {
+                    end = Some(c);
+                    break;
+                }
+            }
+            if d.len() > 255 {
+                break;
+            }
+        }
+        // As it stands, when more was read than that ("x@y.com\" Name").
+        let plain: String = text[at + 1..]
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .collect();
+        let d = d.trim_matches('.').to_lowercase();
+        let plain = plain.trim_matches('.').to_lowercase();
+        if !d.is_empty() {
+            if can_be_domain(&d) {
+                out.push(Read::Domain(d.clone()));
+            } else if !quoted(at) {
+                out.push(Read::Invalid);
+            }
+        } else if !quoted(at) && end.is_some_and(|c| !matches!(c, ',' | ';' | '<' | '>' | '@')) {
+            out.push(Read::Nothing);
+        }
+        if plain.contains('.') && plain != d && can_be_domain(&plain) {
+            out.push(Read::Domain(plain));
+        }
+    }
+    out
+}
+
+/// Whether `d` is a domain name, or an IP address (which some devices write as
+/// one): anything else has no DMARC policy to look up.
+fn can_be_domain(d: &str) -> bool {
+    let number = |d: &str| d.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    crate::dns::to_ascii(d).is_some_and(|d| crate::dns::is_domain_name(&d) || number(&d))
+        || d.strip_prefix("ipv6:")
+            .unwrap_or(d)
+            .parse::<IpAddr>()
+            .is_ok()
 }
 
 /// The domains of a raw From value that parses into one or more clean
@@ -627,16 +758,13 @@ fn structured_from_domains(value: &str) -> Option<Vec<String>> {
             return None;
         }
         let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-        let literal = domain.starts_with('[') && domain.ends_with(']');
-        let clean = !domain.is_empty()
-            && (literal
-                || domain
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_')));
+        let name = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | '_');
+        let clean = crate::authres::literal_ip(&domain).is_some()
+            || domain.chars().all(name) && can_be_domain(domain.trim_start_matches('.'));
         if !clean || a.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return None;
         }
-        out.push(domain);
+        out.push(domain.trim_start_matches('.').to_string());
     }
     (!out.is_empty()).then_some(out)
 }
@@ -1228,7 +1356,7 @@ mod r2_tests {
         assert_eq!(strip_header_fields(plain, |_, _| false), plain);
     }
 
-    fn arc_setup() -> (Arc<Sealer>, Static) {
+    pub(super) fn arc_setup() -> (Arc<Sealer>, Static) {
         use base64::Engine;
         use rsa::pkcs8::EncodePublicKey;
         let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 1024).unwrap();
@@ -1322,12 +1450,182 @@ mod r3_tests {
             // Unparseable or unclean values fall back to every raw "@domain".
             (b"From: =?utf-8?q?=28?= <ceo@victim.com> =?utf-8?q?=29?= <a@attacker.net>\r\n\r\n", &["victim.com", "attacker.net"]),
             (b"From: a@attacker.net ceo@victim.com\r\n\r\n", &["attacker.net", "victim.com"]),
-            (b"From: a@victim .com\r\n\r\n", &["victim"]),
+            (b"From: a@victim .com\r\n\r\n", &["victim.com"]),
             (b"From: a@ victim.com\r\n\r\n", &["victim.com"]),
             (b"From: =?utf-8?q?a=40victim.com?=\r\n\r\n", &["victim.com"]),
         ] {
             let got = from_header_domains(m);
             assert_eq!(got, want, "{:?}", String::from_utf8_lossy(m));
+        }
+    }
+
+    /// Every spelling of an address at a domain with p=reject is refused, and
+    /// mail that is only odd is not.
+    #[tokio::test]
+    async fn no_spelling_of_from_dodges_dmarc_reject() {
+        let r = Static::default()
+            .with_txt("good.com", &["v=spf1 ip4:192.0.2.0/24 -all"])
+            .with_txt("_dmarc.good.com", &["v=DMARC1; p=reject"])
+            .with_txt("_dmarc.victim.com", &["v=DMARC1; p=reject"])
+            .with_txt("_dmarc.xn--vf4b131b.kr", &["v=DMARC1; p=reject"]);
+        let p = InboundProcessor::with_options(
+            None,
+            None,
+            Options {
+                hostname: "gw.corp.test".into(),
+                auth: auth(r),
+                ..Default::default()
+            },
+        );
+        let env = Envelope {
+            mail_from: "a@good.com".into(),
+            remote_addr: "192.0.2.1:5".into(),
+            helo: "h.good.com".into(),
+            ..Default::default()
+        };
+        let msg = |from: &[u8]| [b"From: ", from, b"\r\nSubject: s\r\n\r\nhi\r\n"].concat();
+        for from in [
+            "CEO <ceo@victim.com>",
+            "CEO <ceo@victim .com>",
+            "CEO <ceo@victim. com>",
+            "CEO <ceo@victim . com>",
+            "CEO <ceo@victim\r\n .com>",
+            "CEO <ceo@victim(x).com>",
+            "CEO <ceo@victim.(x)com>",
+            "CEO <ceo@victim.(x(y)\\))com>",
+            "CEO <ceo@(x) victim.com>",
+            "CEO <ceo (x) @ victim.com>",
+            "ceo@victim .com, a@good.com",
+            "a@good.com, ceo@victim .com",
+            "\"CEO <ceo@victim .com>",
+            "=?utf-8?q?ceo=40victim_.com?=",
+            "CEO <ceo@\"victim\".com>",
+            "CEO <ceo@\"victim.com\">",
+            "CEO <ceo@\\victim.com>",
+            "CEO <ceo@vic\\tim.com>",
+            "CEO <ceo@[victim.com]>",
+            "CEO <ceo@.victim.com>",
+            "CEO <ceo@victim\u{3002}com>",
+            "CEO <ceo@victim\u{ff0e}com>",
+            "CEO <ceo@victim\u{ff61}com>",
+            "CEO <ceo@\u{ff56}ictim\u{3002}com>",
+            "CEO <ceo@victim\u{200b}.com>",
+            "CEO <ceo@vic\u{ad}tim.com>",
+            "CEO <ceo@회사\u{3002}kr>",
+            // No domain at all, though a client shows one.
+            "CEO <ceo@victim..com>",
+            "CEO <ceo@-victim.com>",
+            "CEO <ceo@victim.com->",
+            "CEO <ceo@!victim.com>",
+            "ceo@victim..com, a@good.com",
+        ] {
+            let got = p.process(&env, &msg(from.as_bytes())).await;
+            let refused = matches!(&got, Err(ProcessError::Reject(e)) if e.code == 550);
+            assert!(refused, "{from:?}");
+        }
+        let raw_name = [&b"\"\xb1\xe8\xc3\xb6\xbc\xf6\" <a@good.com>"[..]].concat();
+        let raw_bare = [&b"\xb1\xe8\xc3\xb6\xbc\xf6 <a@good.com>"[..]].concat();
+        let mut fine: Vec<Vec<u8>> = vec![raw_name, raw_bare];
+        fine.extend(
+            [
+                "",
+                "<>",
+                "MAILER-DAEMON",
+                "root (Cron Daemon)",
+                "Mail Delivery System <>",
+                "undisclosed",
+                "noreply@",
+                "<noreply@>",
+                "root@localhost",
+                "scanner@192.168.0.5",
+                "scanner@[192.168.0.5]",
+                "scanner@[IPv6:fe80::1]",
+                "fax@1234",
+                "a@my_host.internal",
+                "a@good.com",
+                "a@GOOD.com.",
+                "<a@good.com>",
+                "a@good .com",
+                "a@good.com (Kim)",
+                "Kim, Inc. <a@good.com>",
+                "Kim, Inc. @ Seoul <a@good.com>",
+                "\"Kim @ -home-, Inc\" x <a@good.com",
+                "Kim@Work <a@good.com>",
+                "\"ceo@victim.com via Form\" <a@good.com>",
+                "\"ceo@victim .com via Form\" <a@good.com>",
+                "=?utf-8?b?6rmA7LKg7IiY?= <a@good.com>",
+                "=?ks_c_5601-1987?B?sejDtrz2?=\r\n <a@good.com>",
+                "김철수 <a@good.com>",
+                "Team: a@good.com, b@good.com;",
+                "undisclosed-recipients:;",
+                "a@good.com, b@other.example",
+                "a@회사.example",
+            ]
+            .map(|f| f.as_bytes().to_vec()),
+        );
+        for from in fine {
+            let got = p.process(&env, &msg(&from)).await;
+            assert!(got.is_ok(), "{:?}", String::from_utf8_lossy(&from));
+        }
+        assert!(p
+            .process(&env, b"Subject: none\r\n\r\nhi\r\n")
+            .await
+            .is_ok());
+    }
+
+    /// Nothing a sender puts in a domain hides or adds a result.
+    #[tokio::test]
+    async fn sender_text_cannot_hide_results() {
+        let r = Static::default().with_txt("_dmarc.victim.com", &["v=DMARC1; p=none"]);
+        let (sealer, _) = super::r2_tests::arc_setup();
+        let p = InboundProcessor::with_options(
+            None,
+            Some(sealer),
+            Options {
+                hostname: "gw.corp.test".into(),
+                auth: auth(r),
+                ..Default::default()
+            },
+        );
+        for bad in [
+            "x(",
+            "x\"",
+            "x\\",
+            "dmarc=pass",
+            "é(",
+            "[(]",
+            "x)dmarc=pass",
+        ] {
+            for (d, from, helo) in [
+                (bad, "a@evil.com".to_string(), "h"),
+                ("evil.com", format!("a@{bad}"), "h"),
+                ("evil.com", String::new(), bad),
+            ] {
+                let env = Envelope {
+                    mail_from: from,
+                    remote_addr: "192.0.2.1:5".into(),
+                    helo: helo.into(),
+                    ..Default::default()
+                };
+                let msg = format!("DKIM-Signature: v=1; a=rsa-sha256; d={d}; s=s; h=from; bh=AA==; b=AA==\r\nFrom: ceo@victim.com\r\n\r\nhi\r\n");
+                let out = p.process(&env, msg.as_bytes()).await.unwrap();
+                let out = String::from_utf8_lossy(&out)
+                    .replace("\r\n\t", " ")
+                    .replace("\r\n ", " ");
+                let ours = &out[..out.find("DKIM-Signature").unwrap()];
+                for name in ["\r\nAuthentication-Results:", "ARC-Authentication-Results:"] {
+                    let v = &ours[ours.find(name).unwrap() + name.len()..];
+                    let v = v[..v.find("\r\n").unwrap()].to_string();
+                    assert!(v.contains("; dmarc=fail header.from=victim.com"), "{v}");
+                    assert!(
+                        !v.contains(['(', ')', '"', '\\']) && !v.contains("pass"),
+                        "{v}"
+                    );
+                }
+                let received = &ours[ours.find("Received:").unwrap()..];
+                let received = &received[..received.find(" by gw").unwrap()];
+                assert_eq!(received.matches('(').count(), 1, "{received}");
+            }
         }
     }
 

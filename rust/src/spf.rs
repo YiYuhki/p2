@@ -7,7 +7,7 @@ use std::net::IpAddr;
 
 use async_trait::async_trait;
 
-use crate::authres::sanitize;
+use crate::authres::property;
 use crate::dns::{DnsError, Resolver};
 
 /// SPF result values.
@@ -56,11 +56,7 @@ impl Result {
 
     /// RFC 8601 method fragment, e.g. "spf=pass smtp.mailfrom=example.com".
     pub fn auth_results(&self) -> String {
-        if self.ident.is_empty() || self.domain.is_empty() {
-            format!("spf={}", self.value)
-        } else {
-            format!("spf={} {}={}", self.value, self.ident, self.domain)
-        }
+        format!("spf={}{}", self.value, property(&self.ident, &self.domain))
     }
 }
 
@@ -105,7 +101,7 @@ impl<R: Resolver> Checker<R> {
     /// Evaluates SPF for the client IP, HELO and MAIL FROM. Without a usable
     /// MAIL FROM domain the HELO identity is checked (RFC 7208 §2.4).
     pub async fn check(&self, remote_ip: IpAddr, helo: &str, mail_from: &str) -> Result {
-        let helo = sanitize(helo.trim());
+        let helo = helo.trim().to_string();
         let (sender, ident, domain) = match domain_of(mail_from) {
             Some(d) => (
                 mail_from
@@ -575,16 +571,11 @@ fn in_cidr(ip: IpAddr, net: IpAddr, len: u8) -> bool {
     }
 }
 
-/// Sanitised domain part of a MAIL FROM address, or None without one.
+/// Domain part of a MAIL FROM address, or None without one.
 fn domain_of(addr: &str) -> Option<String> {
     let a = addr.trim().trim_matches(|c| c == '<' || c == '>');
     let (_, d) = a.rsplit_once('@')?;
-    let d = sanitize(d);
-    if d.is_empty() {
-        None
-    } else {
-        Some(d)
-    }
+    (!d.is_empty()).then(|| d.to_string())
 }
 
 /// Object-safe SPF checking for the inbound processor.

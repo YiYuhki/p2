@@ -1500,6 +1500,99 @@ Content-Type: multipart/related; boundary=\"B\"\r\n\r\n\
         assert_eq!(s.quarantine(&env, raw).await.unwrap(), raw);
     }
 
+    /// Names and the subject in raw CP949 bytes (older Korean mailers and
+    /// groupware) are what is stored, shown and checked, in every form.
+    #[tokio::test]
+    async fn raw_korean_names_are_kept() {
+        let euc = |s: &str| encoding_rs::EUC_KR.encode(s).0.into_owned();
+        let mail = |ct: &[u8], cd: &[u8]| {
+            [
+                b"From: a@ext.org\r\nMessage-ID: <1@x>\r\nSubject: ",
+                &euc("분기 보고서")[..],
+                b"\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\r\nhi\r\n--B\r\nContent-Type: ",
+                ct,
+                b"\r\nContent-Disposition: ",
+                cd,
+                b"\r\nContent-Transfer-Encoding: base64\r\n\r\nQUJD\r\n--B--\r\n",
+            ]
+            .concat()
+        };
+        let name = "견적서 최종.xlsx";
+        let raw = |p: &str| euc(&format!("application/x; {p}\"{name}\""));
+        for (ct, cd) in [
+            (
+                raw("name="),
+                euc(&format!("attachment; filename=\"{name}\"")),
+            ),
+            (raw("name="), b"attachment".to_vec()),
+            (
+                b"application/x".to_vec(),
+                euc(&format!("attachment; filename={name}")),
+            ),
+            (
+                b"application/x".to_vec(),
+                euc(&format!("attachment;\r\n\tfilename=\"{name}\"; size=3")),
+            ),
+            (
+                b"application/x".to_vec(),
+                euc(&format!("attachment; filename*=euc-kr''{name}")),
+            ),
+            (
+                b"application/x".to_vec(),
+                euc(&format!(
+                    "attachment; filename*0*=euc-kr''%B0%DF; filename*1=\"{}\"",
+                    &name["견".len()..]
+                )),
+            ),
+            (
+                b"application/x".to_vec(),
+                format!("attachment; filename=\"{name}\"").into_bytes(),
+            ),
+        ] {
+            let (s, store, queue) = svc(&["exe".into()]).await;
+            let env = Envelope {
+                rcpt_to: vec!["b@example.com".into()],
+                ..Default::default()
+            };
+            let out = s.quarantine(&env, &mail(&ct, &cd)).await.unwrap();
+            let id = String::from_utf8_lossy(&out);
+            let id = id
+                .split("; id=")
+                .nth(1)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .to_string();
+            let what = String::from_utf8_lossy(&cd).into_owned();
+            let m = store.get_message(&id).await.unwrap();
+            assert_eq!(m.subject, "분기 보고서", "{what}");
+            let att = &queue.snapshot()[0].attachment_id;
+            assert_eq!(
+                store.get_attachment(att).await.unwrap().filename,
+                name,
+                "{what}"
+            );
+            assert!(bodies(&out).contains(name), "{what}");
+        }
+        let (s, _, _) = svc(&["exe".into()]).await;
+        let msg = mail(
+            b"application/x",
+            &euc("attachment; filename=\"견적서.exe\""),
+        );
+        let out = s.quarantine(&Envelope::default(), &msg).await.unwrap();
+        assert!(bodies(&out).contains("견적서.exe") && bodies(&out).contains("[차단됨]"));
+        // uuencoded.
+        let msg = [
+            &b"Subject: x\r\n\r\nbegin 644 "[..],
+            &euc("견적서.hwp"),
+            b"\r\n#35H*\r\n`\r\nend\r\n",
+        ]
+        .concat();
+        let out = s.quarantine(&Envelope::default(), &msg).await.unwrap();
+        assert!(bodies(&out).contains("견적서.hwp"));
+    }
+
     #[tokio::test]
     async fn plain_non_mime_mail_passes_through_unchanged() {
         let (s, store, queue) = svc(&["exe".into()]).await;
