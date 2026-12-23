@@ -1,0 +1,14 @@
+From: a@b.c
+Subject: r
+Content-Type: multipart/alternative; boundary=I
+
+--I
+Content-Type: text/plain
+
+x
+--I
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: base64
+
+PGh0bWw+PGJvZHk+PHA+YSA8IHJybiA5MDAxMDEtMTIzNDU2NyBiID4gYzwvcD48L2JvZHk+PC9odG1sPg==
+--I--

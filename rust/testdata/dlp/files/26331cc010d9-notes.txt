@@ -1,0 +1,16 @@
+From: x@example.com
+To: y@example.com
+Subject: fwd
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=IN
+
+--IN
+Content-Type: text/plain
+
+see attached
+--IN
+Content-Type: text/plain; name=a.txt; charset=utf-8
+Content-Transfer-Encoding: base64
+
+7KO866+867KI7Zi4IDkwMDEwMS0xMjM0NTY3DQo=
+--IN--

@@ -27,7 +27,7 @@ use super::untar::{Tar, TarData};
 use super::{ole, pdf, picture, Tools};
 
 /// Stands where a table or a worksheet starts or ends.
-const TABLE: &str = "\u{1D}";
+const TABLE: &str = "\u{FDD0}";
 
 /// Extraction bounds. Whenever one of them stops extraction the part is
 /// reported as incomplete (and uninspectable), never silently skipped.
@@ -369,9 +369,9 @@ impl<'z, 'd> ZipEntry<'z, 'd> {
 impl Source for ZipEntry<'_, '_> {
     fn open(&mut self) -> Result<Box<dyn Read + '_>, ReadErr> {
         let f = self.za.by_index(self.i);
-        Ok(Box::new(f.map_err(|e| {
-            ReadErr::Broken(format!("압축 해제 실패 ({e})"))
-        })?))
+        Ok(Box::new(
+            f.map_err(|_| ReadErr::Broken("압축 해제 실패".into()))?,
+        ))
     }
     fn size(&self) -> u64 {
         self.size
@@ -420,7 +420,12 @@ type Archive<'d> = zip::ZipArchive<Cursor<&'d [u8]>>;
 
 /// Entry name as a location label: control characters dropped, bounded.
 fn label(name: &str) -> String {
-    name.chars().filter(|c| !c.is_control()).take(200).collect()
+    let mut chars = name.chars().filter(|c| !c.is_control());
+    let mut out: String = chars.by_ref().take(200).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
 }
 
 /// Why reading an entry failed.
@@ -514,7 +519,7 @@ impl<'a, 's> Extractor<'a, 's> {
             let n = match (&mut f).take(more).read_to_end(&mut data) {
                 Err(_) if salvage && !data.is_empty() => break,
                 Err(_) if salvage => return Err(ReadErr::Broken("압축 해제 실패".into())),
-                Err(e) => return Err(ReadErr::Broken(format!("압축 해제 실패 ({e})"))),
+                Err(_) => return Err(ReadErr::Broken("압축 해제 실패".into())),
                 Ok(n) => n,
             };
             if (n as u64) < more {
@@ -575,7 +580,7 @@ impl<'a, 's> Extractor<'a, 's> {
                 return Err(ReadErr::Limit(BOMB_MSG.into()));
             }
             if allowed == self.budget {
-                let why = self.over_budget(n - self.budget);
+                let why = self.over_budget(n);
                 self.budget = 0;
                 return Err(ReadErr::Limit(why.into()));
             }
@@ -752,7 +757,7 @@ impl<'a, 's> Extractor<'a, 's> {
         }
         let entries = count_of(data, b"PK\x01\x02");
         if entries > MAX_DIRECTORY.max(self.lim.max_entries) {
-            return self.limit(loc, "압축파일 내 파일 수 한도 초과 (나머지 미검사)");
+            return self.limit(loc, "압축파일 내 파일 수 한도 초과 (일부 미검사)");
         }
         let mut za = match zip::ZipArchive::new(Cursor::new(data)) {
             Ok(z) => z,
@@ -791,7 +796,7 @@ impl<'a, 's> Extractor<'a, 's> {
             }
         }
         if n > self.lim.max_entries {
-            self.limit(loc, "압축파일 내 파일 수 한도 초과 (나머지 미검사)");
+            self.limit(loc, "압축파일 내 파일 수 한도 초과 (일부 미검사)");
         }
         let marked = ["[Content_Types].xml", "mimetype", "META-INF/manifest.xml"];
         if marked.iter().any(|m| za.index_for_name(m).is_some()) {
@@ -843,7 +848,7 @@ impl<'a, 's> Extractor<'a, 's> {
         // rely on it, see message()).
         let is_msg = !unpack || crate::mimeproc::looks_like_message(name, data);
         if unpack && is_msg {
-            self.message(loc, data, depth);
+            self.message(loc, data, depth, ext_of(name) == "eml");
         }
         let ext = ext_of(name);
         let ext = ext.as_str();
@@ -988,6 +993,15 @@ impl<'a, 's> Extractor<'a, 's> {
             return;
         }
         let sub = format!("{loc} > {}", label(name));
+        // (Nothing of it can be read.)
+        let mut one = [0];
+        if src
+            .open()
+            .and_then(|mut r| read_full(&mut r, &mut one))
+            .is_err()
+        {
+            return self.problem(loc, "압축 해제 실패");
+        }
         if !name.to_ascii_lowercase().ends_with(".tar") {
             self.member(src, &sub, name, depth);
             return;
@@ -1164,7 +1178,7 @@ impl<'a, 's> Extractor<'a, 's> {
         let start = std::time::Instant::now();
         let mut frame = |kind, mut b: Vec<u8>| {
             match kind {
-                frame::TEXT => sink.text(&super::scan::normalize_cells(&text(b)?)),
+                frame::TEXT => sink.text(&from_child(&text(b)?)),
                 frame::JOINED => {
                     let n = joined.len() + b.len();
                     if n > joined.capacity() {
@@ -1210,7 +1224,7 @@ impl<'a, 's> Extractor<'a, 's> {
         // (What a child that failed has read counts.)
         if !joined.is_empty() {
             sink.text("\n");
-            sink.text(&super::scan::normalize_cells(&joined));
+            sink.text(&from_child(&joined));
         }
         sink.end();
         drop(held);
@@ -1406,7 +1420,7 @@ impl<'a, 's> Extractor<'a, 's> {
     /// all when they are verbatim in this message's raw text (which
     /// [`Self::file`] has read). Each level is parsed once and each byte
     /// raw-scanned once: linear in size × depth.
-    fn message(&mut self, loc: &str, data: &[u8], depth: usize) {
+    fn message(&mut self, loc: &str, data: &[u8], depth: usize, declared: bool) {
         if depth >= self.lim.max_depth {
             return self.limit(loc, DEPTH_MSG);
         }
@@ -1415,6 +1429,9 @@ impl<'a, 's> Extractor<'a, 's> {
             Err(e) => return self.read_failed(loc, e),
         };
         let Ok(m) = crate::mimeproc::parse_with(data, true) else {
+            if declared {
+                self.problem(loc, "첨부 메일 구조 해석 실패 (원문만 텍스트로 검사)");
+            }
             return;
         };
         let with_loc = |v: Vec<String>| v.into_iter().map(|w| format!("{loc}: {w}"));
@@ -1630,7 +1647,7 @@ impl<'a, 's> Extractor<'a, 's> {
             }
         }
         if n > self.lim.max_entries {
-            self.limit(loc, "문서 내 항목 수 한도 초과 (나머지 미검사)");
+            self.limit(loc, "문서 내 파일 수 한도 초과 (일부 미검사)");
         }
     }
 }
@@ -1695,7 +1712,7 @@ fn read_full(r: &mut dyn Read, buf: &mut [u8]) -> Result<usize, ReadErr> {
         match r.read(&mut buf[n..]) {
             Ok(0) => break,
             Ok(k) => n += k,
-            Err(e) => return Err(ReadErr::Broken(format!("압축 해제 실패 ({e})"))),
+            Err(_) => return Err(ReadErr::Broken("압축 해제 실패".into())),
         }
     }
     Ok(n)
@@ -1704,6 +1721,11 @@ fn read_full(r: &mut dyn Read, buf: &mut [u8]) -> Result<usize, ReadErr> {
 /// How often `what` occurs in `data`.
 fn count_of(data: &[u8], what: &[u8; 4]) -> usize {
     data.windows(4).filter(|w| w == what).count()
+}
+
+/// The text of a PDF: cells are marked in it, not tables.
+fn from_child(t: &str) -> String {
+    super::scan::normalize_cells(&t.replace(TABLE_MARK, " "))
 }
 
 /// A file name without its extension.
@@ -1730,7 +1752,7 @@ const MEMORY_MSG: &str = "검사 메모리 대기 시간 초과 (나머지 미�
 /// Archives nested deeper than [`Limits::max_depth`].
 const DEPTH_MSG: &str = "압축·문서 중첩 한도 초과 (검사 생략)";
 /// A sheet's text grew too far past its XML (see [`Expansion`]).
-const EXPANSION_MSG: &str = "시트 문자열 확장 한도 초과 (나머지 미검사)";
+const EXPANSION_MSG: &str = "시트 문자열 확장 한도 초과 (일부 미검사)";
 /// An archive inflated past its ratio cap.
 const BOMB_MSG: &str = "압축파일 전체 압축률 한도 초과 (zip bomb 의심, 나머지 미검사)";
 /// The scan deadline passed.

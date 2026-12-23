@@ -1,0 +1,15 @@
+From: a@b.c
+Subject: report
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=I
+
+--I
+Content-Type: text/plain
+
+see attached
+--I
+Content-Type: text/csv; charset=utf-16be; name=a.csv
+Content-Transfer-Encoding: base64
+
+bmFtZSxycm4NCmtpbSw5MDAxMDEtMTIzNDU2Nw0K
+--I--

@@ -1,0 +1,14 @@
+From: a@b.c
+Subject: r
+Content-Type: multipart/mixed; boundary=I
+
+--I
+Content-Type: text/plain
+
+x
+--I
+Content-Type: text/plain; charset=utf-16le; name=memo
+Content-Transfer-Encoding: base64
+
+dMeEuSwA/Mj8u/G0XbiIvDjWDQAKAECuoMwYwiwAOQAwADAAMQAwADEALQAxADIAMwA0ADUANgA3AA0ACgA=
+--I--

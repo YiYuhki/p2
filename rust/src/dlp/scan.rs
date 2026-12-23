@@ -1430,7 +1430,7 @@ fn normalize_char(c: char) -> Option<char> {
         0x00A0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000 => ' ',
         0xFF61 => '.',
         // A literal cell-boundary marker in free text is only a separator.
-        0x1F | 0x1D => ' ',
+        0x1F | 0xFDD0 => ' ',
         _ => c,
     })
 }
@@ -2140,7 +2140,8 @@ pub const CELL: char = '\u{1F}';
 
 /// Marks the start or end of a table or worksheet, like [`CELL`]: what the
 /// headers of one say does not hold for the next.
-pub const TABLE: char = '\u{1D}';
+/// (No text holds this code.)
+pub const TABLE: char = '\u{FDD0}';
 
 /// Stands between six and seven digits of a PDF that were joined to one value
 /// although a gap as between two cells is between them: a resident number

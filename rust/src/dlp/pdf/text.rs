@@ -26,6 +26,22 @@ use crate::dlp::scan::{card_spans, number_spans, CELL};
 /// [`crate::dlp::scan::JOINED`].
 const JOINED: &str = "\u{1E}";
 
+/// Text with one U+FFFD for each run of bytes that are none.
+fn valid(b: &[u8]) -> String {
+    let mut out = String::new();
+    let mut bad = false;
+    for c in b.utf8_chunks() {
+        if !c.valid().is_empty() {
+            bad = false;
+        }
+        out.push_str(c.valid());
+        if !c.invalid().is_empty() && !std::mem::replace(&mut bad, true) {
+            out.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    out
+}
+
 /// What the positions of two consecutive strings put between them.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Sep {
@@ -122,7 +138,7 @@ impl Reading {
     fn take(&mut self) -> String {
         self.guessed.clear();
         let b = std::mem::take(&mut self.buf);
-        String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into())
+        String::from_utf8(b).unwrap_or_else(|e| valid(e.as_bytes()))
     }
 
     fn guess(&mut self, sep: &str, spaced: bool) {

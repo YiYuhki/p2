@@ -62,6 +62,8 @@ struct Dump {
     encrypted: Vec<String>,
     truncated: bool,
     unknown: bool,
+    /// Bytes taken of the inflate budget.
+    inflated: u64,
     findings: Vec<Found>,
     uninspectable: Vec<String>,
     locked: Vec<String>,
@@ -93,8 +95,8 @@ pub(crate) fn mail(name: &str, data: &[u8]) -> Vec<u8> {
 /// others of its name.
 fn sent_as(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
-    match name.as_bytes().get(12) {
-        Some(b'-') => &name[13..],
+    match name.find('-') {
+        Some(12) => &name[13..],
         _ => name,
     }
 }
@@ -143,9 +145,11 @@ fn dump(s: &Scanner, tools: &Tools, file: &str, data: &[u8], ocr: bool) -> Dump 
             mem: &mem,
         };
         let mut c = Collect::default();
-        let mut budget = lim.message_budget(data.len() as u64);
+        let all = lim.message_budget(data.len() as u64);
+        let mut budget = all;
         let (x, images) = inspect(&cx, "a", name, data, &mut budget, &mut c);
         let text = |(location, text)| Text { location, text };
+        d.inflated = all - budget;
         d.texts = c.done.into_iter().map(text).collect();
         d.images = images
             .iter()
@@ -302,6 +306,10 @@ fn compare(go: &Dump, ours: &Dump) -> BTreeMap<&'static str, String> {
         "findings"
     };
     set(what, found(&go.findings), found(&ours.findings));
+    if go.inflated.abs_diff(ours.inflated) > go.inflated / 10 + 1000 {
+        let n = (go.inflated, ours.inflated);
+        out.insert("inflated", format!("Go {}, here {}", n.0, n.1));
+    }
     if go.escalated != ours.escalated {
         out.insert("escalated", format!("{}", ours.escalated));
     }
@@ -354,20 +362,31 @@ fn compare_files() {
 #[test]
 fn same_as_go() {
     let (s, tools) = scanner(false);
-    let mut failed = Vec::new();
-    for g in read(&format!("{DIR}go.jsonl")) {
+    let check = |g: &Dump| -> Vec<String> {
         let data = std::fs::read(format!("{DIR}{}", g.file)).unwrap();
-        let ours = dump(&s, &tools, &g.file, &data, false);
-        let diff = compare(&g, &ours);
-        for (what, how) in &diff {
-            if !g.differs.contains_key(*what) {
-                failed.push(format!("{}: {what}: {how}", g.file));
-            }
-        }
-        for what in g.differs.keys().filter(|w| !diff.contains_key(w.as_str())) {
-            failed.push(format!("{}: {what} is the same now", g.file));
-        }
-    }
+        let diff = compare(g, &dump(&s, &tools, &g.file, &data, false));
+        let new = diff.iter().filter(|(k, _)| !g.differs.contains_key(**k));
+        let gone = g.differs.keys().filter(|k| !diff.contains_key(k.as_str()));
+        new.map(|(what, how)| format!("{}: {what}: {how}", g.file))
+            .chain(gone.map(|what| format!("{}: {what} is the same now", g.file)))
+            .collect()
+    };
+    let all = read(&format!("{DIR}go.jsonl"));
+    assert!(all.len() > 400);
+    let failed: Vec<String> = std::thread::scope(|t| {
+        let parts = (0..4).map(|k| {
+            let (all, check) = (&all, &check);
+            t.spawn(move || {
+                all.iter()
+                    .skip(k)
+                    .step_by(4)
+                    .flat_map(check)
+                    .collect::<Vec<_>>()
+            })
+        });
+        let parts: Vec<_> = parts.collect();
+        parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+    });
     let shown = failed[..failed.len().min(30)].join("\n");
     assert!(failed.is_empty(), "{} in all\n{shown}", failed.len());
 }

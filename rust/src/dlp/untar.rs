@@ -12,6 +12,9 @@ const MAX_SPECIAL: i64 = 1 << 20;
 #[derive(Debug, PartialEq)]
 pub(super) struct Damaged;
 
+/// The bytes of the map of a sparse file.
+const MAX_MAP: usize = 1 << 20;
+
 type Res<T> = Result<T, Damaged>;
 
 /// A file of the archive.
@@ -372,7 +375,7 @@ impl<'a> Tar<'a> {
         *size = number(&h[483..495])?;
         let mut map = Vec::new();
         let (mut entries, mut more) = (&h[386..482], h[482] > 0);
-        loop {
+        for _ in 0..MAX_MAP / BLOCK {
             for e in entries.chunks_exact(24) {
                 if e[0] == 0 {
                     break;
@@ -385,6 +388,7 @@ impl<'a> Tar<'a> {
             let b = self.block()?.ok_or(Damaged)?;
             (entries, more) = (&b[..504], b[504] > 0);
         }
+        Err(Damaged)
     }
 
     /// The map of a sparse file in a PAX format, if it is one.
@@ -443,10 +447,13 @@ impl<'a> Tar<'a> {
         let mut v = Vec::new();
         for _ in 0..n.checked_mul(2).ok_or(Damaged)? {
             v.push(line()?);
+            if v.len() > MAX_MAP {
+                return Err(Damaged);
+            }
         }
         let map = pairs(v)?;
         let used = used.next_multiple_of(BLOCK);
-        if used > b.len() {
+        if used > b.len().min(MAX_MAP) {
             return Err(Damaged);
         }
         self.b = &self.b[used..];

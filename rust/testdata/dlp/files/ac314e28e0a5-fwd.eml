@@ -1,0 +1,17 @@
+From: x@example.com
+To: y@example.com
+Subject: fwd
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=IN
+
+--IN
+Content-Type: text/plain
+
+see attached
+--IN
+Content-Type: text/plain; name=a.txt; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+=EC=A3=BC=EB=AF=BC=EB=B2=88=ED=98=B8 =39=30=30=31=30=31=
+-=31=32=33=34=35=36=37
+--IN--
