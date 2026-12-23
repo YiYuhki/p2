@@ -329,6 +329,29 @@ fn what_an_archive_holds_is_measured_again() {
         assert!(!rep.incomplete.is_empty(), "{what}: {rep:?}");
         assert!(rep.uninspectable.join(" ").contains(why), "{what}: {rep:?}");
     }
+    // A program that fails has not unpacked everything.
+    for (what, end, why, limit) in [
+        ("damaged", "exit 2", "압축 해제 실패", false),
+        ("no memory", "exit 8", "한도 초과", true),
+        ("killed", "kill -9 $$", "한도 초과", true),
+        (
+            "cut short",
+            "truncate -s 200M \"$out/zz.bin\"; exit 2",
+            "압축 해제 한도 초과",
+            true,
+        ),
+    ] {
+        let rep = scan_with(&seven_zip(ENTRY, 0, &format!("{RRN}\n{end}")), 30);
+        assert_eq!(
+            rrn_at(&rep).len(),
+            usize::from(what != "cut short"),
+            "{what}: {rep:?}"
+        );
+        assert_eq!(!rep.incomplete.is_empty(), limit, "{what}: {rep:?}");
+        assert!(rep.uninspectable.join(" ").contains(why), "{what}: {rep:?}");
+    }
+    let rep = scan_with(&seven_zip(ENTRY, 0, &format!("{RRN}\nexit 1")), 30);
+    assert!(rep.uninspectable.is_empty(), "only a warning: {rep:?}");
     // No link out of the directory is followed.
     let link = "ln -s /etc/passwd \"$out/l\"; ln -s / \"$out/d\"";
     let rep = scan_with(&seven_zip(ENTRY, 0, link), 30);
@@ -383,6 +406,40 @@ fn nested_archives_do_not_wait_for_themselves() {
         rrn_at(&rep).is_empty() && !rep.incomplete.is_empty(),
         "{rep:?}"
     );
+}
+
+/// 7-Zip reads Zstandard from version 24 on. (The Go version refused the
+/// listing, in which the file has no name.)
+#[test]
+fn zstandard_streams() {
+    let Some(program) = find_program("7z") else {
+        return;
+    };
+    let formats = std::process::Command::new(program).arg("i").output();
+    let able = String::from_utf8_lossy(&formats.unwrap().stdout).contains("zstd");
+    let read = |name: &str| {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/dlp/zstd/");
+        let data = std::fs::read(format!("{dir}{name}")).unwrap();
+        scan(Options::default(), name, &data)
+    };
+    if !able {
+        let rep = read("t.csv.zst");
+        assert_eq!(rep.uninspectable.len(), 1, "{rep:?}");
+        return;
+    }
+    for (name, at) in [
+        ("t.csv.zst", "첨부 t.csv.zst > t.csv"),
+        ("t.tar.zst", "첨부 t.tar.zst > t.tar > a.csv"),
+        ("two.csv.zst", "첨부 two.csv.zst > two.csv"),
+    ] {
+        let rep = read(name);
+        assert_eq!(rrn_at(&rep), [at], "{rep:?}");
+        assert!(rep.uninspectable.is_empty(), "{rep:?}");
+    }
+    let rep = read("bomb.bin.zst");
+    assert!(!rep.incomplete.is_empty(), "{rep:?}");
+    let rep = read("cut.txt.zst");
+    assert!(!rep.uninspectable.is_empty(), "{rep:?}");
 }
 
 #[test]

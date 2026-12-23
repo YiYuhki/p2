@@ -31,6 +31,18 @@ pub(super) struct SevenZip {
 pub(super) struct Unpacked {
     _dir: WorkDir,
     pub root: PathBuf,
+    /// Why some of it is missing or cut short.
+    pub failed: Option<Failed>,
+    /// No file is longer than this.
+    pub longest: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Failed {
+    /// The archive is damaged, or packed in a way the program cannot read.
+    Damaged,
+    /// The program ran into a limit (memory, time, the size of a file).
+    Limit,
 }
 
 /// Why an archive was not unpacked.
@@ -125,11 +137,23 @@ impl SevenZip {
         let start = std::time::Instant::now();
         let res = run_tool(program, &args, b"", 0, lim, &own);
         time(start.elapsed());
-        if matches!(res, Err(ToolError::Timeout)) {
-            return Err(late());
-        }
-        // (An error may leave some files: they are read.)
-        Ok(Unpacked { _dir: dir, root })
+        // (An error may leave some files: they are read. 1: only warnings, 8: not
+        // enough memory.)
+        let failed = match res {
+            Err(ToolError::Timeout) => return Err(late()),
+            Err(ToolError::Failed(_)) => Some(Failed::Damaged),
+            Ok(o) => match o.code {
+                Some(0 | 1) => None,
+                None | Some(8) => Some(Failed::Limit),
+                Some(_) => Some(Failed::Damaged),
+            },
+        };
+        Ok(Unpacked {
+            _dir: dir,
+            root,
+            failed,
+            longest: lim.output_file_mb << 20,
+        })
     }
 }
 
@@ -253,7 +277,7 @@ pub(super) fn parse_listing(s: &str) -> Option<Listing> {
         return None;
     }
     let kind = lines[..sep].iter().find(|l| l.starts_with("Type = "));
-    let nameless = kind == Some(&"Type = xz");
+    let nameless = matches!(kind, Some(&"Type = xz" | &"Type = zstd"));
 
     let mut ls = Listing::default();
     for block in lines[sep + 1..].split(|l| l.is_empty()) {
@@ -368,6 +392,8 @@ mod tests {
         let xz = "Type = xz\n\n----------\nSize = 777\n\n";
         assert_eq!(parse_listing(xz).unwrap().size, 777);
         assert_eq!(parse_listing(&format!("{xz}Size = 1\n\n")), None);
+        let zstd = "Type = zstd\n\n----------\nSize = \nPacked Size = \n\n";
+        assert_eq!(parse_listing(zstd).unwrap().entries, 1);
         let many = "Path = a\nSize = 4611686018427387904\n\n".repeat(3);
         assert_eq!(one(&many).unwrap().size, 1 << 62);
     }

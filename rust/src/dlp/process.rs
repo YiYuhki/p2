@@ -217,6 +217,8 @@ impl From<std::io::Error> for ToolError {
 #[derive(Debug, Default)]
 pub(super) struct ToolOutput {
     pub success: bool,
+    /// None: a signal ended it.
+    pub code: Option<i32>,
     pub out: Vec<u8>,
     /// There was more than allowed.
     pub overflow: bool,
@@ -331,6 +333,7 @@ pub(super) fn run_tool(
         pause = (2 * pause).min(Duration::from_millis(20));
     };
     out.success = status.success();
+    out.code = status.code();
     Ok(out)
 }
 

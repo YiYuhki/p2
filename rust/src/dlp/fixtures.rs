@@ -398,6 +398,9 @@ fn elsewhere() {
         n += 1;
         let ours = dump(&s, &tools, &g.file, &std::fs::read(f).unwrap(), false);
         for (what, how) in compare(&g, &ours) {
+            if g.differs.contains_key(what) {
+                continue; // (as far as 7-Zip here has the codecs)
+            }
             failed.push(format!("{}: {what}: {how}", g.file));
         }
     }
@@ -418,8 +421,17 @@ fn same_as_go() {
             .chain(gone.map(|what| format!("{}: {what} is the same now", g.file)))
             .collect()
     };
-    let all = read(&format!("{DIR}go.jsonl"));
+    let mut all = read(&format!("{DIR}go.jsonl"));
     assert!(all.len() > 400);
+    // Debian and Ubuntu ship the RAR codecs apart (7zip-rar).
+    let formats = std::process::Command::new("7z").arg("i").output();
+    let able = |o: std::process::Output| {
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        out.lines().any(|l| l.ends_with(" Rar5"))
+    };
+    if !formats.is_ok_and(able) {
+        all.retain(|g| !g.file.ends_with(".rar"));
+    }
     let failed: Vec<String> = std::thread::scope(|t| {
         let parts = (0..4).map(|k| {
             let (all, check) = (&all, &check);

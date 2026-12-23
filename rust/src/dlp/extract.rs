@@ -1020,7 +1020,7 @@ impl<'a, 's> Extractor<'a, 's> {
             .seven_zip
             .unpack(name, data, &max, self.deadline, time)
             .and_then(|u| Ok((u.files(&max)?, u)));
-        let (files, _dir) = match unpacked {
+        let (files, dir) = match unpacked {
             Ok(u) => u,
             Err(e) => {
                 return match e {
@@ -1035,6 +1035,17 @@ impl<'a, 's> Extractor<'a, 's> {
                 }
             }
         };
+        // What the program did not unpack is not there to be read. (A file as
+        // long as it may be was cut short.)
+        let length = |f: &(String, std::path::PathBuf)| f.1.metadata().map_or(0, |m| m.len());
+        match dir.failed {
+            Some(_) if files.iter().any(|f| length(f) >= dir.longest) => {
+                self.limit(loc, self.over_budget(dir.longest));
+            }
+            Some(sevenzip::Failed::Limit) => self.limit(loc, "압축 해제 한도 초과 (일부 미검사)"),
+            Some(sevenzip::Failed::Damaged) => self.problem(loc, "압축 해제 실패 (일부 검사 불가)"),
+            None => {}
+        }
         for (name, path) in files {
             let sub = format!("{loc} > {}", label(&name));
             let size = std::fs::metadata(&path).map_or(0, |m| m.len());

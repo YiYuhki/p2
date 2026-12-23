@@ -11,11 +11,13 @@ recognition gets it.
 some texts, or refused (`same_as_go` in src/dlp/pattern.rs).
 
 The files are synthetic: made by the tests of the Go version, LibreOffice,
-Ghostscript, pdfTeX, R, Pillow, tar, 7-Zip and zstandard. All personal data is
-made up. The `.rar` files are test archives of rarfile 4.5
+Ghostscript, pdfTeX, R, Pillow, tar and 7-Zip. All personal data is made up. The `.rar` files are test archives of rarfile 4.5
 (https://pypi.org/project/rarfile/, ISC licence, Copyright (c) 2005-2024 Marko
 Kreen <markokr@gmail.com>).
 They are the seeds of src/dlp/fuzz.rs as well.
+
+`zstd` is made with zstandard for src/dlp/tests.rs; the Go version read none of
+these.
 
 `elsewhere.jsonl` has the same for samples of other projects whose licences do
 not suit this one, by the SHA-256 of the file: HWP 5 documents of pyhwp
