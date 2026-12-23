@@ -152,6 +152,8 @@ services:
     environment:
       SECMAIL_INTERNAL_TOKEN: ${SECMAIL_INTERNAL_TOKEN:?set SECMAIL_INTERNAL_TOKEN}
       SECMAIL_REDIS_PASSWORD: ${SECMAIL_REDIS_PASSWORD:?set SECMAIL_REDIS_PASSWORD}
+      # Analyzers only send their bearer token to URLs under this base.
+      SECMAIL_API_BASE: http://secmail:8081
     depends_on: [redis, secmail]
     restart: unless-stopped
 

@@ -23,7 +23,7 @@ internal_api:
   admin_token: ${SECMAIL_ADMIN_TOKEN}
   advertise_url: http://secmail:8081
 storage:
-  type: s3   # Go build; the Rust build supports only `type: fs` (with fs.dir)
+  type: s3
   s3:
     endpoint: s3:9000
     region: us-east-1
