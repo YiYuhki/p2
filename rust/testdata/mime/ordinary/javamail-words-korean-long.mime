@@ -1,0 +1,28 @@
+Date: Mon, 21 Dec 2026 02:00:00 +0000 (UTC)
+From: =?UTF-8?B?7JWo66as7Iqk?= <alice@example.org>
+To: bob@example.com
+Message-ID: <1647809929.1.1797965622681@localhost>
+Subject: =?UTF-8?B?7J6Q67CUIOuplOydvA==?=
+MIME-Version: 1.0
+Content-Type: multipart/related; 
+	boundary="----=_Part_0_918312414.1797965622643"
+
+------=_Part_0_918312414.1797965622643
+Content-Type: text/html; charset=UTF-8
+Content-Transfer-Encoding: quoted-printable
+
+<p>=EC=95=88=EB=85=95=ED=95=98=EC=84=B8=EC=9A=94 =EB=B3=B8=EB=AC=B8</p><img=
+ src=3D"cid:logo1">
+------=_Part_0_918312414.1797965622643
+Content-Type: image/png; 
+	name="=?UTF-8?B?7ZqM7IKs66Gc6rOgX+y1nOyihV8yMDI0?=
+ =?UTF-8?B?64WEX+yEnOuqheyaqV/snbTrr7jsp4AucG5n?="
+Content-Transfer-Encoding: base64
+Content-Disposition: inline; 
+	filename="=?UTF-8?B?7ZqM7IKs66Gc6rOgX+y1nOyihV8yMDI0?=
+ =?UTF-8?B?64WEX+yEnOuqheyaqV/snbTrr7jsp4AucG5n?="
+Content-ID: <logo1>
+
+iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGP4z8AARGDiPwMAHfAD
+/aAzCYkAAAAASUVORK5CYII=
+------=_Part_0_918312414.1797965622643--

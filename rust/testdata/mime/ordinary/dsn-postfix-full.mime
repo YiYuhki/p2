@@ -1,0 +1,43 @@
+From: Alice <alice@example.org>
+To: bob@example.com
+Subject: =?UTF-8?B?7JWI64WV7ZWY7IS47JqU?=
+Date: Mon, 21 Dec 2026 10:00:00 +0900
+Message-ID: <d1@example.org>
+MIME-Version: 1.0
+Auto-Submitted: auto-replied
+Content-Type: multipart/report;
+	report-type=delivery-status;
+	 boundary="4XyZ.1734742800/mail.example.org"
+
+This is a MIME-encapsulated message.
+
+--4XyZ.1734742800/mail.example.org
+Content-Description: Notification
+Content-Type: text/plain; charset=us-ascii
+
+I'm sorry to have to inform you.
+
+--4XyZ.1734742800/mail.example.org
+Content-Description: Delivery report
+Content-Type: message/delivery-status
+
+Reporting-MTA: dns; mail.example.org
+Arrival-Date: Mon, 21 Dec 2026 10:00:00 +0900
+
+Final-Recipient: rfc822; nobody@example.net
+Action: failed
+Status: 5.1.1
+Diagnostic-Code: smtp; 550 5.1.1 User unknown
+
+--4XyZ.1734742800/mail.example.org
+Content-Description: Undelivered Message
+Content-Type: message/rfc822
+
+From: Alice <alice@example.org>
+To: nobody@example.net
+Subject: hi
+Message-ID: <x@example.org>
+
+hello
+
+--4XyZ.1734742800/mail.example.org--

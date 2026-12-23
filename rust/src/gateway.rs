@@ -605,7 +605,7 @@ impl Backend {
             opts,
             allowed,
             limits,
-            conn_sem: Arc::new(Semaphore::new(max_conn)),
+            conn_sem: Arc::new(Semaphore::new(max_conn.min(Semaphore::MAX_PERMITS))),
             data_sem: Arc::new(Semaphore::new(max_data)),
             per_ip: Arc::new(Mutex::new(HashMap::new())),
             max_per_ip,
@@ -1179,7 +1179,9 @@ impl Backend {
                             0 => "SIZE".to_string(),
                             n => format!("SIZE {n}"),
                         });
-                        lines.push(format!("LIMITS RCPTMAX={}", lim.max_recipients));
+                        if lim.max_recipients < usize::MAX {
+                            lines.push(format!("LIMITS RCPTMAX={}", lim.max_recipients));
+                        }
                         conn.reply_multi(250, &lines).await?;
                     }
                 }
@@ -3841,6 +3843,42 @@ mod parity_tests {
         c.cmd(250, "Subject: x\r\n\r\n본문\r\n.").await;
         assert_eq!(got.count(), 1);
         assert!(got.cmds("MAIL").iter().all(|m| !m.contains("SMTPUTF8")));
+    }
+
+    /// What is logged of ordinary mail and of connections refused.
+    #[tokio::test]
+    async fn mail_is_logged() {
+        use crate::logging::capture;
+        capture::start();
+        let (up, _got) = upstream(&[], Duration::ZERO).await;
+        let addr = serve(Arc::new(Backend::new(Arc::new(Pass), opts(up.clone())))).await;
+        let mut c = Raw::dial(&addr).await;
+        c.cmd(250, "MAIL FROM:<logged-relay@ext.org>").await;
+        c.cmd(250, "RCPT TO:<u@example.com>").await;
+        c.cmd(354, "DATA").await;
+        c.cmd(250, "Subject: private\r\n\r\nx\r\n.").await;
+        let l = capture::matching("logged-relay@ext.org");
+        assert_eq!(l.len(), 1, "{l:?}");
+        let l = &l[0];
+        assert_eq!(
+            (&l["msg"], &l["level"]),
+            (&"relayed".into(), &"INFO".into())
+        );
+        assert_eq!(l["direction"], "inbound");
+        assert_eq!(l["rcpt"], serde_json::json!(["u@example.com"]));
+        assert_eq!((&l["in_bytes"], &l["out_bytes"]), (&23.into(), &23.into()));
+        assert_eq!(l["queue_id"].as_str().unwrap().len(), 16);
+        assert!(!l.to_string().contains("private"));
+        let mut o = opts(up);
+        o.name = "logged-refusal".into();
+        o.allowed_clients = vec!["192.0.2.0/24".into()];
+        let addr = serve(Arc::new(Backend::new(Arc::new(Pass), o))).await;
+        let mut c = Raw(BufReader::new(TcpStream::connect(&addr).await.unwrap()));
+        assert_eq!(c.reply().await.0, 554);
+        let l = capture::matching("logged-refusal");
+        assert_eq!(l[0]["msg"], "connection from unauthorised client refused");
+        assert_eq!(l[0]["level"], "WARN");
+        assert!(l[0]["remote"].as_str().unwrap().starts_with("127.0.0.1:"));
     }
 
     /// The upstream may take 5 times `timeout` to answer the message: it is

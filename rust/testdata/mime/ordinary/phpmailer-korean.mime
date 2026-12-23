@@ -1,0 +1,41 @@
+Date: Mon, 21 Dec 2026 10:00:00 +0900
+From: =?UTF-8?B?7JWo66as7Iqk?= <alice@example.org>
+Message-ID: <p1@example.org>
+X-Mailer: PHPMailer 6.9.3 (https://github.com/PHPMailer/PHPMailer)
+MIME-Version: 1.0
+Content-Type: multipart/alternative;
+ boundary="b1=_yWJDocbdN5ComdZNvsaCodQyHLlk3iGCkzKpLo"
+Content-Transfer-Encoding: 8bit
+To: bob@example.com
+Subject: =?UTF-8?B?7ZS87JeQ7J207LmY7ZS8IOuplOydvA==?=
+
+--b1=_yWJDocbdN5ComdZNvsaCodQyHLlk3iGCkzKpLo
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+안녕하세요 본문
+
+--b1=_yWJDocbdN5ComdZNvsaCodQyHLlk3iGCkzKpLo
+Content-Type: multipart/related;
+ boundary="b2=_yWJDocbdN5ComdZNvsaCodQyHLlk3iGCkzKpLo";
+ type="text/html"
+
+--b2=_yWJDocbdN5ComdZNvsaCodQyHLlk3iGCkzKpLo
+Content-Type: text/html; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+<p>안녕하세요 본문</p><img src="cid:logo1">
+
+--b2=_yWJDocbdN5ComdZNvsaCodQyHLlk3iGCkzKpLo
+Content-Type: image/png; name="=?UTF-8?B?66Gc6rOgLnBuZw==?="
+Content-Transfer-Encoding: base64
+Content-ID: <logo1>
+Content-Disposition: inline; filename="=?UTF-8?B?66Gc6rOgLnBuZw==?="
+
+iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGP4z8AARGDiPwMAHfAD
+/aAzCYkAAAAASUVORK5CYII=
+
+--b2=_yWJDocbdN5ComdZNvsaCodQyHLlk3iGCkzKpLo--
+
+
+--b1=_yWJDocbdN5ComdZNvsaCodQyHLlk3iGCkzKpLo--

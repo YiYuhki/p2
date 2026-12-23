@@ -83,12 +83,19 @@ fn smtp_opts(u: &config::Upstream, default_helo: &str) -> SmtpOptions {
 /// (`budget`: the global in-flight message bytes, one for both).
 fn limits(cfg: &Config, budget: &secmail::gateway::ByteBudget) -> BackendOptions {
     let n = |v: i32| usize::try_from(v).unwrap_or(0);
+    // 0 is no limit for these, as in Go.
+    let unlimited = |v: i32| {
+        usize::try_from(v)
+            .ok()
+            .filter(|v| *v > 0)
+            .unwrap_or(usize::MAX)
+    };
     BackendOptions {
         read_timeout: cfg.smtp.read_timeout,
         write_timeout: cfg.smtp.write_timeout,
-        max_connections: n(cfg.smtp.max_connections),
-        max_connections_per_ip: n(cfg.smtp.max_connections_per_ip),
-        max_recipients: n(cfg.smtp.max_recipients),
+        max_connections: unlimited(cfg.smtp.max_connections),
+        max_connections_per_ip: unlimited(cfg.smtp.max_connections_per_ip),
+        max_recipients: unlimited(cfg.smtp.max_recipients),
         max_line_length: n(cfg.smtp.max_line_length),
         session_timeout: cfg.smtp.session_timeout,
         data_timeout: cfg.smtp.data_timeout,

@@ -1,0 +1,40 @@
+From: Alice <alice@example.org>
+To: bob@example.com
+Subject: =?UTF-8?B?7JWI64WV7ZWY7IS47JqU?=
+Date: Mon, 21 Dec 2026 10:00:00 +0900
+Message-ID: <s1@example.org>
+MIME-Version: 1.0
+User-Agent: Mozilla Thunderbird
+Content-Type: multipart/signed; micalg=pgp-sha256;
+ protocol="application/pgp-signature";
+ boundary="------------sig0aB"
+
+This is an OpenPGP/MIME signed message (RFC 4880 and 3156)
+--------------sig0aB
+Content-Type: multipart/mixed; boundary="------------prot0aB";
+ protected-headers="v1"
+From: Alice <alice@example.org>
+To: bob@example.com
+
+--------------prot0aB
+Content-Type: text/plain; charset="UTF-8"
+Content-Transfer-Encoding: base64
+
+7JWI64WV7ZWY7IS47JqUIOuzuOusuAo=
+
+--------------prot0aB--
+
+--------------sig0aB
+Content-Type: application/pgp-signature; name="OpenPGP_signature.asc"
+Content-Description: OpenPGP digital signature
+Content-Disposition: attachment; filename="OpenPGP_signature.asc"
+
+-----BEGIN PGP SIGNATURE-----
+
+iHUEABYIAB0WIQQyvA+VZeym1nFuh40y6cGP7p69vwUCayrHOgAKCRAy6cGP7p69
+v7INAQDQPddX7ZE94cvyulb7w+8UsSERff2SYnirgoyV/16YqAEAjrIehnihuTcT
+G7Ca8JImTqxv53PMY7ihJiKeVeDLwwc=
+=yGDc
+-----END PGP SIGNATURE-----
+
+--------------sig0aB--

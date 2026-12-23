@@ -711,6 +711,7 @@ impl MessageProcessor for Service {
             _ => &action,
         });
         tracing::info!(
+            component = "dlp",
             from = env.mail_from,
             rcpt = ?env.rcpt_to,
             action,
@@ -986,7 +987,33 @@ mod tests {
 
     #[tokio::test]
     async fn high_finding_holds() {
+        crate::logging::capture::start();
         let (svc, store) = service(ACTION_HOLD).await;
+        let e = Envelope {
+            mail_from: "logged-hold@corp.com".into(),
+            ..env()
+        };
+        assert!(matches!(
+            svc.process(
+                &e,
+                b"Subject: a\r\n\r\n\xEC\xA3\xBC\xEB\xAF\xBC 900101-1234567\r\n"
+            )
+            .await,
+            Err(ProcessError::Held)
+        ));
+        let l = crate::logging::capture::matching("logged-hold@corp.com");
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert_eq!(l[0]["msg"], "outbound message inspected");
+        assert_eq!(l[0]["rcpt"], serde_json::json!(["ext@partner.com"]));
+        assert_eq!(
+            (&l[0]["action"], &l[0]["severity"]),
+            (&"hold".into(), &"high".into())
+        );
+        assert!(!l[0].to_string().contains("1234567"), "no value in the log");
+        let (svc, store) = {
+            drop((svc, store));
+            service(ACTION_HOLD).await
+        };
         let r = svc.process(&env(), RRN_MSG).await;
         assert!(matches!(r, Err(ProcessError::Held)));
         let holds = store
@@ -1022,6 +1049,7 @@ mod tests {
 
     #[tokio::test]
     async fn clean_message_relays() {
+        crate::logging::capture::start();
         let (svc, store) = service(ACTION_HOLD).await;
         let m = Arc::new(crate::metrics::Metrics::new());
         let svc = Arc::into_inner(svc).unwrap().with_metrics(m.clone());
@@ -1036,6 +1064,8 @@ mod tests {
             out,
             b"Subject: hi\r\nContent-Type: text/plain\r\n\r\nhello team\r\n"
         );
+        let logged = crate::logging::capture::matching("\"log-test@corp.com\"");
+        assert!(logged.is_empty(), "clean mail: only the gateway's line");
         // Nothing is recorded of it.
         let evs = store
             .list_dlp_events(Default::default(), 10, Page::default())

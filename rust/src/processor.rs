@@ -1278,7 +1278,7 @@ mod r2_tests {
         );
         assert!(out.contains("arc=pass"));
         let v = crate::arc::validate::validate(out.as_bytes(), &r).await;
-        assert_eq!(v.cv, Cv::Pass);
+        assert_eq!(v.cv, crate::arc::Cv::Pass);
         assert_eq!(v.instances, 2);
         // No chain: i=1, cv=none, and no arc= result.
         let out = String::from_utf8(
@@ -1288,7 +1288,7 @@ mod r2_tests {
         )
         .unwrap();
         assert!(out.starts_with("ARC-Seal: i=1; a=rsa-sha256; cv=none;"));
-        assert!(!out.contains("arc="));
+        assert!(out.contains("; arc=none\r\n"));
     }
 }
 
