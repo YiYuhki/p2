@@ -1,8 +1,9 @@
 # secmail example configuration.
 # ${VAR} is replaced by an environment variable at load time; a variable that
 # is not set is an error. ${VAR:-default} uses the default when VAR is not set
-# or empty (${VAR:-} = optional). Any other "$" is kept as written. A key this
-# build does not know is reported as a warning (log, validate-config) and ignored.
+# or empty (${VAR:-} = optional). Any other "$" is kept as written. A key the
+# gateway does not know is reported as a warning (log, validate-config) and
+# ignored. Check a file with: secmail validate-config -config config.yaml
 #
 # Hot reload: send SIGHUP to re-read this file and atomically swap the tunable
 # DLP policy without restarting listeners or connections — outbound dlp.actions,
@@ -28,7 +29,10 @@ smtp:
   read_timeout: 60s
   max_session_duration: 30m      # hard cap per SMTP connection (slow-loris); 0 = unlimited
   data_timeout: 10m              # max time to transmit one message body
-  max_concurrent_data: 32        # messages processed at once after DATA (inbound: max 8 per client); over it -> 451
+  max_concurrent_data: 32        # messages processed at once after DATA; over it -> 451
+  # max_data_per_ip: 0             # ... of one client on the inbound listener (0 = 8)
+  # max_inflight_bytes: 536870912  # 512 MiB: messages being received or processed, both listeners together; over it -> 452.
+                                 # Processing takes a few times the size of a message: lower it on a small server
   write_timeout: 60s
   tls_cert_file: /etc/secmail/tls.crt   # enables inbound STARTTLS (recommended)
   tls_key_file: /etc/secmail/tls.key
@@ -119,6 +123,8 @@ portal:
     otp_ttl: 10m
     otp_max_attempts: 5
     otp_resend_after: 1m
+    # otp_lockout_failures: 10     # wrong codes per address and client network within the window before it is refused
+    # otp_lockout_window: 1h       # (five times as many from all networks lock the address down)
     # trusted_header: X-Auth-Request-Email   # header mode (SSO reverse proxy)
 
 internal_api:                    # used by the external analysis engine only
@@ -131,8 +137,6 @@ internal_api:                    # used by the external analysis engine only
   # max_connections_per_ip: 0    # concurrent connections per client IP; 0 (default) = unlimited (token-authenticated, often behind a mesh/SNAT)
 
 storage:
-  # Rust build (rust/): only `fs` is implemented — `type: s3` is rejected by
-  # `secmail validate-config`; set `type: fs` and `fs.dir` for it.
   type: s3                       # s3 (AWS S3 / MinIO / RustFS / Ceph RGW) | fs
   encryption_key: ${SECMAIL_STORAGE_KEY}   # 64 hex chars (32 bytes) → AES-256-GCM at rest; set it to "" to store unencrypted
   # With encryption on, analyzers must read attachments via the content API (direct reads see ciphertext).
@@ -140,7 +144,7 @@ storage:
     endpoint: minio.internal.example.com:9000
     region: us-east-1
     bucket: secmail-attachments
-    access_key: ${SECMAIL_S3_ACCESS_KEY}
+    access_key: ${SECMAIL_S3_ACCESS_KEY}   # "" = the credentials of the platform (IAM role)
     secret_key: ${SECMAIL_S3_SECRET_KEY}
     use_ssl: true
   fs:
@@ -149,7 +153,7 @@ storage:
 database:
   type: postgres                 # postgres | memory
   dsn: ${SECMAIL_DATABASE_DSN}   # postgres://user:pass@host:5432/secmail?sslmode=require
-  max_conns: 20                  # pool size per instance (0 = pgx default)
+  max_conns: 20                  # pool size per instance
   min_conns: 2                   # warm connections kept open
   conn_max_lifetime: 30m         # recycle connections (avoids stale server-side state)
   # At startup the gateway waits up to 30s (exponential backoff) for the
@@ -159,7 +163,7 @@ redis:
   addr: redis.internal.example.com:6379
   password: ${SECMAIL_REDIS_PASSWORD}
   db: 0
-  pool_size: 0                   # 0 = go-redis default (10×CPU)
+  pool_size: 0                   # connections; each carries many commands at once (0 = 4)
 
 queue:
   type: redis                    # redis | memory
@@ -172,21 +176,6 @@ analysis:
   janitor_interval: 1m
   audit_retention: 0s            # delete dlp_events/download_events older than this (0 = keep forever, e.g. 2160h = 90d)
 
-# Optional IN-PROCESS attachment analyzer (embeds the malengine engine). It is
-# compiled in only when secmail is built with `-tags malengine` (the default
-# build has no engine and relies on the external worker, analyzer/). It consumes
-# the queue and applies verdicts exactly like the external worker, so it works
-# with both the redis and memory queues — including single-process dev where no
-# external worker can attach. A tagged build links libyara via cgo.
-analyzer:
-  enabled: false                 # no effect unless built with -tags malengine
-  yara_dir: ""                   # YARA rule dir (empty: skip YARA, other detectors still run)
-  block_level: suspicious        # map this malengine level or worse to MALICIOUS: clean|suspicious|likely|malicious
-  threat_intel: false            # outbound reputation lookups (abuse.ch, VirusTotal)
-  sandbox: false                 # dynamic sandbox stage (needs Docker/Firecracker)
-  max_file_size: 0               # cap analyzed bytes (0: engine default)
-  workers: 1                     # concurrent analysis goroutines
-
 # ---- Outgoing mail inspection (DLP) — see docs/dlp.md ----
 outbound:
   enabled: true
@@ -198,12 +187,14 @@ outbound:
     addr: 10.0.5.10:10026
     starttls: false
     timeout: 60s
+    # require_tls: true            # refuse to send without verified STARTTLS (as upstream.require_tls)
   max_message_bytes: 52428800
   max_concurrent_per_sender: 0     # messages of one envelope sender processed at once (0 = a quarter of
                                    # smtp.max_concurrent_data); more wait, up to 30s, then get 451
 
 dlp:
-  scan_attachments: true           # docx/xlsx/pptx, hwp/hwpx, pdf, zip/gzip/tar/7z/rar (nested), csv/txt, legacy doc/xls
+  scan_attachments: true           # docx/xlsx/pptx, odf, hwp/hwpx, pdf, zip/gzip/bzip2/tar/7z/rar (nested), csv/txt, legacy doc/xls
+  # scan_timeout: 105s             # longest scan of one message; what is left then counts as not inspected
   # sevenzip_command: 7z           # 7z/rar/xz/zstd extraction (auto-detected on PATH; "none" disables)
   scan_memory_mb: 0                # decompressed attachments all scans together hold in memory; a scan without room
                                    # waits, and what it cannot read in time counts as not inspected

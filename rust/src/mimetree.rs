@@ -2868,15 +2868,43 @@ fn dearmor(d: &[u8], kind: &str) -> Option<Vec<u8>> {
         0
     };
     let mut b64 = String::new();
+    let mut crc = None;
     for l in &body[start..] {
         let l = l.trim();
-        if l.starts_with('=') {
-            break; // CRC-24 checksum line
+        if l.is_empty() {
+            continue;
         }
-        b64.push_str(l);
+        if crc.is_some() {
+            return None; // data after the checksum
+        }
+        match l.strip_prefix('=') {
+            Some(c) if c.len() == 4 => crc = Some(c),
+            _ => b64.push_str(l),
+        }
     }
-    let out = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let decode = |s: &str| base64::engine::general_purpose::STANDARD.decode(s).ok();
+    let out = decode(&b64)?;
+    if let Some(c) = crc {
+        if decode(c)? != crc24(&out).to_be_bytes()[1..] {
+            return None;
+        }
+    }
     (!out.is_empty()).then_some(out)
+}
+
+/// The checksum of ASCII armor (RFC 9580 section 6.1).
+fn crc24(b: &[u8]) -> u32 {
+    let mut c = 0xB7_04CE;
+    for x in b {
+        c ^= u32::from(*x) << 16;
+        for _ in 0..8 {
+            c <<= 1;
+            if c & 0x100_0000 != 0 {
+                c ^= 0x186_4CFB;
+            }
+        }
+    }
+    c & 0xFF_FFFF
 }
 
 /// One OpenPGP packet header: (tag, header length, body length; None for
@@ -2941,6 +2969,18 @@ pub fn is_pgp_encrypted_packets(d: &[u8]) -> bool {
                 let Some(len) = len else {
                     return false; // ESK packets have definite lengths
                 };
+                let version = d.get(i + hl);
+                if len < 2
+                    || !version.is_some_and(|v| {
+                        if tag == 1 {
+                            matches!(v, 3 | 6)
+                        } else {
+                            (4..=6).contains(v)
+                        }
+                    })
+                {
+                    return false;
+                }
                 esk += 1;
                 i = match i.checked_add(hl + len) {
                     Some(n) if n < d.len() => n,
@@ -5015,8 +5055,9 @@ pub(crate) mod tests {
         ] {
             assert_eq!(is_pgp_encrypted_packets(pkts), good, "{pkts:02x?}");
             let raw = format!(
-                "From: a@x\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=E\r\n\r\n--E\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--E\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\nComment: x\r\n\r\n{}\r\n=abcd\r\n-----END PGP MESSAGE-----\r\n--E--\r\n",
-                b64(pkts)
+                "From: a@x\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=E\r\n\r\n--E\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--E\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\nComment: x\r\n\r\n{}\r\n={}\r\n-----END PGP MESSAGE-----\r\n--E--\r\n",
+                b64(pkts),
+                b64(&crc24(pkts).to_be_bytes()[1..])
             );
             assert_eq!(
                 is_opaque_encrypted(&parse(raw.as_bytes())),

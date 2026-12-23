@@ -1,8 +1,7 @@
-// This is a SEPARATE Go module from secmail (../). It is the production
-// attachment-analysis worker and is the only part of secmail that imports the
-// malengine engine (github.com/YiYuhki/p1), which links libyara via cgo. Keeping
-// it in its own module lets `go build ./...` / the Dockerfile for secmail's core
-// stay pure-Go (CGO_ENABLED=0) and free of the libyara build dependency.
+// The production attachment-analysis worker, a Go module of its own: the
+// gateway (../rust) is written in Rust, and this is the only part of the
+// repository that imports the malengine engine (github.com/YiYuhki/p1), which
+// links libyara via cgo.
 module github.com/yiyuhki/p2/analyzer
 
 go 1.26.12
@@ -39,5 +38,5 @@ require (
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
 
-// malengine lives next to secmail in the workspace.
+// malengine is checked out next to this repository.
 replace github.com/YiYuhki/p1 => ../../p1

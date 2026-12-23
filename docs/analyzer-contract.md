@@ -129,5 +129,5 @@ ERROR    ──관리자 재분석──▶ PENDING (attempt 1부터 다시 큐�
 `{"by":"sec@example.com"}`)로 `ERROR` 첨부를 다시 `PENDING` 으로 돌려 재큐잉합니다(200). `ERROR` 가
 아니면 409, 없으면 404. 실행 기록은 관리자 감사 로그(`/internal/v1/dlp/audit`, action `reanalyze`)에 남습니다.
 
-참고 구현: `cmd/mock-analyzer`(EICAR 대역).
+참고 구현: [`mock-analyzer`](../rust/src/bin/mock-analyzer.rs)(EICAR 대역).
 실제 구현: [`analyzer/`](../analyzer/) — malengine(`../../p1`) 엔진을 라이브러리로 임베드한 분석 워커.

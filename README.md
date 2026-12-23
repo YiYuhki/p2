@@ -7,10 +7,11 @@
 
 > 정적/동적 분석 엔진은 **별도 프로젝트**입니다. 연동 규격은 [docs/analyzer-contract.md](docs/analyzer-contract.md),
 > DNS·내부 메일서버(Postfix/Exchange/M365/Google)·포털 운영 설정은 [docs/deployment.md](docs/deployment.md)에 있습니다.
+> Go로 만든 이전 버전에서 넘어온다면 [Go 버전에서 전환](docs/deployment.md#10-go-버전에서-전환)을 먼저 읽으세요.
 
 ```
  인터넷 MTA ──SMTP──▶ ┌──────────── secmail ────────────┐ ──SMTP──▶ 내부 메일서버
-                      │ SMTP Proxy (go-smtp)            │          (Exchange/Postfix…)
+                      │ SMTP Proxy                      │          (Exchange/Postfix…)
                       │  ├ MIME 파싱 → 첨부 분리         │
                       │  ├ 배너(링크) 삽입 · DKIM 재서명 │
                       │  └ Quarantine ──▶ S3/MinIO      │
@@ -24,7 +25,7 @@
 
 ## 주요 동작
 
-### 1. SMTP Proxy (`internal/gateway`, `internal/mimeproc`)
+### 1. SMTP Proxy
 - **Before-queue 방식**: MAIL/RCPT를 업스트림에 즉시 전달하므로, 업스트림의 수신자 거부(550 등)가 그대로 발신 MTA에 전달됩니다. 업스트림이 재작성된 메일을 수락해야만 250을 응답하므로 로컬 스풀이 없습니다.
 - 스토리지/DB 장애 시 `451` 임시 오류로 응답 → 발신 MTA가 재시도 (메일 유실 없음).
 - `accepted_domains` 밖의 수신자는 `550 Relaying denied` (오픈 릴레이 방지).
@@ -32,8 +33,8 @@
 - 원본 파트는 바이트 단위로 보존하고, 배너가 들어가는 text/plain · text/html 파트만 UTF-8 + QP로 재인코딩 (EUC-KR/`ks_c_5601-1987` 본문 · 파일명 디코딩 지원).
 - 첨부만 있는 메일, 단일 파트 첨부 메일은 안내 파트를 새로 만듭니다.
 - 본문(text/plain)의 uuencode/yEnc/BinHex 시작 줄은 Thunderbird가 첨부로 열지 못하도록 줄 앞에 공백을 넣어 **무력화**하고(나머지 본문은 그대로, 메일 전체 격리 없음), 디코딩한 사본은 첨부로 격리합니다. 자세한 규칙은 [docs/dlp.md](docs/dlp.md) 참고.
-- **파싱 불가 메일은 전체를 `original-message.eml`로 격리** (fail-closed). MIME 구조 제한: 중첩 깊이 32, 전체 파트 수 10,000(초과 시 통째 격리 — 파트 폭탄 증폭 공격 방어).
-- SMTP 리스너에 동시 연결 수·IP별 연결 수 제한(초과 시 421), 최대 라인/메시지 크기, 읽기/쓰기 타임아웃(slow-loris 방지).
+- **파싱 불가 메일은 전체를 `original-message.eml`로 격리** (fail-closed). MIME 구조 제한: 중첩 깊이 32, 전체 파트 수 2,000(넘친 부분은 한 덩어리로 격리 — 파트 폭탄 증폭 공격 방어).
+- SMTP 리스너에 동시 연결 수·IP별 연결 수 제한(초과 시 421), 최대 라인/메시지 크기, 동시에 처리하는 메일의 총 바이트(초과 시 452), 읽기/쓰기 타임아웃(slow-loris 방지).
 - S/MIME·PGP 서명 메일: `rewrite`(서명 래퍼 제거 + 안내) / `passthrough`. 암호화 메일: `passthrough` / `reject`.
 - 발신자가 넣은 `X-SecMail-*` 헤더는 제거(위조 방지)하고 `X-SecMail-Processed`, `Received`, `Authentication-Results`를 추가.
 
@@ -45,13 +46,13 @@
 - 게이트웨이 키로 재서명 (relaxed/relaxed, RSA 또는 Ed25519). 재서명은 게이트웨이가 메일을 **변경했고**(첨부 격리·서명 제거·uuencode 등 시작 줄 무력화) 게이트웨이 자체 DMARC 평가가 **pass**인 경우에만 합니다(위조된 자사 도메인 From 등 미인증 메일에는 절대 서명하지 않음). 키 생성: `secmail dkim-keygen -domain example.com -selector secmail`.
 - 내부 메일 서버는 게이트웨이 IP와 게이트웨이 DKIM 서명, 그리고 `TrustedAuthservIDs`에 게이트웨이 hostname만 신뢰하도록 설정하세요.
 
-### 3. 비동기 분석 연동 (`internal/service`, `internal/queue`)
+### 3. 비동기 분석 연동
 - 첨부 저장 → DB `PENDING` 등록 → Redis `secmail:jobs:high` 에 작업 발행 (재시도는 `:normal`).
 - 판정 수신 경로 2가지: Internal API `POST .../verdict` 또는 Redis `secmail:results`.
 - 동일 SHA-256 파일은 `verdict_reuse_window` 동안 기존 판정 재사용 → 즉시 결과 제공.
 - Janitor: `analysis.timeout` 초과 `PENDING` 재큐잉, `max_attempts` 초과 시 `ERROR`(다운로드 차단), `link_ttl` 지난 파일은 오브젝트 삭제 후 `EXPIRED`.
 
-### 4. 다운로드 포털 (`internal/portal`)
+### 4. 다운로드 포털
 | 상태 | 화면 |
 |---|---|
 | `PENDING` | "보안 검사가 진행 중입니다" + 3초 폴링, 완료 시 자동 갱신 |
@@ -74,7 +75,7 @@
 - IP별 rate limit에 더해 **토큰 열거 방어**: 실패한 조회에 별도 per-IP·전역 예산을 두어 분산 추측도 억제(존재 여부는 노출 안 함). 조회 결과는 `secmail_portal_requests_total{outcome}` 메트릭으로 노출.
 - `Sec-Fetch-Site`/`Origin` 검사로 교차 사이트 POST(CSRF) 차단, 인증 페이지에서는 파일명도 노출하지 않음.
 
-### 5. 발신 메일 DLP (`internal/dlp`, `internal/outbound`)
+### 5. 발신 메일 DLP
 - 내부 메일 서버의 외부행 메일을 `outbound.listen`(10025)에서 받아 검사한 뒤 `next_hop`으로 전달합니다. 허용된 내부 서버와 자사 발신 도메인만 릴레이할 수 있습니다.
 - 한국 개인정보(주민/외국인등록번호, 여권, 운전면허, 대량 휴대전화)와 카드번호, 클라우드·SaaS API 키, 개인키, DB 접속정보, JWT, 비밀번호를 탐지합니다. 체크섬, 날짜, 문맥 단어, 엔트로피 검사로 오탐을 줄였습니다.
 - **이미지 OCR**(Tesseract 한국어+영어): 스크린샷, 사진(HEIC/AVIF 포함), 스캔 PDF(JBIG2·JPEG2000·CCITT 포함), 문서에 붙여 넣은 그림 속 글자도 검사합니다.
@@ -96,76 +97,74 @@ swaks --server localhost:10025 --from kim@example.com --to partner@ext.org --bod
 ```
 S3는 RustFS(MinIO 호환) 컨테이너를 씁니다 (MinIO는 공식 이미지 배포를 중단). 운영에서는 MinIO/AWS S3를 그대로 쓰면 됩니다.
 `mock-analyzer`는 EICAR 문자열이 있으면 `MALICIOUS`, 아니면 `CLEAN`을 회신하는 참고 구현입니다.
-실제 악성코드 분석은 malengine 엔진([`../p1`](../p1))을 임베드한 [`analyzer/`](analyzer/)로 하며, 두 형태를 지원합니다:
-- **독립 워커**(redis): `docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.analyzer.yml up --build`
-- **secmail 인프로세스**(`-tags malengine`, memory 큐 포함): config `analyzer.enabled: true` — 둘은 같은 `scan` 코드를 공유합니다.
+실제 악성코드 분석은 malengine 엔진([`../p1`](../p1))을 임베드한 독립 워커 [`analyzer/`](analyzer/)가 합니다(이 저장소에서 유일한 Go 코드, 별도 모듈):
+
+```bash
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.analyzer.yml up --build
+```
+
+실제 메일 서버(Postfix + Dovecot)까지 갖춘 스택은 [`deploy/docker-compose.postfix.yml`](deploy/docker-compose.postfix.yml)입니다.
 
 ## 직접 실행
 
+Rust 1.97과 C 컴파일러가 필요합니다(암호 라이브러리 aws-lc가 C로 되어 있음). OCR·압축·변환 도구의 설치 방법은 [docs/dlp.md](docs/dlp.md#외부-도구-설치)에 있습니다.
+
 ```bash
-go build -o secmail ./cmd/secmail
-cp config.example.yaml config.yaml   # 환경에 맞게 수정
-./secmail -config config.yaml                           # 전체
-./secmail -config config.yaml -components smtp          # SMTP 프록시만
-./secmail -config config.yaml -components portal,api,worker
+cargo build --release --locked --manifest-path rust/Cargo.toml   # rust/target/release/{secmail,mock-analyzer}
+cp config.example.yaml config.yaml                               # 환경에 맞게 수정
+secmail=rust/target/release/secmail
+$secmail validate-config -config config.yaml                     # 설정 검사만 하고 끝냄
+$secmail -config config.yaml                                     # 전체
+$secmail -config config.yaml -components smtp                    # SMTP 프록시만
+$secmail -config config.yaml -components portal,api,worker
 ```
 컴포넌트를 분리하면 SMTP·포털을 각각 수평 확장할 수 있습니다 (상태는 PostgreSQL/Redis/S3에 있음).
-개발용으로 `database.type: memory`, `queue.type: memory`, `storage.type: fs`를 쓸 수 있습니다.
+개발용으로 `database.type: memory`, `queue.type: memory`, `storage.type: fs`를 쓸 수 있습니다. `queue.type: memory`에서는 외부 분석기가 붙을 수 없으므로 판정은 Internal API로만 넣을 수 있습니다.
 
 ## 설정
 전체 항목은 [config.example.yaml](config.example.yaml) 참고. 비밀값은 환경변수에서 주입합니다.
 
 - `${NAME}`: 환경변수 값. 설정되지 않았으면 오류로 시작하지 않습니다(빈 값으로 설정한 것은 빈 값). `${NAME:-기본값}`: 설정되지 않았거나 비어 있으면 기본값(`${NAME:-}`는 선택 항목).
-- 그 밖의 `$`는 그대로 둡니다(`pa$word1`, 정규식 `\$100`). 이전 버전에서 확장되던 `$NAME` 형식은 더 이상 확장하지 않습니다. 주석 안의 참조는 무시합니다.
+- 그 밖의 `$`는 그대로 둡니다(`pa$word1`, 정규식 `\$100`). `$NAME` 형식은 확장하지 않습니다. 주석 안의 참조는 무시합니다.
 - 치환은 YAML 해석 전에 일어납니다. 값에 ` #`, `: ` 등 YAML 특수 문자가 들어갈 수 있으면 `password: "${NAME}"`처럼 따옴표로 감싸세요.
-- 알 수 없는 키(오타 포함)는 무시하되 시작 로그와 `secmail validate-config`에 경고로 표시합니다. 0이나 음수이면 동작이 깨지는 값(`analysis.janitor_interval`, `dlp.hold_ttl`, 링크·티켓·OTP 수명 등)은 오류입니다.
+- 알 수 없는 키(오타 포함)는 무시하되 시작 로그와 `secmail validate-config`에 줄 번호와 함께 경고로 표시합니다. 0이나 음수이면 동작이 깨지는 값(`analysis.janitor_interval`, `dlp.hold_ttl`, 링크·티켓·OTP 수명 등)은 오류입니다.
 
 ## 디렉터리
 
 | 경로 | 내용 |
 |---|---|
-| `cmd/secmail` | 메인 바이너리, `dkim-keygen` 서브커맨드 |
-| `cmd/mock-analyzer` | 분석 엔진 대역 (연동 참고용) |
-| `analyzer/` | 실제 첨부 분석 워커 — malengine(`../p1`) 임베드 (별도 모듈) |
-| `internal/gateway` | SMTP 세션/업스트림 릴레이, 메시지 처리, 배너 |
-| `internal/mimeproc` | MIME 트리 파싱 · 첨부 분리 · 배너 삽입 |
-| `internal/dkimutil` | DKIM 검증/재서명 |
-| `internal/spfutil` | 인바운드 SPF 검증 |
-| `internal/dmarc` | 인바운드 DMARC 정렬 평가 |
-| `internal/authres` | Authentication-Results 값 sanitize (공용) |
-| `internal/metrics` | Prometheus 메트릭 (private registry) |
-| `internal/service` | 격리 저장, 판정 반영, janitor |
-| `internal/portal` | 다운로드 포털, 수신자 인증(OTP/SSO 헤더), 1회용 티켓, rate limit |
-| `internal/internalapi` | 분석 엔진용 인증 API |
-| `internal/store` | PostgreSQL(내장 마이그레이션) / 메모리 저장소 |
-| `internal/storage` | S3·MinIO / 파일시스템 |
-| `internal/dlp` | 민감정보 탐지기, 첨부 텍스트 추출(Office/HWP/PDF/ZIP) |
-| `internal/outbound` | 발신 DLP 정책(알림/보류/차단), 보류 승인·반려, 알림 메일 |
-| `internal/notify` | 게이트웨이 알림 메일 생성·발송 |
-| `internal/smtpclient` | 업스트림 SMTP 연결 (STARTTLS, 사용자 지정 HELO) |
-| `internal/queue` | Redis / 메모리 큐 |
+| `rust/` | 게이트웨이 `secmail`과 분석 엔진 대역 `mock-analyzer` (모듈 구성은 [rust/README.md](rust/README.md)) |
+| `rust/migrations/` | PostgreSQL 마이그레이션 (바이너리에 내장, 시작할 때 적용) |
+| `rust/fuzz/` | 퍼즈 타깃 |
+| `analyzer/` | 실제 첨부 분석 워커 — malengine(`../p1`) 임베드 (별도 Go 모듈) |
+| `deploy/` | compose 스택, Postfix 백엔드, 경보 규칙, Grafana 대시보드, 이미지 점검 스크립트 |
+| `docs/` | 운영 배포, DLP, 분석 엔진 연동 규격 |
+| `config.example.yaml` | 모든 설정과 설명 |
 
 ## 테스트
 
 ```bash
-go test ./...          # 단위 + 종단간 (외부 인프라 불필요)
+cd rust
+cargo test                 # 단위 + 종단간 (외부 인프라 불필요)
+cargo test --release       # 시간·메모리 한도 검사까지 (악의적인 메일과 첨부)
 
 # 실제 인프라 대상 통합 테스트 (환경변수가 있을 때만 실행)
-SECMAIL_TEST_PG_DSN="postgres://postgres@127.0.0.1:5432/secmail_test?sslmode=disable" \
-SECMAIL_TEST_REDIS=127.0.0.1:6379 \
-SECMAIL_TEST_S3_ENDPOINT=127.0.0.1:9000 SECMAIL_TEST_S3_ACCESS_KEY=... SECMAIL_TEST_S3_SECRET_KEY=... \
-go test -count=1 ./...
+SECMAIL_TEST_PG='host=127.0.0.1 user=postgres password=postgres dbname=secmail_test' \
+SECMAIL_TEST_REDIS=redis://127.0.0.1:6379/ \
+SECMAIL_TEST_S3=http://ACCESS_KEY:SECRET_KEY@127.0.0.1:9000 \
+cargo test
 ```
-- MIME 변환: 서명·암호화·한글 파일명/EUC-KR·인라인 이미지·전달 메일·깊은 중첩
+- MIME 변환: 서명·암호화·한글 파일명/EUC-KR·인라인 이미지·전달 메일·깊은 중첩, 실제 메일 소프트웨어가 만든 형식의 말뭉치
 - SMTP 종단간: 릴레이 거부, 업스트림 거부 전달, DKIM 재서명 검증, 파싱 불가 메일 격리
 - 포털: 상태별 화면, 1회용 티켓, 만료, rate limit, OTP 로그인·무차별 대입 제한·비수신자 차단·쿠키 위조, SSO 헤더 모드, CSRF
-- OCR: 가짜 엔진으로 중복 제거·크기 필터·한도·시간 초과 검증, 실제 tesseract로 PNG·docx 삽입 그림·스캔 PDF 인식 (tesseract가 설치된 경우에만 실행)
 - DLP: 탐지기 양성/음성 케이스, 실제 형식(docx·xlsx·중첩 zip·암호화 zip·zip bomb·PDF·HWP 레코드·EUC-KR), 발신 정책 종단간(보류→승인/반려/만료, 차단, 예외, 릴레이 보호), 검토 화면·관리 API
-- 실제 HWP 샘플 검증: `SECMAIL_TEST_HWP_DIR=<pyhwp>/tests/hwp5_tests/fixtures go test ./internal/dlp`
+- OCR: 실제 tesseract로 PNG·docx 삽입 그림·스캔 PDF 인식 (tesseract가 설치된 경우에만 실행)
 - 저장소 적합성: 같은 테스트를 메모리/PostgreSQL, 파일시스템/S3에 각각 실행, Redis 큐 우선순위·dead-letter, Redis 티켓/OTP
+- 퍼즈: `cargo fuzz` 타깃 → [rust/README.md](rust/README.md#fuzzing)
 
 ## 운영 시 참고
 - 포털은 반드시 HTTPS 리버스 프록시 뒤에 두고 `trust_proxy_headers: true`와 `trusted_proxies`(프록시 IP/CIDR)를 함께 설정하세요.
 - Internal API는 분석 네트워크에서만 접근 가능하도록 제한하세요. `:8081`에 `/metrics`(Prometheus), `/healthz`(liveness), `/readyz`(DB·스토리지 준비)도 여기 붙습니다.
-- 부팅 시 DB·스토리지·Redis가 준비될 때까지 최대 30초(지수 백오프) 기다립니다. PostgreSQL 풀 크기와 Redis 풀·타임아웃은 설정에서 조정합니다.
+- 부팅 시 DB·스토리지·Redis가 준비될 때까지 최대 30초(지수 백오프) 기다립니다. `SIGTERM`을 받으면 새 연결을 받지 않고, 처리 중인 메일·승인 발송·다운로드를 최대 30초 기다린 뒤 끝납니다. PostgreSQL 풀 크기와 Redis 풀·타임아웃은 설정에서 조정합니다.
 - 내부 메일 서버가 게이트웨이를 신뢰하도록(SPF/DKIM 재검사 제외, `TrustedAuthservIDs`=게이트웨이 hostname, 우회 차단) 설정해야 합니다 → [docs/deployment.md](docs/deployment.md)
+- 증상별 확인 순서는 [문제 해결](docs/deployment.md#9-문제-해결)에 있습니다.

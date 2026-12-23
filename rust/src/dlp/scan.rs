@@ -1168,7 +1168,10 @@ impl Scanner {
                 rep.encrypted.push(format!("{loc}: {why}"));
                 continue;
             }
-            if is_pgp_message(&att.data) {
+            if is_pgp_message(&att.data) && !is_pgp_encrypted(&att.data) {
+                rep.uninspectable
+                    .push(format!("{loc}: 해석할 수 없는 PGP 메시지"));
+            } else if is_pgp_message(&att.data) {
                 // Armored PGP (.asc/.pgp text): encrypted, and scanned as text.
                 rep.encrypted.push(format!("{loc}: PGP 암호화 메시지"));
             }
@@ -1302,6 +1305,12 @@ pub(crate) fn is_pgp_message(data: &[u8]) -> bool {
     data.trim_ascii_start().starts_with(PGP_ARMOR.as_bytes())
 }
 
+/// The data is an ASCII-armored message with encrypted data in it.
+pub(crate) fn is_pgp_encrypted(data: &[u8]) -> bool {
+    let d = crate::mimetree::dearmor_pgp_message(data);
+    d.is_some_and(|d| crate::mimetree::is_pgp_encrypted_packets(&d))
+}
+
 /// Reports the ASCII-armored messages in the text of a body: those that are
 /// whole as encrypted, others as uninspectable.
 fn note_pgp_blocks(rep: &mut Report, loc: &str, text: &str) {
@@ -1314,7 +1323,7 @@ fn note_pgp_blocks(rep: &mut Report, loc: &str, text: &str) {
         rest = &rest[i..];
         let end = rest.find(END).map(|e| e + END.len());
         let block = &rest[..end.unwrap_or(0)];
-        if crate::mimetree::dearmor_pgp_message(block.as_bytes()).is_some() {
+        if is_pgp_encrypted(block.as_bytes()) {
             rep.encrypted
                 .push(format!("{loc}: PGP 암호화 메시지 (본문 삽입)"));
         } else {
@@ -1651,7 +1660,18 @@ fn html_to_text(html: &str) -> String {
             attrs.push_str(&html[s..e]);
             attrs.push('\n');
         }
+        if tag.odd_names {
+            attrs.push_str(&html[i..tag.end]);
+            attrs.push('\n');
+        }
         i = tag.end;
+        if !tag.closing && matches!(tag.name.as_str(), "script" | "style") {
+            // Not displayed: what is around it is one text.
+            let end = raw_text_end(b, i, &tag.name);
+            hidden_text.push_str(&html[i..end]);
+            hidden_text.push('\n');
+            i = end;
+        }
         lit = i;
     }
     dst(&hidden, &mut text, &mut hidden_text).push_str(&html[lit..]);
@@ -1673,6 +1693,19 @@ fn html_to_text(html: &str) -> String {
         out.extend(end);
     }
     out
+}
+
+/// Where the end tag of the script or style element whose text starts at `s`
+/// is, or the end of the document.
+fn raw_text_end(b: &[u8], s: usize, name: &str) -> usize {
+    let n = name.len();
+    let ends = |w: &[u8]| {
+        w.starts_with(b"</")
+            && w[2..2 + n].eq_ignore_ascii_case(name.as_bytes())
+            && (html_ws(w[2 + n]) || matches!(w[2 + n], b'/' | b'>'))
+    };
+    let at = b[s..].windows(n + 3).position(ends);
+    at.map_or(b.len(), |k| s + k)
 }
 
 /// An HTML5 comment whose content starts at `s` (just after `<!--`): the
@@ -1711,6 +1744,8 @@ struct Tag {
     hidden: bool,
     /// Byte ranges of the attribute values (quoted or not).
     values: Vec<(usize, usize)>,
+    /// Digits or an address in the names, which no real tag has.
+    odd_names: bool,
     /// Index just after the closing `>`.
     end: usize,
 }
@@ -1736,6 +1771,8 @@ fn parse_tag(html: &str, start: usize) -> Option<Tag> {
         j += 1;
     }
     let name = html[ns..j].to_ascii_lowercase();
+    let odd = |n: &str| n.contains('@') || n.bytes().filter(u8::is_ascii_digit).count() > 3;
+    let mut odd_names = odd(&name);
     let mut values = Vec::new();
     let mut hidden = false;
     loop {
@@ -1754,6 +1791,7 @@ fn parse_tag(html: &str, start: usize) -> Option<Tag> {
                 self_closing: solidus,
                 hidden,
                 values,
+                odd_names,
                 end: j + 1,
             });
         }
@@ -1764,6 +1802,7 @@ fn parse_tag(html: &str, start: usize) -> Option<Tag> {
             j += 1;
         }
         let aname = html[an..j].to_ascii_lowercase();
+        odd_names |= odd(&aname);
         let mut k = j;
         while k < b.len() && html_ws(b[k]) {
             k += 1;
@@ -2927,16 +2966,16 @@ name,ssn\r\nkim,900101-1234567\r\n--B--\r\n";
             b64(&pkts)
         );
         // PGP/MIME whose data part does not pass the strict structure check
-        // (no ESK packet): still encrypted, never "text allowed".
+        // (no ESK packet): reported as not inspected, as with Go.
         let fake = format!(
             "-----BEGIN PGP MESSAGE-----\r\n\r\n{}\r\n-----END PGP MESSAGE-----\r\n",
             b64(&[0xcb, 0x01, 0x62])
         );
-        for data in [&armor, &fake] {
+        for (data, encrypted) in [(&armor, true), (&fake, false)] {
             let raw = format!("From: a@x\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=E\r\n\r\n--E\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--E\r\nContent-Type: application/octet-stream\r\n\r\n{data}--E--\r\n");
             let rep = s.scan_message(raw.as_bytes());
-            assert!(rep.has_encrypted(), "{rep:?}");
-            assert!(rep.uninspectable.is_empty(), "{rep:?}");
+            assert_eq!(rep.has_encrypted(), encrypted, "{rep:?}");
+            assert_eq!(rep.uninspectable.is_empty(), encrypted, "{rep:?}");
         }
         // Inline PGP in a text body; the surrounding text is still scanned.
         let raw =
@@ -3195,7 +3234,7 @@ name,ssn\r\nkim,900101-1234567\r\n--B--\r\n";
             .replace("MIHBBgkqhkiG9w0BBwKggbMwgbACAQExDTALBglghkgBZQMEAgEwCwYJKoZIhvcNAQcBMYGOMIGLAgEBMCQwDDEKMAgGA1UEAwwBdAIUJXRRYmZ2l3XvN6JGk3pN9D95iWQwCwYJYIZIAWUDBAIBMAoGCCqGSM49BAMCBEcwRQIgGruv8SYCzmbjoD+S2hyaJXV8kHYkc6vVHs/WBa/MlIMCIQC0b8S7wvO/C9CdizOekAGsO333Aw8JV3+xGAxHypQBQA==", "gIGCg4SFhoeIiYqLAAEC");
         assert!(!s.scan_message(fake.as_bytes()).uninspectable.is_empty());
         // PGP/MIME control part: only the ciphertext counts.
-        let raw = b"From: a@x\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=E\r\n\r\n--E\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--E\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nywFi\r\n-----END PGP MESSAGE-----\r\n--E--\r\n";
+        let raw = b"From: a@x\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=E\r\n\r\n--E\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--E\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN PGP MESSAGE-----\r\n\r\nwQMDAADSAgEA\r\n-----END PGP MESSAGE-----\r\n--E--\r\n";
         let rep = s.scan_message(raw);
         assert!(rep.uninspectable.is_empty(), "{rep:?}");
         assert!(rep.has_encrypted());
@@ -4651,6 +4690,25 @@ Content-Disposition: attachment; filename=a.csv\r\nContent-Transfer-Encoding: ba
             assert_rrn(l, raw.as_bytes(), Some("본문"));
         }
         assert_eq!(decode_entities("&#150;&AMP;&ltx"), "\u{2013}&<x");
+    }
+
+    /// Everything in a page is read, wherever it stands.
+    #[test]
+    fn html_hides_nothing() {
+        for h in [
+            "<p>a</p x 900101-1234567>",
+            "<900101-1234567>",
+            "<x900101-1234567>",
+            "<x 900101-1234567>",
+            "<b>900101-<script>if (a < 1) b()</script>1234567",
+            "900101-<style>p > a {}</STYLE >1234567",
+            "<script>x = \"<!--\"; y = '900101-1234567'</script>",
+            "<script>900101-1234567</scripts>",
+            "<style>900101-1234567",
+        ] {
+            let raw = format!("From: a@x\r\nContent-Type: text/html\r\n\r\n{h}\r\n");
+            assert!(has_rrn(raw.as_bytes(), None), "{h}");
+        }
     }
 
     #[test]

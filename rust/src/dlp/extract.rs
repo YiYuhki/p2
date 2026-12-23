@@ -781,7 +781,7 @@ impl<'a, 's> Extractor<'a, 's> {
             self.out.encrypted.push(format!("{loc}: {why}"));
             return true;
         }
-        if super::scan::is_pgp_message(data) {
+        if super::scan::is_pgp_message(data) && super::scan::is_pgp_encrypted(data) {
             self.out.encrypted.push(format!("{loc}: PGP 암호화 메시지"));
         }
         // A message's raw text is always read (verbatim nested messages

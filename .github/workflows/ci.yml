@@ -4,11 +4,196 @@ on:
   push:
   pull_request:
   schedule:
-    - cron: "27 3 * * *" # nightly fuzz smoke
+    - cron: "27 3 * * *" # nightly: fuzzing and new advisories
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  test:
+  # Format, lints and all tests, against the servers the gateway works with.
+  # The tests that need them skip themselves when the variables are not set.
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: secmail_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+      s3:
+        image: rustfs/rustfs:latest
+        env:
+          RUSTFS_ACCESS_KEY: testkey
+          RUSTFS_SECRET_KEY: testsecret123
+        ports: ["9000:9000"]
+    env:
+      SECMAIL_TEST_PG: host=127.0.0.1 user=postgres password=postgres dbname=secmail_test
+      SECMAIL_TEST_REDIS: redis://127.0.0.1:6379/
+      SECMAIL_TEST_S3: http://testkey:testsecret123@127.0.0.1:9000
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: install the DLP tools (tesseract, libheif, poppler, 7-Zip)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-kor tesseract-ocr-eng fonts-nanum libheif-examples libheif-plugin-libde265 libheif-plugin-dav1d poppler-utils poppler-data 7zip 7zip-rar
+      # The toolchain of the image (the Dockerfile names it, and only it).
+      - name: install Rust
+        run: |
+          v=$(sed -n 's/^FROM rust:\([0-9.]*\)-.*/\1/p' ../Dockerfile)
+          test -n "$v"
+          rustup toolchain install "$v" --profile minimal --component clippy,rustfmt
+          rustup default "$v"
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            rust/target
+          key: rust-${{ hashFiles('Dockerfile', 'rust/Cargo.lock') }}
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: the fuzz targets still compile
+        run: cargo check --locked --manifest-path fuzz/Cargo.toml
+      - name: wait for S3
+        run: for i in $(seq 30); do curl -s -o /dev/null http://127.0.0.1:9000/ && exit 0; sleep 1; done; exit 1
+      - run: cargo test --locked
+      # With optimization: time and memory limits are only checked in full here
+      # (hostile messages and attachments, tests/cost.rs and tests/dlp_cost.rs).
+      - name: release tests
+        run: cargo test --locked --release
+
+  # Known vulnerabilities in the dependencies (also nightly: advisories appear
+  # without a commit).
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        id: tool
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-0.23.0
+      - if: steps.tool.outputs.cache-hit != 'true'
+        run: cargo install cargo-audit --version 0.23.0 --locked
+      - run: cargo audit --file rust/Cargo.lock
+      - run: cargo audit --file rust/fuzz/Cargo.lock
+
+  # Live fuzzing generates fresh inputs each run, so it only runs on a schedule
+  # or manual dispatch and never holds up a push or pull request. (The random
+  # tests with a fixed seed run in the "rust" job.) An input that fails is kept
+  # as an artifact.
+  fuzz:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: mail
+            seeds: testdata/mime/roundtrip testdata/mime/readings/attack testdata/mime/readings/signed
+          - target: attachment
+            seeds: fuzz/seeds/attachment
+          - target: scan_text
+            seeds: fuzz/seeds/scan_text
+          - target: content_disposition
+            seeds: fuzz/seeds/content_disposition
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: install Rust and cargo-fuzz
+        run: |
+          v=$(sed -n 's/^FROM rust:\([0-9.]*\)-.*/\1/p' ../Dockerfile)
+          rustup toolchain install "$v" --profile minimal
+          rustup default "$v"
+          cargo install cargo-fuzz --version 0.13.2 --locked
+      # Without a sanitizer (which would need a nightly compiler): the gateway
+      # is safe Rust, what is looked for are panics, overflows and hangs.
+      - name: fuzz ${{ matrix.target }}
+        run: |
+          mkdir -p fuzz/corpus/${{ matrix.target }}
+          cargo fuzz run --sanitizer none ${{ matrix.target }} \
+            fuzz/corpus/${{ matrix.target }} ${{ matrix.seeds }} -- \
+            -max_total_time=300 -timeout=20 -rss_limit_mb=4096
+      - if: failure()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: rust/fuzz/artifacts
+
+  # The parsers of PDF, OLE, picture and archive files with damaged files. They
+  # run in child processes otherwise, which the fuzzer above does not see into.
+  fuzz-parsers:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: install Rust
+        run: |
+          v=$(sed -n 's/^FROM rust:\([0-9.]*\)-.*/\1/p' ../Dockerfile)
+          rustup toolchain install "$v" --profile minimal
+          rustup default "$v"
+      - run: cargo test --locked --release --lib --no-run
+      - run: ulimit -v 8388608; DLP_FUZZ_SECONDS=60 cargo test --locked --release --lib dlp::fuzz
+
+  # The image, its tools, and the shipped configurations read by the program in
+  # it. The compose files are only parsed.
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - run: docker build -t secmail .
+      - name: check the image
+        run: deploy/check-image.sh secmail
+      - name: parse the compose files
+        run: |
+          docker compose -f deploy/docker-compose.yml config -q
+          docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.analyzer.yml config -q
+          sed 's/^\([A-Z0-9_]*\)=$/\1=x/' deploy/postfix.env.example > /tmp/postfix.env
+          docker compose --env-file /tmp/postfix.env -f deploy/docker-compose.postfix.yml config -q
+
+  # The analyzer worker imports the engine of the separate project p1, which is
+  # not in this repository: here it cannot be compiled, vetted or tested. That
+  # is done where both are checked out side by side (analyzer/README.md).
+  analyzer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: analyzer/go.mod
+          cache: false
+      - name: gofmt
+        run: test -z "$(gofmt -l analyzer)" || { gofmt -d analyzer; exit 1; }
+      - name: go.mod is well-formed and needs nothing else of this repository
+        run: |
+          cd analyzer
+          go mod edit -json > /dev/null
+          ! grep -rn 'yiyuhki/p2/' --include='*.go' . | grep -v 'yiyuhki/p2/analyzer/'
+
+  # BEGIN Go version (removed together with cmd/ and internal/:
+  # scripts/remove-go.py takes out everything up to the END line)
+  go:
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -35,40 +220,16 @@ jobs:
       SECMAIL_TEST_S3_ACCESS_KEY: testkey
       SECMAIL_TEST_S3_SECRET_KEY: testsecret123
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: go.mod
       - name: install OCR tools (tesseract, libheif, poppler)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-kor tesseract-ocr-eng fonts-nanum libheif-examples libheif-plugin-libde265 libheif-plugin-dav1d poppler-utils p7zip-full
       - name: gofmt
-        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+        run: test -z "$(gofmt -l cmd internal)" || (gofmt -l cmd internal && exit 1)
       - run: go vet ./...
       - name: wait for S3
         run: for i in $(seq 30); do curl -s -o /dev/null http://127.0.0.1:9000/ && break; sleep 1; done
       - run: go test -count=1 -race ./...
-
-  # Live fuzzing generates fresh inputs each run, so it only runs on a schedule
-  # or manual dispatch — never gating ordinary push/PR builds. The seed corpora
-  # still run as regression tests in the `test` job via -race ./....
-  fuzz:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - name: fuzz untrusted-input parsers (smoke)
-        run: |
-          set -e
-          go test ./internal/mimeproc -run '^$' -fuzz='^FuzzParse$' -fuzztime=30s
-          go test ./internal/portal   -run '^$' -fuzz='^FuzzContentDisposition$' -fuzztime=20s
-          go test ./internal/dlp      -run '^$' -fuzz='^FuzzScanText$' -fuzztime=20s
-
-  docker:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: docker build -t secmail .
+  # END Go version

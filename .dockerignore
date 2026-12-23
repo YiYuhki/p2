@@ -1,3 +1,7 @@
-.git
-data
-*.key
+# Only what the Dockerfile copies: nothing else in the checkout (keys, mail,
+# rust/target) reaches the builder or its cache.
+*
+!rust/Cargo.toml
+!rust/Cargo.lock
+!rust/src
+!rust/migrations
