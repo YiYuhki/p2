@@ -336,7 +336,7 @@ Kubernetes 예: livenessProbe → `/healthz`, readinessProbe → `/readyz`. Prom
 - 모르는 키는 시작 로그와 `validate-config`에 경고로 나옵니다. 시작은 막지 않습니다.
 - `analyzer:` 절(게이트웨이 안에서 분석기를 돌리던 `-tags malengine` 빌드)은 없어졌습니다. 읽기는 하지만 무시하고, `enabled: true`이면 경고합니다. 별도 워커(`analyzer/`)를 쓰세요. 외부 워커는 Redis가 필요하므로 `queue.type: memory`로 쓰던 곳은 `redis`로 바꿔야 합니다.
 - `database.dsn`에서 `service=`(서비스 파일)와 암호가 걸린 `sslkey`는 지원하지 않습니다.
-- `GOMEMLIMIT`, `GOGC`, `GOMAXPROCS`, `SSLKEYLOGFILE` 같은 Go 런타임 환경변수는 효과가 없습니다.
+- `GOMEMLIMIT`, `GOGC`, `GOMAXPROCS` 같은 Go 런타임 환경변수는 효과가 없습니다.
 
 | 기본값이 다르거나 새로 생긴 설정 | Go | 지금 |
 |---|---|---|

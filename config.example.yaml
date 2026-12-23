@@ -30,8 +30,8 @@ smtp:
   max_session_duration: 30m      # hard cap per SMTP connection (slow-loris); 0 = unlimited
   data_timeout: 10m              # max time to transmit one message body
   max_concurrent_data: 32        # messages processed at once after DATA; over it -> 451
-  max_data_per_ip: 0             # ... of one client on the inbound listener (0 = 8)
-  max_inflight_bytes: 536870912  # 512 MiB: messages being received or processed, both listeners together; over it -> 452.
+  # max_data_per_ip: 0             # ... of one client on the inbound listener (0 = 8)
+  # max_inflight_bytes: 536870912  # 512 MiB: messages being received or processed, both listeners together; over it -> 452.
                                  # Processing takes a few times the size of a message: lower it on a small server
   write_timeout: 60s
   tls_cert_file: /etc/secmail/tls.crt   # enables inbound STARTTLS (recommended)
@@ -123,8 +123,8 @@ portal:
     otp_ttl: 10m
     otp_max_attempts: 5
     otp_resend_after: 1m
-    otp_lockout_failures: 10     # wrong codes per address and client network within the window before it is refused
-    otp_lockout_window: 1h       # (five times as many from all networks lock the address down)
+    # otp_lockout_failures: 10     # wrong codes per address and client network within the window before it is refused
+    # otp_lockout_window: 1h       # (five times as many from all networks lock the address down)
     # trusted_header: X-Auth-Request-Email   # header mode (SSO reverse proxy)
 
 internal_api:                    # used by the external analysis engine only
