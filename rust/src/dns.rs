@@ -71,7 +71,7 @@ pub fn to_ascii(name: &str) -> Option<String> {
 /// Whether a name can exist in the DNS, by the rules of Go's resolver: labels
 /// of 1 to 63 letters, digits, "-" and "_", not starting or ending with "-",
 /// 253 characters in all, and not only digits.
-fn is_domain_name(name: &str) -> bool {
+pub(crate) fn is_domain_name(name: &str) -> bool {
     let name = name.strip_suffix('.').unwrap_or(name);
     name.len() <= 253
         && name.bytes().any(|b| !b.is_ascii_digit() && b != b'.')

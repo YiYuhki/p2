@@ -2,7 +2,7 @@
 //! `_dmarc` policy (falling back to the organizational domain), checks DKIM and
 //! SPF identifier alignment, and reports the verdict plus the published policy.
 
-use crate::authres::sanitize;
+use crate::authres::property;
 use crate::dns::{org_domain, DnsError, Resolver};
 
 /// One DKIM signature outcome as DMARC sees it.
@@ -50,13 +50,13 @@ impl<R: Resolver> Evaluator<R> {
         spf_domain: &str,
         dkim: &[Signature],
     ) -> Result {
-        let from = sanitize(from_domain.trim()).to_ascii_lowercase();
+        let from = from_domain.trim().to_ascii_lowercase();
         // (The names mail software takes it for, "ｖictim.com" as well.)
         let from = crate::dns::to_ascii(&from).unwrap_or(from);
         if from.is_empty() {
             return mk("dmarc=none".into(), "none", "");
         }
-        let frag = |v: &str| format!("dmarc={v} header.from={from}");
+        let frag = |v: &str| format!("dmarc={v}{}", property("header.from", &from));
 
         let lookup = tokio::time::timeout(self.timeout, self.lookup_policy(&from)).await;
         let (rec, at_org) = match lookup {

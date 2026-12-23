@@ -23,7 +23,7 @@ use rsa::{Pkcs1v15Sign, PrivateKey};
 use sha2::{Digest, Sha256};
 
 use super::validate::{self, ChainStatus, Cv, MAX_INSTANCES};
-use crate::dkim::{canon_header, crlf, split, Canon, Field};
+use crate::dkim::{canon_header, crlf, split_own, Canon, Field, Split};
 use crate::dns::Resolver;
 
 /// Header set the ARC-Message-Signature covers when present (mirrors the Go
@@ -129,7 +129,14 @@ impl Sealer {
         if !(msg.starts_with(b"\r\n") || msg.windows(4).any(|w| w == b"\r\n\r\n")) {
             return Err("arc: message has no header/body separator".into());
         }
-        let (fields, body) = split(&msg);
+        let Split {
+            fields,
+            body,
+            truncated,
+        } = split_own(&msg);
+        if truncated {
+            return Err("arc: too many header fields".into());
+        }
         let has_arc = fields.iter().any(|f| {
             matches!(
                 f.name.as_str(),
@@ -153,7 +160,7 @@ impl Sealer {
                 .ok_or("arc: chain changed since validation; not sealed")?;
             for s in sets {
                 for idx in s {
-                    prior.extend_from_slice(&canon_header(&fields[idx].raw, Canon::Relaxed));
+                    prior.extend_from_slice(&canon_header(fields[idx].raw, Canon::Relaxed));
                 }
             }
         }
@@ -227,7 +234,7 @@ fn select_headers(fields: &[Field], want: &[&str]) -> (Vec<String>, Vec<u8>) {
         {
             used[i] = true;
             names.push(w.to_string());
-            data.extend_from_slice(&canon_header(&fields[i].raw, Canon::Relaxed));
+            data.extend_from_slice(&canon_header(fields[i].raw, Canon::Relaxed));
         }
     }
     (names, data)
@@ -325,7 +332,7 @@ mod tests {
     /// Verifies the AMS and AS of a sealed message the way a receiver does
     /// (bottom-up header selection over the raw bytes).
     fn verify_sealed(pk: &PublicKey, out: &[u8]) -> (bool, bool, Vec<String>) {
-        let (fields, body) = split(out);
+        let Split { fields, body, .. } = split_own(out);
         let get = |n: &str| value(fields.iter().find(|f| f.name == n).unwrap());
         let (aar, ams, as_) = (
             get("arc-authentication-results"),
@@ -381,8 +388,8 @@ mod tests {
             .any(|n| n.eq_ignore_ascii_case("authentication-results")));
         assert!(h.iter().any(|n| n == "From"));
         let aar = parse_tags(&value(
-            split(&out)
-                .0
+            split_own(&out)
+                .fields
                 .iter()
                 .find(|f| f.name == "arc-authentication-results")
                 .unwrap(),

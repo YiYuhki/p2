@@ -10,7 +10,7 @@ use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use rsa::{Pkcs1v15Sign, PrivateKey, PublicKey};
 use sha2::{Digest, Sha256};
 
-use crate::authres::sanitize;
+use crate::authres::property;
 use crate::dns::{DnsError, Resolver};
 
 const MAX_VERIFICATIONS: usize = 5;
@@ -47,13 +47,7 @@ pub fn auth_results(rs: &[Result]) -> String {
         return "dkim=none".into();
     }
     rs.iter()
-        .map(|r| {
-            if r.domain.is_empty() {
-                format!("dkim={}", r.value)
-            } else {
-                format!("dkim={} header.d={}", r.value, sanitize(&r.domain))
-            }
-        })
+        .map(|r| format!("dkim={}{}", r.value, property("header.d", &r.domain)))
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -96,8 +90,8 @@ pub fn generate_key(bits: u32) -> std::result::Result<(String, String), String> 
 
 /// A raw header field: full bytes (including folding and the final CRLF) and
 /// the lowercase field name.
-pub(crate) struct Field {
-    pub(crate) raw: Vec<u8>,
+pub(crate) struct Field<'a> {
+    pub(crate) raw: &'a [u8],
     pub(crate) name: String,
 }
 
@@ -147,33 +141,70 @@ pub(crate) fn is_strict_crlf(msg: &[u8]) -> bool {
     true
 }
 
-/// Splits a CRLF message into header fields and body.
-pub(crate) fn split(msg: &[u8]) -> (Vec<Field>, &[u8]) {
+/// A CRLF message split into header fields and body.
+pub(crate) struct Split<'a> {
+    pub(crate) fields: Vec<Field<'a>>,
+    pub(crate) body: &'a [u8],
+    /// Not all fields were read: there are more than fit the limit.
+    pub(crate) truncated: bool,
+}
+
+/// Splits a CRLF message into header fields and body, borrowing both. As
+/// [`crate::mimetree::scan_header_fields`] it reads at most
+/// [`MAX_FIELDS`] fields within [`MAX_HEADER_BYTES`], so a message that is
+/// all header takes no more memory than any other.
+///
+/// [`MAX_FIELDS`]: crate::mimetree::MAX_FIELDS
+/// [`MAX_HEADER_BYTES`]: crate::mimetree::MAX_HEADER_BYTES
+pub(crate) fn split(msg: &[u8]) -> Split<'_> {
+    split_within(msg, 1)
+}
+
+/// [`split`] for a message to be signed: what the gateway put in front of one
+/// that was within the limits must not make it one that is not.
+pub(crate) fn split_own(msg: &[u8]) -> Split<'_> {
+    split_within(msg, 2)
+}
+
+fn split_within(msg: &[u8], times: usize) -> Split<'_> {
+    use crate::mimetree::{MAX_FIELDS, MAX_HEADER_BYTES};
     let (head, body) = match find(msg, b"\r\n\r\n") {
         Some(i) => (&msg[..i + 2], &msg[i + 4..]),
         None => (msg, &b""[..]),
     };
+    let line_end = |at: usize| find(&head[at..], b"\r\n").map_or(head.len(), |i| at + i + 2);
     let mut fields: Vec<Field> = Vec::new();
-    let mut start = 0;
+    let (mut start, mut n) = (0, 0);
     while start < head.len() {
-        let end = match find(&head[start..], b"\r\n") {
-            Some(i) => start + i + 2,
-            None => head.len(),
-        };
-        let line = &head[start..end];
-        if (line[0] == b' ' || line[0] == b'\t') && !fields.is_empty() {
-            fields.last_mut().unwrap().raw.extend_from_slice(line);
-        } else if let Some(c) = line.iter().position(|&b| b == b':') {
+        let mut end = line_end(start);
+        while end < head.len() && is_wsp(head[end]) && end - start <= MAX_HEADER_BYTES * times {
+            end = line_end(end);
+        }
+        n += 1;
+        if n > MAX_FIELDS * times || end > MAX_HEADER_BYTES * times {
+            return Split {
+                fields,
+                body,
+                truncated: true,
+            };
+        }
+        let raw = &head[start..end];
+        let first = &raw[..find(raw, b"\r\n").unwrap_or(raw.len())];
+        if let Some(c) = first.iter().position(|&b| b == b':') {
             fields.push(Field {
-                raw: line.to_vec(),
-                name: String::from_utf8_lossy(&line[..c])
+                raw,
+                name: String::from_utf8_lossy(&raw[..c])
                     .trim()
                     .to_ascii_lowercase(),
             });
         }
         start = end;
     }
-    (fields, body)
+    Split {
+        fields,
+        body,
+        truncated: false,
+    }
 }
 
 fn find(h: &[u8], n: &[u8]) -> Option<usize> {
@@ -491,7 +522,9 @@ pub struct Prepared {
 
 /// Lowercase field name → field indices (top to bottom), built once per
 /// message so h= selection is linear.
-pub(crate) fn name_index(fields: &[Field]) -> std::collections::HashMap<&str, Vec<usize>> {
+pub(crate) fn name_index<'a>(
+    fields: &'a [Field],
+) -> std::collections::HashMap<&'a str, Vec<usize>> {
     let mut m: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
     for (i, f) in fields.iter().enumerate() {
         m.entry(f.name.as_str()).or_default().push(i);
@@ -520,7 +553,7 @@ pub(crate) fn signed_headers(
             *pos -= 1;
             let i = list[*pos];
             if i != skip {
-                data.extend_from_slice(&canon_header(&fields[i].raw, c));
+                data.extend_from_slice(&canon_header(fields[i].raw, c));
                 break;
             }
         }
@@ -549,7 +582,20 @@ impl BodyCache {
 /// Parses, body-hashes and header-hashes up to five DKIM signatures (no I/O).
 pub fn prepare(msg: &[u8]) -> Prepared {
     let msg = crlf(msg);
-    let (fields, body) = split(&msg);
+    let Split {
+        fields,
+        body,
+        truncated,
+    } = split(&msg);
+    if truncated {
+        // Fields not read may be signed ones (or signatures).
+        return Prepared {
+            sigs: vec![PreparedSig {
+                domain: String::new(),
+                stage: Err(Fail::Perm),
+            }],
+        };
+    }
     let index = name_index(&fields);
     let mut cache = BodyCache::default();
     let sigs = fields
@@ -682,7 +728,7 @@ fn prepare_one(
 
         // Header hash: each h= name picks the next unused instance bottom-up.
         let mut data = signed_headers(fields, index, &h, sig_idx, hc);
-        let mut own = canon_header(&without_b(&sig.raw), hc);
+        let mut own = canon_header(&without_b(sig.raw), hc);
         if own.ends_with(b"\r\n") {
             own.truncate(own.len() - 2);
         }
@@ -923,7 +969,14 @@ impl Signer {
     /// Returns `msg` with a DKIM-Signature header prepended.
     pub fn sign(&self, msg: &[u8]) -> std::result::Result<Vec<u8>, String> {
         let msg = crlf(msg);
-        let (fields, body) = split(&msg);
+        let Split {
+            fields,
+            body,
+            truncated,
+        } = split_own(&msg);
+        if truncated {
+            return Err("dkim: too many header fields".into());
+        }
         let bh =
             base64::engine::general_purpose::STANDARD.encode(body_hash(body, Canon::Relaxed).0);
 
@@ -939,7 +992,7 @@ impl Signer {
             {
                 used[i] = true;
                 names.push(want.to_string());
-                data.extend_from_slice(&canon_header(&fields[i].raw, Canon::Relaxed));
+                data.extend_from_slice(&canon_header(fields[i].raw, Canon::Relaxed));
             }
         }
         if !names.iter().any(|n| n.eq_ignore_ascii_case("from")) {
@@ -1266,7 +1319,7 @@ mod r2_tests {
         );
         let full = format!("{head}\r\n{fields}\r\n{body}");
         let msg = crlf(full.as_bytes());
-        let (fl, _) = split(&msg);
+        let fl = split(&msg).fields;
         let idx = name_index(&fl);
         let hs: Vec<String> = h.iter().map(|s| s.to_ascii_lowercase()).collect();
         let mut data = signed_headers(&fl, &idx, &hs, 0, Canon::Simple);
@@ -1278,6 +1331,45 @@ mod r2_tests {
             "{head}{}\r\n{fields}\r\n{body}",
             base64::engine::general_purpose::STANDARD.encode(sig)
         )
+    }
+
+    /// A message that is all header costs no more than its limits, and is
+    /// not verified: a signature may be among what was not read.
+    #[tokio::test]
+    async fn header_fields_read_are_limited() {
+        use crate::mimetree::{MAX_FIELDS, MAX_HEADER_BYTES};
+        let (k, r) = keyed();
+        let signed = |fields: &str| sign(&k, &["from"], fields, "hi\r\n");
+        let max = "a:\r\n".repeat(MAX_FIELDS - 2) + "From: a@attacker.net\r\n";
+        let msg = signed(&max);
+        assert_eq!(
+            auth_results(&verify(msg.as_bytes(), &r).await),
+            "dkim=pass header.d=attacker.net"
+        );
+        // What is added to one at the limit does not stop it from being signed.
+        let signer = Signer::new("attacker.net", "s1", k.clone());
+        let out = signer.sign(&[b"Received: x\r\n", msg.as_bytes()].concat());
+        assert!(out.is_ok());
+        for fields in [
+            "a:\r\n".repeat(MAX_FIELDS) + "From: a@attacker.net\r\n",
+            "x\r\n".repeat(MAX_FIELDS) + "From: a@attacker.net\r\n",
+            format!(
+                "From: a@attacker.net\r\nX:{}\r\n",
+                "\r\n y".repeat(MAX_HEADER_BYTES / 4)
+            ),
+            "a:\r\n".repeat(4 << 20) + "From: a@attacker.net\r\n",
+        ] {
+            let msg = signed(&fields);
+            let s = split(msg.as_bytes());
+            assert!(s.truncated && s.fields.len() <= MAX_FIELDS);
+            assert_eq!(
+                auth_results(&verify(msg.as_bytes(), &r).await),
+                "dkim=permerror"
+            );
+            let arc = crate::arc::validate::prepare(msg.as_bytes());
+            assert_eq!(arc.unverified().cv, crate::arc::Cv::Fail);
+        }
+        assert!(signer.sign("a:\r\n".repeat(4 << 20).as_bytes()).is_err());
     }
 
     #[tokio::test]
@@ -1313,10 +1405,9 @@ mod r2_tests {
     #[tokio::test]
     async fn many_fields_and_max_h_stay_linear() {
         let (k, r) = keyed();
-        // 64 h= entries over 100k header fields, five signatures: verifies,
-        // and quickly.
+        // 64 h= entries over as many header fields as are read: verifies.
         let mut fields = String::new();
-        for _ in 0..100_000 {
+        for _ in 0..crate::mimetree::MAX_FIELDS - 2 {
             fields.push_str("X: z\r\n");
         }
         fields.push_str("From: a@attacker.net\r\n");
@@ -1327,7 +1418,7 @@ mod r2_tests {
         let res = verify(one.as_bytes(), &r).await;
         assert_eq!(res[0].value, "pass");
         let el = t.elapsed();
-        eprintln!("R2PERF dkim 64 h= over 100k fields: {el:?}");
+        eprintln!("R2PERF dkim 64 h= over the most fields: {el:?}");
         assert!(el < std::time::Duration::from_secs(5), "{el:?}");
         // 65 entries: permerror.
         h.push("x");

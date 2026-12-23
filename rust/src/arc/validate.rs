@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::dkim::{
     canon_header, crlf, lookup_key, name_index, parse_canon, parse_h, parse_tags, signed_headers,
-    split, strip_fws, tag, verify_digest, without_b, Alg, BodyCache, Canon, Field,
+    split, strip_fws, tag, verify_digest, without_b, Alg, BodyCache, Canon, Field, Split,
 };
 use crate::dns::Resolver;
 
@@ -119,7 +119,7 @@ fn instance(f: &Field) -> Option<usize> {
 /// Highest instance number among the message's ARC headers (0 if none).
 pub fn highest_instance(raw: &[u8]) -> usize {
     let msg = crlf(raw);
-    let (fields, _) = split(&msg);
+    let fields = split(&msg).fields;
     fields
         .iter()
         .filter(|f| is_arc(&f.name))
@@ -131,7 +131,7 @@ pub fn highest_instance(raw: &[u8]) -> usize {
 /// The message carries any ARC header.
 pub fn has_arc_headers(raw: &[u8]) -> bool {
     let msg = crlf(raw);
-    let (fields, _) = split(&msg);
+    let fields = split(&msg).fields;
     fields.iter().any(|f| is_arc(&f.name))
 }
 
@@ -166,7 +166,11 @@ pub(crate) fn sets(fields: &[Field]) -> Option<Vec<[usize; 3]>> {
 /// Parses the chain and computes every hash (no I/O).
 pub fn prepare(raw: &[u8]) -> Prepared {
     let msg = crlf(raw);
-    let (fields, body) = split(&msg);
+    let Split {
+        fields,
+        body,
+        truncated,
+    } = split(&msg);
     let instances = fields
         .iter()
         .filter(|f| is_arc(&f.name))
@@ -178,6 +182,9 @@ pub fn prepare(raw: &[u8]) -> Prepared {
         decided: Some(cv),
         checks: Vec::new(),
     };
+    if truncated {
+        return decided(Cv::Fail); // a chain may be among what was not read
+    }
     if !fields.iter().any(|f| is_arc(&f.name)) {
         return decided(Cv::None);
     }
@@ -227,7 +234,7 @@ fn prepare_checks(fields: &[Field], body: &[u8], sets: &[[usize; 3]]) -> Option<
     }
     let index = name_index(fields);
     let mut data = signed_headers(fields, &index, &h, sets[n - 1][1], hc);
-    data.extend_from_slice(&canon_last(&without_b(&ams.raw), hc));
+    data.extend_from_slice(&canon_last(&without_b(ams.raw), hc));
     checks.push(SigCheck {
         domain: tag(&tags, "d")?.trim().to_ascii_lowercase(),
         selector: tag(&tags, "s")?.trim().to_string(),
@@ -240,10 +247,10 @@ fn prepare_checks(fields: &[Field], body: &[u8], sets: &[[usize; 3]]) -> Option<
     let mut prefix = Sha256::new();
     let mut seal_checks = Vec::with_capacity(n);
     for (k, s) in sets.iter().enumerate() {
-        prefix.update(canon_header(&fields[s[0]].raw, Canon::Relaxed));
-        prefix.update(canon_header(&fields[s[1]].raw, Canon::Relaxed));
+        prefix.update(canon_header(fields[s[0]].raw, Canon::Relaxed));
+        prefix.update(canon_header(fields[s[1]].raw, Canon::Relaxed));
         let mut input = prefix.clone();
-        input.update(canon_last(&without_b(&fields[s[2]].raw), Canon::Relaxed));
+        input.update(canon_last(&without_b(fields[s[2]].raw), Canon::Relaxed));
         let tags = &seal_tags[k];
         seal_checks.push(SigCheck {
             domain: tag(tags, "d")?.trim().to_ascii_lowercase(),
@@ -252,7 +259,7 @@ fn prepare_checks(fields: &[Field], body: &[u8], sets: &[[usize; 3]]) -> Option<
             digest: input.finalize().to_vec(),
             b: b64d(tag(tags, "b")?)?,
         });
-        prefix.update(canon_header(&fields[s[2]].raw, Canon::Relaxed));
+        prefix.update(canon_header(fields[s[2]].raw, Canon::Relaxed));
     }
     seal_checks.reverse();
     checks.extend(seal_checks);
