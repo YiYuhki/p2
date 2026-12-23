@@ -101,7 +101,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [mail, attachment, scan_text, content_disposition]
+        include:
+          - target: mail
+            seeds: testdata/mime/roundtrip testdata/mime/readings/attack testdata/mime/readings/signed
+          - target: attachment
+            seeds: fuzz/seeds/attachment
+          - target: scan_text
+            seeds: fuzz/seeds/scan_text
+          - target: content_disposition
+            seeds: fuzz/seeds/content_disposition
     defaults:
       run:
         working-directory: rust
@@ -119,13 +127,32 @@ jobs:
         run: |
           mkdir -p fuzz/corpus/${{ matrix.target }}
           cargo fuzz run --sanitizer none ${{ matrix.target }} \
-            fuzz/corpus/${{ matrix.target }} fuzz/seeds/${{ matrix.target }} -- \
+            fuzz/corpus/${{ matrix.target }} ${{ matrix.seeds }} -- \
             -max_total_time=300 -timeout=20 -rss_limit_mb=4096
       - if: failure()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: fuzz-${{ matrix.target }}
           path: rust/fuzz/artifacts
+
+  # The parsers of PDF, OLE, picture and archive files with damaged files. They
+  # run in child processes otherwise, which the fuzzer above does not see into.
+  fuzz-parsers:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: install Rust
+        run: |
+          v=$(sed -n 's/^FROM rust:\([0-9.]*\)-.*/\1/p' ../Dockerfile)
+          rustup toolchain install "$v" --profile minimal
+          rustup default "$v"
+      - run: cargo test --locked --release --lib --no-run
+      - run: ulimit -v 8388608; DLP_FUZZ_SECONDS=60 cargo test --locked --release --lib dlp::fuzz
 
   # The image, its tools, and the shipped configurations read by the program in
   # it. The compose files are only parsed.

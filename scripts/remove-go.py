@@ -26,6 +26,7 @@ import os
 import re
 import subprocess
 import sys
+import textwrap
 
 DELETE = ["cmd", "internal", "go.mod", "go.sum", "rust/redis.pid", "scripts/remove-go.py"]
 OLD_TABLE = "internal/dlp/testdata/detection"
@@ -47,7 +48,8 @@ PHRASES = [
     ("rust/src/gateway.rs", "proxy. Port of the Go `internal/gateway` server: a before- queue", "proxy: a before-\n//! queue"),
     ("rust/src/dnsbl.rs", " Port of the Go `internal/dnsbl` package.", ""),
     ("rust/src/outbound.rs", "Prevention. Port of the Go `internal/outbound` decision core: scan", "Prevention: scan"),
-    ("rust/src/outbound.rs", '"/../internal/dlp/testdata/detection/"', '"/testdata/detection/"'),
+    ("rust/src/outbound.rs", 'concat!( env!("CARGO_MANIFEST_DIR"), "/../internal/dlp/testdata/detection/" );',
+     'concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/detection/");'),
     ("rust/src/outbound.rs", "internal/dlp/testdata/detection/cases.json, the table the Go and Rust scanners are both tested with (see the README there).",
      "testdata/detection/cases.json (see the README there)."),
     ("rust/src/outbound.rs", "testdata/detection/cases.json, the table the Go and Rust scanners are both tested with (see the README there).",
@@ -56,7 +58,7 @@ PHRASES = [
      "engine. The in-memory queue (dev/\n//! tests) and the verdict retry/dead-letter logic are here, the Redis transport is\n//! in [`crate::redisq`]."),
     ("rust/src/internalapi.rs", " Port of the Go `internal/internalapi`.", "\n//!"),
     ("rust/src/internalapi.rs", "Tokens are those of the Go build (encodeCursor in dlp.go).", "Tokens are those of the Go version."),
-    ("rust/src/smtpclient.rs", " Port of the Go `internal/smtpclient`", ""),
+    ("rust/src/smtpclient.rs", "server. Port of the Go `internal/smtpclient` (plaintext", "server (plaintext"),
     ("rust/src/ratelimit.rs", " Port of the Go `internal/ratelimit` package.", ""),
     ("rust/src/storage/encrypt.rs", "Objects written by the Go implementation (fixtures generated with internal/storage/encrypt.go: v1",
      "Objects written by the Go version (v1"),
@@ -104,12 +106,13 @@ PHRASES = [
     ("rust/src/dlp/memory.rs", " The same as the Go internal/dlp/membudget.go.", ""),
     ("rust/src/dlp/columns.rs", " The Go `internal/dlp/columns.go` is the same.", ""),
     ("rust/src/dlp/extract.rs", "Port of the ZIP/OOXML path of the Go `internal/dlp/extract.go` with the same kind of bounds:", "The bounds:"),
-    ("rust/src/dlp/scan.rs", "Port of the Go `internal/dlp/scan.go` (text-scanning core;", "The text-scanning core ("),
+    ("rust/src/dlp/scan.rs", "Port of the Go `internal/dlp/scan.go` (text-scanning core; the MIME/OCR extraction side lands with the mimeproc port).", ""),
     ("rust/src/dlp/child.rs", " The same as the Go internal/dlp/child.go.", ""),
     ("rust/src/dlp/sevenzip.rs", " The same as the Go internal/dlp/archive.go.", ""),
     ("rust/src/dlp/ocr.rs", " The same as the Go internal/dlp/ocr.go and the picture part of scan.go.", ""),
     ("rust/src/dlp/convert.rs", " The same as the Go internal/dlp/convert.go.", ""),
     ("rust/src/dlp/tempdir.rs", " The same as the Go internal/dlp/tempdir.go, whose leftovers are recognized too.", " Leftovers of the Go\n//! version are recognized too."),
+    ("rust/src/dlp/picture/scale.rs", "The Go Authors; internal/dlp/preprocess.go):", "The Go Authors):"),
     ("rust/src/dlp/pdf/text.rs", " The same as the Go internal/dlp/pdftext.go.", ""),
     ("rust/src/dlp/pdf/image.rs", " The same as the Go internal/dlp/pdfimg.go.", ""),
     (NEW_TABLE + "/README.md", "`cases.json` is run by both scanners with the default thresholds and actions: `TestDetectionTable` (internal/outbound/detection_test.go) and `detection_table` (rust/src/outbound.rs).",
@@ -151,15 +154,45 @@ def flexible(text):
     return re.compile(r"(?:\s+(?://[/!]\s*)*)".join(words))
 
 
+def rewrap(text, at):
+    """Fills the lines of the comment paragraph around offset `at` anew."""
+    lines = text.split("\n")
+    here = text.count("\n", 0, at)
+
+    def words(i):
+        m = re.match(r"( *//[/!]) (?! |[-*|#`0-9])(.*)", lines[i]) if 0 <= i < len(lines) else None
+        return m and (m[1], m[2])
+
+    if not words(here):
+        return text
+    first = last = here
+    while words(first - 1):
+        first -= 1
+    while words(last + 1):
+        last += 1
+    prefix = words(here)[0]
+    joined = " ".join(words(i)[1] for i in range(first, last + 1))
+    out = textwrap.wrap(
+        re.sub(r"(?<=\w[-/]) (?=\w)", "", joined), 80,
+        initial_indent=prefix + " ", subsequent_indent=prefix + " ",
+        break_long_words=False, break_on_hyphens=False)
+    return "\n".join(lines[:first] + out + lines[last + 1:])
+
+
 def phrases(apply):
     done = 0
     for path, text, new in PHRASES:
         if not os.path.isfile(path):
             continue
         s = read(path)
-        out, n = flexible(text).subn(lambda _: new, s)
-        done += n
-        if n and apply:
+        m = flexible(text).search(s)
+        if not m:
+            continue
+        done += 1
+        out = s[: m.start()] + new + s[m.end():]
+        if path.endswith(".rs") and not text.startswith("concat!"):
+            out = rewrap(out, m.start())
+        if apply:
             write(path, out)
     print(f"comments: {done} references to Go files")
 
