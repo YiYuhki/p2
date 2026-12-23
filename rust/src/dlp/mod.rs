@@ -30,6 +30,8 @@ mod process;
 pub mod scan;
 mod sevenzip;
 mod tempdir;
+#[cfg(test)]
+mod tests;
 mod untar;
 
 use std::path::Path;

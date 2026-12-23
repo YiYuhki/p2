@@ -5,6 +5,8 @@
 //!
 //! `DLP_LIST=files DLP_OUT=out.jsonl cargo test dlp::fixtures::compare_files --
 //! --ignored` compares files elsewhere with such a file (`DLP_GO`).
+//! `elsewhere.jsonl` has the same for samples of other projects, which are not
+//! here: `DLP_SAMPLES=directory cargo test elsewhere -- --ignored`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -145,7 +147,7 @@ fn dump(s: &Scanner, tools: &Tools, file: &str, data: &[u8], ocr: bool) -> Dump 
             mem: &mem,
         };
         let mut c = Collect::default();
-        let all = lim.message_budget(data.len() as u64);
+        let all = lim.max_inflate_total;
         let mut budget = all;
         let (x, images) = inspect(&cx, "a", name, data, &mut budget, &mut c);
         let text = |(location, text)| Text { location, text };
@@ -356,6 +358,51 @@ fn compare_files() {
         let line = serde_json::json!({"file": g.file, "diff": diff});
         writeln!(out, "{line}").unwrap();
     }
+}
+
+/// The files under a directory.
+fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let kind = e.file_type().unwrap();
+        if kind.is_dir() {
+            walk(&e.path(), out);
+        } else if kind.is_file() {
+            out.push(e.path());
+        }
+    }
+}
+
+/// Samples of other projects, known by their hash, are read as Go read them.
+#[test]
+#[ignore = "needs the samples in DLP_SAMPLES"]
+fn elsewhere() {
+    let Ok(dir) = std::env::var("DLP_SAMPLES") else {
+        return;
+    };
+    let (s, tools) = scanner(false);
+    let mut files = Vec::new();
+    walk(dir.as_ref(), &mut files);
+    let files: BTreeMap<String, _> = files
+        .into_iter()
+        .map(|f| (hash(&std::fs::read(&f).unwrap()), f))
+        .collect();
+    let list = std::fs::read_to_string(format!("{DIR}elsewhere.jsonl")).unwrap();
+    let (mut n, mut failed) = (0, Vec::new());
+    for l in list.lines() {
+        let g: Dump = serde_json::from_str(l).unwrap();
+        let v: serde_json::Value = serde_json::from_str(l).unwrap();
+        let Some(f) = files.get(v["sha256"].as_str().unwrap()) else {
+            println!("{} is not there", g.file);
+            continue;
+        };
+        n += 1;
+        let ours = dump(&s, &tools, &g.file, &std::fs::read(f).unwrap(), false);
+        for (what, how) in compare(&g, &ours) {
+            failed.push(format!("{}: {what}: {how}", g.file));
+        }
+    }
+    println!("{n} samples compared");
+    assert!(n > 0 && failed.is_empty(), "{}", failed.join("\n"));
 }
 
 /// Every file is read as Go read it, but for what `differs` says.

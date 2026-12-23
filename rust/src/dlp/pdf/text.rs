@@ -493,7 +493,7 @@ fn holds_value(s: &str) -> bool {
             return false;
         }
         let spans = match d.id.as_str() {
-            "credit_card" => card_spans(s),
+            "credit_card" => card_spans(s).iter().map(|c| (c.0, c.1)).collect(),
             "kr_mobile" => crate::dlp::context::mobile_spans(s),
             _ if d.digits => number_spans(&d.re, s),
             _ => {

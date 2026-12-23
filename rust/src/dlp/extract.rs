@@ -2,16 +2,14 @@
 //! documents — OOXML (docx/xlsx/pptx), ODF and HWPX — whose XML parts are
 //! reduced to text. Port of the ZIP/OOXML path of the Go
 //! `internal/dlp/extract.go` with the same kind of bounds: a total inflate
-//! budget, a per-entry compression-ratio cap, an entry count and a nesting
-//! depth. Entry names are only used as location labels, never as paths.
+//! budget, an entry count and a nesting depth. Entry names are only used as location labels, never as paths.
 //!
 //! Password-protected entries are reported as encrypted; anything that cannot
-//! be read (corrupt archive, non-text entry) as a problem, which the policy
-//! treats as uninspectable. The limits are far above what real mail needs,
+//! be read (corrupt archive) as a problem, which the policy treats as
+//! uninspectable; files in an archive that hold no text (programs, media) are
+//! not reported. The limits are far above what real mail needs,
 //! so hitting one is itself a sign of evasion: nesting depth, entry count,
-//! one large entry's compression ratio, the message's inflate budget or an
-//! archive's overall ratio cap (zip bomb), or the scan deadline make the
-//! part incomplete, which the policy escalates to its strictest action.
+//! the message's inflate budget or the scan deadline make the part incomplete, which the policy escalates to its strictest action.
 
 use std::io::{Cursor, Read};
 
@@ -37,20 +35,15 @@ pub struct Limits {
     pub max_depth: usize,
     /// Entries read per archive.
     pub max_entries: usize,
-    /// Inflated bytes per message: at least this much, and
-    /// [`Limits::inflate_per_byte`] times the compressed size of the
-    /// message's archives when that is more.
+    /// Inflated bytes per attachment: at least this much, and
+    /// [`Limits::inflate_per_byte`] times its size when that is more.
     pub max_inflate: u64,
-    /// Inflated bytes allowed per compressed archive byte for the whole
-    /// message (ordinary office documents inflate about 5-10x).
+    /// Inflated bytes allowed per byte of an attachment (ordinary office
+    /// documents inflate about 5-10x).
     pub inflate_per_byte: u64,
-    /// Absolute cap on the inflated bytes of one message, whatever the
-    /// size of its archives (bounds scan time on large mail).
+    /// Inflated bytes of all attachments of one message (bounds scan time on
+    /// large mail).
     pub max_inflate_total: u64,
-    /// Max inflated/compressed ratio of one entry (entries inflating to at
-    /// most [`RATIO_FLOOR`] bytes are exempt) and of one archive as a whole
-    /// (archives inflating to at most [`ARCHIVE_RATIO_FLOOR`] are exempt).
-    pub max_ratio: u64,
 }
 
 impl Default for Limits {
@@ -61,18 +54,17 @@ impl Default for Limits {
             max_inflate: 200 << 20,
             inflate_per_byte: 40,
             max_inflate_total: 512 << 20,
-            max_ratio: 100,
         }
     }
 }
 
 impl Limits {
-    /// The inflate budget of a message whose archives total `compressed`
-    /// bytes.
-    pub fn message_budget(&self, compressed: u64) -> u64 {
+    /// The inflate budget of an attachment of `size` bytes when `left` bytes
+    /// remain of the message's.
+    fn attachment_budget(&self, size: u64, left: u64) -> u64 {
         self.max_inflate
-            .max(compressed.saturating_mul(self.inflate_per_byte))
-            .min(self.max_inflate_total.max(self.max_inflate))
+            .max(size.saturating_mul(self.inflate_per_byte))
+            .min(left)
     }
 }
 
@@ -125,15 +117,6 @@ impl Deadline {
         self.hit.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
-
-/// Entries inflating to at most this many bytes skip the ratio check:
-/// highly-compressible XML parts are normal, and padding (e.g. megabytes of
-/// spaces around a list) is inflated and scanned like any other text,
-/// within the message and archive budgets.
-pub const RATIO_FLOOR: u64 = 16 << 20;
-/// Archives inflating to at most this many bytes in all skip the archive
-/// ratio check.
-pub const ARCHIVE_RATIO_FLOOR: u64 = 16 << 20;
 
 /// Receives the text of each extracted document as it is read: `begin`,
 /// any number of `text` pieces (one document's text continues across
@@ -192,7 +175,7 @@ impl TextSink for Collect {
 
 /// Extracts the text of a file.
 pub fn extract(loc: &str, data: &[u8], lim: &Limits) -> Extracted {
-    let mut budget = lim.message_budget(data.len() as u64);
+    let mut budget = lim.max_inflate_total;
     let mut c = Collect::default();
     let mem = MemBudget::new(u64::MAX).lease("");
     let cx = Context {
@@ -222,12 +205,14 @@ pub(super) fn inspect_embedded<'a>(
     cx: &Context<'a>,
     loc: &str,
     data: &[u8],
-    budget: &mut u64,
+    left: &mut u64,
     sink: &mut dyn TextSink,
 ) -> (Extracted, Vec<Image<'a>>) {
-    let mut x = Extractor::new(cx, *budget, data.len() as u64, sink);
+    let size = data.len() as u64;
+    let budget = cx.lim.attachment_budget(size, *left);
+    let mut x = Extractor::new(cx, budget, size, sink);
     x.files_in_text(loc, data, 0);
-    *budget = x.budget;
+    *left -= budget - x.budget;
     (x.out, x.images)
 }
 
@@ -254,23 +239,25 @@ fn is_tar(d: &[u8]) -> bool {
 }
 
 /// Reads the file `data` called `name`, handing its text to `sink` as it is
-/// read. Draws on the inflate `budget` of the message, which is reduced by what
-/// was inflated. Returns the pictures as well.
+/// read. Draws on what is `left` of the message's inflate budget, which is
+/// reduced by what was inflated. Returns the pictures as well.
 pub(super) fn inspect<'a>(
     cx: &Context<'a>,
     loc: &str,
     name: &str,
     data: &[u8],
-    budget: &mut u64,
+    left: &mut u64,
     sink: &mut dyn TextSink,
 ) -> (Extracted, Vec<Image<'a>>) {
-    let mut x = Extractor::new(cx, *budget, data.len() as u64, sink);
+    let size = data.len() as u64;
+    let budget = cx.lim.attachment_budget(size, *left);
+    let mut x = Extractor::new(cx, budget, size, sink);
     x.file(loc, name, data, 0, true);
     if x.unlisted > 0 {
         let more = format!("{loc}: 그 밖의 검사 불가 항목 {}개", x.unlisted);
         x.out.problems.push(more);
     }
-    *budget = x.budget;
+    *left -= budget - x.budget;
     (x.out, x.images)
 }
 
@@ -280,13 +267,11 @@ struct Extractor<'a, 's> {
     deadline: &'a Deadline,
     /// Memory for what is unpacked.
     mem: &'a Lease,
-    /// Inflate budget left for the message, and what it was before this
-    /// attachment of `size` bytes.
+    /// Inflate budget left for this attachment of `size` bytes, and what it
+    /// was.
     budget: u64,
     start: u64,
     size: u64,
-    /// Inflate allowance left for this archive (its ratio cap).
-    archive_left: u64,
     sink: &'s mut dyn TextSink,
     out: Extracted,
     /// Pictures for text recognition, and PDFs to render.
@@ -335,11 +320,6 @@ trait Source {
     fn open(&mut self) -> Result<Box<dyn Read + '_>, ReadErr>;
     /// Its size, if known (it may be a lie).
     fn size(&self) -> u64;
-    /// For an entry of a ZIP file, whose ratios are limited: its compressed
-    /// size.
-    fn compressed(&self) -> Option<u64> {
-        None
-    }
     /// What there is before an error is read.
     fn salvage(&self) -> bool {
         false
@@ -350,19 +330,12 @@ struct ZipEntry<'z, 'd> {
     za: &'z mut Archive<'d>,
     i: usize,
     size: u64,
-    compressed: u64,
 }
 
 impl<'z, 'd> ZipEntry<'z, 'd> {
     fn new(za: &'z mut Archive<'d>, i: usize) -> Self {
-        let sizes = za.by_index_raw(i).map(|f| (f.size(), f.compressed_size()));
-        let (size, compressed) = sizes.unwrap_or_default();
-        ZipEntry {
-            za,
-            i,
-            size,
-            compressed,
-        }
+        let size = za.by_index_raw(i).map(|f| f.size()).unwrap_or_default();
+        ZipEntry { za, i, size }
     }
 }
 
@@ -375,9 +348,6 @@ impl Source for ZipEntry<'_, '_> {
     }
     fn size(&self) -> u64 {
         self.size
-    }
-    fn compressed(&self) -> Option<u64> {
-        Some(self.compressed)
     }
 }
 
@@ -447,9 +417,6 @@ impl<'a, 's> Extractor<'a, 's> {
             budget,
             start: budget,
             size,
-            archive_left: size
-                .saturating_mul(cx.lim.max_ratio)
-                .max(ARCHIVE_RATIO_FLOOR),
             sink,
             out: Extracted::default(),
             images: Vec::new(),
@@ -483,10 +450,9 @@ impl<'a, 's> Extractor<'a, 's> {
         }
     }
 
-    /// The message budget or the archive's ratio cap is used up, or the
-    /// deadline has passed: nothing more of this archive can be read.
+    /// The message budget is used up, or the deadline has passed: nothing more of this archive can be read.
     fn exhausted(&self) -> bool {
-        self.budget == 0 || self.archive_left == 0 || self.deadline.expired()
+        self.budget == 0 || self.deadline.expired()
     }
 
     /// One whole document's text (HTML markup when `html`).
@@ -496,10 +462,9 @@ impl<'a, 's> Extractor<'a, 's> {
         self.sink.end();
     }
 
-    /// Reads a file whole, within the message budget and for one in a ZIP file
-    /// its ratio caps.
+    /// Reads a file whole, within the message budget.
     fn read(&mut self, src: &mut dyn Source) -> Result<Entry<'a>, ReadErr> {
-        let allowed = self.allowed(src.compressed())?;
+        let allowed = self.allowed()?;
         let (size, salvage) = (src.size(), src.salvage());
         let mut f = src.open()?.take(allowed + 1);
         let mut hold = self.memory(0)?;
@@ -530,7 +495,7 @@ impl<'a, 's> Extractor<'a, 's> {
             }
         }
         drop(f);
-        self.charge(data.len() as u64, allowed, src.compressed().is_some())?;
+        self.charge(data.len() as u64, allowed)?;
         Ok(Entry { data, _hold: hold })
     }
 
@@ -543,26 +508,15 @@ impl<'a, 's> Extractor<'a, 's> {
         })
     }
 
-    /// How many bytes may be inflated of a file; `compressed` for an entry of a
-    /// ZIP file.
-    fn allowed(&self, compressed: Option<u64>) -> Result<u64, ReadErr> {
+    /// How many bytes may be inflated of a file.
+    fn allowed(&self) -> Result<u64, ReadErr> {
         if self.budget == 0 {
             return Err(ReadErr::Limit(self.over_budget(1).into()));
-        }
-        if compressed.is_some() && self.archive_left == 0 {
-            return Err(ReadErr::Limit(BOMB_MSG.into()));
         }
         if self.deadline.expired() {
             return Err(ReadErr::Limit(DEADLINE_MSG.into()));
         }
-        Ok(match compressed {
-            None => self.budget,
-            Some(n) => n
-                .saturating_mul(self.lim.max_ratio)
-                .max(RATIO_FLOOR)
-                .min(self.budget)
-                .min(self.archive_left),
-        })
+        Ok(self.budget)
     }
 
     /// How running out of the budget is reported, when `more` than is left
@@ -573,27 +527,13 @@ impl<'a, 's> Extractor<'a, 's> {
     }
 
     /// Charges `n` inflated bytes of an entry that was allowed `allowed`.
-    fn charge(&mut self, n: u64, allowed: u64, zipped: bool) -> Result<(), ReadErr> {
+    fn charge(&mut self, n: u64, allowed: u64) -> Result<(), ReadErr> {
         if n > allowed {
-            if zipped && allowed == self.archive_left {
-                self.archive_left = 0;
-                return Err(ReadErr::Limit(BOMB_MSG.into()));
-            }
-            if allowed == self.budget {
-                let why = self.over_budget(n);
-                self.budget = 0;
-                return Err(ReadErr::Limit(why.into()));
-            }
-            // One entry inflating past RATIO_FLOOR and its own ratio:
-            // bomb-like, the rest of it is not inspected.
-            return Err(ReadErr::Limit(
-                "파일 압축률 한도 초과 (zip bomb 의심, 나머지 미검사)".into(),
-            ));
+            let why = self.over_budget(n);
+            self.budget = 0;
+            return Err(ReadErr::Limit(why.into()));
         }
         self.budget -= n;
-        if zipped {
-            self.archive_left -= n;
-        }
         Ok(())
     }
 
@@ -606,8 +546,8 @@ impl<'a, 's> Extractor<'a, 's> {
         {
             return Ok(false);
         }
-        let (salvage, zipped) = (src.salvage(), src.compressed().is_some());
-        let allowed = self.allowed(src.compressed())?;
+        let salvage = src.salvage();
+        let allowed = self.allowed()?;
         if !salvage && src.size() < STREAM_MIN {
             return Ok(false);
         }
@@ -625,6 +565,7 @@ impl<'a, 's> Extractor<'a, 's> {
             || picture::magic(&head)
             || picture::is_heif(&head)
             || super::scan::encrypted_payload(&head).is_some()
+            || super::scan::is_pgp_message(&head)
             || crate::mimeproc::looks_like_message(name, &head)
         {
             return Ok(false);
@@ -636,7 +577,7 @@ impl<'a, 's> Extractor<'a, 's> {
         // Without its NULs.
         let mut bare = Decoding::new(encoding_rs::UTF_8);
         let mut nuls = false;
-        let (mut size, mut armor) = (0u64, Vec::new());
+        let (mut size, mut line) = (0u64, Vec::new());
         let mut buf = vec![0; PIECE];
         loop {
             let n = match read_full(&mut f, &mut buf) {
@@ -654,15 +595,11 @@ impl<'a, 's> Extractor<'a, 's> {
                 bare.decode(&without_nuls(b), last);
             }
             nuls |= b.contains(&0);
-            // (Only looked for in the first MiB; anywhere will do.)
-            armor.extend_from_slice(b);
-            let pgp = super::scan::PGP_ARMOR.as_bytes();
-            if armor.windows(pgp.len()).any(|w| w == pgp)
-                || crate::mimetree::has_encoded_line(&armor)
-            {
+            line.extend_from_slice(b);
+            if crate::mimetree::has_encoded_line(&line) {
                 return Ok(false);
             }
-            armor.drain(..armor.len().saturating_sub(64));
+            line.drain(..line.len().saturating_sub(64));
             size += n as u64;
             if last {
                 break;
@@ -675,7 +612,7 @@ impl<'a, 's> Extractor<'a, 's> {
         if salvage && size < STREAM_MIN {
             return Ok(false);
         }
-        self.charge(size, allowed, zipped)?;
+        self.charge(size, allowed)?;
         // The readings of [`crate::mimeproc::decode_text_all`].
         let read = |encoding, skip, nuls| Reading {
             encoding,
@@ -693,7 +630,7 @@ impl<'a, 's> Extractor<'a, 's> {
         } else if !euc_kr.errors {
             readings.push(read(korean, 0, Nuls::Kept));
         } else if !looks_like_text(name, &head) {
-            self.problem(loc, NO_TEXT);
+            // Programs, media: no text to inspect.
             return Ok(true);
         } else {
             readings.push(read(plain, 0, Nuls::After));
@@ -813,9 +750,7 @@ impl<'a, 's> Extractor<'a, 's> {
         };
         match read {
             Ok(b) => {
-                if !self.file(loc, name, &b, depth + 1, true) {
-                    self.problem(loc, NO_TEXT);
-                }
+                self.file(loc, name, &b, depth + 1, true);
             }
             Err(e) => {
                 self.read_failed(loc, e);
@@ -839,9 +774,7 @@ impl<'a, 's> Extractor<'a, 's> {
             self.out.encrypted.push(format!("{loc}: {why}"));
             return true;
         }
-        if String::from_utf8_lossy(&data[..data.len().min(1 << 20)])
-            .contains(super::scan::PGP_ARMOR)
-        {
+        if super::scan::is_pgp_message(data) {
             self.out.encrypted.push(format!("{loc}: PGP 암호화 메시지"));
         }
         // A message's raw text is always read (verbatim nested messages
@@ -891,7 +824,7 @@ impl<'a, 's> Extractor<'a, 's> {
                 continue;
             }
             let n = b.data.len() as u64;
-            let taken = self.allowed(None).and_then(|a| self.charge(n, a, false));
+            let taken = self.allowed().and_then(|a| self.charge(n, a));
             if let Err(e) = taken {
                 return self.read_failed(loc, e);
             }
@@ -905,9 +838,7 @@ impl<'a, 's> Extractor<'a, 's> {
             if self.too_deep(&sub, depth + 1) {
                 return;
             }
-            if !self.file(&sub, &name, &b.data, depth + 1, true) && b.well_formed {
-                self.problem(&sub, NO_TEXT);
-            }
+            self.file(&sub, &name, &b.data, depth + 1, true);
         }
         if more.is_some() {
             let why =
@@ -1037,34 +968,32 @@ impl<'a, 's> Extractor<'a, 's> {
             let sub = format!("{loc} > {}", label(&f.name));
             let name = f.name.trim_end_matches('/').rsplit('/').next();
             let name = name.unwrap_or("").to_string();
-            let known = match f.data {
+            match f.data {
                 // As it is in the archive, which is in memory.
                 TarData::Plain(b) => {
                     let n = b.len() as u64;
-                    let taken = self.allowed(None).and_then(|a| self.charge(n, a, false));
+                    let taken = self.allowed().and_then(|a| self.charge(n, a));
                     if let Err(e) = taken {
                         return self.read_failed(&sub, e);
                     }
-                    self.file(&sub, &name, b, depth + 1, true)
+                    self.file(&sub, &name, b, depth + 1, true);
                 }
                 TarData::Read(r) => {
                     let mut once = Some(Box::new(r) as Box<dyn Read>);
                     let gone = || std::io::Error::from(std::io::ErrorKind::NotFound);
                     let mut open = || once.take().ok_or_else(gone);
                     match self.read(&mut Stream(&mut open)) {
-                        Ok(b) => self.file(&sub, &name, &b, depth + 1, true),
+                        Ok(b) => {
+                            self.file(&sub, &name, &b, depth + 1, true);
+                        }
                         Err(e) => {
                             self.read_failed(&sub, e);
                             if self.exhausted() {
                                 return;
                             }
-                            true
                         }
                     }
                 }
-            };
-            if !known {
-                self.problem(&sub, NO_TEXT);
             }
         }
     }
@@ -1238,7 +1167,7 @@ impl<'a, 's> Extractor<'a, 's> {
     /// A compound file: HWP 5, an old Office document, an encrypted new one, or
     /// an embedded object.
     fn ole(&mut self, loc: &str, data: &[u8], depth: usize) {
-        if let Err(e) = self.allowed(None) {
+        if let Err(e) = self.allowed() {
             return self.read_failed(loc, e);
         }
         let req = self.request(Kind::Ole);
@@ -1745,7 +1674,7 @@ fn ext_of(name: &str) -> String {
 /// A file embedded in a document in no format that is read.
 const NO_OBJECT: &str = "검사할 수 없는 내장 개체";
 const NO_HEIF: &str = "HEIC/AVIF 이미지 (변환 도구 없음, 검사 불가)";
-/// A file of an archive in no format that is read.
+/// A file attached to a mail in no format that is read.
 const NO_TEXT: &str = "텍스트로 해석할 수 없는 파일";
 /// No memory became free before the deadline.
 const MEMORY_MSG: &str = "검사 메모리 대기 시간 초과 (나머지 미검사)";
@@ -1753,8 +1682,6 @@ const MEMORY_MSG: &str = "검사 메모리 대기 시간 초과 (나머지 미�
 const DEPTH_MSG: &str = "압축·문서 중첩 한도 초과 (검사 생략)";
 /// A sheet's text grew too far past its XML (see [`Expansion`]).
 const EXPANSION_MSG: &str = "시트 문자열 확장 한도 초과 (일부 미검사)";
-/// An archive inflated past its ratio cap.
-const BOMB_MSG: &str = "압축파일 전체 압축률 한도 초과 (zip bomb 의심, 나머지 미검사)";
 /// The scan deadline passed.
 pub(crate) const DEADLINE_MSG: &str = "검사 시간 한도 초과 (나머지 미검사)";
 
@@ -2587,8 +2514,8 @@ pub(crate) mod tests {
             .texts
             .iter()
             .any(|(l, t)| l == "첨부 a.zip > dir/inner.zip > deep.txt" && t == "inner secret"));
-        assert_eq!(x.problems.len(), 1, "{:?}", x.problems);
-        assert!(x.problems[0].contains("img.bin"));
+        // A file without text is not reported.
+        assert!(x.problems.is_empty(), "{:?}", x.problems);
     }
 
     #[test]
@@ -2617,42 +2544,16 @@ pub(crate) mod tests {
 
     #[test]
     fn ratio_and_budget_limits() {
-        // 8 MiB of zeros deflates far beyond 100:1, but is below the ratio
-        // floor: inflated and scanned.
-        let big = vec![b'0'; 8 << 20];
+        // How far a file inflates does not matter within the budget: what
+        // stands after 20 MiB of zeros is read.
+        let mut big = vec![b'0'; 20 << 20];
+        big.extend(b"\n900101-1234567\n");
         let z = build_zip(&[("pad.txt", &big)]);
+        assert!(big.len() / z.len() > 500);
         let x = extract("a", &z, &Limits::default());
         assert_eq!(x.texts.len(), 1, "{:?}", x.problems);
+        assert!(x.texts[0].1.trim_end().ends_with("900101-1234567"));
         assert!(x.problems.is_empty() && x.incomplete.is_empty(), "{x:?}");
-        // 20 MiB: past the floor and the ratio, incomplete.
-        let big = vec![b'0'; 20 << 20];
-        let z = build_zip(&[("bomb.txt", &big)]);
-        let x = extract("a", &z, &Limits::default());
-        assert!(
-            x.incomplete.iter().any(|p| p.contains("압축률 한도")),
-            "{x:?}"
-        );
-        assert!(x.texts.is_empty());
-        // The per-entry ratio applies to an entry alone (the archive cap
-        // raised so it is the one hit).
-        let lim = Limits::default();
-        let mut c = Collect::default();
-        let cx = Context {
-            tools: &Tools::new(&Default::default()),
-            lim: &lim,
-            deadline: &Deadline::default(),
-            mem: &MemBudget::new(1 << 30).lease(""),
-        };
-        let mut x = Extractor::new(&cx, 1 << 30, 1 << 24, &mut c);
-        x.zip("a", &z, 0);
-        assert!(
-            x.out
-                .incomplete
-                .iter()
-                .any(|p| p.contains("파일 압축률 한도")),
-            "{:?}",
-            x.out
-        );
         // Budget: two 600 KiB entries with a 1 MiB budget.
         let part = vec![b'a'; 600 << 10];
         let z = build_zip(&[("1.txt", &part), ("2.txt", &part)]);
@@ -2834,10 +2735,10 @@ pub(crate) mod tests {
     #[test]
     fn message_budget_has_an_absolute_cap() {
         let lim = Limits::default();
-        assert_eq!(lim.message_budget(1 << 20), 200 << 20);
-        assert_eq!(lim.message_budget(10 << 20), 400 << 20);
-        assert_eq!(lim.message_budget(50 << 20), 512 << 20);
-        assert_eq!(lim.message_budget(u64::MAX), 512 << 20);
+        assert_eq!(lim.attachment_budget(1 << 20, 512 << 20), 200 << 20);
+        assert_eq!(lim.attachment_budget(10 << 20, 512 << 20), 400 << 20);
+        assert_eq!(lim.attachment_budget(50 << 20, 512 << 20), 512 << 20);
+        assert_eq!(lim.attachment_budget(u64::MAX, 512 << 20), 512 << 20);
     }
 
     #[test]
@@ -2924,7 +2825,7 @@ pub(crate) mod tests {
         broken.extend(b"\xff\xff\xff 010");
         let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let marked = [b"\xff\xfe", &utf16[..]].concat();
-        let armor = format!("{text}{}\n", super::super::scan::PGP_ARMOR);
+        let armor = format!("{}\n{text}", super::super::scan::PGP_ARMOR);
         for (what, name, data, streams) in [
             ("utf-8", "a.txt", text.as_bytes(), true),
             ("euc-kr", "a.csv", &*euc_kr, true),
@@ -2965,9 +2866,7 @@ pub(crate) mod tests {
                 let streamed = stream && matches!(x.stream(&mut entry, "a", name), Ok(true));
                 if !streamed {
                     let b = x.read(&mut entry).ok().unwrap();
-                    if !x.file("a", name, &b, 1, true) {
-                        x.problem("a", NO_TEXT);
-                    }
+                    x.file("a", name, &b, 1, true);
                 }
                 let left = x.budget;
                 (streamed, left, x.out.problems, c.done)
@@ -3609,25 +3508,32 @@ Content-Transfer-Encoding: base64\r\n\r\n{b64}\r\n"
             "{rep:?}"
         );
 
-        // A true bomb: many 1 MiB entries of zeros (each under the entry
-        // floor) blow the archive's ratio cap. Incomplete, called a bomb,
-        // and later attachments are still scanned.
+        // A true bomb: many entries of zeros use up what an attachment may
+        // inflate to. Incomplete, called a bomb, and later attachments are
+        // still scanned.
         let zeros = vec![0u8; 1 << 20];
         let names: Vec<String> = (0..20).map(|i| format!("{i}.bin")).collect();
         let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &zeros[..])).collect();
         let bomb = build_zip(&entries);
         let after = build_zip(&[("n.txt", "주민번호 900101-1234567".as_bytes())]);
-        let s = crate::dlp::Scanner::new(crate::dlp::Options::default()).unwrap();
+        let s = crate::dlp::Scanner::new(crate::dlp::Options {
+            limits: Limits {
+                max_inflate: 8 << 20,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
         let rep = s.scan_message(&mail_with_all(&[("b.zip", &bomb), ("c.zip", &after)]));
         assert!(
             rep.incomplete
                 .iter()
-                .any(|p| p.contains("b.zip") && p.contains("zip bomb")),
+                .any(|p| p.contains("b.zip") && p.contains("압축폭탄")),
             "{rep:?}"
         );
         assert!(has_rrn(&rep), "{rep:?}");
-        // Ordinary documents exhausting the message budget are incomplete
-        // but not called a bomb.
+        // Ordinary documents past the budget are incomplete but not called a
+        // bomb.
         let s = crate::dlp::Scanner::new(crate::dlp::Options {
             limits: Limits {
                 max_inflate: 1 << 20,
@@ -3640,7 +3546,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{b64}\r\n"
         let rep = s.scan_message(&mail_with_all(&atts));
         assert!(!rep.incomplete.is_empty(), "{rep:?}");
         assert!(
-            rep.incomplete.iter().all(|p| !p.contains("bomb")),
+            rep.incomplete.iter().all(|p| !p.contains("압축폭탄")),
             "{rep:?}"
         );
     }

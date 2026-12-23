@@ -255,7 +255,7 @@ pub struct Report {
     pub encrypted: Vec<String>,
     /// Parts the scan could not fully cover for reasons that suggest
     /// evasion (ambiguous headers beyond the interpretation budget, the
-    /// message inflate budget or an archive ratio cap exhausted, the scan
+    /// message inflate budget exhausted, the scan
     /// deadline passed); also listed in `uninspectable`. The policy
     /// escalates these to its strictest configured action. Ordinary limits
     /// (archive entry count, nesting depth, one entry's ratio) are only
@@ -494,6 +494,11 @@ impl Scanner {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn tools(&self) -> &super::Tools {
+        &self.tools
+    }
+
     /// What it works with.
     pub fn setup(&self) -> &super::Setup {
         &self.setup
@@ -638,8 +643,11 @@ impl Scanner {
             for (si, (src, src_lower, windows)) in sources.into_iter().enumerate() {
                 for (ws, we) in windows {
                     let seg = &src[ws..we];
+                    let mut among_numbers = Vec::new();
                     let spans: Vec<(usize, usize)> = if card {
-                        card_spans(seg)
+                        let cards = card_spans(seg);
+                        among_numbers.extend(cards.iter().filter(|c| c.2).map(|c| c.0 + ws));
+                        cards.iter().map(|c| (c.0, c.1)).collect()
                     } else if mobile {
                         mobile_spans(seg)
                     } else if d.digits {
@@ -792,7 +800,8 @@ impl Scanner {
                                 Verdict::Confirmed => {}
                             }
                         } else if !d.context.is_empty()
-                            && d.needs_context.map(|f| f(v)).unwrap_or(true)
+                            && (d.needs_context.map(|f| f(v)).unwrap_or(true)
+                                || among_numbers.contains(&abs_start))
                             && !has_context(src, src_lower, abs_start, abs_end, &d.context)
                         {
                             if card && barcodes.len() < MAX_KEYS {
@@ -1131,23 +1140,13 @@ impl Scanner {
             }
             // Inline PGP: the ciphertext is encrypted; the text around it is
             // still scanned.
-            if tp.text.contains(PGP_ARMOR) {
-                rep.encrypted
-                    .push(format!("{}: PGP 암호화 메시지", tp.location));
-            }
+            note_pgp_blocks(&mut rep, &tp.location, &tp.text);
             rep.findings
                 .extend(scan(&tp.location, &normalize_text(&tp.text, tp.html)));
         }
-        // One inflate budget for the whole message, scaled with the size of
-        // its archives: many (or many readings of the same) archives do not
-        // each get a fresh one, and ordinary documents are not cut short.
-        let compressed: u64 = parsed
-            .attachments
-            .iter()
-            .filter(|a| super::extract::is_container(&a.data))
-            .map(|a| a.data.len() as u64)
-            .sum();
-        let mut inflate = self.opts.limits.message_budget(compressed);
+        // Many attachments (or many readings of the same) share what a message
+        // may inflate to.
+        let mut inflate = self.opts.limits.max_inflate_total;
         let mut images = Vec::new();
         let cx = super::extract::Context {
             tools: &self.tools,
@@ -1169,8 +1168,7 @@ impl Scanner {
                 rep.encrypted.push(format!("{loc}: {why}"));
                 continue;
             }
-            if String::from_utf8_lossy(&att.data[..att.data.len().min(1 << 20)]).contains(PGP_ARMOR)
-            {
+            if is_pgp_message(&att.data) {
                 // Armored PGP (.asc/.pgp text): encrypted, and scanned as text.
                 rep.encrypted.push(format!("{loc}: PGP 암호화 메시지"));
             }
@@ -1297,6 +1295,38 @@ impl super::extract::TextSink for ScanSink<'_, '_> {
 
 /// Start of an ASCII-armored OpenPGP message.
 pub(crate) const PGP_ARMOR: &str = "-----BEGIN PGP MESSAGE-----";
+
+/// The data is an ASCII-armored OpenPGP message. A text that only quotes one,
+/// such as the source of a program, is none.
+pub(crate) fn is_pgp_message(data: &[u8]) -> bool {
+    data.trim_ascii_start().starts_with(PGP_ARMOR.as_bytes())
+}
+
+/// Reports the ASCII-armored messages in the text of a body: those that are
+/// whole as encrypted, others as uninspectable.
+fn note_pgp_blocks(rep: &mut Report, loc: &str, text: &str) {
+    const END: &str = "-----END PGP MESSAGE-----";
+    let mut rest = text;
+    for _ in 0..16 {
+        let Some(i) = rest.find(PGP_ARMOR) else {
+            return;
+        };
+        rest = &rest[i..];
+        let end = rest.find(END).map(|e| e + END.len());
+        let block = &rest[..end.unwrap_or(0)];
+        if crate::mimetree::dearmor_pgp_message(block.as_bytes()).is_some() {
+            rep.encrypted
+                .push(format!("{loc}: PGP 암호화 메시지 (본문 삽입)"));
+        } else {
+            rep.uninspectable
+                .push(format!("{loc}: 해석할 수 없는 PGP 메시지 (본문 삽입)"));
+        }
+        let Some(end) = end else {
+            return;
+        };
+        rest = &rest[end..];
+    }
+}
 
 /// Why binary `data` is ciphertext: OpenPGP session-key + encrypted-data
 /// packets (.gpg/.pgp) or a CMS enveloped / authEnveloped ContentInfo
@@ -2124,10 +2154,7 @@ fn number_tokens(text: &str) -> Vec<(usize, usize)> {
 /// passes one in ten random digit strings, so joining numbers across
 /// separators produces cards out of numeric tables).
 fn is_separator_tolerant(id: &str) -> bool {
-    matches!(
-        id,
-        "kr_rrn" | "kr_biz_reg" | "kr_corp_reg" | "kr_mobile" | "kr_driver_license"
-    )
+    matches!(id, "kr_rrn")
 }
 
 /// Marks a cell boundary (spreadsheet / table cell, shared string) in
@@ -2157,10 +2184,10 @@ const CARD_LAYOUTS: &[&[usize]] = &[&[4, 4, 4, 4, 3], &[4, 4, 4, 4], &[4, 6, 5],
 /// ([`super::detectors::card_sep`]: up to 3 of space/tab/'-'/'.'), dashed
 /// 4-4-4-(2..7) too. A grouped candidate that is part of a longer run of
 /// groups — a group of 3+ digits joined by the same separator style right
-/// before or after it — is a number table / serial, not a card; short
-/// numbers around it ("1 4111 1111 1111 1111", "… 1111 3 payments") are
-/// not. Candidates still go through [`super::detectors::valid_card`].
-pub(super) fn card_spans(s: &str) -> Vec<(usize, usize)> {
+/// before or after it — is a number table / serial, not a card. With short
+/// numbers around it ("1 4111 1111 1111 1111", "… 1111 3 payments") it needs a
+/// keyword: the third value says so. Candidates still go through [`super::detectors::valid_card`].
+pub(super) fn card_spans(s: &str) -> Vec<(usize, usize, bool)> {
     use super::detectors::{card_sep, valid_card, CardSep};
     let b = s.as_bytes();
     let mut runs: Vec<(usize, usize)> = Vec::new();
@@ -2198,12 +2225,12 @@ pub(super) fn card_spans(s: &str) -> Vec<(usize, usize)> {
         let digits_of = |k: usize, n: usize| -> String {
             (k..k + n).map(|g| &s[chain[g].0..chain[g].1]).collect()
         };
-        let candidate = |k: usize| -> Option<usize> {
+        let candidate = |k: usize| -> Option<(usize, bool)> {
             if (13..=19).contains(&len(k))
                 && !is_fraction(b, chain[k].0)
                 && valid_card(&s[chain[k].0..chain[k].1])
             {
-                return Some(1);
+                return Some((1, false));
             }
             // Every grouped layout starts with a 4-digit group.
             if len(k) != 4 {
@@ -2256,15 +2283,18 @@ pub(super) fn card_spans(s: &str) -> Vec<(usize, usize)> {
                 {
                     continue;
                 }
-                return Some(n);
+                let near = |g: usize, sep: CardSep| joined(g, sep, 0);
+                let short = (k > 0 && near(k - 1, seps[k - 1]))
+                    || (k + n < chain.len() && near(k + n, seps[k + n - 1]));
+                return Some((n, short || dashed));
             }
             None
         };
         let mut k = 0;
         while k < chain.len() {
             match candidate(k) {
-                Some(n) => {
-                    out.push((chain[k].0, chain[k + n - 1].1));
+                Some((n, need)) => {
+                    out.push((chain[k].0, chain[k + n - 1].1, need));
                     k += n;
                 }
                 None => k += 1,
@@ -2661,6 +2691,19 @@ mod tests {
                 .iter()
                 .any(|x| x.detector == "credit_card")
         };
+        // One of ten rows of numbers would hold a card.
+        let mut n = 7u64;
+        let table: String = (0..40_000)
+            .map(|i| {
+                n = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(11);
+                format!(
+                    "{}{}",
+                    (n >> 33) % 10_000,
+                    if i % 12 == 11 { "\n" } else { " " }
+                )
+            })
+            .collect();
+        assert!(!card(&table));
         for t in [
             "카드번호 4111-1111-1111-1111",
             "카드번호 4111 1111 1111 1111",
@@ -2670,7 +2713,6 @@ mod tests {
             "카드번호: 4111 1111 1111 1111 12/27",
             "card 4111 1111 1111 1111 exp 12/27",
             "Card number 4111 1111 1111 1111 3 payments",
-            "1 4111 1111 1111 1111",
             "카드 결제 1 4111 1111 1111 1111",
             "카드번호 4111.1111.1111.1111",
             "카드번호 4111  1111 1111 1111",
@@ -2700,7 +2742,9 @@ mod tests {
             "4111 1111 1111 1111 1234 5678",
             "카드 0000 4111 1111 1111 1111",
             "카드 4111-1111-1111-1111-1111",
-            // Looser forms need a card keyword.
+            // Looser forms, and those beside other numbers, need a card keyword.
+            "1 4111 1111 1111 1111",
+            "4111 1111 1111 1111 3",
             "id 4111\t1111\t1111\t1111",
             "id 4111.1111.1111.1111",
             "4111111111111111",
@@ -2899,6 +2943,27 @@ name,ssn\r\nkim,900101-1234567\r\n--B--\r\n";
             format!("From: a@x\r\nContent-Type: text/plain\r\n\r\nRRN 900101-1234567\r\n{armor}");
         let rep = s.scan_message(raw.as_bytes());
         assert!(rep.has_encrypted() && has_rrn(&rep), "{rep:?}");
+        // A body that only names the marker holds no message, a source file
+        // that does (attached or in an archive) not even a notice.
+        let raw = format!("From: a@x\r\nContent-Type: text/plain\r\n\r\n{PGP_ARMOR} is how\r\n");
+        let rep = s.scan_message(raw.as_bytes());
+        assert!(
+            !rep.has_encrypted() && rep.uninspectable.len() == 1,
+            "{rep:?}"
+        );
+        let source = format!("const BEGIN: &str = \"{PGP_ARMOR}\";\n/*\n{armor}*/\n");
+        let z = super::super::extract::tests::build_zip(&[("a.rs", source.as_bytes())]);
+        for (name, data) in [("a.rs", source.as_bytes()), ("a.zip", &z)] {
+            let rep = s.scan_message(&super::super::fixtures::mail(name, data));
+            assert!(
+                !rep.has_encrypted() && rep.uninspectable.is_empty(),
+                "{rep:?}"
+            );
+        }
+        let z = super::super::extract::tests::build_zip(&[("a.asc", armor.as_bytes())]);
+        assert!(s
+            .scan_message(&super::super::fixtures::mail("a.zip", &z))
+            .has_encrypted());
         // Binary .gpg and armored .pgp attachments.
         for (name, data) in [
             ("a.gpg", pkts.to_vec()),
@@ -3347,7 +3412,7 @@ name,ssn\r\nkim,900101-1234567\r\n--B--\r\n";
     fn inflate_budget_is_shared_by_the_message() {
         let s = Scanner::new(Options {
             limits: crate::dlp::extract::Limits {
-                max_inflate: 1 << 20,
+                max_inflate_total: 1 << 20,
                 ..Default::default()
             },
             ..Default::default()

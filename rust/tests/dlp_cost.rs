@@ -346,12 +346,11 @@ fn hostile_attachments_cost_little() {
 
     // Scans share a budget of memory: what must be held whole waits, and
     // counts as not inspected when the time is over.
-    let mut opts = Options {
+    let opts = Options {
         scan_memory: 8 << 20,
         scan_timeout: Duration::from_secs(60) * SLOW,
         ..Default::default()
     };
-    opts.limits.max_ratio = 1 << 40;
     let shared = Scanner::new(opts).unwrap();
     let html = "<p>1</p><!-- -->".repeat(1 << 18) + "주민번호 900101-1234567";
     let msg = mail("a.zip", &zip_of(&[("a.html".into(), html.into_bytes())]));
