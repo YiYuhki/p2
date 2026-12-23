@@ -1112,7 +1112,18 @@ impl Backend {
                 conn.reply(421, SESSION_LIMIT).await?;
                 break;
             }
-            let wait = lim.read.min(deadline - now);
+            // The slots a message in chunks holds are not kept by sending
+            // little of it, or something else, now and then.
+            let chunks_end = txn
+                .bdat
+                .as_ref()
+                .map(|b| b.pace.until().min(b.pace.started() + lim.data));
+            if chunks_end.is_some_and(|t| now >= t) {
+                conn.reply(421, smtpclient::TOO_SLOW).await?;
+                break;
+            }
+            let end = chunks_end.map_or(deadline, |t| t.min(deadline));
+            let wait = lim.read.min(end - now);
             let r = match timeout(
                 wait,
                 smtpclient::read_line_limited(&mut conn.io, &mut buf, lim.max_line),
@@ -1121,8 +1132,11 @@ impl Backend {
             {
                 Ok(r) => r?,
                 Err(_) => {
-                    let msg = if Instant::now() >= deadline {
+                    let now = Instant::now();
+                    let msg = if now >= deadline {
                         SESSION_LIMIT
+                    } else if chunks_end.is_some_and(|t| now >= t) {
+                        smtpclient::TOO_SLOW
                     } else {
                         "4.4.2 Idle timeout, closing connection"
                     };
@@ -1532,6 +1546,7 @@ impl Backend {
                             Ok(slots) => {
                                 txn.bdat = Some(Bdat {
                                     raw: Vec::new(),
+                                    pace: smtpclient::Pace::start(),
                                     slots,
                                     budget: self.inflight.reservation(max, BUDGET_WAIT),
                                 })
@@ -1539,17 +1554,19 @@ impl Backend {
                             Err(busy) => refused = Some((451, busy)),
                         }
                     }
-                    // The chunk follows the command even when it is refused.
-                    let remaining = deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(lim.data);
-                    let into = match &refused {
-                        None => txn.bdat.as_mut().map(|b| (&mut b.raw, &mut b.budget)),
-                        Some(_) => None,
+                    // The chunk follows the command even when it is refused
+                    // (then it has a clock of its own).
+                    let mut own = smtpclient::Pace::start();
+                    let (pace, into) = match (&refused, txn.bdat.as_mut()) {
+                        (None, Some(b)) => (&mut b.pace, Some((&mut b.raw, &mut b.budget))),
+                        _ => (&mut own, None),
                     };
+                    let remaining = deadline
+                        .min(pace.started() + lim.data)
+                        .saturating_duration_since(Instant::now());
                     let read = timeout(
                         remaining,
-                        smtpclient::read_chunk(&mut conn.io, size, Some(lim.read), into),
+                        smtpclient::read_chunk(&mut conn.io, size, Some(lim.read), pace, into),
                     )
                     .await;
                     if !matches!(read, Ok(Ok(()))) {
@@ -1637,6 +1654,7 @@ struct Txn {
 /// What of a message has arrived in BDAT chunks, and what it holds.
 struct Bdat {
     raw: Vec<u8>,
+    pace: smtpclient::Pace,
     slots: DataSlots,
     budget: Reservation,
 }
@@ -3673,6 +3691,81 @@ mod parity_tests {
             assert_eq!(code, want, "{text}");
             text
         }
+    }
+
+    /// One clock for a message in chunks: small ones, or other commands
+    /// between them, do not keep its slot.
+    #[tokio::test]
+    async fn slow_chunks_do_not_keep_the_slot() {
+        for between in ["", "NOOP\r\n"] {
+            let (up, got) = upstream(&[], Duration::ZERO).await;
+            let mut o = opts(up);
+            o.max_concurrent_data = 1;
+            o.data_timeout = Duration::from_millis(600);
+            let be = Arc::new(Backend::new(Arc::new(Pass), o));
+            let addr = serve(be.clone()).await;
+            let mut c = Raw::dial(&addr).await;
+            c.envelope().await;
+            c.chunk(250, "x", false).await;
+            let start = Instant::now();
+            let code = loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                c.send(if between.is_empty() {
+                    "BDAT 1\r\nx"
+                } else {
+                    between
+                })
+                .await;
+                let (code, _) = c.reply().await;
+                if code != 250 {
+                    break code;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "{between:?}");
+            };
+            assert_eq!(code, 421);
+            for _ in 0..100 {
+                if be.data_sem.available_permits() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(be.data_sem.available_permits(), 1);
+            assert_eq!(got.count(), 0);
+        }
+    }
+
+    /// An upstream that is lost before DATA and then refuses the session for
+    /// good refuses no mail: the client keeps it.
+    #[tokio::test]
+    async fn refused_session_on_redial_is_temporary() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = l.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            for n in 0.. {
+                let (s, _) = l.accept().await.unwrap();
+                let mut s = BufReader::new(s);
+                s.write_all(b"220 up\r\n").await.unwrap();
+                let mut line = Vec::new();
+                while let Ok(LineRead::Line) =
+                    smtpclient::read_line_limited(&mut s, &mut line, 999).await
+                {
+                    if line.starts_with(b"DATA") {
+                        break;
+                    }
+                    let hello = line.starts_with(b"EHLO") || line.starts_with(b"HELO");
+                    let reply: &[u8] = match hello && n > 0 {
+                        true => b"550 5.7.1 go away\r\n",
+                        false => b"250 ok\r\n",
+                    };
+                    s.write_all(reply).await.unwrap();
+                }
+            }
+        });
+        let addr = serve(Arc::new(Backend::new(Arc::new(Pass), opts(up)))).await;
+        let mut c = Raw::dial(&addr).await;
+        c.envelope().await;
+        c.cmd(354, "DATA").await;
+        c.cmd(451, "Subject: x\r\n\r\nbody\r\n.").await;
     }
 
     /// TestBDATResetBetweenChunks.

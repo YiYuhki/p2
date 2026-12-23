@@ -110,7 +110,16 @@ pub struct Client {
 
 impl Client {
     /// Connects, reads the greeting and sends EHLO (falling back to HELO).
+    /// A refusal of the session says nothing about the mail: like any other
+    /// failure here it is [`Error::Transport`] (a 4xx for the client).
     pub async fn dial(opts: &Options) -> Result<Client> {
+        Self::dial_session(opts).await.map_err(|e| match e {
+            Error::Smtp { .. } => Error::Transport(format!("session refused: {e}")),
+            e => e,
+        })
+    }
+
+    async fn dial_session(opts: &Options) -> Result<Client> {
         let to = if opts.timeout.is_zero() {
             Duration::from_secs(60)
         } else {
@@ -769,12 +778,14 @@ pub async fn read_data_reserved<R: AsyncBufRead + Unpin, Q: DataReserve>(
             && elapsed > MIN_RATE_GRACE
             && (total as f64) + 65_536.0 < MIN_DATA_RATE * elapsed.as_secs_f64()
         {
-            return Err(DataError::Abort(
-                "4.4.2 Transfer too slow, closing connection",
-            ));
+            return Err(DataError::Abort(TOO_SLOW));
         }
 
-        if !too_large && max_bytes != 0 && out.len() + cur_len > max_bytes {
+        // Neither the "." line that ends the message nor a stuffed dot is
+        // part of it.
+        let ending = bol && b".\r\n".starts_with(&cur);
+        let size = out.len() + cur_len - usize::from(bol && cur.first() == Some(&b'.'));
+        if !too_large && max_bytes != 0 && !ending && size > max_bytes {
             too_large = true;
             out = Vec::new();
             cur.truncate(4);
@@ -814,20 +825,51 @@ pub async fn read_data_reserved<R: AsyncBufRead + Unpin, Q: DataReserve>(
     }
 }
 
+/// How long the client has been sending a message in chunks, and how much of it
+/// came: [`MIN_DATA_RATE`] holds for the whole message, the time between its
+/// chunks included.
+pub struct Pace {
+    started: tokio::time::Instant,
+    bytes: usize,
+}
+
+impl Pace {
+    pub fn start() -> Self {
+        Pace {
+            started: tokio::time::Instant::now(),
+            bytes: 0,
+        }
+    }
+
+    pub fn started(&self) -> tokio::time::Instant {
+        self.started
+    }
+
+    /// When the client is too slow unless more arrives (the 64 KiB burst
+    /// allowance of [`read_data_reserved`] included).
+    pub fn until(&self) -> tokio::time::Instant {
+        let secs = (self.bytes as f64 + 65_536.0) / MIN_DATA_RATE;
+        self.started + MIN_RATE_GRACE.max(Duration::from_secs_f64(secs))
+    }
+}
+
+/// The answer to a client that sends too slowly.
+pub const TOO_SLOW: &str = "4.4.2 Transfer too slow, closing connection";
+
 /// Reads a BDAT chunk of exactly `size` bytes, appending it to the message
 /// and its reservation in `into`; with None (or once the reservation is
 /// refused: [`DataError::NoBudget`]) it is read and discarded, so the session
-/// stays in sync. Idle timeout and rate floor are those of
-/// [`read_data_reserved`].
+/// stays in sync. The idle timeout is that of [`read_data_reserved`], the rate
+/// floor that of the message ([`Pace`]).
 pub async fn read_chunk<R: AsyncBufRead + Unpin, Q: DataReserve>(
     r: &mut R,
     size: usize,
     idle: Option<Duration>,
+    pace: &mut Pace,
     mut into: Option<(&mut Vec<u8>, &mut Q)>,
 ) -> std::result::Result<(), DataError> {
     let mut left = size;
     let mut no_budget = false;
-    let started = std::time::Instant::now();
     while left > 0 {
         let avail = match idle {
             Some(d) => timeout(d, r.fill_buf())
@@ -854,20 +896,71 @@ pub async fn read_chunk<R: AsyncBufRead + Unpin, Q: DataReserve>(
         }
         r.consume(n);
         left -= n;
-        let elapsed = started.elapsed();
-        if left > 0
-            && elapsed > MIN_RATE_GRACE
-            && ((size - left) as f64) + 65_536.0 < MIN_DATA_RATE * elapsed.as_secs_f64()
-        {
-            return Err(DataError::Abort(
-                "4.4.2 Transfer too slow, closing connection",
-            ));
+        pace.bytes += n;
+        if left > 0 && tokio::time::Instant::now() > pace.until() {
+            return Err(DataError::Abort(TOO_SLOW));
         }
     }
     if no_budget {
         return Err(DataError::NoBudget);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod r34_tests {
+    use super::*;
+
+    /// The limit is on the message: not on the line that ends it, nor on the
+    /// dots stuffed into it.
+    #[tokio::test]
+    async fn size_limit_is_exact() {
+        for msg in [
+            "Subject: x\r\n\r\nbody\r\n",
+            "a\r\n.b\r\n..\r\n.\r\n",
+            "\r\n",
+        ] {
+            let mut wire = dot_stuff(msg.as_bytes());
+            wire.extend_from_slice(b".\r\nREST");
+            for cap in [1, 2, 3, 4, 4096] {
+                for (max, fits) in [
+                    (msg.len() + 1, true),
+                    (msg.len(), true),
+                    (msg.len() - 1, false),
+                ] {
+                    let mut r = BufReader::with_capacity(cap, &wire[..]);
+                    match read_data(&mut r, max).await {
+                        Ok(got) => assert!(fits && got == msg.as_bytes(), "{msg:?} {max} {cap}"),
+                        Err(DataError::TooLarge) => assert!(!fits, "{msg:?} {max} {cap}"),
+                        Err(e) => panic!("{e}"),
+                    }
+                    assert!(r.fill_buf().await.unwrap().starts_with(b"R"));
+                }
+            }
+        }
+    }
+
+    /// The rate floor holds for all chunks of a message together, and an
+    /// ordinary slow one is not cut off.
+    #[tokio::test(start_paused = true)]
+    async fn chunks_share_one_clock() {
+        let read = |pause: u64, size: usize| async move {
+            let mut pace = Pace::start();
+            let data = vec![b'x'; size];
+            for n in 0..200 {
+                tokio::time::sleep(Duration::from_secs(pause)).await;
+                let mut r = BufReader::with_capacity(size / 2, &data[..]);
+                let into: Option<(&mut Vec<u8>, &mut Unreserved)> = None;
+                if let Err(e) = read_chunk(&mut r, size, None, &mut pace, into).await {
+                    assert!(matches!(e, DataError::Abort(TOO_SLOW)));
+                    return n;
+                }
+            }
+            200
+        };
+        assert!(read(20, 2).await < 5);
+        assert_eq!(read(10, 20_000).await, 200);
+    }
 }
 
 /// Reverses [`dot_stuff`]: drops the leading dot of each line that follows a
