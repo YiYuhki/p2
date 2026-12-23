@@ -224,3 +224,172 @@ async fn tls_modes() {
         }
     }
 }
+
+#[test]
+fn service_files() {
+    let dir = std::env::temp_dir().join(format!("secmail-service-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("pg_service.conf");
+    std::fs::write(
+        &file,
+        "# ours\n[other]\nhost=no\n[mail]\nhost = db.corp\ndbname=mail\nuser=svc\nport=6000\nsearch_path=q\n",
+    )
+    .unwrap();
+    let f = file.to_str().unwrap();
+    let read = |dsn: &str, env: &[(&str, &str)]| {
+        parse_with(dsn, |k| {
+            env.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        })
+    };
+    // The DSN before the service, the service before the environment.
+    for d in [
+        read(
+            &format!("service=mail servicefile={f} user=me"),
+            &[("PGHOST", "env"), ("PGPASSWORD", "pw")],
+        ),
+        read(
+            "postgres://me@/?service=mail",
+            &[("PGSERVICEFILE", f), ("PGPASSWORD", "pw")],
+        ),
+        read(
+            "user=me",
+            &[
+                ("PGSERVICE", "mail"),
+                ("PGSERVICEFILE", f),
+                ("PGPASSWORD", "pw"),
+            ],
+        ),
+    ] {
+        let c = d.unwrap().config;
+        assert_eq!(c.get_hosts(), [Host::Tcp("db.corp".into())]);
+        assert_eq!((c.get_user(), c.get_dbname()), (Some("me"), Some("mail")));
+        assert_eq!(c.get_ports(), [6000]);
+        assert_eq!(c.get_password(), Some(&b"pw"[..]));
+        assert_eq!(c.get_options(), Some("-c search_path=q"));
+    }
+    std::fs::rename(&file, dir.join(".pg_service.conf")).unwrap();
+    let home = dir.to_str().unwrap();
+    assert!(read("service=mail", &[("HOME", home)]).is_ok());
+    assert!(read("service=none", &[("HOME", home)]).is_err());
+    assert!(read("service=mail", &[]).is_err());
+    assert!(service("host=x", "x").is_err());
+    assert!(service("[x]\nhost", "x").is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Written by `openssl rsa -traditional -aes256` and so on, password "p w".
+#[test]
+fn encrypted_keys() {
+    use sha2::{Digest, Sha256};
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/pgdsn/keys");
+    for name in [
+        "rsa-aes128",
+        "rsa-aes192",
+        "rsa-aes256",
+        "rsa-des3",
+        "ec-aes256",
+    ] {
+        let pem = std::fs::read(format!("{dir}/{name}.pem")).unwrap();
+        let key = auth::private_key(&pem, Some("p w")).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let sum: String = Sha256::digest(key.secret_der())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        // (Of `openssl rsa -outform DER`.)
+        let want = if name.starts_with("ec") {
+            "4ec5ffe2917e61efbb38440df0b07d0d4d2575114b104fc792f2f659523343ea"
+        } else {
+            "fcd7c044046a5cfe6bcfa24513973ff2eb96b754ca4629f7de8a4edd077789ca"
+        };
+        assert_eq!(sum, want, "{name}");
+        assert!(auth::private_key(&pem, Some("wrong")).is_err(), "{name}");
+        assert!(auth::private_key(&pem, None).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn require_auth_lists() {
+    for bad in ["x", "md5,!password", "!md5,password", "md5,md5", "md5,"] {
+        assert!(auth::require_auth(bad).is_err(), "{bad}");
+    }
+    let ask = |list: &str, code: u32| {
+        let mut w = auth::Watch::new(auth::require_auth(list).unwrap());
+        // After another message, byte by byte.
+        let mut b = b"v\0\0\0\x09Rabcd".to_vec();
+        b.extend([b'R', 0, 0, 0, 8]);
+        b.extend(code.to_be_bytes());
+        b.iter().all(|b| w.see(&[*b]).is_ok())
+    };
+    for (list, code, ok) in [
+        ("scram-sha-256", 10, true),
+        ("scram-sha-256", 3, false),
+        ("scram-sha-256", 5, false),
+        ("scram-sha-256", 0, false),
+        ("scram-sha-256, md5", 5, true),
+        ("none", 0, true),
+        ("!password,!md5", 3, false),
+        ("!password,!md5", 10, true),
+        ("!none", 0, false),
+    ] {
+        assert_eq!(ask(list, code), ok, "{list} {code}");
+    }
+    assert!(parse_with("host=h sslmode=disable require_auth=md5", |_| None).is_err());
+    let d = parse_with("host=h require_auth=scram-sha-256", |_| None).unwrap();
+    assert!(!d.plain_fallback);
+}
+
+/// The hash of `openssl x509 -outform DER | sha256sum`.
+#[test]
+fn certificate_hash_for_channel_binding() {
+    use rustls::pki_types::pem::PemObject;
+    let pem = include_bytes!("../../../../testdata/tls-cert.pem");
+    let der = CertificateDer::from_pem_slice(pem).unwrap();
+    assert_eq!(auth::end_point(&der).map(|h| h.len()), Some(32));
+    for cut in 0..der.len() {
+        auth::end_point(&der[..cut]);
+    }
+}
+
+/// A server that does TLS itself: the login is bound to the TLS connection.
+#[tokio::test]
+async fn channel_binding_and_require_auth() {
+    let Ok(dsn) = std::env::var("SECMAIL_TEST_PG") else {
+        return;
+    };
+    let connect = async |params: &str| {
+        let p = parse_with(&format!("{dsn} {params}"), |_| None)?;
+        let opener = Opener {
+            tls: p.tls,
+            plain_fallback: p.plain_fallback,
+        };
+        deadpool_postgres::Connect::connect(&opener, &p.config)
+            .await
+            .map_err(|e| format!("{e:?}"))
+    };
+    let Ok((c, _)) = connect("sslmode=require").await else {
+        return; // (a server without TLS)
+    };
+    let row = c.query_one("SHOW password_encryption", &[]).await.unwrap();
+    if row.get::<_, String>(0) != "scram-sha-256" {
+        return;
+    }
+    for (params, ok) in [
+        ("sslmode=require channel_binding=require", true),
+        ("sslmode=require channel_binding=disable", true),
+        ("sslmode=require sslsni=0", true),
+        ("sslmode=require require_auth=scram-sha-256", true),
+        ("sslmode=prefer require_auth=!password,!md5", true),
+        ("sslmode=require require_auth=md5", false),
+        ("sslmode=require require_auth=none", false),
+        ("sslmode=prefer require_auth=!scram-sha-256", false),
+        ("sslmode=disable channel_binding=require", false),
+    ] {
+        let r = connect(params).await;
+        assert_eq!(r.is_ok(), ok, "{params}: {:?}", r.err());
+        if let Ok((c, _)) = r {
+            c.query_one("SELECT 1", &[]).await.unwrap();
+        }
+    }
+}

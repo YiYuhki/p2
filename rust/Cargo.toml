@@ -65,6 +65,7 @@ md-5 = "0.11.0"
 aes = "0.8.4"
 socket2 = "0.6.7"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+des = "0.8"
 
 [dev-dependencies]
 getrandom = { version = "0.4.3", features = ["sys_rng"] }

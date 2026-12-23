@@ -43,7 +43,7 @@ level INFO and up. Durations are nanoseconds.
 | Setting | Values |
 |---------|--------|
 | `database.type` | `memory` (default) or `postgres` (`database.dsn`; migrations run at startup under an advisory lock, so several instances may start at once) |
-| `database.dsn` | URL or `key=value`: `sslmode` (`disable` to `verify-full`), `sslrootcert` (default: the system's CA certificates), `sslcert`/`sslkey`, server settings such as `search_path`, `PG*` variables, the password file. Not supported: service files and encrypted `sslkey` files |
+| `database.dsn` | URL or `key=value`: `sslmode` (`disable` to `verify-full`), `sslrootcert` (default: the system's CA certificates), `sslcert`/`sslkey` (with `sslpassword` for an encrypted one), `channel_binding`, `require_auth` (needs TLS), server settings such as `search_path`, `PG*` variables, the password file, service files (`service=`) |
 | `queue.type` | `memory` (default; verdicts via the internal API) or `redis` (`redis.addr`, `queue.key_prefix`; then also download tickets and login codes are shared through Redis) |
 | `storage.type` | `fs` (`storage.fs.dir`) or `s3` (`storage.s3`: any S3-compatible server; without `access_key` the credentials of the platform) |
 | `storage.encryption_key` | 64 hex chars enables AES-256-GCM at rest (writes format v2, with the object key in the AAD; reads v1 and v2) |

@@ -703,8 +703,11 @@ impl Janitor {
                 tracing::error!(attachment = %a.id, err = %e, "janitor: delete object");
                 continue;
             }
-            if self.store.mark_expired(&a.id, now).await.is_ok() {
-                st.expired += 1;
+            match self.store.mark_expired(&a.id, now).await {
+                Ok(_) => st.expired += 1,
+                Err(e) => {
+                    tracing::error!(attachment = %a.id, err = %e, "janitor: mark expired")
+                }
             }
         }
         self.recover_stale_releases(now, &mut st).await;
@@ -718,24 +721,30 @@ impl Janitor {
                 Vec::new()
             });
         for h in holds {
-            if self
+            let done = self
                 .store
                 .decide_hold(&h.id, HoldStatus::Expired, "system", "검토 기한 만료", now)
-                .await
-                .is_ok()
-            {
-                let _ = self.storage.delete(&h.storage_key).await;
-                st.holds_expired += 1;
-                count_hold(&self.metrics, "expired");
-                tracing::info!(
-                    hold = h.id,
-                    status = "EXPIRED",
-                    by = "system",
-                    "hold closed"
-                );
-                if let Some(n) = &self.hold_notifier {
-                    n.hold_expired(&h);
+                .await;
+            match done {
+                Ok(_) => {}
+                // Decided in the meantime.
+                Err(StoreError::Conflict | StoreError::NotFound) => continue,
+                Err(e) => {
+                    tracing::error!(hold = h.id, err = %e, "expire hold");
+                    continue;
                 }
+            }
+            let _ = self.storage.delete(&h.storage_key).await;
+            st.holds_expired += 1;
+            count_hold(&self.metrics, "expired");
+            tracing::info!(
+                hold = h.id,
+                status = "EXPIRED",
+                by = "system",
+                "hold closed"
+            );
+            if let Some(n) = &self.hold_notifier {
+                n.hold_expired(&h);
             }
         }
         if let Some(r) = self.audit_retention.filter(|d| !d.is_zero()) {

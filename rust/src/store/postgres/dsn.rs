@@ -1,7 +1,10 @@
 //! Reads `database.dsn` as Go's pgx does: a URL or `key=value` pairs, the PG*
 //! environment variables and the password file for what it leaves out, server
 //! settings (`search_path=...`) and pool settings among the parameters, and
-//! TLS by `sslmode`, `sslrootcert`, `sslcert` and `sslkey`.
+//! TLS by `sslmode`, `sslrootcert`, `sslcert` and `sslkey`; and a service
+//! file.
+
+mod auth;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -12,7 +15,7 @@ use std::task::{Context, Poll};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_postgres::config::SslMode;
@@ -57,6 +60,8 @@ const ENV: &[(&str, &str)] = &[
     ("PGSSLNEGOTIATION", "sslnegotiation"),
     ("PGTARGETSESSIONATTRS", "target_session_attrs"),
     ("PGSERVICE", "service"),
+    ("PGSERVICEFILE", "servicefile"),
+    ("PGREQUIREAUTH", "require_auth"),
     ("PGTZ", "timezone"),
     ("PGOPTIONS", "options"),
     ("PGCHANNELBINDING", "channel_binding"),
@@ -86,14 +91,11 @@ const NATIVE: &[&str] = &[
 
 /// Settings of pgx, its pool or libpq that have no effect here.
 const IGNORED: &[&str] = &[
-    "sslsni",
     "sslcompression",
     "krbspn",
     "krbsrvname",
-    "servicefile",
     "min_protocol_version",
     "max_protocol_version",
-    "require_auth",
     "pool_min_idle_conns",
     "pool_max_conn_lifetime",
     "pool_max_conn_idle_time",
@@ -117,12 +119,23 @@ fn parse_with(dsn: &str, env: impl Fn(&str) -> Option<String>) -> Result<Dsn, St
         Some(rest) => url(rest)?,
         None => pairs(dsn)?,
     };
+    // The settings of a service go between those of the environment and the DSN.
+    let of = |k: &str| given.get(k).or(s.get(k)).filter(|v| !v.is_empty());
+    if let Some(name) = of("service") {
+        let file = of("servicefile")
+            .cloned()
+            .or_else(|| Some(format!("{}/.pg_service.conf", env("HOME")?)))
+            .ok_or("service: no service file")?;
+        let text =
+            std::fs::read_to_string(&file).map_err(|e| format!("service file {file}: {e}"))?;
+        let found = service(&text, name).map_err(|e| format!("service file {file}: {e}"))?;
+        s.extend(found);
+    }
     s.extend(given);
+    s.remove("service");
+    s.remove("servicefile");
     let mut take = |k: &str| s.remove(k).filter(|v| !v.is_empty());
 
-    if take("service").is_some() {
-        return Err("service files are not supported".into());
-    }
     let host = take("host").unwrap_or_else(|| {
         let dirs = ["/var/run/postgresql", "/private/tmp", "/tmp"];
         let sock = |d: &&&str| std::path::Path::new(d).join(".s.PGSQL.5432").exists();
@@ -139,10 +152,21 @@ fn parse_with(dsn: &str, env: impl Fn(&str) -> Option<String>) -> Result<Dsn, St
     let mode = take("sslmode").unwrap_or_else(|| "prefer".into());
     let root = take("sslrootcert");
     let (cert, key) = (take("sslcert"), take("sslkey"));
-    if take("sslpassword").is_some() {
-        return Err("sslpassword: encrypted keys are not supported".into());
+    let client = Client {
+        cert: cert.as_deref(),
+        key: key.as_deref(),
+        password: take("sslpassword"),
+        sni: take("sslsni").is_none_or(|v| v == "1"),
+        auth: take("require_auth")
+            .map(|v| auth::require_auth(&v))
+            .transpose()?,
+    };
+    let guarded = client.auth.is_some();
+    let tls = tls_config(&mode, root.as_deref(), client)?;
+    if guarded && tls.is_none() {
+        // (What the server asks for is only watched inside TLS.)
+        return Err("require_auth needs TLS: sslmode must not be disable".into());
     }
-    let tls = tls_config(&mode, root.as_deref(), cert.as_deref(), key.as_deref())?;
     let count = |k: &str, v: Option<String>| match v {
         None => Ok(None),
         Some(v) => v
@@ -208,8 +232,9 @@ fn parse_with(dsn: &str, env: impl Fn(&str) -> Option<String>) -> Result<Dsn, St
         .join(" ")
         .parse()
         .map_err(|e: tokio_postgres::Error| e.to_string())?;
-    let plain_fallback =
-        matches!(mode.as_str(), "prefer" | "allow") && root.as_deref() != Some("system");
+    let plain_fallback = matches!(mode.as_str(), "prefer" | "allow")
+        && root.as_deref() != Some("system")
+        && !guarded;
     config.ssl_mode(match (&tls, plain_fallback) {
         (None, _) => SslMode::Disable,
         (_, true) => SslMode::Prefer,
@@ -279,6 +304,31 @@ fn name_of(k: &str) -> String {
     }
 }
 
+/// The settings of `[name]` in a service file; the last one of that name.
+fn service(text: &str, name: &str) -> Result<Settings, String> {
+    let (mut found, mut at) = (None, None);
+    for (i, l) in text.lines().enumerate() {
+        let l = l.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if let Some(n) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            at = Some(n);
+            if n == name {
+                found = Some(Settings::new());
+            }
+            continue;
+        }
+        let (Some(at), Some((k, v))) = (at, l.split_once('=')) else {
+            return Err(format!("line {} cannot be read", i + 1));
+        };
+        if let Some(s) = found.as_mut().filter(|_| at == name) {
+            s.insert(name_of(k.trim()), v.trim().to_string());
+        }
+    }
+    found.ok_or_else(|| format!("no service {name:?}"))
+}
+
 /// `key = value 'quoted value' ...`; a backslash before any character.
 fn pairs(dsn: &str) -> Result<Settings, String> {
     let mut s = Settings::new();
@@ -338,12 +388,18 @@ fn pgpass(text: &str, want: &[&str; 4]) -> Option<String> {
 
 // ---- TLS ----
 
-fn tls_config(
-    mode: &str,
-    root: Option<&str>,
-    cert: Option<&str>,
-    key: Option<&str>,
-) -> Result<Option<PgTls>, String> {
+/// This side of the connection.
+struct Client<'a> {
+    cert: Option<&'a str>,
+    key: Option<&'a str>,
+    /// Of the key file.
+    password: Option<String>,
+    /// Whether the server is told the name it is reached by.
+    sni: bool,
+    auth: Option<auth::Allowed>,
+}
+
+fn tls_config(mode: &str, root: Option<&str>, client: Client<'_>) -> Result<Option<PgTls>, String> {
     #[derive(PartialEq)]
     enum Check {
         Nothing,
@@ -371,15 +427,14 @@ fn tls_config(
         .map_err(|e| e.to_string())?
         .dangerous()
         .with_custom_certificate_verifier(verifier);
-    let mut cfg = match (cert, key) {
+    let mut cfg = match (client.cert, client.key) {
         (None, None) => builder.with_no_client_auth(),
         (Some(cert), Some(key)) => {
             let read = |f: &str| std::fs::read(f).map_err(|e| format!("{f}: {e}"));
             let certs: Vec<_> = CertificateDer::pem_slice_iter(&read(cert)?)
                 .filter_map(Result::ok)
                 .collect();
-            let key =
-                PrivateKeyDer::from_pem_slice(&read(key)?).map_err(|e| format!("sslkey: {e}"))?;
+            let key = auth::private_key(&read(key)?, client.password.as_deref())?;
             builder
                 .with_client_auth_cert(certs, key)
                 .map_err(|e| format!("sslcert: {e}"))?
@@ -388,7 +443,11 @@ fn tls_config(
     };
     // (Asked for by sslnegotiation=direct, harmless otherwise.)
     cfg.alpn_protocols = vec![b"postgresql".to_vec()];
-    Ok(Some(PgTls(Arc::new(cfg))))
+    cfg.enable_sni = client.sni;
+    Ok(Some(PgTls {
+        cfg: Arc::new(cfg),
+        auth: client.auth,
+    }))
 }
 
 /// Takes any certificate (`require`).
@@ -434,7 +493,10 @@ impl ServerCertVerifier for NoCheck {
 
 /// TLS for tokio-postgres.
 #[derive(Clone)]
-pub struct PgTls(Arc<ClientConfig>);
+pub struct PgTls {
+    cfg: Arc<ClientConfig>,
+    auth: Option<auth::Allowed>,
+}
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -447,7 +509,8 @@ where
     type Error = BoxError;
     fn make_tls_connect(&mut self, host: &str) -> Result<Connect, BoxError> {
         Ok(Connect {
-            cfg: self.0.clone(),
+            cfg: self.cfg.clone(),
+            auth: self.auth,
             host: ServerName::try_from(host.to_string())?,
         })
     }
@@ -455,6 +518,7 @@ where
 
 pub struct Connect {
     cfg: Arc<ClientConfig>,
+    auth: Option<auth::Allowed>,
     host: ServerName<'static>,
 }
 
@@ -468,16 +532,28 @@ where
     fn connect(self, io: S) -> Self::Future {
         Box::pin(async move {
             let c = tokio_rustls::TlsConnector::from(self.cfg);
-            Ok(Stream(c.connect(self.host, io).await?))
+            Ok(Stream {
+                io: c.connect(self.host, io).await?,
+                watch: self.auth.map(auth::Watch::new),
+            })
         })
     }
 }
 
-pub struct Stream<S>(tokio_rustls::client::TlsStream<S>);
+pub struct Stream<S> {
+    io: tokio_rustls::client::TlsStream<S>,
+    /// For `require_auth`.
+    watch: Option<auth::Watch>,
+}
 
 impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream for Stream<S> {
     fn channel_binding(&self) -> ChannelBinding {
-        ChannelBinding::none()
+        let (_, conn) = self.io.get_ref();
+        let cert = conn.peer_certificates().and_then(|c| c.first());
+        match cert.and_then(|c| auth::end_point(c)) {
+            Some(hash) => ChannelBinding::tls_server_end_point(hash),
+            None => ChannelBinding::none(),
+        }
     }
 }
 
@@ -487,7 +563,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Stream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
+        let this = &mut *self;
+        let before = buf.filled().len();
+        std::task::ready!(Pin::new(&mut this.io).poll_read(cx, buf))?;
+        if let Some(w) = &mut this.watch {
+            if let Err(e) = w.see(&buf.filled()[before..]) {
+                buf.set_filled(before);
+                return Poll::Ready(Err(io::Error::other(e)));
+            }
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -497,13 +582,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
+        Pin::new(&mut self.io).poll_write(cx, buf)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
+        Pin::new(&mut self.io).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 

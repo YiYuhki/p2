@@ -110,7 +110,11 @@ pub struct Proxy {
     pub origin: Origin,
     /// The value of the Proxy-Authorization header.
     pub auth: Option<String>,
+    /// A SOCKS 5 proxy, with the user name and password for it.
+    pub socks: Option<Socks>,
 }
+
+type Socks = Option<(String, String)>;
 
 /// The proxy variables of the environment (read once).
 #[derive(Clone, Debug, Default)]
@@ -199,23 +203,43 @@ impl ProxyEnv {
     }
 }
 
-/// `[http(s)://][user:password@]host[:port][/]`.
+/// `[http(s)://][user:password@]host[:port][/]`, or `socks5(h)://`: either way
+/// the proxy looks up the name.
 fn parse_proxy(v: &str) -> Option<Proxy> {
-    let (tls, rest) = match v.split_once("://") {
-        Some(("http", r)) => (false, r),
-        Some(("https", r)) => (true, r),
-        Some(_) => return None, // (socks5 is not supported)
-        None => (false, v),
+    let (tls, socks, rest) = match v.split_once("://") {
+        Some(("http", r)) => (false, false, r),
+        Some(("https", r)) => (true, false, r),
+        Some(("socks5" | "socks5h", r)) => (false, true, r),
+        Some(_) => return None,
+        None => (false, false, v),
     };
     let rest = rest.split(['/', '?', '#']).next()?;
     let (auth, host) = match rest.rsplit_once('@') {
         Some((a, h)) => (Some(a), h),
         None => (None, rest),
     };
-    use base64::Engine;
     let auth = auth.map(|a| {
         let (u, p) = a.split_once(':').unwrap_or((a, ""));
-        let plain = format!("{}:{}", pct(u), pct(p));
+        (pct(u), pct(p))
+    });
+    if socks {
+        let mut origin = Origin::parse(false, host).ok()?;
+        // (The port when there is none.)
+        let named = host
+            .rsplit_once(':')
+            .is_some_and(|(_, p)| !p.ends_with(']'));
+        if !named {
+            origin.port = 1080;
+        }
+        return Some(Proxy {
+            origin,
+            auth: None,
+            socks: Some(auth),
+        });
+    }
+    use base64::Engine;
+    let auth = auth.map(|(u, p)| {
+        let plain = format!("{u}:{p}");
         format!(
             "Basic {}",
             base64::engine::general_purpose::STANDARD.encode(plain)
@@ -224,6 +248,7 @@ fn parse_proxy(v: &str) -> Option<Proxy> {
     Some(Proxy {
         origin: Origin::parse(tls, host).ok()?,
         auth,
+        socks: None,
     })
 }
 
@@ -336,9 +361,11 @@ impl Client {
         body: Bytes,
     ) -> Result<Response<Incoming>, Error> {
         let proxy = proxy_for(origin);
-        // To a proxy a plain http request names the whole URL.
+        // To an HTTP proxy a plain http request names the whole URL.
         let uri = match proxy {
-            Some(_) if !origin.tls => format!("http://{}{target}", origin.authority()),
+            Some(p) if p.socks.is_none() && !origin.tls => {
+                format!("http://{}{target}", origin.authority())
+            }
             _ => target.to_string(),
         };
         let mut req = Request::new(Full::new(body));
@@ -412,11 +439,12 @@ impl Client {
             if p.origin.tls {
                 io = crate::cacerts::connect(io, &p.origin.host, self.tls.clone()).await?;
             }
-            if origin.tls {
-                open_tunnel(&mut io, origin, p)
-                    .await
-                    .map_err(|e| format!("proxy {}: {e}", p.origin.authority()))?;
-            }
+            let opened = match &p.socks {
+                Some(user) => socks5(&mut io, origin, user.as_ref()).await,
+                None if origin.tls => open_tunnel(&mut io, origin, p).await,
+                None => Ok(()),
+            };
+            opened.map_err(|e| format!("proxy {}: {e}", p.origin.authority()))?;
         }
         if origin.tls {
             io = crate::cacerts::connect(io, &origin.host, self.tls.clone()).await?;
@@ -439,6 +467,64 @@ async fn open_tunnel(io: &mut BoxIo, origin: &Origin, p: &Proxy) -> Result<(), S
         head.push(io.read_u8().await.map_err(|e| e.to_string())?);
     }
     check_connect_reply(&head)
+}
+
+/// Asks a SOCKS 5 proxy for a connection to `o` (RFC 1928, 1929).
+async fn socks5(io: &mut BoxIo, o: &Origin, user: Option<&(String, String)>) -> Result<(), String> {
+    let text = |e: std::io::Error| e.to_string();
+    let len = |s: &str| u8::try_from(s.len()).map_err(|_| "name too long".to_string());
+    let method = if user.is_some() { 2 } else { 0 };
+    io.write_all(&[5, 1, method]).await.map_err(text)?;
+    io.flush().await.map_err(text)?;
+    let mut two = [0u8; 2];
+    io.read_exact(&mut two).await.map_err(text)?;
+    if two != [5, method] {
+        return Err("authentication method refused".into());
+    }
+    if let Some((user, password)) = user {
+        let mut req = vec![1, len(user)?];
+        req.extend_from_slice(user.as_bytes());
+        req.push(len(password)?);
+        req.extend_from_slice(password.as_bytes());
+        io.write_all(&req).await.map_err(text)?;
+        io.flush().await.map_err(text)?;
+        io.read_exact(&mut two).await.map_err(text)?;
+        if two[1] != 0 {
+            return Err("credentials refused".into());
+        }
+    }
+    let mut req = vec![5, 1, 0];
+    match o.host.parse() {
+        Ok(IpAddr::V4(a)) => {
+            req.push(1);
+            req.extend_from_slice(&a.octets());
+        }
+        Ok(IpAddr::V6(a)) => {
+            req.push(4);
+            req.extend_from_slice(&a.octets());
+        }
+        Err(_) => {
+            req.extend_from_slice(&[3, len(&o.host)?]);
+            req.extend_from_slice(o.host.as_bytes());
+        }
+    }
+    req.extend_from_slice(&o.port.to_be_bytes());
+    io.write_all(&req).await.map_err(text)?;
+    io.flush().await.map_err(text)?;
+    let mut head = [0u8; 4];
+    io.read_exact(&mut head).await.map_err(text)?;
+    if head[1] != 0 {
+        return Err(format!("connection refused ({})", head[1]));
+    }
+    // The address it uses, and the port.
+    let rest = match head[3] {
+        1 => 4,
+        4 => 16,
+        _ => usize::from(io.read_u8().await.map_err(text)?),
+    };
+    let mut skip = vec![0u8; rest + 2];
+    io.read_exact(&mut skip).await.map_err(text)?;
+    Ok(())
 }
 
 /// The proxy's answer to CONNECT is a success (2xx).
@@ -551,8 +637,55 @@ mod tests {
             assert!(e.proxy_for(&origin(true, proxied)).is_some(), "{proxied}");
         }
         assert!(env(&[]).proxy_for(&origin(true, "a.b")).is_none());
-        let e = env(&[("HTTPS_PROXY", "socks5://x:1"), ("NO_PROXY", "*")]);
+        let e = env(&[("HTTPS_PROXY", "ftp://x:1"), ("NO_PROXY", "*")]);
         assert_eq!(e.bad, ["HTTPS_PROXY"]);
+        for (v, port) in [("socks5://a:p%40@x", 1080), ("socks5h://a:p%40@x:80", 80)] {
+            let p = parse_proxy(v).unwrap();
+            assert_eq!(p.origin, origin(false, &format!("x:{port}")));
+            assert_eq!(p.socks, Some(Some(("a".into(), "p@".into()))));
+        }
+        assert_eq!(parse_proxy("socks5://[::1]").unwrap().origin.port, 1080);
+    }
+
+    #[tokio::test]
+    async fn a_socks_proxy() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            let mut got = Vec::new();
+            for (n, reply) in [
+                (3, &b"\x05\x02"[..]),
+                (5, b"\x01\x00"),
+                (17, b"\x05\x00\x00\x03\x02ab\x00\x50"),
+            ] {
+                let mut b = vec![0; n];
+                c.read_exact(&mut b).await.unwrap();
+                got.extend(b);
+                c.write_all(reply).await.unwrap();
+            }
+            let mut b = [0; 1024];
+            let n = c.read(&mut b).await.unwrap();
+            c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            (got, String::from_utf8_lossy(&b[..n]).into_owned())
+        });
+        let client = Client::default();
+        let p = parse_proxy(&format!("socks5://u:p@{at}")).unwrap();
+        let mut c = client
+            .connect(&origin(false, "s3.example"), Some(&p))
+            .await
+            .unwrap();
+        let req = Request::get("/k").body(Full::new(Bytes::new())).unwrap();
+        let resp = c.send_request(req).await.unwrap();
+        assert_eq!(read_body(resp, 10).await.unwrap(), b"ok");
+        let (got, http) = server.await.unwrap();
+        assert_eq!(
+            got,
+            b"\x05\x01\x02\x01\x01u\x01p\x05\x01\x00\x03\x0as3.example\x00\x50"
+        );
+        assert!(http.starts_with("GET /k HTTP/1.1\r\n"), "{http}");
     }
 
     #[test]

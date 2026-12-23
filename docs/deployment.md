@@ -335,7 +335,7 @@ Kubernetes 예: livenessProbe → `/healthz`, readinessProbe → `/readyz`. Prom
 - 환경변수는 `${NAME}`과 `${NAME:-기본값}`만 치환합니다. 오래된 Go 버전에서 되던 `$NAME`은 글자 그대로 남습니다. 설정되지 않은 `${NAME}`은 빈 값이 아니라 오류입니다.
 - 모르는 키는 시작 로그와 `validate-config`에 경고로 나옵니다. 시작은 막지 않습니다.
 - `analyzer:` 절(게이트웨이 안에서 분석기를 돌리던 `-tags malengine` 빌드)은 없어졌습니다. 읽기는 하지만 무시하고, `enabled: true`이면 경고합니다. 별도 워커(`analyzer/`)를 쓰세요. 외부 워커는 Redis가 필요하므로 `queue.type: memory`로 쓰던 곳은 `redis`로 바꿔야 합니다.
-- `database.dsn`에서 `service=`(서비스 파일)와 암호가 걸린 `sslkey`는 지원하지 않습니다.
+- `database.dsn`의 `require_auth`는 TLS를 쓸 때만 됩니다. `sslmode=disable`과 함께 쓰면 시작할 때 오류입니다.
 - `GOMEMLIMIT`, `GOGC`, `GOMAXPROCS` 같은 Go 런타임 환경변수는 효과가 없습니다.
 
 | 기본값이 다르거나 새로 생긴 설정 | Go | 지금 |
@@ -361,7 +361,7 @@ Kubernetes 예: livenessProbe → `/healthz`, readinessProbe → `/readyz`. Prom
 - `dkim-keygen -bits`는 2048, 3072, 4096, 8192만 받습니다.
 
 **로그와 메트릭**
-- 로그 형식(JSON 한 줄, `time`·`level`·`msg`)과 메시지·필드 이름은 그대로입니다. 오류 원문(`err`)은 라이브러리가 달라 문구가 다르므로, `err`의 내용으로 거는 경보는 확인이 필요합니다.
+- 로그 형식(JSON 한 줄, `time`·`level`·`msg`)은 그대로이고, 메시지와 필드 이름도 대부분 같습니다. 오류를 알리는 몇몇 메시지는 문구가 다릅니다(예: `postgres not ready, retrying` → `dependency not ready, retrying`과 `name: postgres`). 오류 원문(`err`)은 라이브러리가 달라 문구가 다르므로, `err`의 내용으로 거는 경보는 확인이 필요합니다.
 - `secmail_*` 메트릭은 이름·레이블이 같고, `deploy/`의 경보 규칙과 대시보드를 그대로 씁니다. `go_*`(고루틴, GC, 힙)와 `process_network_*` 메트릭은 없습니다. 메모리는 `process_resident_memory_bytes`를 보세요.
 
 **링크**
