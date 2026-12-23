@@ -927,4 +927,29 @@ mod tests {
         assert_eq!(Components::parse(" portal ,worker,typo"), some);
         assert_eq!(Components::parse(""), Components::default());
     }
+
+    /// 0 lifts the SMTP limits, as in Go.
+    #[test]
+    fn zero_is_no_limit() {
+        let mut cfg = Config::default();
+        let budget = secmail::gateway::ByteBudget::new(1);
+        assert_eq!(limits(&cfg, &budget).max_connections, 1024);
+        let s = &mut cfg.smtp;
+        (s.max_connections, s.max_connections_per_ip) = (0, 0);
+        (s.max_recipients, s.max_line_length) = (0, 0);
+        (s.read_timeout, s.session_timeout) = (Duration::ZERO, Duration::ZERO);
+        let l = limits(&cfg, &budget);
+        for n in [
+            l.max_connections,
+            l.max_connections_per_ip,
+            l.max_recipients,
+            l.max_line_length,
+        ] {
+            assert!(n > 1 << 40);
+        }
+        let year = Duration::from_secs(365 * 86400);
+        assert!(l.read_timeout > year && l.session_timeout > year);
+        // (Big enough for no arithmetic to overflow: a backend can be made.)
+        let _ = tokio::sync::Semaphore::new(l.max_connections);
+    }
 }

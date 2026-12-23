@@ -216,7 +216,7 @@ fn check(name: &str, dir: &Dir, storage: &str, exists: &dyn Fn(&str) -> bool) {
     let text = format!(
         "smtp: {{listen: '127.0.0.1:{smtp}', hostname: gw.test, accepted_domains: [corp.test]}}\n\
          upstream: {{addr: '{sink}'}}\n\
-         portal: {{listen: '127.0.0.1:{portal}', public_base_url: 'http://portal.test', link_ttl: {long}, \
+         portal: {{listen: '127.0.0.1:{portal}', public_base_url: 'http://portal.test', rate_limit_rps: 0, link_ttl: {long}, \
          auth: {{mode: otp, session_secret: '{}', session_ttl: {long}, otp_from: otp@corp.test}}}}\n\
          internal_api: {{listen: '127.0.0.1:{api}', token: {TOKEN}, admin_token: {ADMIN}, \
          advertise_url: 'http://127.0.0.1:{api}'}}\n\

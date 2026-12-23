@@ -180,7 +180,7 @@ fn mail_to_analyzer_to_download() {
     let text = format!(
         "smtp: {{listen: '127.0.0.1:{smtp}', hostname: gw.test, accepted_domains: [corp.test]}}\n\
          upstream: {{addr: '{next}'}}\n\
-         portal: {{listen: ':{portal}', public_base_url: 'http://portal.test'}}\n\
+         portal: {{listen: ':{portal}', public_base_url: 'http://portal.test', rate_limit_rps: 0}}\n\
          internal_api: {{listen: '127.0.0.1:{api}', token: {TOKEN}, advertise_url: 'http://127.0.0.1:{api}'}}\n\
          storage: {{type: fs, fs: {{dir: '{}'}}, encryption_key: '{}'}}\n\
          database: {{type: postgres, dsn: \"{pg} search_path={schema}\"}}\n\

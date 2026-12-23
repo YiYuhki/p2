@@ -1261,7 +1261,6 @@ impl Config {
                 "smtp.max_connections_per_ip",
                 self.smtp.max_connections_per_ip,
             ),
-            ("smtp.max_concurrent_data", self.smtp.max_concurrent_data),
         ] {
             if v < 0 {
                 errs.push(format!("{key} must not be negative"));
@@ -1588,6 +1587,16 @@ mod tests {
             restart_needed(&old, &new),
             ["dlp.min_counts", "smtp.listen", "smtp.read_timeout"]
         );
+    }
+
+    /// Every name in the time zone data of Go 1.26 (`testdata/go-zones.txt`).
+    #[test]
+    fn every_zone_go_knows() {
+        let names = include_str!("../testdata/go-zones.txt");
+        assert_eq!(names.lines().count(), 598);
+        for n in names.lines() {
+            assert!(parse_timezone(n).is_ok(), "{n}");
+        }
     }
 
     #[test]
