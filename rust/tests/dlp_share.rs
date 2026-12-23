@@ -34,7 +34,7 @@ fn zipped(name: &str, size: usize) -> Vec<u8> {
             .wrapping_add(1442695040888963407);
         let word = format!("{:x} ", n >> 54);
         b.extend_from_slice(word.repeat(1 + (n >> 58) as usize).as_bytes());
-        if b.len() % 7 == 0 {
+        if b.len().is_multiple_of(7) {
             b.push(b'\n');
         }
     }

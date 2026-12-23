@@ -35,11 +35,8 @@ fn mail(name: &str, file: &[u8]) -> Vec<u8> {
 
 fuzz_target!(
     init: {
-        // A scanner that parses in child processes starts this program again:
-        // that must not become another fuzzer.
-        if std::env::var_os("SECMAIL_DLP_CHILD").is_some() {
-            std::process::exit(1);
-        }
+        // The scanner starts this program again for its parsers.
+        secmail::dlp::run_child();
     },
     |data: &[u8]| {
         let Some((&kind, file)) = data.split_first() else {

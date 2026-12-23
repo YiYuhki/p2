@@ -27,7 +27,7 @@ fn glyph(name: &[u8]) -> Option<char> {
 
 /// `s` as UTF-16BE; an odd byte is an error.
 fn utf16(s: &[u8]) -> Res<String> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err(Fail::Bad("odd UTF-16"));
     }
     let u: Vec<u16> = (s.chunks_exact(2))
@@ -49,12 +49,15 @@ enum Encoder<'d> {
     Map(Plain<'d>),
 }
 
+/// The bytes of a character code, or those it stands for.
+type Code = Rc<[u8]>;
+
 /// A character map as the library reads it.
 #[derive(Default)]
 struct Plain<'d> {
-    spaces: [Vec<(Rc<[u8]>, Rc<[u8]>)>; 4],
-    chars: Vec<(Rc<[u8]>, Rc<[u8]>)>,
-    ranges: Vec<(Rc<[u8]>, Rc<[u8]>, Value<'d>)>,
+    spaces: [Vec<(Code, Code)>; 4],
+    chars: Vec<(Code, Code)>,
+    ranges: Vec<(Code, Code, Value<'d>)>,
 }
 
 impl<'d> Plain<'d> {
@@ -571,7 +574,7 @@ impl<'d> Font<'d> {
         match self.legacy {
             Some(Legacy::Utf16) => {
                 let mut s = utf16(&raw[..raw.len() & !1])?;
-                if raw.len() % 2 != 0 {
+                if !raw.len().is_multiple_of(2) {
                     s.push('\u{FFFD}');
                 }
                 return Ok(s.into_bytes());

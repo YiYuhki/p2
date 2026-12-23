@@ -129,10 +129,8 @@ impl<'a> Tiff<'a> {
                     let c = |i: usize| v[i] as u16;
                     t.palette = (0..n).map(|i| [c(i), c(i + n), c(i + 2 * n)]).collect();
                 }
-                SAMPLE_FORMAT => {
-                    if numbers(b, big, e, SMALL)?.iter().any(|&n| n != 1) {
-                        return None;
-                    }
+                SAMPLE_FORMAT if numbers(b, big, e, SMALL)?.iter().any(|&n| n != 1) => {
+                    return None;
                 }
                 _ => {}
             }

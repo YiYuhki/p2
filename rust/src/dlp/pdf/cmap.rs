@@ -225,7 +225,7 @@ impl CMap {
     }
 
     /// Applies an operator to its operands; false for others.
-    fn define(&mut self, op: &[u8], args: &mut Vec<Arg>) -> bool {
+    fn define(&mut self, op: &[u8], args: &mut [Arg]) -> bool {
         match op {
             b"endcodespacerange" => {
                 for a in args.chunks_exact(2) {

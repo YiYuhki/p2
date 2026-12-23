@@ -545,7 +545,7 @@ pub(crate) fn hides_parts(raw: &[u8], body: &[u8]) -> bool {
 /// differs on whether the backslash is part of it.
 pub(crate) fn boundary_has_quoted_pair(raw: &[u8]) -> bool {
     unfoldings(raw).iter().any(|v| {
-        occurrences(v, "boundary", MAX_OCCURRENCES).map_or(true, |o| {
+        occurrences(v, "boundary", MAX_OCCURRENCES).is_none_or(|o| {
             o.iter().any(|o| {
                 let v = skip_cfws(o.val);
                 v.first() == Some(&b'"') && quoted(v).1.contains(&b'\\')

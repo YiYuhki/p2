@@ -236,7 +236,7 @@ fn webp(b: &[u8]) -> Option<(usize, usize)> {
                         | usize::from(h[i + 2]) << 16)
                 };
                 let (w, h) = (side(4), side(7));
-                return Some((w, h)).filter(|_| w * h <= 0x7fff_ffff);
+                return (w * h <= 0x7fff_ffff).then_some((w, h));
             }
             b"ALPH" => return None,
             _ => {}

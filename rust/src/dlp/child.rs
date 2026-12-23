@@ -586,9 +586,9 @@ fn read_frame(r: &mut dyn Read, want: u8) -> std::io::Result<Vec<u8>> {
 }
 
 /// Writes frames; the parent being gone ends the process.
-struct Sender(BufWriter<std::io::Stdout>);
+struct Sender<W: Write>(BufWriter<W>);
 
-impl Sender {
+impl<W: Write> Sender<W> {
     fn send(&mut self, kind: u8, parts: &[&[u8]]) {
         let len: usize = parts.iter().map(|p| p.len()).sum();
         let mut write = || {
@@ -609,7 +609,7 @@ impl Sender {
     }
 }
 
-impl pdf::Output for Sender {
+impl<W: Write> pdf::Output for Sender<W> {
     fn text(&mut self, joined: bool, text: &str) {
         let kind = if joined { frame::JOINED } else { frame::TEXT };
         self.send(kind, &[text.as_bytes()]);
@@ -667,7 +667,7 @@ fn serve() {
 }
 
 /// Reads one file.
-fn answer(req: &Request, data: &[u8], w: &mut Sender) -> Answer {
+fn answer<W: Write>(req: &Request, data: &[u8], w: &mut Sender<W>) -> Answer {
     let mut m = pdf::Meter {
         budget: req.budget,
         start: req.start,
@@ -705,12 +705,39 @@ fn answer(req: &Request, data: &[u8], w: &mut Sender) -> Answer {
     }
 }
 
+/// Reads a PDF, a compound file or a picture as a child does, but in this
+/// process: a fuzzer does not see into others.
+#[doc(hidden)]
+pub fn parse_here(data: &[u8]) {
+    let kind = if data.starts_with(b"%PDF") {
+        Kind::Pdf
+    } else if data.starts_with(ole::MAGIC) {
+        Kind::Ole
+    } else {
+        Kind::Picture
+    };
+    let req = Request {
+        kind,
+        budget: 16 << 20,
+        start: 16 << 20,
+        size: data.len() as i64,
+        ocr: true,
+        max_decoded: 20,
+        image_budget: 16 << 20,
+        max_pixels: 4 << 20,
+        max_stream: 16 << 20,
+        ..Default::default()
+    };
+    let mut w = Sender(BufWriter::new(std::io::sink()));
+    answer(&req, data, &mut w);
+}
+
 /// Sends the streams of a compound file.
-fn read_ole(
+fn read_ole<W: Write>(
     req: &Request,
     data: &[u8],
     m: &mut pdf::Meter,
-    w: &mut Sender,
+    w: &mut Sender<W>,
 ) -> Result<(), ole::Damaged> {
     let o = ole::Ole::open(data)?;
     for f in o.streams()? {

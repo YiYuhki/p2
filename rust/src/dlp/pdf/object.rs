@@ -1466,13 +1466,13 @@ impl<R: Read> Read for Ascii85<R> {
 
 // ---- PostScript ----
 
+/// Gets the stack and the name of the operator.
+type Operator<'o, 'd> = &'o mut dyn FnMut(&mut Vec<Value<'d>>, &[u8]) -> Res<()>;
+
 /// Reads a content stream or character map (a stream, or an array of them) as
 /// a PostScript program of a very limited kind: operands go on a stack, and
 /// `op` is called for each operator but those for dictionaries.
-pub(super) fn interpret<'d>(
-    strm: &Value<'d>,
-    op: &mut dyn FnMut(&mut Vec<Value<'d>>, &[u8]) -> Res<()>,
-) -> Res<()> {
+pub(super) fn interpret<'d>(strm: &Value<'d>, op: Operator<'_, 'd>) -> Res<()> {
     let r: Box<dyn Read + 'd> = if strm.kind() == Kind::Array {
         let mut parts = Vec::with_capacity(strm.len());
         for i in 0..strm.len() {

@@ -146,6 +146,7 @@ crate and lockfile of its own. CI runs them every night.
 |--------|-------|
 | `mail` | a message: parsed, written back, attachments taken out, banner added |
 | `attachment` | an attachment of outgoing mail; the first byte picks the format |
+| `parsers` | a PDF, an OLE file (hwp, doc, xls) or a picture |
 | `scan_text` | text for the detectors; findings must be masked |
 | `content_disposition` | the name of a download |
 

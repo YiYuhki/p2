@@ -2,7 +2,7 @@
 name = "secmail"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.89"
 description = "Secure mail gateway: DLP, inbound authentication, quarantine portal"
 license = "MIT"
 

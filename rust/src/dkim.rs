@@ -803,7 +803,7 @@ pub(crate) async fn lookup_key<R: Resolver + ?Sized>(
     // Tag lists of the record (colon-separated): the hash algorithms the key
     // may be used with, and the services it is for.
     let allows = |t: &str, any: &[&str]| {
-        tag(&tags, t).map_or(true, |v| strip_fws(v).split(':').any(|x| any.contains(&x)))
+        tag(&tags, t).is_none_or(|v| strip_fws(v).split(':').any(|x| any.contains(&x)))
     };
     if !allows("h", &["sha256"]) || !allows("s", &["email", "*"]) {
         return Err(Fail::Perm);
@@ -1322,7 +1322,7 @@ mod r2_tests {
         }
         fields.push_str("From: a@attacker.net\r\n");
         let mut h = vec!["from"];
-        h.extend(std::iter::repeat("x").take(63));
+        h.extend(std::iter::repeat_n("x", 63));
         let one = sign(&k, &h, &fields, "hi\r\n");
         let t = std::time::Instant::now();
         let res = verify(one.as_bytes(), &r).await;

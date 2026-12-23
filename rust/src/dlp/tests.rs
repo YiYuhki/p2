@@ -73,10 +73,12 @@ fn gray(w: usize, h: usize, shade: u8) -> Vec<u8> {
 }
 
 fn with_ocr(command: String) -> Options {
-    let mut o = Options::default();
-    o.ocr = OcrOptions {
-        enabled: true,
-        command,
+    let mut o = Options {
+        ocr: OcrOptions {
+            enabled: true,
+            command,
+            ..Default::default()
+        },
         ..Default::default()
     };
     o.ocr.convert.heif_command = "none".into();

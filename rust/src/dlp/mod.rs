@@ -37,7 +37,7 @@ mod untar;
 use std::path::Path;
 use std::time::Duration;
 
-pub use child::ParserLimits;
+pub use child::{parse_here, ParserLimits};
 pub use convert::ConverterOptions;
 pub use detectors::{Detector, Severity};
 pub use ocr::OcrOptions;

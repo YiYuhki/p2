@@ -259,8 +259,7 @@ impl Store for Memory {
             |a| {
                 a.status == Status::Pending
                     && (a.attempts == 0
-                        || (a.queued_at < older_than
-                            && a.picked_at.map_or(true, |p| p < older_than))
+                        || (a.queued_at < older_than && a.picked_at.is_none_or(|p| p < older_than))
                         || a.picked_count > max_picks)
             },
             |a| a.queued_at,
@@ -401,8 +400,7 @@ impl Store for Memory {
         let mut g = self.inner.lock().unwrap();
         let (mut reopened, mut flagged) = (Vec::new(), Vec::new());
         for h in g.holds.values_mut() {
-            if h.status != HoldStatus::Released
-                || h.decided_at.map_or(true, |t| t >= decided_before)
+            if h.status != HoldStatus::Released || h.decided_at.is_none_or(|t| t >= decided_before)
             {
                 continue;
             }

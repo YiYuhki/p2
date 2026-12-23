@@ -175,7 +175,7 @@ fn pax_records(b: &[u8]) -> Res<Records> {
         // Version 0.0 of sparse files repeats these two.
         match k.as_str() {
             "GNU.sparse.offset" | "GNU.sparse.numbytes" => {
-                if (map.len() % 2 == 0) != (k == "GNU.sparse.offset") || v.contains(',') {
+                if map.len().is_multiple_of(2) != (k == "GNU.sparse.offset") || v.contains(',') {
                     return Err(Damaged);
                 }
                 map.push(v);

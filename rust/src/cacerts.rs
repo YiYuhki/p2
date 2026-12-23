@@ -105,7 +105,7 @@ impl ServerCertVerifier for Verifier {
     ) -> Result<ServerCertVerified, rustls::Error> {
         if self.trusted.iter().any(|t| t == cert) {
             let end = crate::tls::cert_not_after(cert).map(|t| t.timestamp());
-            if end.map_or(true, |t| t < now.as_secs() as i64) {
+            if end.is_none_or(|t| t < now.as_secs() as i64) {
                 return Err(CertificateError::Expired.into());
             }
             self.is_for(cert, name)?;

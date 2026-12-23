@@ -66,7 +66,7 @@ pub(super) fn is_heif(b: &[u8]) -> bool {
 
 /// w * h > most, also where the product overflows.
 pub(super) fn too_many_pixels(w: usize, h: usize, most: usize) -> bool {
-    w.checked_mul(h).map_or(true, |n| n > most)
+    w.checked_mul(h).is_none_or(|n| n > most)
 }
 
 /// The picture has too many pixels.

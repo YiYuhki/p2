@@ -241,7 +241,7 @@ mod tests {
         let sub = d.path().join("closed/in");
         std::fs::create_dir_all(&sub).unwrap();
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(sub.parent().unwrap(), std::fs::Permissions::from_mode(0))
+        std::fs::set_permissions(sub.parent().unwrap(), std::fs::Permissions::from_mode(0o0))
             .unwrap();
         let path = d.path().to_path_buf();
         drop(d);

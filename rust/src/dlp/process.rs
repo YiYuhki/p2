@@ -68,7 +68,7 @@ fn become_tool(mut args: impl Iterator<Item = std::ffi::OsString>) -> ! {
     let what = [Resource::As, Resource::Cpu, Resource::Fsize, Resource::Core];
     for r in what {
         let n = args.next().and_then(|a| a.to_str()?.parse().ok());
-        if n.map_or(true, |n| limit(r, n, n).is_err()) {
+        if n.is_none_or(|n| limit(r, n, n).is_err()) {
             eprintln!("cannot limit {r:?}");
             std::process::exit(126);
         }

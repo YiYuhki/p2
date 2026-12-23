@@ -761,7 +761,7 @@ fn beside_short_bank_name(text: &str, start: usize, end: usize) -> bool {
     let starts_next_row = gap
         .iter()
         .rposition(|&c| c == b'\n')
-        .is_some_and(|nl| cell.map_or(true, |c| c < nl));
+        .is_some_and(|nl| cell.is_none_or(|c| c < nl));
     if gap.is_empty() || starts_next_row {
         return false;
     }
@@ -772,6 +772,6 @@ fn beside_short_bank_name(text: &str, start: usize, end: usize) -> bool {
             let q = skip(r.as_bytes(), 0, b" ", MAX_BANK_GAP);
             r.as_bytes()
                 .get(q)
-                .map_or(true, |c| b"\t\x1f\r\n,|)\"'/;".contains(c))
+                .is_none_or(|c| b"\t\x1f\r\n,|)\"'/;".contains(c))
         })
 }

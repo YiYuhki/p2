@@ -504,7 +504,7 @@ fn holds_value(s: &str) -> bool {
                 d.re.captures_iter(s).filter_map(value).collect()
             }
         };
-        let valid = |&(a, b): &(usize, usize)| d.validate.map_or(true, |v| v(&s[a..b]));
+        let valid = |&(a, b): &(usize, usize)| d.validate.is_none_or(|v| v(&s[a..b]));
         spans.iter().any(valid)
     })
 }
@@ -816,11 +816,11 @@ impl<'d> Place<'d> {
                 ((m.0[4] - self.cell_x) * self.dx + (m.0[5] - self.cell_y) * self.dy) / along;
             if up > 0.0 && up <= ROW_HEIGHT && gap > SPACE_GAP {
                 line.sep = Sep::Cell; // back up to the row, past a wrapped cell
-            } else if self.in_row && up < 0.0 && up >= -WRAP_GAP && start.abs() < LINE_GAP {
+            } else if self.in_row && (-WRAP_GAP..0.0).contains(&up) && start.abs() < LINE_GAP {
                 line.sep = Sep::Wrap;
             }
             return line;
-        } else if gap > CELL_GAP || gap < -CELL_GAP {
+        } else if !(-CELL_GAP..=CELL_GAP).contains(&gap) {
             j.sep = Sep::Cell;
         } else if gap <= SPACE_GAP {
             // Zero to a little: the same word, or a new one after a space

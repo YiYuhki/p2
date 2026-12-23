@@ -462,7 +462,7 @@ impl Greylist {
             }
             if st
                 .full_logged
-                .map_or(true, |t| now.duration_since(t) >= FULL_LOG_EVERY)
+                .is_none_or(|t| now.duration_since(t) >= FULL_LOG_EVERY)
             {
                 st.full_logged = Some(now);
                 let total = self.full.load(Ordering::Relaxed);

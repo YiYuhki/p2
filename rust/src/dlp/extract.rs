@@ -1462,7 +1462,7 @@ impl<'a, 's> Extractor<'a, 's> {
             !deadline.expired()
         };
         let mut out = XmlOut::new(&mut emit);
-        xml_text_shared(&mut out, b, Some(shared).filter(|_| sheet), &mut expand);
+        xml_text_shared(&mut out, b, sheet.then_some(shared), &mut expand);
         out.push_str("\n");
         out.flush();
         self.budget -= expand.used;

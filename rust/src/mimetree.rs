@@ -1119,7 +1119,7 @@ impl Part {
     /// Some software may read a file name from the headers, whether or not
     /// one that means anything here.
     fn may_have_name(&self) -> bool {
-        (0..NAME_FIELDS.len()).any(|i| self.name_readings(i).map_or(true, |v| !v.names.is_empty()))
+        (0..NAME_FIELDS.len()).any(|i| self.name_readings(i).is_none_or(|v| !v.names.is_empty()))
     }
 
     /// [`paramread::name_readings`] of field `NAME_FIELDS[i]`.
@@ -3051,7 +3051,7 @@ fn any_blocked_name_in(p: &Part, blocked: &dyn Fn(&str) -> bool, msg_depth: usiz
         let raw = (decoded != p.body && p.body.contains(&b':')).then_some(&p.body);
         return [Some(&decoded), raw].into_iter().flatten().any(|b| {
             // Over the allowance: cannot be checked.
-            p.parse_inside(b).map_or(true, |inner| {
+            p.parse_inside(b).is_none_or(|inner| {
                 !find_collisions(&inner).is_empty()
                     || any_blocked_name_in(&inner, blocked, msg_depth + 1)
             })
@@ -5762,7 +5762,7 @@ mod r2_tests {
         b7.extend_from_slice(b"Content-Type: text/plain\r\n\r\nx\r\n");
         timed("100k headers", &b7);
         let mut b8 = b"Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Disposition: attachment; filename=\"".to_vec();
-        b8.extend(std::iter::repeat(b'a').take(1 << 20));
+        b8.extend(std::iter::repeat_n(b'a', 1 << 20));
         b8.extend_from_slice(b".exe\"\r\n\r\nx\r\n--B--\r\n");
         timed("1MB filename", &b8);
         let mut d = Vec::new();

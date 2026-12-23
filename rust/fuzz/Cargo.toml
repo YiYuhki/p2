@@ -30,6 +30,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "parsers"
+path = "fuzz_targets/parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "scan_text"
 path = "fuzz_targets/scan_text.rs"
 test = false

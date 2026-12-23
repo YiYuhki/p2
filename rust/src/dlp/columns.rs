@@ -126,7 +126,7 @@ impl ColumnScan {
                 // A paragraph end inside a table cell ("x\n" + CELL) does
                 // not end the row; one after a cell does.
                 self.pending_nl = false;
-                if c != SEP || self.line.last().map_or(true, |&l| l == SEP) {
+                if c != SEP || self.line.last().is_none_or(|&l| l == SEP) {
                     self.end_line();
                 }
             }
