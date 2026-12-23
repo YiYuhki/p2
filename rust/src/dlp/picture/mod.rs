@@ -239,6 +239,8 @@ fn decode_gif(b: &[u8]) -> Result<Raster, String> {
     let mut o = gif::DecodeOptions::new();
     o.set_color_output(gif::ColorOutput::Indexed);
     o.set_memory_limit(gif::MemoryLimit::Unlimited);
+    // No frame is larger than the picture, whose size was checked.
+    o.check_frame_consistency(true);
     let mut d = o.read_info(Cursor::new(b)).map_err(|e| e.to_string())?;
     let global = d.palette().ok().map(<[u8]>::to_vec);
     let frame = d.read_next_frame().map_err(|e| e.to_string())?;

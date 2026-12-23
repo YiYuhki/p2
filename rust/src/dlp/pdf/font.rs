@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use super::charsets::{MAC_ROMAN, PDF_DOC, WIN_ANSI};
 use super::cmap::CMap;
-use super::object::{interpret, Fail, Kind, Obj, Res, Value};
+use super::object::{interpret, too_large, Fail, Kind, Obj, Res, Value};
 
 /// The characters named in /Differences.
 fn glyph(name: &[u8]) -> Option<char> {
@@ -60,6 +60,15 @@ struct Plain<'d> {
     ranges: Vec<(Code, Code, Value<'d>)>,
 }
 
+/// Whether there may be so many more, which the file only declares.
+fn room<T>(v: &[T], more: i64) -> Res<()> {
+    const MOST: i64 = 1 << 22;
+    if more.saturating_add(v.len() as i64) > MOST {
+        return Err(too_large());
+    }
+    Ok(())
+}
+
 impl<'d> Plain<'d> {
     fn read(v: &Value<'d>) -> Res<Option<Plain<'d>>> {
         let mut m = Plain::default();
@@ -105,13 +114,17 @@ impl<'d> Plain<'d> {
                 }
                 // (Their count stays, to be used again.)
                 b"endbfchar" => {
-                    for _ in 0..n.ok_or(Fail::Bad("missing beginbfchar"))? {
+                    let count = n.ok_or(Fail::Bad("missing beginbfchar"))?;
+                    room(&m.chars, count)?;
+                    for _ in 0..count {
                         let (dst, code) = (string(stack), string(stack));
                         m.chars.push((code, dst));
                     }
                 }
                 b"endbfrange" => {
-                    for _ in 0..n.ok_or(Fail::Bad("missing beginbfrange"))? {
+                    let count = n.ok_or(Fail::Bad("missing beginbfrange"))?;
+                    room(&m.ranges, count)?;
+                    for _ in 0..count {
                         let dst = stack.pop().unwrap_or_else(Value::null);
                         let (hi, lo) = (string(stack), string(stack));
                         m.ranges.push((lo, hi, dst));

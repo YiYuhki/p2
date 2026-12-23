@@ -207,6 +207,10 @@ fn hostile_pictures() {
         ("too many pixels", &sized((1 << 31) - 1, 3)),
         ("a bitmap of nothing", &bmp),
         ("a TIFF of counts", tiff),
+        (
+            "a frame larger than its picture",
+            b"GIF89a\x02\0\x02\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\xff\xff\xff\xff\0\x02\x03D\x02\x05\0;",
+        ),
     ] {
         let start = Instant::now();
         assert!(run(b).is_err(), "{what}");

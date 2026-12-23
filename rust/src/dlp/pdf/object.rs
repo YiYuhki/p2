@@ -45,9 +45,27 @@ const READ_FACTOR: i64 = 64;
 const READ_FLOOR: i64 = 512 << 20;
 const READ_MIN: i64 = 4 << 10;
 
-/// A size no memory has: asking for it is an error of the file. Less than
-/// that is tried, and ends the process if there is no memory for it.
+/// A size no memory has: asking for it is an error of the file.
 const ABSURD: i64 = 1 << 42;
+/// More than any child process has: the file is given up, as it is when the
+/// memory for less than that runs out, which ends the process.
+const TOO_LARGE: i64 = 1 << 30;
+
+thread_local! {
+    /// The file needed more than [`TOO_LARGE`].
+    static NO_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Gives the file up for the memory it needs.
+pub(super) fn too_large() -> Fail {
+    NO_MEMORY.set(true);
+    Fail::Stop
+}
+
+/// Whether the memory did not suffice since the last call.
+pub(super) fn no_memory() -> bool {
+    NO_MEMORY.replace(false)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct Ptr {
@@ -545,11 +563,13 @@ impl<'d> Buffer<'d> {
 
 /// `n` as a length to allocate.
 fn length(n: i64) -> Res<usize> {
-    if (0..ABSURD).contains(&n) {
-        Ok(n as usize)
-    } else {
-        Err(Fail::Bad("absurd size"))
+    if !(0..ABSURD).contains(&n) {
+        return Err(Fail::Bad("absurd size"));
     }
+    if n > TOO_LARGE {
+        return Err(too_large());
+    }
+    Ok(n as usize)
 }
 
 /// The entry `x` of a table, which grows to hold it.

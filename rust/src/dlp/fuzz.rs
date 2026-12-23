@@ -2,7 +2,8 @@
 //! damaged files: none may panic, take long or give away more than it should.
 //! They are made from testdata/dlp with a fixed seed. `DLP_FUZZ_SECONDS=300
 //! cargo test --release dlp::fuzz` goes on with others (under `ulimit -v`,
-//! which these run well below 2 GB).
+//! which these run well below 2 GB). `DLP_FUZZ_SEED=n` repeats such a run, and
+//! keeps the file it reads, should that end the process.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
@@ -139,7 +140,12 @@ fn fuzz(what: &str, seeds: Vec<Vec<u8>>, test: impl Fn(&[u8])) {
     assert!(!seeds.is_empty(), "{what}");
     let secs = std::env::var("DLP_FUZZ_SECONDS").ok();
     let secs: Option<u64> = secs.and_then(|s| s.parse().ok());
-    let seed = secs.map_or(1, |_| rand::thread_rng().gen());
+    let again = std::env::var("DLP_FUZZ_SEED").ok();
+    let again: Option<u64> = again.and_then(|s| s.parse().ok());
+    let seed = again.unwrap_or_else(|| secs.map_or(1, |_| rand::thread_rng().gen()));
+    let file =
+        |n: u64| std::env::temp_dir().join(format!("dlp-fuzz-{}-{n}", what.replace(' ', "-")));
+    eprintln!("{what}: seed {seed}");
     let mut r = StdRng::seed_from_u64(seed);
     let start = Instant::now();
     let mut n = 0u64;
@@ -157,12 +163,14 @@ fn fuzz(what: &str, seeds: Vec<Vec<u8>>, test: impl Fn(&[u8])) {
             None => damage(&mut r, &seeds),
         };
         n += 1;
+        if again.is_some() {
+            std::fs::write(file(0), &b).unwrap();
+        }
         let at = Instant::now();
         let ok = catch_unwind(AssertUnwindSafe(|| test(&b))).is_ok();
         slowest = slowest.max(at.elapsed());
         if !ok || at.elapsed() > Duration::from_secs(4) * SLOW {
-            let file =
-                std::env::temp_dir().join(format!("dlp-fuzz-{}-{n}", what.replace(' ', "-")));
+            let file = file(n);
             let _ = std::fs::write(&file, &b);
             panic!("{what}: ok {ok}, {:?}: {}", at.elapsed(), file.display());
         }
@@ -263,6 +271,7 @@ fn pdf_character_maps() {
         "1 begincodespacerange <0000> <ffff> endcodespacerange 1 beginbfrange <00> <ffff> [] endbfrange",
         "<< [ % x\n<4",
         "-1 beginbfchar endbfchar",
+        "99999990 beginbfchar endbfchar endbfchar endbfrange",
     ];
     let seeds = seeds.iter().map(|s| s.as_bytes().to_vec()).collect();
     let fonts = [

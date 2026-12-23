@@ -102,6 +102,7 @@ const LOOP: &str = "PDF 구조 반복 해석 한도 초과 (순환 참조 의심
 /// Reads the text of every page, then the pictures. A file that cannot be read
 /// (a password, an unusual structure) is handed to poppler as a whole.
 pub(super) fn read(data: &[u8], m: &mut Meter, out: &mut dyn Output) {
+    object::no_memory();
     let res = Doc::open(data).map_err(|e| {
         // (An allowance that ran out while opening is reported below.)
         let encrypted = || data.windows(8).any(|w| w == b"/Encrypt");
@@ -112,6 +113,9 @@ pub(super) fn read(data: &[u8], m: &mut Meter, out: &mut dyn Output) {
         }
     });
     let res = res.and_then(|doc| text::read(&doc, m, out).map_err(|e| (e, "PDF 텍스트 추출 실패")));
+    if object::no_memory() {
+        return m.limit("분석 프로세스 메모리 한도 초과 (검사 불가)");
+    }
     let failed = match res {
         Ok(()) | Err((Fail::Stop, _)) => None,
         Err((Fail::Loop, _)) => {
