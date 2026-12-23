@@ -1149,6 +1149,12 @@ impl Scanner {
             .sum();
         let mut inflate = self.opts.limits.message_budget(compressed);
         let mut images = Vec::new();
+        let cx = super::extract::Context {
+            tools: &self.tools,
+            lim: &self.opts.limits,
+            deadline: &dl,
+            mem: &mem,
+        };
         for att in &parsed.attachments {
             if !self.opts.scan_attachments || dl.expired() {
                 break;
@@ -1168,23 +1174,17 @@ impl Scanner {
                 // Armored PGP (.asc/.pgp text): encrypted, and scanned as text.
                 rep.encrypted.push(format!("{loc}: PGP 암호화 메시지"));
             }
+            let mut sink = ScanSink {
+                s: self,
+                deadline: &dl,
+                open: Vec::new(),
+                findings: &mut rep.findings,
+            };
             let binary = super::extract::is_container(&att.data)
                 || super::picture::is_picture(&att.data)
                 || super::picture::is_heif(&att.data);
             if binary {
                 // Archives, documents and pictures.
-                let mut sink = ScanSink {
-                    s: self,
-                    deadline: &dl,
-                    open: Vec::new(),
-                    findings: &mut rep.findings,
-                };
-                let cx = super::extract::Context {
-                    tools: &self.tools,
-                    lim: &self.opts.limits,
-                    deadline: &dl,
-                    mem: &mem,
-                };
                 let name = att.filename.rsplit('/').next().unwrap_or("");
                 let (x, found) =
                     super::extract::inspect(&cx, &loc, name, &att.data, &mut inflate, &mut sink);
@@ -1200,7 +1200,7 @@ impl Scanner {
             // A message's raw text is always read: messages verbatim in it
             // are skipped above.
             let text_like = crate::mimeproc::is_text_like(&att.content_type)
-                || TEXT_EXTS.contains(&ext)
+                || super::extract::looks_like_text(&lname, &att.data)
                 || rtf
                 || att.expanded;
             let data: std::borrow::Cow<[u8]> = if rtf {
@@ -1220,8 +1220,19 @@ impl Scanner {
                         || ext == "html"
                         || ext == "htm"
                         || ext == "xhtml";
+                    let (x, found) = super::extract::inspect_embedded(
+                        &cx,
+                        &loc,
+                        &att.data,
+                        &mut inflate,
+                        &mut sink,
+                    );
                     rep.findings
-                        .extend(scan(&loc, &normalize_text(&text, html)))
+                        .extend(scan(&loc, &normalize_text(&text, html)));
+                    rep.uninspectable.extend(x.problems);
+                    rep.incomplete.extend(x.incomplete);
+                    rep.encrypted.extend(x.encrypted);
+                    images.extend(found);
                 }
                 None => rep
                     .uninspectable
@@ -1340,6 +1351,22 @@ pub(crate) const TEXT_EXTS: &[&str] = &[
     "sh",
     "properties",
     "env",
+    "ps1",
+    "py",
+    "ts",
+    "go",
+    "java",
+    "kt",
+    "cs",
+    "php",
+    "rb",
+    "tf",
+    "tfvars",
+    "pem",
+    "key",
+    "crt",
+    "toml",
+    "rtf",
 ];
 
 /// Replaces RTF hex escapes (\'hh) with the bytes they stand for.

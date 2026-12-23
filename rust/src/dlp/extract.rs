@@ -217,6 +217,23 @@ pub(super) struct Context<'a> {
     pub mem: &'a Lease,
 }
 
+/// Reads the files embedded in a text attachment, whose text was read.
+pub(super) fn inspect_embedded<'a>(
+    cx: &Context<'a>,
+    loc: &str,
+    data: &[u8],
+    budget: &mut u64,
+    sink: &mut dyn TextSink,
+) -> (Extracted, Vec<Image<'a>>) {
+    let mut x = Extractor::new(cx, *budget, data.len() as u64, sink);
+    x.files_in_text(loc, data, 0);
+    *budget = x.budget;
+    (x.out, x.images)
+}
+
+/// What is embedded in a text and shorter is read as text.
+const MIN_ENCODED_FILE: usize = 16;
+
 /// The data is in a format [`inspect`] reads (not text).
 pub(super) fn is_container(d: &[u8]) -> bool {
     is_zip(d)
@@ -598,7 +615,8 @@ impl<'a, 's> Extractor<'a, 's> {
         if n < head.len() {
             return Ok(false);
         }
-        if is_container(&head)
+        if crate::mimetree::has_encoded_line(&head)
+            || is_container(&head)
             || picture::magic(&head)
             || picture::is_heif(&head)
             || super::scan::encrypted_payload(&head).is_some()
@@ -634,10 +652,12 @@ impl<'a, 's> Extractor<'a, 's> {
             // (Only looked for in the first MiB; anywhere will do.)
             armor.extend_from_slice(b);
             let pgp = super::scan::PGP_ARMOR.as_bytes();
-            if armor.windows(pgp.len()).any(|w| w == pgp) {
+            if armor.windows(pgp.len()).any(|w| w == pgp)
+                || crate::mimetree::has_encoded_line(&armor)
+            {
                 return Ok(false);
             }
-            armor.drain(..armor.len().saturating_sub(pgp.len()));
+            armor.drain(..armor.len().saturating_sub(64));
             size += n as u64;
             if last {
                 break;
@@ -836,12 +856,55 @@ impl<'a, 's> Extractor<'a, 's> {
         let html = ext == "html" || ext == "htm" || ext == "xhtml";
         match crate::mimeproc::decode_text_all(data, None) {
             crate::mimeproc::Decoded::Text(t) => self.add_as(loc, &t, html),
-            other if is_msg || TEXT_EXTS.contains(&ext) => {
+            other if is_msg || looks_like_text(name, data) => {
                 self.add_as(loc, &other.into_string(), html)
             }
             _ => return false,
         }
+        if !is_msg {
+            self.files_in_text(loc, data, depth);
+        }
         true
+    }
+
+    /// The files embedded in a text, uuencoded or as yEnc.
+    fn files_in_text(&mut self, loc: &str, data: &[u8], depth: usize) {
+        use crate::mimetree::{encoded_blocks, has_encoded_line, EncodedKind, MAX_ATTACHMENTS};
+        if !has_encoded_line(data) {
+            return;
+        }
+        let (blocks, more) = encoded_blocks(data, MAX_ATTACHMENTS);
+        for b in blocks {
+            if b.kind == EncodedKind::BinHex {
+                if b.well_formed {
+                    self.problem(loc, "BinHex로 인코딩된 파일이 포함되어 검사할 수 없음");
+                }
+                continue;
+            }
+            let n = b.data.len() as u64;
+            let taken = self.allowed(None).and_then(|a| self.charge(n, a, false));
+            if let Err(e) = taken {
+                return self.read_failed(loc, e);
+            }
+            let name = crate::mimeproc::sanitize_filename(&b.name);
+            let sub = format!("{loc} > {}", label(&name));
+            if b.data.len() < MIN_ENCODED_FILE || looks_like_text("", &b.data) {
+                let text = crate::mimeproc::decode_text_all(&b.data, None).into_string();
+                self.add_as(&sub, &text, false);
+                continue;
+            }
+            if self.too_deep(&sub, depth + 1) {
+                return;
+            }
+            if !self.file(&sub, &name, &b.data, depth + 1, true) && b.well_formed {
+                self.problem(&sub, NO_TEXT);
+            }
+        }
+        if more.is_some() {
+            let why =
+                format!("uuencode 파일이 {MAX_ATTACHMENTS}개를 초과하여 나머지를 검사할 수 없음");
+            self.limit(loc, &why);
+        }
     }
 
     /// Reads a file in a format other than text (false: it is none). A picture
@@ -1753,7 +1816,7 @@ fn is_preview(lower_name: &str) -> bool {
 }
 
 /// Mostly printable bytes and no NULs in the first 8 KiB, or a name for text.
-fn looks_like_text(name: &str, b: &[u8]) -> bool {
+pub(super) fn looks_like_text(name: &str, b: &[u8]) -> bool {
     if TEXT_EXTS.contains(&ext_of(name).as_str()) {
         return true;
     }

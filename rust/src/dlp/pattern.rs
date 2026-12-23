@@ -474,9 +474,10 @@ impl<'a> Parser<'a> {
             self.used(all, &s);
             return Ok(Some(class(inside, c.is_ascii_uppercase())));
         }
-        let (true, Some(first)) = (matches!(c, 'p' | 'P'), s.next()) else {
+        if !matches!(c, 'p' | 'P') {
             return Ok(None);
-        };
+        }
+        let first = s.next().ok_or_else(|| bad(BAD_RANGE, all))?;
         let name = if first == '{' {
             let (name, rest) = all[3..]
                 .split_once('}')
@@ -691,5 +692,74 @@ mod tests {
                 format!("error parsing regexp: {why}")
             );
         }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Go {
+        texts: Vec<String>,
+        cases: Vec<Case>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Case {
+        pattern: String,
+        #[serde(default)]
+        error: String,
+        #[serde(default)]
+        groups: usize,
+        /// For each text the ranges of the matches, and of their first group.
+        #[serde(default)]
+        matches: Vec<Vec<String>>,
+    }
+
+    /// A thousand patterns that Go's regexp compiled and matched, or refused.
+    #[test]
+    fn same_as_go() {
+        let own = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/dlp/patterns.json");
+        let file = std::env::var("DLP_PATTERNS").unwrap_or(own.into());
+        let go: Go = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        assert!(go.cases.len() > 900);
+        let mut failed = Vec::new();
+        for c in &go.cases {
+            let re = match compile(&c.pattern) {
+                Ok(re) => re,
+                Err(e) => {
+                    if e != c.error {
+                        failed.push(format!("{:?}: {e}, Go: {:?}", c.pattern, c.error));
+                    }
+                    continue;
+                }
+            };
+            if !c.error.is_empty() || re.captures_len() != c.groups + 1 {
+                failed.push(format!("{:?}: accepted, Go: {:?}", c.pattern, c.error));
+                continue;
+            }
+            for (t, want) in go.texts.iter().zip(&c.matches) {
+                let got: Vec<String> = re
+                    .captures_iter(t)
+                    .map(|m| {
+                        let whole = m.get(0).unwrap();
+                        let mut s = format!("{}-{}", whole.start(), whole.end());
+                        if c.groups > 0 {
+                            let g = m
+                                .get(1)
+                                .map_or("-1--1".into(), |g| format!("{}-{}", g.start(), g.end()));
+                            s = format!("{s} {g}");
+                        }
+                        s
+                    })
+                    .collect();
+                if &got != want {
+                    failed.push(format!(
+                        "{:?} ({}) on {t:?}: {got:?}, Go: {want:?}",
+                        c.pattern,
+                        re.as_str()
+                    ));
+                    break;
+                }
+            }
+        }
+        let shown = failed[..failed.len().min(40)].join("\n");
+        assert!(failed.is_empty(), "{} in all\n{shown}", failed.len());
     }
 }

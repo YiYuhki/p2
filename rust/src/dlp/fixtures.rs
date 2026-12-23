@@ -29,8 +29,14 @@ struct Picture {
     kind: String,
     #[serde(default)]
     size: Vec<usize>,
+    /// Of the pixels as text recognition gets them ([`picture::prepare`]),
+    /// or of the file (HEIF).
     #[serde(default)]
     sha256: String,
+    /// The tenfold mean of the pixels in 4 x 4 parts: decoders round
+    /// differently.
+    #[serde(default)]
+    grid: Vec<i32>,
     #[serde(default)]
     reason: String,
     #[serde(default)]
@@ -93,8 +99,35 @@ fn sent_as(path: &str) -> &str {
     }
 }
 
-fn dump(s: &Scanner, tools: &Tools, file: &str, data: &[u8], ocr: bool) -> Dump {
+fn hash(b: &[u8]) -> String {
     use sha2::{Digest, Sha256};
+    let d = Sha256::digest(b);
+    d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The size of a picture and of what is prepared of it, and its pixels.
+fn prepared(b: &[u8]) -> (Vec<usize>, String, Vec<i32>) {
+    let size = picture::size(b).map_or(vec![], |(w, h)| vec![w, h]);
+    let Ok(p) = picture::prepare(b, 60_000_000) else {
+        return (size, String::new(), vec![]);
+    };
+    let mut r = png::Decoder::new(std::io::Cursor::new(p))
+        .read_info()
+        .unwrap();
+    let mut pixels = vec![0; r.output_buffer_size().unwrap()];
+    r.next_frame(&mut pixels).unwrap();
+    let (w, h) = (r.info().width as usize, r.info().height as usize);
+    let (mut sum, mut n) = ([0i64; 16], [0i64; 16]);
+    for (i, p) in pixels.iter().enumerate() {
+        let k = i / w * 4 / h * 4 + i % w * 4 / w;
+        sum[k] += i64::from(*p);
+        n[k] += 1;
+    }
+    let grid = sum.iter().zip(n).map(|(s, n)| (s * 10 / n.max(1)) as i32);
+    ([size, vec![w, h]].concat(), hash(&pixels), grid.collect())
+}
+
+fn dump(s: &Scanner, tools: &Tools, file: &str, data: &[u8], ocr: bool) -> Dump {
     let name = sent_as(file);
     let mut d = Dump {
         file: file.into(),
@@ -116,27 +149,26 @@ fn dump(s: &Scanner, tools: &Tools, file: &str, data: &[u8], ocr: bool) -> Dump 
         d.texts = c.done.into_iter().map(text).collect();
         d.images = images
             .iter()
-            .map(|i| Picture {
-                location: i.location.clone(),
-                kind: match i.kind {
-                    ImageKind::Raster => "raster",
-                    ImageKind::Heif => "heif",
-                    ImageKind::Pdf { .. } => "pdf",
+            .map(|i| {
+                let (size, sha256, grid) = match i.kind {
+                    ImageKind::Raster => prepared(&i.data),
+                    ImageKind::Heif => (vec![], hash(&i.data), vec![]),
+                    ImageKind::Pdf { .. } => Default::default(),
+                };
+                Picture {
+                    size,
+                    sha256,
+                    grid,
+                    location: i.location.clone(),
+                    kind: match i.kind {
+                        ImageKind::Raster => "raster",
+                        ImageKind::Heif => "heif",
+                        ImageKind::Pdf { .. } => "pdf",
+                    }
+                    .into(),
+                    reason: i.reason.clone(),
+                    need_text: i.kind == ImageKind::Pdf { need_text: true },
                 }
-                .into(),
-                size: match (&i.kind, picture::size(&i.data)) {
-                    (ImageKind::Raster, Some((w, h))) => vec![w, h],
-                    _ => vec![],
-                },
-                sha256: match i.kind {
-                    ImageKind::Pdf { .. } => String::new(),
-                    _ => Sha256::digest(&i.data)
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect(),
-                },
-                reason: i.reason.clone(),
-                need_text: i.kind == ImageKind::Pdf { need_text: true },
             })
             .collect();
         d.problems = x.problems;
@@ -198,7 +230,14 @@ fn compare(go: &Dump, ours: &Dump) -> BTreeMap<&'static str, String> {
             .collect();
         format!("{} [{}]", v.len(), shown.join(" | "))
     };
-    if !missing.is_empty() {
+    // (The parts of a mail are called otherwise here.)
+    let all = |m: &BTreeMap<String, String>| lines(&m.values().cloned().collect::<String>());
+    if !missing.is_empty() && all(&a).is_subset(&all(&b)) {
+        out.insert(
+            "locations",
+            format!("lack {}, more {}", short(&missing), short(&more)),
+        );
+    } else if !missing.is_empty() {
         out.insert(
             "texts",
             format!("lack {}, more {}", short(&missing), short(&more)),
@@ -217,9 +256,22 @@ fn compare(go: &Dump, ours: &Dump) -> BTreeMap<&'static str, String> {
             );
         }
     };
-    let of = |v: &[String]| v.iter().cloned().collect::<BTreeSet<_>>();
+    // (Go adds a line for the whole mail when it escalates.)
+    let whole = |l: &&String| !l.starts_with("첨부 검사 한도(");
+    let of = |v: &[String]| v.iter().filter(whole).cloned().collect::<BTreeSet<_>>();
+    // (The same pixels, or nearly.)
+    let mut theirs = go.images.clone();
+    for p in &mut theirs {
+        let near = |q: &&Picture| {
+            let close = q.grid.iter().zip(&p.grid).all(|(a, b)| (a - b).abs() <= 20);
+            q.location == p.location && close
+        };
+        if let Some(q) = ours.images.iter().find(near) {
+            (p.sha256, p.grid) = (q.sha256.clone(), q.grid.clone());
+        }
+    }
     let debug = |v: &[Picture]| v.iter().map(|p| format!("{p:?}")).collect::<BTreeSet<_>>();
-    set("images", debug(&go.images), debug(&ours.images));
+    set("images", debug(&theirs), debug(&ours.images));
     set("problems", of(&go.problems), of(&ours.problems));
     set("encrypted", of(&go.encrypted), of(&ours.encrypted));
     set(
@@ -233,7 +285,17 @@ fn compare(go: &Dump, ours: &Dump) -> BTreeMap<&'static str, String> {
             .map(|f| format!("{} {} in {}", f.count, f.detector, f.location))
             .collect::<BTreeSet<_>>()
     };
-    set("findings", found(&go.findings), found(&ours.findings));
+    let count = |v: &[Found]| {
+        let mut v: Vec<_> = v.iter().map(|f| (f.detector.clone(), f.count)).collect();
+        v.sort();
+        v
+    };
+    let what = if count(&go.findings) == count(&ours.findings) {
+        "finding_locations"
+    } else {
+        "findings"
+    };
+    set(what, found(&go.findings), found(&ours.findings));
     if go.escalated != ours.escalated {
         out.insert("escalated", format!("{}", ours.escalated));
     }
