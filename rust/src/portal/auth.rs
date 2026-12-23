@@ -123,9 +123,11 @@ pub(crate) fn current_user(st: &Portal, r: &Req) -> String {
         // The identity header is only meaningful when set by the trusted
         // authenticating proxy; from any other peer it is client-controlled.
         AuthMode::Header if r.peer_trusted => {
-            let u = r
-                .headers
-                .get(o.trusted_header.as_str())
+            // Two of them: a proxy added its own to the client's.
+            let mut all = r.headers.get_all(o.trusted_header.as_str()).iter();
+            let u = all
+                .next()
+                .filter(|_| all.next().is_none())
                 .and_then(|v| v.to_str().ok())
                 .map(normalize_email)
                 .unwrap_or_default();

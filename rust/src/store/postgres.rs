@@ -15,6 +15,8 @@ use chrono::{DateTime, Utc};
 use deadpool_postgres::{Client, Manager, ManagerConfig, Pool, RecyclingMethod};
 use serde_json::Value as Json;
 use std::time::Duration;
+
+use crate::httpclient::chain;
 use tokio::time::timeout;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::Row;
@@ -507,7 +509,7 @@ async fn apply_migrations(client: &mut deadpool_postgres::Client) -> Result<()> 
         let tx = client.transaction().await.map_err(other)?;
         tx.batch_execute(sql)
             .await
-            .map_err(|e| StoreError::Other(format!("migration {name}: {e}")))?;
+            .map_err(|e| StoreError::Other(format!("migration {name}: {}", chain(&e))))?;
         tx.execute("INSERT INTO schema_migrations(name) VALUES ($1)", &[name])
             .await
             .map_err(other)?;
@@ -531,7 +533,7 @@ fn write_err(e: tokio_postgres::Error) -> StoreError {
     let io = std::error::Error::source(&e).is_some_and(|s| s.is::<std::io::Error>());
     // Class 57P: the server ended the session, perhaps after applying it.
     if e.is_closed() || io || e.code().is_some_and(|c| c.code().starts_with("57P")) {
-        StoreError::Unknown(e.to_string())
+        StoreError::Unknown(chain(&e))
     } else {
         other(e)
     }
@@ -545,8 +547,9 @@ fn read_err(e: StoreError) -> StoreError {
     }
 }
 
-fn other(e: impl std::fmt::Display) -> StoreError {
-    StoreError::Other(e.to_string())
+/// (The message of the server is only in the causes.)
+fn other(e: impl std::error::Error) -> StoreError {
+    StoreError::Other(chain(&e))
 }
 
 fn valid_uuid(id: &str) -> bool {

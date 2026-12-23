@@ -162,10 +162,13 @@ fn parse_with(dsn: &str, env: impl Fn(&str) -> Option<String>) -> Result<Dsn, St
             .transpose()?,
     };
     let guarded = client.auth.is_some();
-    let tls = tls_config(&mode, root.as_deref(), client)?;
+    let mut tls = tls_config(&mode, root.as_deref(), client)?;
+    if host.split(',').all(|h| h.starts_with('/')) {
+        tls = None; // as libpq: not on a Unix socket
+    }
     if guarded && tls.is_none() {
         // (What the server asks for is only watched inside TLS.)
-        return Err("require_auth needs TLS: sslmode must not be disable".into());
+        return Err("require_auth needs TLS (not sslmode=disable or a Unix socket)".into());
     }
     let count = |k: &str, v: Option<String>| match v {
         None => Ok(None),
@@ -232,7 +235,8 @@ fn parse_with(dsn: &str, env: impl Fn(&str) -> Option<String>) -> Result<Dsn, St
         .join(" ")
         .parse()
         .map_err(|e: tokio_postgres::Error| e.to_string())?;
-    let plain_fallback = matches!(mode.as_str(), "prefer" | "allow")
+    let plain_fallback = tls.is_some()
+        && matches!(mode.as_str(), "prefer" | "allow")
         && root.as_deref() != Some("system")
         && !guarded;
     config.ssl_mode(match (&tls, plain_fallback) {
@@ -628,7 +632,10 @@ impl deadpool_postgres::Connect for Opener {
 
 async fn run(conn: impl Future<Output = Result<(), tokio_postgres::Error>>) {
     if let Err(e) = conn.await {
-        tracing::warn!(err = %e, "postgres: connection failed");
+        tracing::warn!(
+            err = crate::httpclient::chain(&e),
+            "postgres: connection failed"
+        );
     }
 }
 

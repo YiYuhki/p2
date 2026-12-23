@@ -280,6 +280,8 @@ pub async fn serve_with(
                     }
                 }
             };
+        // (A small answer on a kept connection would wait for an ACK.)
+        let _ = sock.set_nodelay(true);
         let app = router.clone();
         let tls = tls.clone();
         let stop = stop.clone();

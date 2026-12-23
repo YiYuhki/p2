@@ -46,10 +46,9 @@ fn read_as_pgx_reads_them() {
         assert_eq!(c["connect_timeout"], secs, "{dsn}");
 
         let tls = c["tls"].as_str().unwrap();
-        let unix = hosts[0].starts_with('/');
-        assert_eq!(d.tls.is_none(), tls == "none" && !unix, "{dsn}");
+        assert_eq!(d.tls.is_none(), tls == "none", "{dsn}");
         let fallback = c["plain_fallback"] == true || tls == "plain-first";
-        assert_eq!(d.plain_fallback && !unix, fallback, "{dsn}");
+        assert_eq!(d.plain_fallback, fallback, "{dsn}");
 
         for (name, v) in c["params"].as_object().unwrap() {
             let v = v.as_str().unwrap();
@@ -366,7 +365,7 @@ async fn channel_binding_and_require_auth() {
         };
         deadpool_postgres::Connect::connect(&opener, &p.config)
             .await
-            .map_err(|e| format!("{e:?}"))
+            .map_err(|e| crate::httpclient::chain(&e))
     };
     let Ok((c, _)) = connect("sslmode=require").await else {
         return; // (a server without TLS)
@@ -387,6 +386,11 @@ async fn channel_binding_and_require_auth() {
         ("sslmode=disable channel_binding=require", false),
     ] {
         let r = connect(params).await;
+        if params.contains("require_auth=md5") {
+            // The log says why.
+            let e = r.as_ref().err().unwrap();
+            assert!(e.contains("the server asked for"), "{e}");
+        }
         assert_eq!(r.is_ok(), ok, "{params}: {:?}", r.err());
         if let Ok((c, _)) = r {
             c.query_one("SELECT 1", &[]).await.unwrap();

@@ -537,12 +537,16 @@ pub(crate) fn check_connect_reply(head: &[u8]) -> Result<(), String> {
     }
 }
 
-/// An error with its causes.
-fn chain(e: &dyn std::error::Error) -> String {
+/// An error with its causes (the text of one may name the next already).
+pub(crate) fn chain(e: &dyn std::error::Error) -> String {
     let mut out = e.to_string();
     let mut next = e.source();
     while let Some(e) = next {
-        out.push_str(&format!(": {e}"));
+        let text = e.to_string();
+        if !out.ends_with(&text) {
+            out.push_str(": ");
+            out.push_str(&text);
+        }
         next = e.source();
     }
     out

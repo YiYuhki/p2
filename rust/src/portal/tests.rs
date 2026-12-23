@@ -729,6 +729,12 @@ async fn header_mode() {
     assert_eq!(get("<Bob@Example.com>").await, 200);
     assert_eq!(get("carol@example.com").await, 403);
     assert_eq!(get("not-an-address").await, 401);
+    // The client's next to the proxy's: whose is not known.
+    let two = [
+        ("X-Auth-Request-Email", "bob@example.com"),
+        ("X-Auth-Request-Email", "carol@example.com"),
+    ];
+    assert_eq!(send(&f.addr, "GET", &f.base, &two, None).await.code, 401);
     // OTP endpoints are disabled in header mode.
     let r = send(
         &f.addr,
