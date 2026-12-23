@@ -7,8 +7,8 @@
 #
 # run from the parent of p1/ and p2/ (…/program).
 #
-# Unlike secmail's core image this one links libyara via cgo (CGO_ENABLED=1),
-# which is exactly why the worker is its own module.
+# Of this repository only analyzer/ is used: the gateway has an image of its own
+# (../Dockerfile). This one links libyara via cgo (CGO_ENABLED=1).
 
 FROM golang:1.26.12-bookworm AS build
 RUN apt-get update \

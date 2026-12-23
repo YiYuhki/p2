@@ -8,10 +8,9 @@
 //
 // Run several replicas to scale: they BRPOP the same shared queue.
 //
-// It is a drop-in replacement for cmd/mock-analyzer. It shares its analysis and
-// verdict-mapping logic with secmail's in-process analyzer (secmail built with
-// -tags malengine) through the scan package. Unlike the mock it needs libyara
-// at build/run time (see the Dockerfile).
+// It is a drop-in replacement for mock-analyzer (../rust/src/bin). The analysis
+// and the mapping of its result to a verdict are in the scan package. Unlike
+// the mock it needs libyara at build/run time (see the Dockerfile).
 package main
 
 import (
@@ -39,7 +38,7 @@ import (
 )
 
 // job is the unit of work published by secmail (docs/analyzer-contract.md).
-// It is declared here, not imported, so this worker is an independent module.
+// It is declared here: this worker shares only the contract with the gateway.
 type job struct {
 	Version      int    `json:"version"`
 	AttachmentID string `json:"attachment_id"`

@@ -2,13 +2,8 @@
 // attachment bytes and maps the result onto secmail's verdict contract
 // (CLEAN / MALICIOUS / ERROR, see secmail docs/analyzer-contract.md).
 //
-// It is the shared core used by BOTH deployment shapes:
-//   - the standalone Redis worker (this module's main), and
-//   - secmail's in-process analyzer (secmail built with -tags malengine).
-//
-// Only the transport differs between the two (Redis + HTTP vs. a direct
-// in-process call); the analysis and the verdict mapping live here so both
-// behave identically.
+// It knows nothing of the transport (Redis, HTTP), which is in the worker's
+// main package.
 //
 // malengine links libyara via cgo, so importing this package pulls in that
 // build dependency.
