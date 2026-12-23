@@ -238,10 +238,14 @@ fn mail_to_analyzer_to_download() {
             let link = link.split(char::is_whitespace).next().unwrap().to_string();
             let token = link.strip_prefix("/d/").expect("the link's path");
             assert_eq!(token.len(), 43, "{token}");
-            let page = || http(portal, "GET", &link, "", "");
             rest.wait_for("verdict", |_| {
-                let p = page();
-                p.contains(if clean { "/download" } else { "악성" })
+                // (The pending page has the download button too, disabled.)
+                let s = http(portal, "GET", &format!("{link}/status"), "", "");
+                s.contains(if clean {
+                    r#""CLEAN""#
+                } else {
+                    r#""MALICIOUS""#
+                })
             });
             // The button takes one to a ticket that works once.
             let origin = "Sec-Fetch-Site: same-origin\r\n";
