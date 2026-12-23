@@ -280,6 +280,8 @@ struct Extractor<'a, 's> {
     /// them were decoded.
     image_budget: i64,
     decoded: usize,
+    /// The inflate budget ran out.
+    over: bool,
     /// Problems past [`MAX_PROBLEMS`].
     unlisted: usize,
 }
@@ -422,6 +424,7 @@ impl<'a, 's> Extractor<'a, 's> {
             images: Vec::new(),
             image_budget: MAX_IMAGE_INFLATE,
             decoded: 0,
+            over: false,
             unlisted: 0,
         }
     }
@@ -437,6 +440,10 @@ impl<'a, 's> Extractor<'a, 's> {
     /// A limit or the deadline kept part of the content from being
     /// inspected (incomplete: escalated by the policy).
     fn limit(&mut self, loc: &str, why: &str) {
+        if why.starts_with("압축 해제 한도 초과") && std::mem::replace(&mut self.over, true)
+        {
+            return; // said where it first ran out
+        }
         self.problem(loc, why);
         if self.out.incomplete.len() < MAX_PROBLEMS {
             self.out.incomplete.push(format!("{loc}: {why}"));

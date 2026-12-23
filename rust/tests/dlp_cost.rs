@@ -1,8 +1,8 @@
 //! What a scan of hostile attachments takes: files that inflate each count,
-//! size and depth of the formats this build reads (ZIP, OOXML, ODF, HWPX, text,
-//! HTML, RTF, mail). Memory in use is bounded, four times the size takes about
-//! four times as long, and a scan ends with its timeout. The same as the Go
-//! internal/dlp/hostile_test.go (which also covers PDF, 7z, OLE, images, ...).
+//! size and depth of ZIP, gzip, OOXML, ODF, HWPX, text, HTML, RTF and mail
+//! (those read by other processes are in src/dlp/tests.rs). Memory in use is
+//! bounded, four times the size takes about four times as long, and a scan
+//! ends with its timeout.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -137,7 +137,7 @@ fn cases() -> Vec<Case> {
     add(
         "a.zip",
         "a bomb",
-        8 << 20,
+        9 << 20,
         true,
         Box::new(|n| zip_of(&[("a.bin".into(), vec![0; n])])),
     );
@@ -173,6 +173,16 @@ fn cases() -> Vec<Case> {
         false,
         Box::new(|n| zip_of(&[("a.txt".into(), "2026 INFO a@b 12 ".repeat(n / 17).into())])),
     );
+    let gzip = |b: &[u8]| {
+        use std::io::Write;
+        let mut w = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        w.write_all(b).unwrap();
+        w.finish().unwrap()
+    };
+    let text = move |n: usize| gzip("2026 INFO a@b 12 ".repeat(n / 17).as_bytes());
+    add("a.txt.gz", "text", 1 << 20, false, Box::new(text));
+    let zeros = move |n: usize| gzip(&vec![0; n]);
+    add("a.bin.gz", "a bomb", 9 << 20, true, Box::new(zeros));
     let docx = ("[Content_Types].xml", TYPES);
     for (what, part, n) in [
         (

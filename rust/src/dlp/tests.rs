@@ -580,3 +580,487 @@ fn tools_are_timed() {
         assert!(text.contains(&line), "{tool}: {text}");
     }
 }
+
+// ---- hostile files ----
+// (Those of ZIP, office documents, text and mail are in tests/dlp_cost.rs.)
+
+struct Hostile {
+    file: &'static str,
+    what: &'static str,
+    /// n and 4n are tried; 0: one size.
+    n: usize,
+    make: Box<dyn Fn(usize) -> Vec<u8>>,
+    /// Some of the larger one stays unread, which escalates; None where Go
+    /// and this parser get differently far.
+    escalates: Option<bool>,
+}
+
+fn deflated(b: &[u8]) -> Vec<u8> {
+    miniz(b, false)
+}
+
+fn miniz(b: &[u8], gzip: bool) -> Vec<u8> {
+    use std::io::Write;
+    if gzip {
+        let mut w = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        w.write_all(b).unwrap();
+        return w.finish().unwrap();
+    }
+    let mut w = flate2::write::DeflateEncoder::new(Vec::new(), Default::default());
+    w.write_all(b).unwrap();
+    w.finish().unwrap()
+}
+
+fn hwp(section: &[u8]) -> Vec<u8> {
+    let mut head = vec![0; 256];
+    head[..17].copy_from_slice(b"HWP Document File");
+    head[36] = 1;
+    let streams: [(&str, Option<&[u8]>); 2] = [
+        ("FileHeader", Some(&head)),
+        ("BodyText/Section0", Some(&deflated(section))),
+    ];
+    super::ole::tests::ole_file(&streams, &|_| {})
+}
+
+fn hwp_para(size: u32) -> Vec<u8> {
+    let mut b = (0x43u32 | 0xfff << 20).to_le_bytes().to_vec();
+    b.extend(size.to_le_bytes());
+    b.extend("가".encode_utf16().flat_map(u16::to_le_bytes));
+    b
+}
+
+fn tar_of(n: usize, name: &dyn Fn(usize) -> String, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut put = |name: &str, kind: u8, data: &[u8]| {
+        let mut h = [0u8; 512];
+        let short = &name.as_bytes()[..name.len().min(100)];
+        h[..short.len()].copy_from_slice(short);
+        h[124..135].copy_from_slice(format!("{:011o}", data.len()).as_bytes());
+        h[156] = kind;
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[148..156].fill(b' ');
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+        out.extend(h);
+        out.extend(data);
+        out.resize(out.len().next_multiple_of(512), 0);
+    };
+    for i in 0..n {
+        let name = name(i);
+        if name.len() > 100 {
+            put("././@LongLink", b'L', &[name.as_bytes(), b"\0"].concat());
+        }
+        put(&name, b'0', data);
+    }
+    out.resize(out.len() + 1024, 0);
+    out
+}
+
+fn hostile() -> Vec<Hostile> {
+    let mut out: Vec<Hostile> = Vec::new();
+    let mut add = |file, what, n, escalates: Option<bool>, make: Box<dyn Fn(usize) -> Vec<u8>>| {
+        out.push(Hostile {
+            file,
+            what,
+            n,
+            make,
+            escalates,
+        })
+    };
+    let (no, yes) = (Some(false), Some(true));
+    // tar, gzip, bzip2
+    add(
+        "a.tar",
+        "many entries",
+        700,
+        no,
+        Box::new(|n| tar_of(n, &|i| format!("{i}.txt"), b"x")),
+    );
+    add(
+        "a.tar",
+        "long names",
+        3,
+        no,
+        Box::new(|n| {
+            tar_of(
+                n,
+                &|i| format!("{i}{}", "n".repeat(200_000)),
+                b"\0\x01\x02\xff",
+            )
+        }),
+    );
+    add(
+        "a.tar",
+        "a size past the end",
+        0,
+        None,
+        Box::new(|_| {
+            let mut b = tar_of(1, &|_| "a.txt".into(), b"x");
+            b[124..136].copy_from_slice(b"77777777777\0");
+            b[148..156].fill(b' ');
+            let sum: u32 = b[..512].iter().map(|&b| u32::from(b)).sum();
+            b[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+            b
+        }),
+    );
+    add(
+        "a.gz",
+        "many members",
+        2000,
+        no,
+        Box::new(|n| miniz(b"a b\n", true).repeat(n)),
+    );
+    add(
+        "a.bin.gz",
+        "a bomb",
+        9 << 20,
+        yes,
+        Box::new(|n| miniz(&vec![0; n], true)),
+    );
+    add(
+        "a.zip.gz",
+        "a zip directory of nothing",
+        27_000,
+        yes,
+        Box::new(|n| {
+            let entry = [b"PK\x01\x02".as_slice(), &[0; 42]].concat();
+            miniz(&[b"PK\x03\x04".as_slice(), &entry.repeat(n)].concat(), true)
+        }),
+    );
+    // HWP, doc, xls
+    add(
+        "a.hwp",
+        "records",
+        8000,
+        no,
+        Box::new(|n| hwp(&hwp_para(2).repeat(n))),
+    );
+    add(
+        "a.hwp",
+        "a record of 4 GB",
+        0,
+        no,
+        Box::new(|_| hwp(&hwp_para(u32::MAX))),
+    );
+    add(
+        "a.hwp",
+        "a bomb",
+        0,
+        yes,
+        Box::new(|_| hwp(&vec![0; 40 << 20])),
+    );
+    add(
+        "a.doc",
+        "streams",
+        130,
+        no,
+        Box::new(|n| {
+            let names: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+            let data: &[u8] = b"abcdefgh";
+            let s: Vec<_> = names.iter().map(|n| (n.as_str(), Some(data))).collect();
+            super::ole::tests::ole_file(&s, &|_| {})
+        }),
+    );
+    add(
+        "a.doc",
+        "streams of 4 GB",
+        0,
+        None,
+        Box::new(|_| {
+            super::ole::tests::ole_file(&[("a", Some(b"abcdefgh"))], &|d| d[248..252].fill(0xff))
+        }),
+    );
+    add(
+        "a.doc",
+        "directories in each other",
+        0,
+        None,
+        Box::new(|_| {
+            const N: usize = 20_000;
+            let name = "d".repeat(30);
+            super::ole::tests::ole_file(&vec![(name.as_str(), None); N], &|d| {
+                for i in 1..N {
+                    d[128 * i + 72..][..4].fill(0xff);
+                    d[128 * i + 76..][..4].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+                }
+            })
+        }),
+    );
+    // PDF
+    const FONT: &str = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    const CID: &str =
+        "<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /ToUnicode 6 0 R \
+                       /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 >>] >>";
+    const SHOWN: &str = "BT /F1 10 Tf 50 700 Td (abc) Tj ET";
+    fn with_xref(xref: &str) -> Vec<u8> {
+        let head = format!(
+            "%PDF-1.5\n1 0 obj\n<< /Type /Catalog >>\nendobj\n{}",
+            "%\n".repeat(50)
+        );
+        format!("{head}{xref}\nstartxref\n{}\n%%EOF\n", head.len()).into_bytes()
+    }
+    fn codes(n: usize) -> String {
+        format!("BT /F1 10 Tf <{}> Tj ET", "41".repeat(n))
+    }
+    for (what, xref) in [
+        ("a cross-reference table of 400 million",
+         "xref\n400000000 1\n0000000009 00000 n \ntrailer\n<< /Size 2 /Root 1 0 R >>"),
+        ("a cross-reference stream of 4 billion",
+         "9 0 obj\n<< /Type /XRef /Size 4000000000 /W [1 4 1] /Root 1 0 R /Length 6 >>\nstream\nabcdef\nendstream\nendobj"),
+        ("cross-reference fields of 4 GB",
+         "9 0 obj\n<< /Type /XRef /Size 2 /W [1 4000000000 1] /Root 1 0 R /Length 6 >>\nstream\nabcdef\nendstream\nendobj"),
+    ] {
+        add("a.pdf", what, 0, None, Box::new(move |_| with_xref(xref)));
+    }
+    for (what, map) in [
+        ("characters declared", "9000000000 beginbfchar endbfchar"),
+        ("ranges declared", "9000000000 beginbfrange endbfrange"),
+    ] {
+        add(
+            "a.pdf",
+            what,
+            0,
+            None,
+            Box::new(move |_| pdf_page(SHOWN.as_bytes(), CID, map.as_bytes())),
+        );
+    }
+    add(
+        "a.pdf",
+        "operands",
+        1 << 20,
+        None,
+        Box::new(|n| pdf_page("1 ".repeat(n).as_bytes(), FONT, b"")),
+    );
+    add(
+        "a.pdf",
+        "one array",
+        1 << 20,
+        None,
+        Box::new(|n| pdf_page(format!("[{}", "1 ".repeat(n)).as_bytes(), FONT, b"")),
+    );
+    add(
+        "a.pdf",
+        "open strings",
+        50_000,
+        None,
+        Box::new(|n| pdf_page("(".repeat(n).as_bytes(), FONT, b"")),
+    );
+    add(
+        "a.pdf",
+        "open dictionaries",
+        50_000,
+        None,
+        Box::new(|n| pdf_page("<<".repeat(n).as_bytes(), FONT, b"")),
+    );
+    add(
+        "a.pdf",
+        "code spaces for each character",
+        3000,
+        None,
+        Box::new(|n| {
+            let spaces: String = (0..n).map(|i| format!("<f{i:07x}> <f{i:07x}> ")).collect();
+            let map = format!(
+                "begincodespacerange {spaces}endcodespacerange 1 beginbfchar <41> <0041> endbfchar"
+            );
+            pdf_page(codes(n).as_bytes(), CID, map.as_bytes())
+        }),
+    );
+    add(
+        "a.pdf",
+        "ranges for each character",
+        3000,
+        None,
+        Box::new(|n| {
+            let ranges: String = (0..n)
+                .map(|i| format!("<f{i:07x}> <f{i:07x}> <0041> "))
+                .collect();
+            let map = format!(
+                "1 begincodespacerange <00> <ff> endcodespacerange beginbfrange {ranges}endbfrange"
+            );
+            pdf_page(codes(100 * n).as_bytes(), CID, map.as_bytes())
+        }),
+    );
+    add(
+        "a.pdf",
+        "long texts for one character",
+        700,
+        yes,
+        Box::new(|n| {
+            let map = format!("1 begincodespacerange <00> <ff> endcodespacerange 1 beginbfchar <41> <{}> endbfchar",
+                          "0041".repeat(20 * n));
+            pdf_page(codes(4 * n).as_bytes(), CID, map.as_bytes())
+        }),
+    );
+    add(
+        "a.pdf",
+        "widths",
+        7000,
+        no,
+        Box::new(|n| {
+            let w = "1 4000000000 5 ".repeat(n);
+            let font = format!("<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /DescendantFonts \
+                            [<< /Type /Font /Subtype /CIDFontType2 /W [{w}] >>] >>");
+            pdf_page(SHOWN.as_bytes(), &font, b"")
+        }),
+    );
+    add(
+        "a.pdf",
+        "strings shown",
+        7000,
+        no,
+        Box::new(|n| {
+            let shown = "1 0 Td [(9) 5 (1)] TJ q ".repeat(n);
+            pdf_page(format!("BT /F1 10 Tf {shown}ET").as_bytes(), FONT, b"")
+        }),
+    );
+    add(
+        "a.pdf",
+        "a form that draws itself",
+        0,
+        no,
+        Box::new(|_| pdf_page(format!("{SHOWN} /X Do").as_bytes(), FONT, b"/X Do /X Do")),
+    );
+    add(
+        "a.pdf",
+        "images without an end",
+        3000,
+        None,
+        Box::new(|n| {
+            [
+                b"%PDF-1.4\n".to_vec(),
+                b" obj << /Subtype /Image >> stream\n".repeat(n),
+            ]
+            .concat()
+        }),
+    );
+    add(
+        "a.pdf",
+        "nothing but streams",
+        80,
+        None,
+        Box::new(|n| {
+            [
+                b"%PDF-1.4\n".to_vec(),
+                [b" obj /Subtype".to_vec(), b"stream".repeat(500)]
+                    .concat()
+                    .repeat(n),
+            ]
+            .concat()
+        }),
+    );
+    // Pictures
+    add(
+        "a.heic",
+        "nothing",
+        0,
+        None,
+        Box::new(|_| b"\0\0\0\x18ftypheic\0\0\0\0heicmif1".to_vec()),
+    );
+    add(
+        "a.png",
+        "chunks",
+        20_000,
+        None,
+        Box::new(|n| {
+            let mut b = gray(60, 30, 9);
+            b.truncate(33);
+            b.extend(b"\0\0\0\0tEXt\0\0\0\0".repeat(n));
+            b
+        }),
+    );
+    add(
+        "a.gif",
+        "pictures",
+        5000,
+        None,
+        Box::new(|n| {
+            let mut b = b"GIF89a\x40\0\x40\0\x80\0\0\0\0\0\xff\xff\xff".to_vec();
+            b.extend(b",\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0".repeat(n));
+            b
+        }),
+    );
+    // 7-Zip
+    if find_program("7z").is_some() {
+        add(
+            "a.7z",
+            "nesting",
+            2,
+            yes,
+            Box::new(|n| nested_7z(n.min(7)).unwrap()),
+        );
+    }
+    out
+}
+
+/// Four times the size takes about four times as long, and no file longer
+/// than the parsers may take, or the scan.
+#[test]
+fn hostile_files_cost_little() {
+    const SLOW: u32 = if cfg!(debug_assertions) { 10 } else { 1 };
+    let with = |scan_timeout| {
+        let mut o = with_ocr("true".into());
+        o.scan_timeout = scan_timeout;
+        o.parsers.memory_mb = 256;
+        o.parsers.timeout = Duration::from_secs(3);
+        o.limits.max_inflate = 32 << 20;
+        o.limits.max_inflate_total = 64 << 20;
+        Scanner::new(o).unwrap()
+    };
+    let (s, hurried) = (
+        with(Duration::from_secs(60) * SLOW),
+        with(Duration::from_millis(50)),
+    );
+    let scan = |s: &Scanner, msg: &[u8]| {
+        let start = Instant::now();
+        let rep = s.scan_message(msg);
+        (rep, start.elapsed())
+    };
+    let mut failed = Vec::new();
+    for h in hostile() {
+        let small = mail(h.file, &(h.make)(h.n));
+        let big = if h.n > 0 {
+            mail(h.file, &(h.make)(4 * h.n))
+        } else {
+            small.clone()
+        };
+        let what = format!("{}: {} ({} bytes)", h.file, h.what, big.len());
+        let mut tries = 0;
+        let (rep, took) = loop {
+            let (_, one) = scan(&s, &small);
+            let (rep, took) = scan(&s, &big);
+            // (Other work on the machine may have slowed one of them down.)
+            tries += 1;
+            if took <= 8 * one + Duration::from_millis(100) * SLOW {
+                break (rep, took);
+            }
+            if tries == 3 {
+                failed.push(format!("{what}: {took:?}, a quarter of it {one:?}"));
+                break (rep, took);
+            }
+        };
+        println!(
+            "{took:>12?} {:5} {what}: {:.200?}",
+            !rep.incomplete.is_empty(),
+            rep.uninspectable
+        );
+        if h.escalates == Some(rep.incomplete.is_empty()) {
+            failed.push(format!("{what}: incomplete {:.300?}", rep.incomplete));
+        }
+        if took > Duration::from_secs(4) * SLOW {
+            failed.push(format!("{what}: {took:?}"));
+        }
+        if rep.uninspectable.iter().map(String::len).sum::<usize>() > 1 << 20 {
+            failed.push(format!("{what}: a megabyte of problems"));
+        }
+        if took > Duration::from_millis(200) * SLOW {
+            let (rep, took) = scan(&hurried, &big);
+            if took > Duration::from_millis(400) * SLOW || rep.incomplete.is_empty() {
+                failed.push(format!(
+                    "{what}: {took:?} with 50 ms, {:.300?}",
+                    rep.incomplete
+                ));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
