@@ -1169,6 +1169,32 @@ pub(crate) fn utf16_guess(data: &[u8]) -> Option<&'static encoding_rs::Encoding>
     }
 }
 
+/// The text of raw header bytes (a field's value, a file name on a "begin"
+/// line): the one place where raw 8-bit bytes in them, which have no declared
+/// charset, become text. UTF-8 when they are; else CP949 (EUC-KR), what
+/// Korean mailers and groupware send raw, unless the bytes are damaged UTF-8
+/// or fit CP949 no better, which then is lossy UTF-8. Encoded words are left
+/// for [`decode_header`]. No CP949 character holds a byte that separates
+/// parameters or addresses. Linear.
+pub fn header_text(b: &[u8]) -> std::borrow::Cow<'_, str> {
+    let bad = |t: &str| t.matches('\u{FFFD}').count();
+    let utf8 = String::from_utf8_lossy(b);
+    if matches!(utf8, std::borrow::Cow::Borrowed(_)) {
+        return utf8;
+    }
+    // (CP949 text hardly ever holds a three-byte UTF-8 sequence.)
+    let real = |c: &char| c.len_utf8() > 2 && *c != '\u{FFFD}';
+    if utf8.chars().filter(real).count() > bad(&utf8) {
+        return utf8;
+    }
+    let cp949 = encoding_rs::EUC_KR.decode_without_bom_handling(b).0;
+    if bad(&cp949) < bad(&utf8) {
+        cp949
+    } else {
+        utf8
+    }
+}
+
 /// Decodes RFC 2047 encoded words in a header value, in linear time.
 /// Whitespace between adjacent encoded words is dropped; adjacent words in
 /// the same charset are decoded together (a multi-byte character may be
@@ -1312,7 +1338,11 @@ pub fn decode_charset(cs: &str, bytes: &[u8]) -> String {
     if is_utf7_label(cs) {
         return decode_utf7(bytes);
     }
-    decode_text_with(bytes, Some(cs), false).into_string()
+    match decode_text_with(bytes, Some(cs), false) {
+        // Fits nothing as a whole (a name cut in the middle of a character).
+        Decoded::Lossy(_) => header_text(bytes).replace('\0', ""),
+        d => d.into_string(),
+    }
 }
 
 /// `data` in the charset `label` names, as it says (no byte-order mark, no
@@ -1566,6 +1596,43 @@ mod tests {
         );
     }
     use super::*;
+
+    /// Raw 8-bit header values: as the Go gateway read them, and damaged
+    /// UTF-8 as what it is.
+    #[test]
+    fn raw_header_bytes() {
+        let euc = |s: &str| encoding_rs::EUC_KR.encode(s).0.into_owned();
+        for s in [
+            "한글",
+            "견적서_2026.xlsx",
+            "똠방각하 펲시콜라.hwp",
+            "주민등록번호 900101-1234567",
+            "大韓民國",
+            "①Ω",
+        ] {
+            assert_eq!(header_text(&euc(s)), s);
+            assert_eq!(header_text(s.as_bytes()), s);
+        }
+        // Cut in the middle of a character.
+        let e = euc("견적서 최종본");
+        assert_eq!(header_text(&e[..e.len() - 1]), "견적서 최종\u{fffd}");
+        let u = "견적서 최종본".as_bytes();
+        assert_eq!(header_text(&u[..u.len() - 1]), "견적서 최종\u{fffd}");
+        // Neither.
+        assert_eq!(header_text(b"r\xe9sum\xe9.pdf"), "r\u{fffd}sum\u{fffd}.pdf");
+        assert_eq!(header_text(b""), "");
+        let raw = [
+            b"Subject: ",
+            &euc("분기 보고서")[..],
+            b" =?utf-8?B?6rCA?=\r\n\r\nx\r\n",
+        ]
+        .concat();
+        assert_eq!(subject_of(&mimetree::parse(&raw)), "분기 보고서 가");
+        assert_eq!(
+            parse(&raw).unwrap().subject.lines().next(),
+            Some("분기 보고서 가")
+        );
+    }
 
     #[test]
     fn sanitize() {

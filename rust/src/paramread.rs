@@ -335,7 +335,7 @@ fn value_readings(v: &[u8], ext: bool) -> Vec<Vec<u8>> {
                 add(&bare.copied().collect::<Vec<u8>>());
             }
             if t.windows(2).any(|w| w == b"=?") {
-                let t = String::from_utf8_lossy(t);
+                let t = crate::mimeproc::header_text(t);
                 add(crate::mimeproc::decode_header(&t).as_bytes());
             }
             if ext {
@@ -686,7 +686,7 @@ pub(crate) fn name_readings(raw: &[u8], limits: &Limits) -> Option<NameReadings>
     let distinct = |v: Vec<Vec<u8>>| {
         let mut out: Vec<String> = v
             .iter()
-            .map(|v| String::from_utf8_lossy(v).into_owned())
+            .map(|v| crate::mimeproc::header_text(v).into_owned())
             .filter(|v| !v.trim().is_empty())
             .collect();
         out.sort();

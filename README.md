@@ -30,7 +30,7 @@
 - 스토리지/DB 장애 시 `451` 임시 오류로 응답 → 발신 MTA가 재시도 (메일 유실 없음).
 - `accepted_domains` 밖의 수신자는 `550 Relaying denied` (오픈 릴레이 방지).
 - 첨부 판별: `Content-Disposition: attachment`, 파일명 있는 파트, 이름 없는 비텍스트 파트, 전달된 메일(`message/rfc822`). HTML에 삽입된 인라인 이미지(`Content-ID`)는 옵션으로 유지.
-- 원본 파트는 바이트 단위로 보존하고, 배너가 들어가는 text/plain · text/html 파트만 UTF-8 + QP로 재인코딩 (EUC-KR/`ks_c_5601-1987` 본문 · 파일명 디코딩 지원).
+- 원본 파트는 바이트 단위로 보존하고, 배너가 들어가는 text/plain · text/html 파트만 UTF-8 + QP로 재인코딩 (EUC-KR/`ks_c_5601-1987` 본문 · 파일명 디코딩 지원, 인코딩 없이 온 CP949 제목 · 파일명 포함).
 - 첨부만 있는 메일, 단일 파트 첨부 메일은 안내 파트를 새로 만듭니다.
 - 본문(text/plain)의 uuencode/yEnc/BinHex 시작 줄은 Thunderbird가 첨부로 열지 못하도록 줄 앞에 공백을 넣어 **무력화**하고(나머지 본문은 그대로, 메일 전체 격리 없음), 디코딩한 사본은 첨부로 격리합니다. 자세한 규칙은 [docs/dlp.md](docs/dlp.md) 참고.
 - **파싱 불가 메일은 전체를 `original-message.eml`로 격리** (fail-closed). MIME 구조 제한: 중첩 깊이 32, 전체 파트 수 2,000(넘친 부분은 한 덩어리로 격리 — 파트 폭탄 증폭 공격 방어).

@@ -402,7 +402,8 @@ fn top_headers(raw: &[u8]) -> Headers {
     for span in spans.by_ref() {
         let (name, value) = reader.read(head, span);
         if name == "subject" && subject.is_none() {
-            subject = Some(mimeproc::head_str(value, mimeproc::MAX_RAW_SUBJECT).to_string());
+            let value = reader.value_text();
+            subject = Some(mimeproc::head_str(&value, mimeproc::MAX_RAW_SUBJECT).to_string());
         } else if name == "from" {
             froms += 1;
             if froms == 1 {
@@ -818,6 +819,20 @@ impl MessageProcessor for Service {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn raw_korean_subject() {
+        let (s, _, _) = encoding_rs::EUC_KR.encode("분기  보고서");
+        let raw = [
+            b"Subject\r\n : ",
+            &s[..],
+            b"\r\nFrom: \xb1\xe8 <a@corp.test>\r\n\r\n",
+        ]
+        .concat();
+        let h = super::top_headers(&raw);
+        assert_eq!(h.subject, "분기 보고서");
+        assert_eq!(h.from_addr.as_deref(), Some("a@corp.test"));
+    }
+
     use super::*;
     use crate::dlp::Options as DlpOptions;
     use crate::storage::Fs;

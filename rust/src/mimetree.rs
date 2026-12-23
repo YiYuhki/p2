@@ -89,8 +89,32 @@ impl Field {
             .copied()
             .filter(|&b| !matches!(b, b'\r' | b'\n' | 0))
             .collect();
-        String::from_utf8_lossy(&v).trim().to_string()
+        if self.name.starts_with("content-") && !v.is_ascii() {
+            let v = escape_extended(&v);
+            return crate::mimeproc::header_text(&v).trim().to_string();
+        }
+        crate::mimeproc::header_text(&v).trim().to_string()
     }
+}
+
+/// `v` with the 8-bit bytes in RFC 2231 extended values ("name*=...") percent-
+/// encoded, as they should have been: they are in the charset named there.
+fn escape_extended(v: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len());
+    let mut extended = false;
+    for (i, &b) in v.iter().enumerate() {
+        match b {
+            b'=' if i > 0 && v[i - 1] == b'*' => extended = true,
+            b';' => extended = false,
+            0x80.. if extended => {
+                out.extend_from_slice(format!("%{b:02X}").as_bytes());
+                continue;
+            }
+            _ => {}
+        }
+        out.push(b);
+    }
+    out
 }
 
 /// One MIME entity.
@@ -351,6 +375,14 @@ impl FieldReader {
             }
             None => ("", ""),
         }
+    }
+
+    /// The value of the field read last as text, raw 8-bit bytes decoded
+    /// ([`crate::mimeproc::header_text`]).
+    pub(crate) fn value_text(&self) -> String {
+        let colon = self.unfolded.iter().position(|&b| b == b':');
+        let v = &self.unfolded[colon.map_or(self.unfolded.len(), |c| c + 1)..];
+        crate::mimeproc::header_text(v).trim().to_string()
     }
 }
 
@@ -1761,7 +1793,7 @@ fn rfc2231_bytes(params: &[(String, String)], base: &str) -> Option<(String, Vec
     let mut bytes: Vec<u8> = Vec::new();
     for (i, (_, enc, v)) in parts.iter().enumerate() {
         if !*enc {
-            bytes.extend_from_slice(v.as_bytes());
+            bytes.extend_from_slice(&in_charset(v, &charset));
             continue;
         }
         let mut v = *v;
@@ -1775,22 +1807,22 @@ fn rfc2231_bytes(params: &[(String, String)], base: &str) -> Option<(String, Vec
                 v = rest;
             }
         }
-        let b = v.as_bytes();
-        let mut j = 0;
-        while j < b.len() {
-            if b[j] == b'%' && j + 2 < b.len() {
-                let h = std::str::from_utf8(&b[j + 1..j + 3]).ok();
-                if let Some(x) = h.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                    bytes.push(x);
-                    j += 3;
-                    continue;
-                }
-            }
-            bytes.push(b[j]);
-            j += 1;
-        }
+        bytes.extend(paramread::percent_decode(v.as_bytes()));
     }
     Some((charset, bytes))
+}
+
+/// `v`, a section of an RFC 2231 value that is not an extended one and was
+/// decoded when the field was read ([`Field::value`]), as bytes of `charset`
+/// like the others (UTF-8 when that is unknown).
+fn in_charset<'a>(v: &'a str, charset: &str) -> std::borrow::Cow<'a, [u8]> {
+    match crate::mimeproc::charset_encoding(charset) {
+        Some(e) if !v.is_ascii() && e.output_encoding() == e => match e.encode(v) {
+            (b, _, false) => b,
+            _ => v.as_bytes().into(),
+        },
+        _ => v.as_bytes().into(),
+    }
 }
 
 /// The plain readings ([`crate::mimeproc::plain_text`]) of the `filename` /
@@ -2132,7 +2164,7 @@ fn uu_begin(t: &[u8]) -> Option<String> {
     if sep != b' ' && sep != b'\t' {
         return None;
     }
-    Some(String::from_utf8_lossy(name).trim().to_string())
+    Some(crate::mimeproc::header_text(name).trim().to_string())
 }
 
 /// A line Thunderbird would open an attachment at, and the name it gives:
@@ -2147,7 +2179,7 @@ fn encoded_begin(t: &[u8]) -> Option<(EncodedKind, String)> {
         let name = t
             .windows(6)
             .position(|w| w == b" name=")
-            .map(|i| String::from_utf8_lossy(&t[i + 6..]).trim().to_string())
+            .map(|i| crate::mimeproc::header_text(&t[i + 6..]).trim().to_string())
             .unwrap_or_default();
         return Some((EncodedKind::Yenc, name));
     }
@@ -4495,8 +4527,8 @@ pub fn encode_qp(b: &[u8]) -> Vec<u8> {
 fn encode_qp_with(b: &[u8], safe: bool) -> Vec<u8> {
     let text = crlf(b);
     let mut out = Vec::with_capacity(text.len() * 11 / 10);
-    let lines: Vec<&[u8]> = text.split(|&c| c == b'\n').collect();
-    for (li, raw_line) in lines.iter().enumerate() {
+    let mut lines = text.split(|&c| c == b'\n').peekable();
+    while let Some(raw_line) = lines.next() {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         let mut col = 0;
         for (i, &c) in line.iter().enumerate() {
@@ -4521,7 +4553,7 @@ fn encode_qp_with(b: &[u8], safe: bool) -> Vec<u8> {
             }
             col += width(col);
         }
-        if li + 1 < lines.len() {
+        if lines.peek().is_some() {
             out.extend_from_slice(b"\r\n");
         }
     }
@@ -8738,5 +8770,48 @@ Content-Type: text/plain\r\n\r\nsigned\r\n\
         let mut p = parse(raw.as_bytes());
         let r = extract_with(&mut p, &opts, &blocked).unwrap();
         assert_eq!(r.attachments.len(), 1, "{:?}", r.skipped);
+    }
+}
+
+#[cfg(test)]
+mod r34_tests {
+    use super::*;
+
+    /// Subjects and file names with raw 8-bit bytes, as the Go gateway read
+    /// them (testdata/mime/raw-8bit-go.jsonl: the raw fields in hex).
+    #[test]
+    fn raw_8bit_fields_as_in_go() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/mime/raw-8bit-go.jsonl"
+        );
+        let (mut n, mut differs) = (0, Vec::new());
+        for l in std::fs::read_to_string(dir).unwrap().lines() {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            let hex = v["raw"].as_str().unwrap();
+            let raw: Vec<u8> = (0..hex.len() / 2)
+                .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+                .collect();
+            let p = parse(&[&raw[..], b"\r\n\r\nx\r\n"].concat());
+            let got = if v["kind"] == "subject" {
+                crate::mimeproc::subject_of(&p)
+            } else {
+                crate::mimeproc::sanitize_filename(&extracted_name(&p, &|_| false))
+            };
+            let want = v["go"].as_str().unwrap();
+            // Better here: a name on a "begin" line, damaged UTF-8 or UTF-8
+            // declared as EUC-KR (Go took both for CP949), and encoded words
+            // in an RFC 2231 value.
+            let has = |s: &[u8]| raw.windows(s.len()).any(|w| w == s);
+            let known = has(b"begin ")
+                || has("견적".as_bytes()) && got.contains("견적")
+                || got.contains('가') && want.contains("=?")
+                || has(b"''plain") && has(b"*1");
+            if got != want && !known {
+                differs.push(format!("{}: go {want:?}, here {got:?}", raw.escape_ascii()));
+            }
+            n += 1;
+        }
+        assert!(n > 100 && differs.is_empty(), "{n}\n{}", differs.join("\n"));
     }
 }
