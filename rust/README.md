@@ -1,8 +1,11 @@
-# secmail (Rust port)
+# secmail
 
-A ground-up Rust reimplementation of the Go `secmail` secure mail gateway
-(DLP, inbound authentication, attachment quarantine, recipient portal), built on
-`tokio`, `axum`, `tokio-rustls`, `tokio-postgres` and `redis`.
+The secure mail gateway (DLP, inbound authentication, attachment quarantine,
+recipient portal), built on `tokio`, `axum`, `tokio-rustls`, `tokio-postgres`
+and `redis`. What it does and how to run it is in the [README](../README.md)
+and in [docs/](../docs) (Korean); every setting is explained in
+[config.example.yaml](../config.example.yaml). This file is about the program
+and its code.
 
 `secmail -config config.yaml` runs the full gateway:
 
@@ -32,18 +35,18 @@ At startup the database, the object store and Redis may take up to 30 s to
 become reachable. On SIGTERM nothing new is accepted, and mail transactions,
 hold releases and downloads in progress get up to 30 s to finish.
 
-Logs are JSON lines on standard output in the format of Go's `slog` (`time`,
-`level`, `msg`, then fields), with Go's messages and field names; level INFO.
+Logs are JSON lines on standard output (`time`, `level`, `msg`, then fields),
+level INFO and up. Durations are nanoseconds.
 
 ## Backends
 
 | Setting | Values |
 |---------|--------|
-| `database.type` | `memory` (default) or `postgres` (`database.dsn`; migrations run at startup under the same advisory lock as the Go service) |
-| `database.dsn` | URL or `key=value` as pgx reads it: `sslmode` (`disable` to `verify-full`), `sslrootcert` (default: the system's CA certificates), `sslcert`/`sslkey`, server settings such as `search_path`, `PG*` variables, the password file |
+| `database.type` | `memory` (default) or `postgres` (`database.dsn`; migrations run at startup under an advisory lock, so several instances may start at once) |
+| `database.dsn` | URL or `key=value`: `sslmode` (`disable` to `verify-full`), `sslrootcert` (default: the system's CA certificates), `sslcert`/`sslkey`, server settings such as `search_path`, `PG*` variables, the password file. Not supported: service files and encrypted `sslkey` files |
 | `queue.type` | `memory` (default; verdicts via the internal API) or `redis` (`redis.addr`, `queue.key_prefix`; then also download tickets and login codes are shared through Redis) |
 | `storage.type` | `fs` (`storage.fs.dir`) or `s3` (`storage.s3`: any S3-compatible server; without `access_key` the credentials of the platform) |
-| `storage.encryption_key` | 64 hex chars enables AES-256-GCM at rest (byte-compatible with Go: writes v2 with the object key in the AAD, reads v1 and v2) |
+| `storage.encryption_key` | 64 hex chars enables AES-256-GCM at rest (writes format v2, with the object key in the AAD; reads v1 and v2) |
 | `smtp.tls_cert_file` / `tls_key_file` | enables inbound STARTTLS |
 | `upstream.starttls` / `require_tls` / `insecure_skip_verify` | upstream STARTTLS |
 | `portal.tls_cert_file` / `tls_key_file` | serves the portal over HTTPS |
@@ -54,33 +57,33 @@ Logs are JSON lines on standard output in the format of Go's `slog` (`time`,
 
 ## Modules
 
-| Module | Go source |
-|--------|-----------|
-| `gateway`, `smtpclient`, `tls` | `internal/gateway`, `internal/smtpclient` |
-| `processor` | `internal/gateway` processor (auth → quarantine → headers → ARC → DKIM) |
-| `spf`, `dkim`, `dmarc`, `dns` | `internal/{spfutil,dkimutil,dmarc}` (native verifiers, hickory DNS) |
-| `arc`, `authres` | `internal/arc`, `internal/authres` |
-| `mimetree`, `mimeproc` | `internal/mimeproc` (raw-byte MIME tree, extract, banner) |
-| `service`, `janitor` | `internal/service` (quarantine, verdicts, janitor, notices) |
-| `outbound`, `dlp` | `internal/outbound`, `internal/dlp` |
-| `portal` | `internal/portal` (downloads, OTP/session/CSRF, DLP review, dashboard) |
-| `internalapi`, `http`, `metrics` | `internal/internalapi`, ops HTTP |
-| `store::{memory,postgres}`, `queue`, `redisq`, `storage` | `internal/{store,queue,storage}` |
-| `httpclient`, `cacerts`, `logging`, `flags`, `startup` | what Go has in its standard library or `cmd/secmail` |
-| `config`, `model`, `dnsbl`, `greylist`, `ratelimit`, `webhook` | same-named Go packages |
+| Module | What it does |
+|--------|--------------|
+| `gateway`, `smtpclient`, `tls`, `mailbox` | SMTP sessions and limits, relaying to the upstream and the next hop, certificates that reload themselves |
+| `processor` | inbound mail: authentication, quarantine, headers, ARC, DKIM |
+| `spf`, `dkim`, `dmarc`, `arc`, `authres`, `dns` | verification and signing (hickory DNS) |
+| `mimetree`, `mimeproc`, `paramread` | the MIME tree of raw bytes, extraction, banner, how other software reads parameters |
+| `service`, `janitor` | quarantine, verdicts, retries, expiry, notices |
+| `dlp` | detectors, text extraction, OCR; parsers and tools in child processes |
+| `outbound`, `notify` | DLP policy, holds and their release, notices |
+| `portal` | downloads, login codes, sessions, DLP review, dashboard |
+| `internalapi`, `http`, `metrics` | analyzer and admin API, `/metrics`, `/healthz`, `/readyz` |
+| `store`, `queue`, `redisq`, `storage` | PostgreSQL or memory, the job queue, files or S3 |
+| `dnsbl`, `greylist`, `ratelimit`, `webhook` | the optional protections, security events |
+| `config`, `flags`, `logging`, `startup`, `shutdown`, `httpclient`, `cacerts` | the rest of the program |
 
-### Data of the Go version
+`src/bin/mock-analyzer.rs` is the stand-in for the analysis engine; the contract
+is [docs/analyzer-contract.md](../docs/analyzer-contract.md).
 
-The database, object store and Redis keys of the Go version are used as they are:
-stop Go, start this program with the same configuration. Links, sessions, unused
-tickets, pending codes, held mail and queued jobs and verdicts keep working
-(`tests/from_go.rs`). New links have the same form (`/d/`); the `/dl/` ones of
-earlier versions of this program still work.
+This program replaces one written in Go, with the same configuration, database,
+object store and Redis keys. What changes for operators, and how to switch over
+and back, is in
+[docs/deployment.md](../docs/deployment.md#10-go-버전에서-전환). `testdata/config`,
+`testdata/pgdsn`, `testdata/from_go` and `testdata/go-zones.txt` hold inputs with
+the results of that version: they keep existing configurations and data working.
 
-### Differences from the Go version
+## Behaviour to know
 
-- A resident number split by a space (`900101 1234568`) counts only with a
-  resident number label nearby; Go counts it when its checksum is valid.
 - `smtp.max_inflight_bytes` (default 512 MiB, more if one message may be
   larger) caps the message bytes received and being processed at once across
   both listeners; past it DATA is answered `452 4.3.1` and the client retries.
@@ -88,33 +91,37 @@ earlier versions of this program still work.
   recipients): a client retry while the hold is live gets the same answer
   without a second hold or notice.
 - A stalled analysis is queued again only when its job was taken, lost at the
-  start, or for the last attempt; Go adds another job to the backlog at every
-  timeout. An attachment fetched more than `max_attempts` times without a
-  verdict is given up.
-- Login codes have a budget of wrong guesses per client address besides Go's
+  start, or for the last attempt. An attachment fetched more than
+  `max_attempts` times without a verdict is given up.
+- Login codes have a budget of wrong guesses per client address besides the
   limits per code, network and address (`portal.auth.otp_lockout_failures` and
   `otp_lockout_window` set the latter two).
 - A verdict whose body names another attachment than its URL is refused (400).
 - A download whose client takes nothing for 10 minutes is ended; there is no
   other limit on its duration.
-- `timezone` also accepts fixed offsets (`+09:00`).
+- `timezone` takes IANA names and fixed offsets (`+09:00`).
 - `upstream.require_tls` / `outbound.next_hop.require_tls` refuse to send
   without TLS.
 - `dkim-keygen -bits` takes 2048, 3072, 4096 or 8192.
-- The in-process analyzer of Go builds tagged `malengine` does not exist;
-  `analyzer.enabled` is ignored with a warning, as in the default Go build.
-- `database.dsn`: service files and encrypted `sslkey` files are not supported.
+- Links in mail are `/d/<token>`. The `/dl/` ones of the first versions of this
+  program still work.
 
 ## Build & test
 
+The Rust version is the one named in the [Dockerfile](../Dockerfile); CI takes
+it from there. A C compiler is needed for aws-lc.
+
 ```sh
 cd rust
-cargo build
-cargo test
+cargo build --release --locked
+cargo fmt --check
 cargo clippy --all-targets -- -D warnings
+cargo test
+cargo test --release      # also the limits on time and memory
+cargo audit               # known vulnerabilities in the dependencies
 ```
 
-The Postgres and Redis integration tests run when these are set (they skip
+The Postgres, Redis and S3 integration tests run when these are set (they skip
 otherwise):
 
 ```sh
@@ -123,15 +130,37 @@ SECMAIL_TEST_REDIS=redis://127.0.0.1:6379/ \
 SECMAIL_TEST_S3=http://ACCESS_KEY:SECRET_KEY@127.0.0.1:9000 cargo test
 ```
 
-`SECMAIL_TEST_S3` names an S3-compatible server such as MinIO; without it the
-storage tests use a server of their own that checks every signature.
+`SECMAIL_TEST_S3` names an S3-compatible server such as MinIO or RustFS; without
+it the storage tests use a server of their own that checks every signature.
 
-`testdata/config`, `testdata/pgdsn`, `testdata/from_go` and
-`testdata/go-zones.txt` hold inputs with the results of the Go version.
+The DLP tests that need Tesseract, poppler, libheif or 7-Zip skip themselves
+when the program is not installed
+([packages](../docs/dlp.md#외부-도구-설치)).
+
+### Fuzzing
+
+`fuzz/` has [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets, a
+crate and lockfile of its own. CI runs them every night.
+
+| Target | Input |
+|--------|-------|
+| `mail` | a message: parsed, written back, attachments taken out, banner added |
+| `attachment` | an attachment of outgoing mail; the first byte picks the format |
+| `scan_text` | text for the detectors; findings must be masked |
+| `content_disposition` | the name of a download |
+
+```sh
+cargo install cargo-fuzz --locked
+mkdir -p fuzz/corpus/attachment
+cargo fuzz run --sanitizer none attachment fuzz/corpus/attachment fuzz/seeds/attachment -- -max_total_time=60
+```
+
+`--sanitizer none` works with the stable compiler. After a change of
+`Cargo.toml` here, bring the fuzz lockfile up to date with
+`cargo update --workspace --manifest-path fuzz/Cargo.toml`.
 
 ## Scope
 
-As with the Go implementation, the file static/dynamic **analysis engine** stays
-a separate project; this port provides the gateway and the analyzer integration
-contract (jobs on the queue, verdicts back via Redis or the internal API), not
-the engine.
+The **analysis engine** for attachments is a separate project; this program has
+the gateway and its side of the contract (jobs on the queue, verdicts back via
+Redis or the internal API). The production worker is [analyzer/](../analyzer).
