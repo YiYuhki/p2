@@ -131,6 +131,9 @@ impl Browser {
         if let Some(c) = &cookie {
             h.push(("Cookie", c));
         }
+        if method == "POST" {
+            h.push(("Sec-Fetch-Site", "same-origin"));
+        }
         let r = send(&self.addr, method, path, &h, form).await;
         for (k, v) in &r.headers {
             if k == "set-cookie" {
@@ -154,6 +157,33 @@ impl Browser {
     async fn post(&mut self, path: &str, form: &str) -> Resp {
         self.req("POST", path, Some(form)).await
     }
+
+    /// Presses the download button of the page `base`.
+    async fn download(&mut self, base: &str) -> Resp {
+        let r = self.post(&format!("{base}/download"), "").await;
+        assert_eq!(r.code, 303);
+        let file = r.header("location").unwrap().to_string();
+        assert!(file.starts_with(&format!("{base}/file?t=")), "{file}");
+        self.get(&file).await
+    }
+}
+
+/// The path of a download with a new ticket.
+async fn file_path(addr: &str, base: &str) -> String {
+    let r = send(addr, "POST", &format!("{base}/download"), &[], Some("")).await;
+    r.header("location").expect("ticket").to_string()
+}
+
+/// Waits for the download that just ended to be recorded.
+async fn downloads(store: &Memory, want: i32) {
+    for _ in 0..200 {
+        if store.get_attachment("a1").await.unwrap().download_count == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let n = store.get_attachment("a1").await.unwrap().download_count;
+    assert_eq!(n, want);
 }
 
 fn enc(s: &str) -> String {
@@ -322,7 +352,17 @@ async fn clean_downloads_blocked_denied_expired_gone() {
         metrics: Arc::new(Metrics::new()),
     })
     .await;
-    let r = send(&addr, "GET", "/dl/tok-clean", &[], None).await;
+    // The page offers the file; only the button (POST) starts the download.
+    let mut c = Browser::new(&addr);
+    let r = c.get("/d/tok-clean").await;
+    assert_eq!(r.code, 200);
+    assert!(r.body.contains("검증이 완료된 안전한 파일"));
+    assert!(r.body.contains("report.pdf"));
+    let form = "<form method=\"post\" action=\"/d/tok-clean/download\">";
+    assert!(r.body.contains(form), "{}", r.body);
+    assert!(r.body.contains(r#"type="submit">다운로드</button>"#));
+    assert!(!r.body.contains("%PDF%"));
+    let r = c.download("/d/tok-clean").await;
     assert_eq!(r.code, 200);
     assert_eq!(
         r.header("content-disposition"),
@@ -334,12 +374,23 @@ async fn clean_downloads_blocked_denied_expired_gone() {
         Some("default-src 'none'; sandbox")
     );
     assert_eq!(r.body, "%PDF%");
-    assert_eq!(store.get_attachment("a1").await.unwrap().download_count, 1);
-    // The Go-style /d/ alias serves the same link.
-    assert_eq!(
-        send(&addr, "GET", "/d/tok-clean", &[], None).await.code,
-        200
-    );
+    downloads(&store, 1).await;
+    // Links of earlier Rust versions serve the same.
+    let r = c.get("/dl/tok-clean").await;
+    assert!(r.body.contains("action=\"/dl/tok-clean/download\""));
+    assert_eq!(c.download("/dl/tok-clean").await.body, "%PDF%");
+    downloads(&store, 2).await;
+    // A ticket is good for one download.
+    let file = file_path(&addr, "/d/tok-clean").await;
+    assert_eq!(c.get(&file).await.body, "%PDF%");
+    for path in [
+        file.as_str(),
+        "/d/tok-clean/file",
+        "/d/tok-clean/file?t=x%0a",
+    ] {
+        let r = c.get(path).await;
+        assert_eq!((r.code, r.header("location")), (303, Some("/d/tok-clean")));
+    }
     let r = send(&addr, "GET", "/dl/does-not-exist", &[], None).await;
     assert_eq!(r.code, 404);
     assert!(r.body.contains("파일을 찾을 수 없습니다"));
@@ -368,6 +419,9 @@ async fn clean_downloads_blocked_denied_expired_gone() {
     assert_eq!(r.code, 403);
     assert!(r.body.contains("악성코드가 감지"));
     assert!(r.body.contains("Ransom.&lt;Generic&gt;"), "escaped threat");
+    // No ticket for it: back to the page.
+    let r2 = send(&addr2, "POST", "/dl/tok-bad/download", &[], Some("")).await;
+    assert_eq!((r2.code, r2.header("location")), (303, Some("/dl/tok-bad")));
     assert!(!r.body.contains("<form"));
     assert!(!r.body.contains("%PDF%"));
 
@@ -395,6 +449,9 @@ async fn pending_page_polls_status_and_sets_security_headers() {
     let r = send(&addr, "GET", "/dl/tok-pend", &[], None).await;
     assert_eq!(r.code, 200);
     assert!(r.body.contains("보안 검사가 진행 중"));
+    assert!(r
+        .body
+        .contains("<button id=\"dl\" type=\"submit\" disabled>"));
     assert!(!r.body.contains("%PDF%"));
     let csp = r.header("content-security-policy").unwrap();
     let nonce = csp
@@ -425,10 +482,8 @@ async fn pending_page_polls_status_and_sets_security_headers() {
         .unwrap();
     let r = send(&addr, "GET", "/d/tok-pend/status", &[], None).await;
     assert!(r.body.contains("\"CLEAN\""));
-    assert_eq!(
-        send(&addr, "GET", "/dl/tok-pend", &[], None).await.body,
-        "%PDF%"
-    );
+    let r = Browser::new(&addr).download("/dl/tok-pend").await;
+    assert_eq!(r.body, "%PDF%");
 }
 
 #[tokio::test]
@@ -552,11 +607,18 @@ async fn otp_login_flow() {
 
     let r = c.get(&f.base).await;
     assert_eq!(r.code, 200);
-    assert_eq!(r.body, "%PDF%");
-    assert_eq!(
-        f.store.get_attachment("a1").await.unwrap().download_count,
-        1
-    );
+    assert!(r.body.contains("alice@example.com"));
+    assert_eq!(c.download(&f.base).await.body, "%PDF%");
+    downloads(&f.store, 1).await;
+    // A ticket does not replace the login.
+    let r = c.post(&format!("{}/download", f.base), "").await;
+    let file = r.header("location").unwrap();
+    let r = Browser::new(&f.addr).get(file).await;
+    assert!(r.body.contains("수신자 본인 확인"));
+    let r = Browser::new(&f.addr)
+        .post(&format!("{}/download", f.base), "")
+        .await;
+    assert!(r.body.contains("수신자 본인 확인"));
     assert_eq!(c.get(&format!("{}/status", f.base)).await.code, 200);
 
     // Code is single use.
@@ -646,7 +708,7 @@ async fn session_for_other_recipient_forbidden() {
     assert!(c.get(&f.base).await.body.contains("수신자 본인 확인"));
     // A valid one works.
     c.cookie = Some(sign_session(SECRET, "alice@example.com", now + 60));
-    assert_eq!(c.get(&f.base).await.body, "%PDF%");
+    assert_eq!(c.download(&f.base).await.body, "%PDF%");
 }
 
 #[tokio::test]
@@ -1238,6 +1300,11 @@ async fn admin_events_and_export() {
     assert!(r.body.contains("mail_from") && r.body.contains("kim@example.com"));
     assert_eq!(c.get("/dlp/admin/export?kind=bogus").await.code, 400);
 
+    // Three at once, then one per 30 s; other viewers have their own budget.
+    assert_eq!(c.get("/dlp/admin/export?kind=holds").await.code, 200);
+    let r = c.get("/dlp/admin/export?kind=holds").await;
+    assert_eq!((r.code, r.header("retry-after")), (429, Some("30")));
+
     // Exports are audited.
     let r = c.get("/dlp/admin/audit").await;
     assert!(r.body.contains("\"action\":\"export\""));
@@ -1312,7 +1379,7 @@ async fn admin_dashboard_disabled_without_auth() {
         &f.addr,
         "POST",
         &format!("/dlp/admin/holds/{}/release", f.ids[0]),
-        &[],
+        &[("Sec-Fetch-Site", "same-origin")],
         Some(""),
     )
     .await;
@@ -1387,6 +1454,152 @@ fn same_origin_rules() {
     ));
     assert!(!same_origin(base, &mk(&[("origin", "garbage")])));
     assert!(!same_origin("", &mk(&[("origin", "https://x.y")])));
+
+    // Go TestStrictOriginForDLPPosts.
+    type Headers<'a> = &'a [(&'static str, &'static str)];
+    let cases: [(Headers, bool); 9] = [
+        (&[], false),
+        (&[("host", "portal.example.com")], false),
+        (&[("sec-fetch-site", "same-origin")], true),
+        (&[("sec-fetch-site", "same-site")], false),
+        (
+            &[
+                ("sec-fetch-site", "cross-site"),
+                ("origin", "https://portal.example.com"),
+            ],
+            false,
+        ),
+        (&[("origin", "https://PORTAL.example.com")], true),
+        (&[("origin", "http://portal.example.com")], false),
+        (&[("origin", "https://portal.example.com.evil.net")], false),
+        (&[("origin", "null")], false),
+    ];
+    for (h, want) in cases {
+        assert_eq!(strict_same_origin(base, &mk(h)), want, "{h:?}");
+    }
+    let own = mk(&[("origin", "https://portal.example.com")]);
+    assert!(!strict_same_origin("", &own));
+}
+
+/// The DLP pages get the strict check, the others stay open to clients that
+/// send neither header.
+#[tokio::test]
+async fn dlp_posts_need_a_vouching_browser() {
+    let f = hold_fixture(admin_options(AuthMode::Otp), 1).await;
+    let form = Some("email=sec%40example.com");
+    let r = send(&f.addr, "POST", "/dlp/admin/auth", &[], form).await;
+    assert_eq!(r.code, 403);
+    let origin = format!("http://{}", f.addr);
+    let h = [("Origin", origin.as_str())];
+    let r = send(&f.addr, "POST", "/dlp/admin/auth", &h, form).await;
+    assert_eq!(r.code, 403, "only public_base_url counts, not Host");
+    assert!(f.mailer.sent().is_empty());
+    let h = [("Sec-Fetch-Site", "same-origin")];
+    let r = send(&f.addr, "POST", "/dlp/admin/auth", &h, form).await;
+    assert_eq!(r.code, 200);
+    let r = send(&f.addr, "GET", "/healthz", &[], None).await;
+    assert_eq!((r.code, r.body.as_str()), (200, "ok"));
+}
+
+/// Go TestTicketCannotBeUsedForOtherAttachment.
+#[tokio::test]
+async fn ticket_is_for_one_attachment() {
+    let store: Arc<Memory> = Arc::new(Memory::new());
+    let storage = temp_storage().await;
+    seed(&store, &*storage, "tok-one", Status::Clean, 1).await;
+    let other = Attachment {
+        storage_key: "obj/a2".into(),
+        ..attachment("a2", "m2", "tok-two", Status::Clean, 1)
+    };
+    let m = Message {
+        id: "m2".into(),
+        ..Default::default()
+    };
+    store.create_message(&m, &[other]).await.unwrap();
+    storage.put("obj/a2", b"other").await.unwrap();
+    let st = Portal::new(store.clone(), storage, Arc::new(Metrics::new()));
+    let addr = serve_state(st).await;
+    let file = file_path(&addr, "/d/tok-one").await;
+    let stolen = file.replace("tok-one", "tok-two");
+    let r = send(&addr, "GET", &stolen, &[], None).await;
+    assert_eq!((r.code, r.header("location")), (303, Some("/d/tok-two")));
+    downloads(&store, 0).await;
+}
+
+/// Go TestFileRechecksFreshVerdict: a verdict that changes between the page
+/// and the transfer counts.
+#[tokio::test]
+async fn file_rechecks_the_verdict() {
+    struct Hook(MemoryTickets, Arc<Memory>);
+    #[async_trait]
+    impl Tickets for Hook {
+        async fn issue(&self, id: &str, ttl: Duration) -> Result<String, String> {
+            self.0.issue(id, ttl).await
+        }
+        async fn redeem(&self, t: &str) -> Result<Option<String>, String> {
+            let r = self.0.redeem(t).await;
+            self.1.mark_expired("a1", Utc::now()).await.unwrap();
+            r
+        }
+    }
+    let store: Arc<Memory> = Arc::new(Memory::new());
+    let storage = temp_storage().await;
+    seed(&store, &*storage, "tok-chg", Status::Clean, 1).await;
+    let st = Portal::new(store.clone(), storage, Arc::new(Metrics::new()))
+        .with_tickets(Arc::new(Hook(MemoryTickets::new(), store.clone())));
+    let addr = serve_state(st).await;
+    let file = file_path(&addr, "/d/tok-chg").await;
+    let r = send(&addr, "GET", &file, &[], None).await;
+    assert_eq!((r.code, r.body.as_str()), (303, ""));
+}
+
+/// Go FuzzContentDisposition and the session cookie, on random input: names
+/// come from the sender, cookies from anyone.
+#[test]
+fn random_names_and_cookies() {
+    use rand::{Rng, SeedableRng};
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0x5ec3a11);
+    let long = "가".repeat(500);
+    let session = sign_session(SECRET, "a@b.c", 4_000_000_000);
+    let seeds = [
+        "report.pdf",
+        "보고서.pdf",
+        "a\"b\\c.txt",
+        "../../etc/passwd",
+        "",
+        "..",
+        "a\r\nb.txt",
+        "x\0y",
+        &long,
+        &session,
+    ];
+    for i in 0..50_000 {
+        let mut v: Vec<char> = seeds[i % seeds.len()].chars().collect();
+        for _ in 0..rng.gen_range(0..6) {
+            let at = rng.gen_range(0..=v.len());
+            let c = match rng.gen_range(0..3) {
+                0 => rng.gen_range('\0'..'\u{80}'),
+                1 => ['"', '\\', '/', ';', '%', '.', '\u{202e}'][rng.gen_range(0..7)],
+                _ => rng.gen(),
+            };
+            if at < v.len() && rng.gen() {
+                v[at] = c;
+            } else {
+                v.insert(at, c);
+            }
+        }
+        let s: String = v.into_iter().collect();
+        let d = content_disposition(&s);
+        let quoted = d.strip_prefix("attachment; filename=\"").expect(&d);
+        let (name, rest) = quoted.split_once('"').expect(&d);
+        assert!(name.bytes().all(|b| (0x20..0x7f).contains(&b)), "{d:?}");
+        assert!(!name.is_empty() && !name.contains(['/', '\\']), "{d:?}");
+        assert!(rest.is_empty() || rest.starts_with("; filename*=UTF-8''"));
+        assert!(HeaderValue::from_str(&d).is_ok(), "{d:?}");
+        if s != session {
+            assert_eq!(verify_session(SECRET, &s, 0), None, "{s:?}");
+        }
+    }
 }
 
 #[test]
@@ -1535,8 +1748,8 @@ async fn header_mode_ignores_identity_from_untrusted_peer() {
 }
 
 /// Regression: re-requesting a code used to reset the attempt counter, giving
-/// unlimited guesses over time. Failures now count per address across codes
-/// and lock the address (no code accepted or sent) for the window.
+/// unlimited guesses over time. Failures count per address and client network
+/// across codes: past the limit even a correct code from there is refused.
 #[tokio::test]
 async fn review_otp_attempts_reset_by_resend() {
     let mut o = test_options(AuthMode::Otp);
@@ -1544,7 +1757,6 @@ async fn review_otp_attempts_reset_by_resend() {
     o.enum_per_ip_burst = 1000; // isolate the per-address lockout
     let f = auth_fixture(o).await;
     let mut c = Browser::new(&f.addr);
-    let mut wrong = 0;
     // Rounds of: fresh code, 3 wrong guesses (the per-code limit).
     for _ in 0..4 {
         c.post(&format!("{}/auth", f.base), "email=bob%40example.com")
@@ -1557,24 +1769,12 @@ async fn review_otp_attempts_reset_by_resend() {
                     "email=bob%40example.com&code=999999",
                 )
                 .await;
-            if r.code == 200 {
-                wrong += 1;
-            } else {
-                assert_eq!(r.code, 429);
-                assert!(r.body.contains("잠시 잠겼습니다"));
-            }
+            assert_eq!(r.code, 200);
         }
     }
-    assert_eq!(wrong, 10, "10 wrong guesses per address per window");
-    let sent = f.mailer.sent().len();
-    assert_eq!(sent, 4);
-    // Locked: no new code is mailed...
-    let r = c
-        .post(&format!("{}/auth", f.base), "email=bob%40example.com")
+    c.post(&format!("{}/auth", f.base), "email=bob%40example.com")
         .await;
-    assert_eq!(r.code, 429);
-    assert_eq!(f.mailer.sent().len(), sent, "no code sent while locked");
-    // ...and even the correct code is refused.
+    assert_eq!(f.mailer.sent().len(), 5);
     let code = f.mailer.last_code("bob@example.com").unwrap();
     let r = c
         .post(
@@ -1582,7 +1782,7 @@ async fn review_otp_attempts_reset_by_resend() {
             &format!("email=bob%40example.com&code={code}"),
         )
         .await;
-    assert_eq!(r.code, 429);
+    assert_eq!(r.code, 200);
     assert!(r.header("set-cookie").is_none());
     // Other addresses are unaffected.
     c.post(&format!("{}/auth", f.base), "email=alice%40example.com")
@@ -1696,7 +1896,8 @@ async fn download_streams_and_aborts_on_truncation() {
     let st = Portal::new(store.clone(), storage.clone(), Arc::new(Metrics::new()));
     let addr = serve_state(st).await;
 
-    let (head, body) = raw_get(&addr, "/dl/tok-stream-0123456789").await;
+    let link = "/dl/tok-stream-0123456789";
+    let (head, body) = raw_get(&addr, &file_path(&addr, link).await).await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert!(
         head.to_ascii_lowercase()
@@ -1712,7 +1913,7 @@ async fn download_streams_and_aborts_on_truncation() {
     // (If the error hits before hyper flushed the headers, the connection
     // is simply dropped: also an aborted transfer.)
     for ver in ["1.0", "1.1"] {
-        let (head, body) = raw_get_ver(&addr, "/dl/tok-stream-0123456789", ver).await;
+        let (head, body) = raw_get_ver(&addr, &file_path(&addr, link).await, ver).await;
         if !head.is_empty() {
             assert!(head.contains(" 200 "), "{head}");
             assert!(
@@ -1728,8 +1929,9 @@ async fn download_streams_and_aborts_on_truncation() {
     let mut bad = ct.clone();
     bad[20] ^= 1;
     fs.put("obj/a1", &bad).await.unwrap();
-    let (head, _) = raw_get(&addr, "/dl/tok-stream-0123456789").await;
+    let (head, _) = raw_get(&addr, &file_path(&addr, link).await).await;
     assert!(head.starts_with("HTTP/1.1 500"), "{head}");
+    downloads(&store, 1).await; // the complete one
 }
 
 /// Review round 2: a decrypt error in a later frame used to end the body
@@ -1765,7 +1967,7 @@ async fn r2_truncated_stream_http10_and_11() {
     })
     .await;
     for ver in ["1.0", "1.1"] {
-        let (head, body) = raw_get_ver(&addr, "/dl/tok", ver).await;
+        let (head, body) = raw_get_ver(&addr, &file_path(&addr, "/dl/tok").await, ver).await;
         // Either the headers went out (then they declare the full length and
         // the body falls short of it) or the connection was dropped before
         // anything was flushed; both are visibly failed transfers.
@@ -1799,13 +2001,14 @@ async fn r2_download_length_mismatch_aborts() {
         Arc::new(Metrics::new()),
     ))
     .await;
-    let (head, body) = raw_get(&addr, "/dl/tok-len-0123456789").await;
+    let link = "/dl/tok-len-0123456789";
+    let (head, body) = raw_get(&addr, &file_path(&addr, link).await).await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert_eq!(body, b"%PDF%");
 
     // Longer than recorded.
     storage.put("obj/a1", &[b'x'; 200_000]).await.unwrap();
-    let (_, body) = raw_get(&addr, "/dl/tok-len-0123456789").await;
+    let (_, body) = raw_get(&addr, &file_path(&addr, link).await).await;
     assert!(
         body.len() <= 5,
         "overlong object not served: {}",
@@ -1813,7 +2016,7 @@ async fn r2_download_length_mismatch_aborts() {
     );
     // Shorter than recorded.
     storage.put("obj/a1", b"%P").await.unwrap();
-    let (_, body) = raw_get(&addr, "/dl/tok-len-0123456789").await;
+    let (_, body) = raw_get(&addr, &file_path(&addr, link).await).await;
     assert!(body.len() < 5);
 
     // The stream wrapper itself.
@@ -1912,8 +2115,9 @@ async fn otp_server(o: PortalOptions, lockout: u32) -> (String, Arc<RecordingMai
     let st = PortalState::new(store.clone(), storage, Arc::new(Metrics::new()))
         .with_options(o)
         .with_mailer(mailer.clone());
+    let limits = OtpLimits::new(lockout, Duration::from_secs(3600));
     let st = st
-        .with_otp_lockout(lockout, Duration::from_secs(3600))
+        .with_codes(Arc::new(MemoryCodes::new(limits)))
         .with_trusted_proxies(&["127.0.0.1".into()])
         .unwrap();
     (serve_raw(st).await, mailer, format!("/dl/{tok}/auth"))
@@ -1991,8 +2195,9 @@ async fn r2_otp_lockout_not_abusable() {
         let r = send(&addr, "POST", &auth, &attacker, guess).await;
         assert_eq!(r.code, 200);
     }
-    let r = send(&addr, "POST", &auth, &attacker, guess).await;
-    assert_eq!(r.code, 429, "attacker network locked");
+    let right = format!("email=alice%40example.com&code={code}");
+    let r = send(&addr, "POST", &auth, &attacker, Some(&right)).await;
+    assert_eq!(r.code, 200, "attacker network locked");
     let form = format!("email=alice%40example.com&code={code}");
     let r = send(&addr, "POST", &auth, &victim, Some(&form)).await;
     assert_eq!(r.code, 303, "victim's own network is not locked out");
@@ -2019,18 +2224,11 @@ async fn r2_otp_lockout_not_abusable() {
         .await;
         assert_eq!(r.code, 200, "guess {i}");
     }
-    let r = send(
-        &addr,
-        "POST",
-        &auth,
-        &victim,
-        Some("email=bob%40example.com"),
-    )
-    .await;
-    assert_eq!(
-        r.code, 429,
-        "per-address ceiling locks the address everywhere"
-    );
+    let code = mailer.last_code("bob@example.com").unwrap();
+    let form = format!("email=bob%40example.com&code={code}");
+    let r = send(&addr, "POST", &auth, &victim, Some(&form)).await;
+    assert_eq!(r.code, 200, "a code from before the lockdown is refused");
+    assert!(r.header("set-cookie").is_none());
 }
 
 /// A POST that announces a body and never sends it gets 408 within the body

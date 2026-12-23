@@ -63,7 +63,7 @@ impl Durable {
             }
             self.lock().remove(dir);
         }
-        std::fs::create_dir_all(dir)
+        make_dirs(dir)
     }
 
     /// Fsyncs (`sync_dir`) the directories of `files`, each once, and those
@@ -103,10 +103,7 @@ impl Durable {
         let mut failed = HashSet::new();
         for dir in dirs {
             if let Err(e) = sync_dir(dir) {
-                eprintln!(
-                    "storage fs: warning: fsync of directory {} failed: {e}",
-                    dir.display()
-                );
+                tracing::warn!(dir = %dir.display(), err = %e, "storage: fsync of a directory failed");
                 failed.insert(dir);
             }
         }
@@ -125,9 +122,11 @@ impl Durable {
 impl Fs {
     /// Creates the root directory if needed.
     pub async fn new(dir: &str) -> Result<Self> {
-        tokio::fs::create_dir_all(dir)
+        let d = PathBuf::from(dir);
+        tokio::task::spawn_blocking(move || make_dirs(&d))
             .await
-            .map_err(|e| StorageError::Io(e.to_string()))?;
+            .map_err(|e| StorageError::Io(e.to_string()))?
+            .map_err(|e| StorageError::Io(format!("{dir}: {e}")))?;
         Ok(Fs {
             dir: dir.into(),
             durable: Arc::default(),
@@ -197,7 +196,7 @@ impl Storage for Fs {
         let synced =
             tokio::task::spawn_blocking(move || durable.commit(&root, &files, sync_dir)).await;
         if let Err(e) = synced {
-            eprintln!("storage fs: warning: fsync of directories: {e}");
+            tracing::warn!(err = %e, "storage: fsync of a directory failed");
         }
     }
 
@@ -281,9 +280,23 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Writes `data` to `tmp`, fsyncs it and renames it over `dst`.
+/// Creates `dir` and those above it, for this user only.
+fn make_dirs(dir: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)
+}
+
 fn write_file(tmp: &Path, dst: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut f = std::fs::File::create(tmp)?;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    // Attachments and held mail are nobody else's business on the host.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(tmp)?;
     f.write_all(data)?;
     f.sync_all()?;
     drop(f);
@@ -327,6 +340,23 @@ fn remove_uploads(dir: &Path, before: SystemTime) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_the_owner_can_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("secmail-mode-{}", uuid::Uuid::new_v4()));
+        let fs = Fs::new(dir.to_str().unwrap()).await.unwrap();
+        fs.put("a/b/c", b"x").await.unwrap();
+        let mode = |p: &str| {
+            let m = std::fs::metadata(dir.join(p)).unwrap();
+            m.permissions().mode() & 0o777
+        };
+        for d in ["", "a", "a/b"] {
+            assert_eq!(mode(d), 0o700, "{d}");
+        }
+        assert_eq!(mode("a/b/c"), 0o600);
+    }
 
     #[tokio::test]
     async fn put_get_delete_and_traversal() {

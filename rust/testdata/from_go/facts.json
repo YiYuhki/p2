@@ -1,0 +1,164 @@
+{
+ "schema": "from_go",
+ "prefix": "secmail-from-go",
+ "secret": "from-go-session-secret-0123456789abcdef",
+ "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+ "attachments": {
+  "swept": {
+   "id": "424f96e6-c82b-4515-bd99-cf71cc4c661d",
+   "link": "/d/sGPcJM2Qfw3u5Y1bCiIx6wrfBp34E0-t1QE6jRlTOkI",
+   "body": "content of swept"
+  },
+  "late": {
+   "id": "00368792-4827-42d1-b27d-193a934e4c55",
+   "link": "/d/HdSRkH1q3wBCp9wOyD6A1jRm03YeLtHFsEfjaV4UOV0",
+   "body": "content of late"
+  },
+  "clean": {
+   "id": "d79eb9d7-b8f1-4d43-a0c1-8f19deaa8be1",
+   "link": "/d/U2BG4tyw2tZNdLOzbge68eKsMHXpqwH090AcVX02a_Y",
+   "body": "content of clean"
+  },
+  "downloaded": {
+   "id": "bc11096b-97a3-4ec7-85d7-1c4dc85a2fa0",
+   "link": "/d/KkxBfpinpbCnBLIOP7IS4vvKyDWWEva28g4cjdoymtk",
+   "body": "content of downloaded"
+  },
+  "ticket": {
+   "id": "fd858004-6b1a-449a-977e-9c6e9b7c18dc",
+   "link": "/d/JWG3fQwfCz8_ibA78W8N-z4LCuz7Yt4kWGIlSUBTgN0",
+   "body": "content of ticket"
+  },
+  "malicious": {
+   "id": "e04fdc12-1e34-4eda-8c65-8be3e661ead2",
+   "link": "/d/8_qnEz4Fy6f-VvBG7FMpZJiN9WX50y_GI_QleRPT3sc",
+   "body": "content of malicious"
+  },
+  "error": {
+   "id": "f05ea682-32d7-40f9-b4b5-b201a764af2b",
+   "link": "/d/FjQyoG8WcpZbmnnP4010wId-B-NoZrD-hMJA2qMj9Ig",
+   "body": "content of error"
+  },
+  "pending": {
+   "id": "b305ddaf-ae7c-4f8f-877e-d67a7a03e54e",
+   "link": "/d/JnEjiqKrEjP6LnXAfcwyYU0ql78agZyoEgMNN0jpQCs",
+   "body": "content of pending"
+  },
+  "queued-verdict": {
+   "id": "205ea76c-5b65-4e59-8814-6ba6ecb443a5",
+   "link": "/d/Xm0aDFDVbMYd8g6NDrE269MYUS0V4J3BiwJI4D4OGOQ",
+   "body": "content of queued-verdict"
+  },
+  "others": {
+   "id": "2539fedf-7188-4834-b151-afbb29e12e31",
+   "link": "/d/rgqT4p5SS_eHPYoD-LtSfa1ioBK0cHwot9_J8B6PuC8",
+   "body": "content of others"
+  },
+  "expired": {
+   "id": "1f5b4c22-01f6-406f-9a1e-03a4128444b6",
+   "link": "/d/YIQJSzk31WfXckhu_OaZxakDgKpwvA8VIZHjkDdLCek",
+   "body": "content of expired"
+  }
+ },
+ "holds": {
+  "hold-swept": {
+   "id": "9a2169b5-16d7-47d3-b116-0c772bfbf835",
+   "link": "/dlp/PRP0C_bZS3C7OdrXIXQ_2hiVg21OjNjz-LrgHZd_SRk"
+  },
+  "hold-release": {
+   "id": "9c6e2373-2917-4569-9453-e18736876a99",
+   "link": "/dlp/4oWziqnaLfwLG6vq8y_8qSTDrNzSnFeizzohOsBnI_A"
+  },
+  "hold-reject": {
+   "id": "297fb02b-84d8-4b42-a415-b3e85a3102db",
+   "link": "/dlp/DPNNniIo4mdAOru62uJuoXSzp0i63ZrJUC_v5IrJNPY"
+  },
+  "hold-api": {
+   "id": "2d0354f4-ed4a-4077-b443-3c4fe47b010f",
+   "link": "/dlp/CnBfWv5sfkeZZNrH1bMca2m4OZ1VVIt7AG-VA8Ajwyg"
+  },
+  "hold-kept": {
+   "id": "5cae263b-d7dc-4bb2-869d-837a1211619f",
+   "link": "/dlp/L2vrBGGBMZPS2oKy_cvS2_OhkxJfg29iMvv6qeNkgEU"
+  },
+  "hold-expired": {
+   "id": "0b95b9f0-cecf-4401-80cc-2518b33f7235",
+   "link": "/dlp/SOW4-oFZqoaFTC9zgkeRGcETEXQsY2flO7mLQGcqHoc"
+  }
+ },
+ "cookie": "secmail_session=dUBjb3JwLnRlc3Q.4951584285.UUCWQ0t3hwjK_Y4kzy3_GYQtDUTnSaljFgrYuEbcJDQ",
+ "used_ticket": "/d/KkxBfpinpbCnBLIOP7IS4vvKyDWWEva28g4cjdoymtk/file?t=FhnSLmJIzFstuN-sEwmtdjDB1bkjIggh",
+ "ticket": "/d/JWG3fQwfCz8_ibA78W8N-z4LCuz7Yt4kWGIlSUBTgN0/file?t=qVdtwTXXTxeO1WVTC0vGJZnJUBRgaxEq",
+ "code": "977249",
+ "admin_cookie": "secmail_session=c2VjQGNvcnAudGVzdA.4951584285.rC8pSRY0bnW2WHdc6nnJ4DQkJ2vki9gSPcVZXPbuCTA",
+ "redis": {
+  "secmail-from-go:jobs:high": {
+   "type": "list",
+   "value": [
+    "{\"version\":1,\"attachment_id\":\"1f5b4c22-01f6-406f-9a1e-03a4128444b6\",\"message_id\":\"279efaf2-a6c1-4e22-8c63-0abe97f4b52d\",\"filename\":\"expired.pdf\",\"content_type\":\"application/pdf\",\"size\":18,\"sha256\":\"25a02d0821b14f112fd6e8e78ddf525a2af5ac5443620750f95392cf9c5aecbf\",\"storage\":{\"type\":\"fs\",\"key\":\"attachments/2026/12/23/1f5b4c22-01f6-406f-9a1e-03a4128444b6\"},\"content_url\":\"http://127.0.0.1:17081/internal/v1/attachments/1f5b4c22-01f6-406f-9a1e-03a4128444b6/content\",\"verdict_url\":\"http://127.0.0.1:17081/internal/v1/attachments/1f5b4c22-01f6-406f-9a1e-03a4128444b6/verdict\",\"attempt\":1,\"enqueued_at\":\"2026-12-23T00:04:49.201039122Z\"}",
+    "{\"version\":1,\"attachment_id\":\"2539fedf-7188-4834-b151-afbb29e12e31\",\"message_id\":\"51d9d1b5-4e47-4772-a7f3-a8b94ed744de\",\"filename\":\"others.pdf\",\"content_type\":\"application/pdf\",\"size\":17,\"sha256\":\"8b2856d7d7e3cd8b3126395dd1e37fadb455f437ba45fda9526528a1a0d2bc6e\",\"storage\":{\"type\":\"fs\",\"key\":\"attachments/2026/12/23/2539fedf-7188-4834-b151-afbb29e12e31\"},\"content_url\":\"http://127.0.0.1:17081/internal/v1/attachments/2539fedf-7188-4834-b151-afbb29e12e31/content\",\"verdict_url\":\"http://127.0.0.1:17081/internal/v1/attachments/2539fedf-7188-4834-b151-afbb29e12e31/verdict\",\"attempt\":1,\"enqueued_at\":\"2026-12-23T00:04:44.650225237Z\"}",
+    "{\"version\":1,\"attachment_id\":\"205ea76c-5b65-4e59-8814-6ba6ecb443a5\",\"message_id\":\"b8e132ab-0715-45b7-a34a-44dfb1651ec7\",\"filename\":\"queued-verdict.pdf\",\"content_type\":\"application/pdf\",\"size\":25,\"sha256\":\"c38cbb632280ef77941039bc40048cd25b8d1d5f74d1efb24985e4896c1a5081\",\"storage\":{\"type\":\"fs\",\"key\":\"attachments/2026/12/23/205ea76c-5b65-4e59-8814-6ba6ecb443a5\"},\"content_url\":\"http://127.0.0.1:17081/internal/v1/attachments/205ea76c-5b65-4e59-8814-6ba6ecb443a5/content\",\"verdict_url\":\"http://127.0.0.1:17081/internal/v1/attachments/205ea76c-5b65-4e59-8814-6ba6ecb443a5/verdict\",\"attempt\":1,\"enqueued_at\":\"2026-12-23T00:04:44.582210324Z\"}",
+    "{\"version\":1,\"attachment_id\":\"b305ddaf-ae7c-4f8f-877e-d67a7a03e54e\",\"message_id\":\"f0c0cd98-0593-49d0-ab60-19a231f4e456\",\"filename\":\"pending.pdf\",\"content_type\":\"application/pdf\",\"size\":18,\"sha256\":\"c7c6bcd46ab8d8b94fc4e8379e73bf3e15005406a9f1644c33931f0f7935e437\",\"storage\":{\"type\":\"fs\",\"key\":\"attachments/2026/12/23/b305ddaf-ae7c-4f8f-877e-d67a7a03e54e\"},\"content_url\":\"http://127.0.0.1:17081/internal/v1/attachments/b305ddaf-ae7c-4f8f-877e-d67a7a03e54e/content\",\"verdict_url\":\"http://127.0.0.1:17081/internal/v1/attachments/b305ddaf-ae7c-4f8f-877e-d67a7a03e54e/verdict\",\"attempt\":1,\"enqueued_at\":\"2026-12-23T00:04:44.504724456Z\"}",
+    "{\"version\":1,\"attachment_id\":\"f05ea682-32d7-40f9-b4b5-b201a764af2b\",\"message_id\":\"a46def80-7974-4f55-a264-cb46dca6ed8d\",\"filename\":\"error.pdf\",\"content_type\":\"application/pdf\",\"size\":16,\"sha256\":\"7b1eb74a5a00fec69c7aea0e9088819f95cae5e104a529bd965374eee96404ee\",\"storage\":{\"type\":\"fs\",\"key\":\"attachments/2026/12/23/f05ea682-32d7-40f9-b4b5-b201a764af2b\"},\"content_url\":\"http://127.0.0.1:17081/internal/v1/attachments/f05ea682-32d7-40f9-b4b5-b201a764af2b/content\",\"verdict_url\":\"http://127.0.0.1:17081/internal/v1/attachments/f05ea682-32d7-40f9-b4b5-b201a764af2b/verdict\",\"attempt\":1,\"enqueued_at\":\"2026-12-23T00:04:44.416691339Z\"}",
+    "{\"version\":1,\"attachment_id\":\"e04fdc12-1e34-4eda-8c65-8be3e661ead2\",\"message_id\":\"e740757c-cfbc-4af6-8d44-67870b502b5f\",\"filename\":\"malicious.pdf\",\"content_type\":\"application/pdf\",\"size\":20,\"sha256\":\"795be622370ed9e23ab3863afd4a5e0455afd328dae74c6c3bfa1d5ff099a000\",\"storage\":{\"type\":\"fs\",\"key\":\"attachments/2026/12/23/e04fdc12-1e34-4eda-8c65-8be3e661ead2\"},\"content_url\":\"http://127.0.0.1:17081/internal/v1/attachments/e04fdc12-1e34-4eda-8c65-8be3e661ead2/content\",\"verdict_url\":\"http://127.0.0.1:17081/internal/v1/attachments/e04fdc12-1e34-4eda-8c65-8be3e661ead2/verdict\",\"attempt\":1,\"enqueued_at\":\"2026-12-23T00:04:44.352749651Z\"}",
+    "{\"version\":1,\"attachment_id\":\"fd858004-6b1a-449a-977e-9c6e9b7c18dc\",\"message_id\":\"36e9592f-7541-4882-9aae-f7640fe9b51a\",\"filename\":\"ticket.pdf\",\"content_type\":\"application/pdf\",\"size\":17,\"sha256\":\"def37d2dbb11d3eed63322d1feffa2bf899d42e8a2c5ebb99a6af517b34ac638\",\"storage\":{\"type\":\"fs\",\"key\":\"attachments/2026/12/23/fd858004-6b1a-449a-977e-9c6e9b7c18dc\"},\"content_url\":\"http://127.0.0.1:17081/internal/v1/attachments/fd858004-6b1a-449a-977e-9c6e9b7c18dc/content\",\"verdict_url\":\"http://127.0.0.1:17081/internal/v1/attachments/fd858004-6b1a-449a-977e-9c6e9b7c18dc/verdict\",\"attempt\":1,\"enqueued_at\":\"2026-12-23T00:04:44.309875345Z\"}",
+    "{\"version\":1,\"attachment_id\":\"bc11096b-97a3-4ec7-85d7-1c4dc85a2fa0\",\"message_id\":\"401803c4-2c62-4584-8ae5-9b3a481c3097\",\"filename\":\"downloaded.pdf\",\"content_type\":\"application/pdf\",\"size\":21,\"sha256\":\"681cd7847cd1f9329cfca716140c08cbda12bf4ef5989a09b788ee49e4ad1cf2\",\"storage\":{\"type\":\"fs\",\"key\":\"attachments/2026/12/23/bc11096b-97a3-4ec7-85d7-1c4dc85a2fa0\"},\"content_url\":\"http://127.0.0.1:17081/internal/v1/attachments/bc11096b-97a3-4ec7-85d7-1c4dc85a2fa0/content\",\"verdict_url\":\"http://127.0.0.1:17081/internal/v1/attachments/bc11096b-97a3-4ec7-85d7-1c4dc85a2fa0/verdict\",\"attempt\":1,\"enqueued_at\":\"2026-12-23T00:04:44.244789768Z\"}",
+    "{\"version\":1,\"attachment_id\":\"d79eb9d7-b8f1-4d43-a0c1-8f19deaa8be1\",\"message_id\":\"4dccbb6e-afeb-4570-861b-4a2de7cac741\",\"filename\":\"clean.pdf\",\"content_type\":\"application/pdf\",\"size\":16,\"sha256\":\"8929b75547fa38bb11f88ab3288d7d83a17fd41997fe0577e26e691dfd974f7a\",\"storage\":{\"type\":\"fs\",\"key\":\"attachments/2026/12/23/d79eb9d7-b8f1-4d43-a0c1-8f19deaa8be1\"},\"content_url\":\"http://127.0.0.1:17081/internal/v1/attachments/d79eb9d7-b8f1-4d43-a0c1-8f19deaa8be1/content\",\"verdict_url\":\"http://127.0.0.1:17081/internal/v1/attachments/d79eb9d7-b8f1-4d43-a0c1-8f19deaa8be1/verdict\",\"attempt\":1,\"enqueued_at\":\"2026-12-23T00:04:44.115476998Z\"}",
+    "{\"version\":1,\"attachment_id\":\"00368792-4827-42d1-b27d-193a934e4c55\",\"message_id\":\"48483dc0-19ac-4fdf-8e43-e9e1c1bf93a0\",\"filename\":\"late.pdf\",\"content_type\":\"application/pdf\",\"size\":15,\"sha256\":\"042171f17ae0f95c5415ede604530e55643d35f150c1f7d361b3a0913331f67a\",\"storage\":{\"type\":\"fs\",\"key\":\"attachments/2026/12/23/00368792-4827-42d1-b27d-193a934e4c55\"},\"content_url\":\"http://127.0.0.1:17081/internal/v1/attachments/00368792-4827-42d1-b27d-193a934e4c55/content\",\"verdict_url\":\"http://127.0.0.1:17081/internal/v1/attachments/00368792-4827-42d1-b27d-193a934e4c55/verdict\",\"attempt\":1,\"enqueued_at\":\"2026-12-23T00:04:38.940983141Z\"}",
+    "{\"version\":1,\"attachment_id\":\"424f96e6-c82b-4515-bd99-cf71cc4c661d\",\"message_id\":\"1833ef5b-7ae0-442b-92d7-68b690fe25a6\",\"filename\":\"swept.pdf\",\"content_type\":\"application/pdf\",\"size\":16,\"sha256\":\"115e2c2657742cc3a8de197c4f1e4cef75f1dc4e16c195a69294c43f2dbc6790\",\"storage\":{\"type\":\"fs\",\"key\":\"attachments/2026/12/23/424f96e6-c82b-4515-bd99-cf71cc4c661d\"},\"content_url\":\"http://127.0.0.1:17081/internal/v1/attachments/424f96e6-c82b-4515-bd99-cf71cc4c661d/content\",\"verdict_url\":\"http://127.0.0.1:17081/internal/v1/attachments/424f96e6-c82b-4515-bd99-cf71cc4c661d/verdict\",\"attempt\":1,\"enqueued_at\":\"2026-12-23T00:04:33.856179231Z\"}"
+   ],
+   "ttl_ms": -1
+  },
+  "secmail-from-go:otp:2c688fbef53e03fc9e122462b6a8425882dc7153ada7e6946f371ab47acaceef": {
+   "type": "hash",
+   "value": [
+    "n:12ca17b49af2289436f303e0166030a21e525d266e209267433801a8fd4071a0",
+    "1",
+    "locked",
+    "0",
+    "code",
+    "8a34f69028798b1e45889f464dcdbeb7d5f40e203fbbf5bde910279027636640",
+    "total",
+    "1"
+   ],
+   "ttl_ms": 3153599995814
+  },
+  "secmail-from-go:otp:fa:2c688fbef53e03fc9e122462b6a8425882dc7153ada7e6946f371ab47acaceef": {
+   "type": "string",
+   "value": "1",
+   "ttl_ms": 3595790
+  },
+  "secmail-from-go:otp:fc:485e6a80ff83d19ed164ab83ffa980aa1014cb9231634735b95e33495ad84e4e": {
+   "type": "string",
+   "value": "1",
+   "ttl_ms": 3595772
+  },
+  "secmail-from-go:otp:rl:0ef6b5c360e7e016e7edcda3370c58c710161b1685b28c154c595bf27845765f": {
+   "type": "string",
+   "value": "1",
+   "ttl_ms": 55747
+  },
+  "secmail-from-go:otp:rl:2c688fbef53e03fc9e122462b6a8425882dc7153ada7e6946f371ab47acaceef": {
+   "type": "string",
+   "value": "1",
+   "ttl_ms": 55746
+  },
+  "secmail-from-go:otp:rl:dd4efda2e9b860870ee6393a45cd7cb9c9f099dcd1953523bb2d04e2b3bf1532": {
+   "type": "string",
+   "value": "1",
+   "ttl_ms": 55728
+  },
+  "secmail-from-go:results": {
+   "type": "list",
+   "value": [
+    "{\"attachment_id\": \"205ea76c-5b65-4e59-8814-6ba6ecb443a5\", \"status\": \"CLEAN\", \"detail\": {\"engine\": \"mock\"}}"
+   ],
+   "ttl_ms": -1
+  },
+  "secmail-from-go:ticket:qVdtwTXXTxeO1WVTC0vGJZnJUBRgaxEq": {
+   "type": "string",
+   "value": "fd858004-6b1a-449a-977e-9c6e9b7c18dc",
+   "ttl_ms": 3153599995695
+  }
+ }
+}

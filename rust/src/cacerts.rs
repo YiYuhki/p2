@@ -6,11 +6,145 @@ use std::sync::{Arc, OnceLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::server::ParsedCertificate;
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+};
 
 use crate::tls::BoxIo;
+
+/// Certificates that are trusted.
+#[derive(Clone, Debug)]
+pub struct Roots {
+    anchors: RootCertStore,
+    /// As they are in the files (none for the built-in set).
+    certs: Vec<CertificateDer<'static>>,
+}
+
+impl Roots {
+    fn empty() -> Self {
+        Roots {
+            anchors: RootCertStore::empty(),
+            certs: Vec::new(),
+        }
+    }
+
+    /// Adds the certificates of a PEM text, each once (a system's bundle and
+    /// directories hold the same ones); ones that cannot be used are skipped.
+    fn add_pem(&mut self, pem: &[u8]) {
+        for c in CertificateDer::pem_slice_iter(pem).filter_map(Result::ok) {
+            if !self.certs.contains(&c) && self.anchors.add(c.clone()).is_ok() {
+                self.certs.push(c);
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.anchors.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.anchors.is_empty()
+    }
+}
+
+/// Checks a server's certificate as Go's crypto/x509 does: also one that is
+/// itself among the trusted certificates (self-signed) is accepted, which the
+/// verifier of rustls refuses when it says it is a CA.
+#[derive(Debug)]
+pub struct Verifier {
+    webpki: Arc<WebPkiServerVerifier>,
+    trusted: Vec<CertificateDer<'static>>,
+    provider: Arc<CryptoProvider>,
+    /// Whether it must be for the name connected to.
+    name: bool,
+}
+
+impl Verifier {
+    pub fn new(roots: Roots, name: bool) -> Result<Self, String> {
+        let provider = provider();
+        let webpki =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots.anchors), provider.clone())
+                .build()
+                .map_err(|e| format!("tls: CA certificates: {e}"))?;
+        Ok(Verifier {
+            webpki,
+            trusted: roots.certs,
+            provider,
+            name,
+        })
+    }
+
+    fn is_for(
+        &self,
+        cert: &CertificateDer<'_>,
+        name: &ServerName<'_>,
+    ) -> Result<(), rustls::Error> {
+        if !self.name {
+            return Ok(());
+        }
+        rustls::client::verify_server_name(&ParsedCertificate::try_from(cert)?, name)
+    }
+}
+
+pub fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+impl ServerCertVerifier for Verifier {
+    fn verify_server_cert(
+        &self,
+        cert: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if self.trusted.iter().any(|t| t == cert) {
+            let end = crate::tls::cert_not_after(cert).map(|t| t.timestamp());
+            if end.map_or(true, |t| t < now.as_secs() as i64) {
+                return Err(CertificateError::Expired.into());
+            }
+            self.is_for(cert, name)?;
+            return Ok(ServerCertVerified::assertion());
+        }
+        let r = (self.webpki).verify_server_cert(cert, intermediates, name, ocsp, now);
+        match r {
+            // (Looked at after the chain.)
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+            )) if !self.name => Ok(ServerCertVerified::assertion()),
+            r => r,
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algs = &self.provider.signature_verification_algorithms;
+        rustls::crypto::verify_tls12_signature(message, cert, dss, algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algs = &self.provider.signature_verification_algorithms;
+        rustls::crypto::verify_tls13_signature(message, cert, dss, algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.webpki.supported_verify_schemes()
+    }
+}
 
 /// Where systems keep their CA certificates (as Go's crypto/x509 looks for
 /// them): the first file that exists and every file of the directories.
@@ -24,22 +158,11 @@ const FILES: &[&str] = &[
 ];
 const DIRS: &[&str] = &["/etc/ssl/certs", "/etc/pki/tls/certs"];
 
-/// Adds the certificates of a PEM text, each once; ones that cannot be used are
-/// skipped.
-fn add_pem(roots: &mut RootCertStore, pem: &[u8]) {
-    for cert in CertificateDer::pem_slice_iter(pem).filter_map(Result::ok) {
-        let mut one = RootCertStore::empty();
-        if one.add(cert).is_ok() && !roots.roots.contains(&one.roots[0]) {
-            roots.roots.append(&mut one.roots);
-        }
-    }
-}
-
 /// The CA certificates of a PEM file.
-pub fn from_file(path: &str) -> Result<RootCertStore, String> {
+pub fn from_file(path: &str) -> Result<Roots, String> {
     let pem = std::fs::read(path).map_err(|e| format!("tls: {path}: {e}"))?;
-    let mut roots = RootCertStore::empty();
-    add_pem(&mut roots, &pem);
+    let mut roots = Roots::empty();
+    roots.add_pem(&pem);
     if roots.is_empty() {
         return Err(format!("tls: {path}: no usable CA certificate"));
     }
@@ -48,18 +171,18 @@ pub fn from_file(path: &str) -> Result<RootCertStore, String> {
 
 /// The CA certificates this system trusts: `SSL_CERT_FILE` / `SSL_CERT_DIR` or
 /// the usual places; the Mozilla set built into the program when there are none.
-pub fn system() -> RootCertStore {
+pub fn system() -> Roots {
     of(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
 }
 
-fn of(var: impl Fn(&str) -> Option<String>) -> RootCertStore {
-    let mut roots = RootCertStore::empty();
+fn of(var: impl Fn(&str) -> Option<String>) -> Roots {
+    let mut roots = Roots::empty();
     let files = match var("SSL_CERT_FILE") {
         Some(f) => vec![f],
         None => FILES.iter().map(|f| f.to_string()).collect(),
     };
     if let Some(pem) = files.iter().find_map(|f| std::fs::read(f).ok()) {
-        add_pem(&mut roots, &pem);
+        roots.add_pem(&pem);
     }
     // As in Go also with SSL_CERT_FILE set: a private CA named there is an
     // addition to the directories' ones, not the only one.
@@ -70,105 +193,28 @@ fn of(var: impl Fn(&str) -> Option<String>) -> RootCertStore {
     let entries = dirs.iter().filter_map(|d| std::fs::read_dir(d).ok());
     for entry in entries.flatten().flatten() {
         if let Ok(pem) = std::fs::read(entry.path()) {
-            add_pem(&mut roots, &pem);
+            roots.add_pem(&pem);
         }
     }
     if roots.is_empty() {
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        roots
+            .anchors
+            .extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     }
     roots
 }
 
 /// A client config checking servers against `roots`.
-pub fn client_config(roots: RootCertStore) -> Arc<ClientConfig> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let builder = ClientConfig::builder_with_provider(provider.clone())
+pub fn client_config(roots: Roots) -> Arc<ClientConfig> {
+    // (Without any certificate nothing is trusted, but `system` never is.)
+    let verifier = Verifier::new(roots, true).expect("CA certificates");
+    let cfg = ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
-        .expect("tls versions");
-    let roots = Arc::new(roots);
-    let cfg = match WebPkiServerVerifier::builder_with_provider(roots.clone(), provider).build() {
-        Ok(inner) => builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(SystemVerifier { inner, roots }))
-            .with_no_client_auth(),
-        // Without a single root nothing can be verified: every handshake
-        // fails.
-        Err(_) => builder.with_root_certificates(roots).with_no_client_auth(),
-    };
+        .expect("tls versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
     Arc::new(cfg)
-}
-
-/// The web PKI verifier, except that a server certificate that is itself one
-/// of the trusted certificates is accepted (for the names it holds, while it
-/// is valid): a self-signed one made by `openssl req -x509` is a CA
-/// certificate, which web PKI refuses as a server's even when it is trusted.
-#[derive(Debug)]
-struct SystemVerifier {
-    inner: Arc<WebPkiServerVerifier>,
-    roots: Arc<RootCertStore>,
-}
-
-impl ServerCertVerifier for SystemVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName<'_>,
-        ocsp_response: &[u8],
-        now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        let r = self.inner.verify_server_cert(
-            end_entity,
-            intermediates,
-            server_name,
-            ocsp_response,
-            now,
-        );
-        let mut own = RootCertStore::empty();
-        let trusted = r.is_err()
-            && own.add(end_entity.clone().into_owned()).is_ok()
-            && self.roots.roots.contains(&own.roots[0]);
-        if !trusted {
-            return r;
-        }
-        let bad = |e| Err(rustls::Error::InvalidCertificate(e));
-        let secs = now.as_secs() as i64;
-        match crate::tls::cert_validity(end_entity) {
-            Some((from, _)) if secs < from.timestamp() => {
-                return bad(rustls::CertificateError::NotValidYet)
-            }
-            Some((_, to)) if secs > to.timestamp() => {
-                return bad(rustls::CertificateError::Expired)
-            }
-            Some(_) => {}
-            None => return bad(rustls::CertificateError::BadEncoding),
-        }
-        let cert = rustls::server::ParsedCertificate::try_from(end_entity)?;
-        rustls::client::verify_server_name(&cert, server_name)?;
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls12_signature(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls13_signature(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.inner.supported_verify_schemes()
-    }
 }
 
 /// [`client_config`] with the certificates of the system.
@@ -230,8 +276,8 @@ mod tests {
             let srv = crate::tls::server_config_from_pem(cert, key).unwrap();
             let (a, b) = tokio::io::duplex(64 << 10);
             let srv = tokio::spawn(crate::tls::accept(Box::new(a), srv));
-            let mut roots = RootCertStore::empty();
-            add_pem(&mut roots, ca);
+            let mut roots = Roots::empty();
+            roots.add_pem(ca);
             let ok = connect(Box::new(b), name, client_config(roots))
                 .await
                 .is_ok();
@@ -246,7 +292,6 @@ mod tests {
         assert!(shake(cert, key, ca, "mail.test").await);
         assert!(shake(cert, key, ca, "127.0.0.1").await);
         assert!(!shake(cert, key, ca, "other.test").await);
-        assert!(!shake(cert, key, b"", "mail.test").await, "no roots");
         let (own, own_key): (&[u8], &[u8]) = (
             include_bytes!("../testdata/tls-cert.pem"),
             include_bytes!("../testdata/tls-key.pem"),
@@ -254,5 +299,27 @@ mod tests {
         assert!(shake(own, own_key, own, "localhost").await);
         assert!(!shake(own, own_key, own, "mail.test").await);
         assert!(!shake(own, own_key, ca, "localhost").await);
+    }
+
+    #[test]
+    fn a_trusted_certificate_of_the_server_itself() {
+        // (Self-signed, for localhost and 127.0.0.1, marked as a CA.)
+        let own = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tls-cert.pem");
+        let other = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tls-cert2.pem");
+        let cert = CertificateDer::from_pem_file(own).unwrap();
+        let ok = |file: &str, by_name: bool, name: &str, at: u64| {
+            let v = Verifier::new(from_file(file).unwrap(), by_name).unwrap();
+            let name = ServerName::try_from(name.to_string()).unwrap();
+            let at = UnixTime::since_unix_epoch(std::time::Duration::from_secs(at));
+            v.verify_server_cert(&cert, &[], &name, &[], at).is_ok()
+        };
+        let now = UnixTime::now().as_secs();
+        assert!(ok(own, true, "localhost", now));
+        assert!(ok(own, true, "127.0.0.1", now));
+        assert!(!ok(own, true, "db.test", now));
+        assert!(ok(own, false, "db.test", now));
+        assert!(!ok(own, true, "localhost", now + 200 * 365 * 86400));
+        assert!(!ok(other, true, "localhost", now));
+        assert!(!ok(other, false, "localhost", now));
     }
 }

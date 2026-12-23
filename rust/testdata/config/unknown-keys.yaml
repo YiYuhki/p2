@@ -1,0 +1,9 @@
+upstream: {addr: "mail.test:25"}
+smpt: {listen: ":25"}
+smtp:
+  lisen: ":25"
+dlp:
+  rules:
+    - {id: org.x, name: X, pattern: "X1", severty: high}
+extra: &x
+  deep: {deeper: 1}

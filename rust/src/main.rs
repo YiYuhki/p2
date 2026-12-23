@@ -1,8 +1,12 @@
-//! secmail binary entry point (Rust port).
+//! Command secmail runs the secure mail gateway.
 //!
-//! Subcommands:
-//!   secmail validate-config -config config.yaml   check config, exit
-//!   secmail                 -config config.yaml   run the gateway
+//! ```text
+//! secmail -config config.yaml                          all components
+//! secmail -config config.yaml -components smtp         SMTP proxy only
+//! secmail -config config.yaml -components portal,api,worker
+//! secmail dkim-keygen -out dkim.key                    print DNS record
+//! secmail validate-config -config config.yaml          check config, exit
+//! ```
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,44 +14,92 @@ use std::time::Duration;
 use secmail::arc::Sealer;
 use secmail::config::{self, Config};
 use secmail::dns::Resolver;
+use secmail::flags::{self, Flag};
 use secmail::gateway::{Backend, BackendOptions};
 use secmail::http::{ops_router, AppState};
+use secmail::logging::nanos;
 use secmail::metrics::Metrics;
 use secmail::processor::{AuthOptions, InboundProcessor, Options as ProcOptions};
 use secmail::smtpclient::Options as SmtpOptions;
+use secmail::startup::{listen, serving_cert, wait_ready, READY_TIMEOUT};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("validate-config") {
-        std::process::exit(match validate_config(&args[2..]) {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("{e}");
-                1
-            }
-        });
+    let command = match args.get(1).map(String::as_str) {
+        Some("dkim-keygen") => Some(dkim_keygen as fn(&[String]) -> Result<(), String>),
+        Some("validate-config") => Some(validate_config as fn(&[String]) -> Result<(), String>),
+        _ => None,
+    };
+    if let Some(run) = command {
+        if let Err(e) = run(&args[2..]) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
     }
 
-    let cfg_path = flag(&args, "-config").unwrap_or_else(|| "config.yaml".to_string());
+    let flags = [
+        config_flag(),
+        Flag::new(
+            "components",
+            "all",
+            "comma list of smtp,portal,api,worker or all",
+        ),
+    ];
+    let program = args.first().map_or("secmail", String::as_str);
+    let v = flags::parse(program, args.get(1..).unwrap_or_default(), &flags);
     secmail::logging::init();
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    if let Err(e) = rt.block_on(run(&cfg_path)) {
-        eprintln!("fatal: {e}");
+    let components = Components::parse(v.get("components"));
+    if let Err(e) = rt.block_on(run(v.get("config"), components)) {
+        tracing::error!(err = %e, "fatal");
         std::process::exit(1);
     }
 }
 
-/// Finds `-flag value` in argv.
-fn flag(args: &[String], name: &str) -> Option<String> {
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .cloned()
+fn config_flag() -> Flag {
+    Flag::new("config", "config.yaml", "path to YAML config")
 }
 
+/// What this process runs.
+#[derive(Debug, Default, PartialEq)]
+struct Components {
+    smtp: bool,
+    portal: bool,
+    api: bool,
+    worker: bool,
+}
+
+impl Components {
+    fn parse(list: &str) -> Self {
+        let mut c = Components::default();
+        for name in list.split(',').map(str::trim) {
+            match name {
+                "smtp" => c.smtp = true,
+                "portal" => c.portal = true,
+                "api" => c.api = true,
+                "worker" => c.worker = true,
+                "all" => {
+                    (c.smtp, c.portal, c.api, c.worker) = (true, true, true, true);
+                }
+                "" => {}
+                _ => tracing::warn!(name, "unknown component ignored"),
+            }
+        }
+        c
+    }
+}
+
+/// Loads and checks a config file without starting anything (a check before a
+/// deployment). `${VAR}` references are read from the environment as at start.
 fn validate_config(args: &[String]) -> Result<(), String> {
-    let path = flag(args, "-config").unwrap_or_else(|| "config.yaml".to_string());
-    let cfg = config::load(&path)?;
+    let v = flags::parse("validate-config", args, &[config_flag()]);
+    let path = v.get("config");
+    let cfg = config::load(path).map_err(|e| format!("invalid config: {e}"))?;
+    if cfg.database.kind == "postgres" {
+        secmail::store::postgres::Postgres::check_dsn(&cfg.database.dsn)
+            .map_err(|e| format!("invalid config: {e}"))?;
+    }
     for w in &cfg.warnings {
         eprintln!("warning: {w}");
     }
@@ -55,13 +107,48 @@ fn validate_config(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Normalizes a listen spec like ":2525" to a bindable address.
-fn bind_addr(listen: &str) -> String {
-    if let Some(rest) = listen.strip_prefix(':') {
-        format!("0.0.0.0:{rest}")
-    } else {
-        listen.to_string()
-    }
+/// Writes a new signing key and prints its DNS record.
+fn dkim_keygen(args: &[String]) -> Result<(), String> {
+    let flags = [
+        Flag::new("out", "dkim.key", "private key output path"),
+        Flag::new("bits", "2048", "RSA key size"),
+        Flag::new(
+            "selector",
+            "secmail",
+            "DKIM selector (for the printed DNS record)",
+        ),
+        Flag::new(
+            "domain",
+            "example.com",
+            "signing domain (for the printed DNS record)",
+        ),
+    ];
+    let v = flags::parse("dkim-keygen", args, &flags);
+    let bits: u32 = v.get("bits").parse().unwrap_or_else(|_| {
+        let e = format!(
+            "invalid value {:?} for flag -bits: parse error",
+            v.get("bits")
+        );
+        flags::fail("dkim-keygen", &flags, &e)
+    });
+    let (pem, public) = secmail::dkim::generate_key(bits)?;
+    let out = v.get("out");
+    write_private(out, pem.as_bytes()).map_err(|e| format!("open {out}: {e}"))?;
+    println!(
+        "private key written to {out}\n\nPublish this TXT record:\n{}._domainkey.{}. IN TXT \"v=DKIM1; k=rsa; p={public}\"",
+        v.get("selector"),
+        v.get("domain")
+    );
+    Ok(())
+}
+
+/// Writes a file only its owner can read.
+fn write_private(path: &str, data: &[u8]) -> std::io::Result<()> {
+    let mut o = std::fs::File::options();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    std::io::Write::write_all(&mut o.open(path)?, data)
 }
 
 fn smtp_opts(u: &config::Upstream, default_helo: &str) -> SmtpOptions {
@@ -83,22 +170,22 @@ fn smtp_opts(u: &config::Upstream, default_helo: &str) -> SmtpOptions {
 /// (`budget`: the global in-flight message bytes, one for both).
 fn limits(cfg: &Config, budget: &secmail::gateway::ByteBudget) -> BackendOptions {
     let n = |v: i32| usize::try_from(v).unwrap_or(0);
-    // 0 is no limit for these, as in Go.
-    let unlimited = |v: i32| {
-        usize::try_from(v)
-            .ok()
-            .filter(|v| *v > 0)
-            .unwrap_or(usize::MAX)
+    // 0 is no limit, which the backend would take for its defaults.
+    const FOREVER: Duration = Duration::from_secs(10 * 365 * 86400);
+    let time = |d: Duration| if d.is_zero() { FOREVER } else { d };
+    let max = |v: i32| match n(v) {
+        0 => tokio::sync::Semaphore::MAX_PERMITS,
+        v => v,
     };
     BackendOptions {
-        read_timeout: cfg.smtp.read_timeout,
-        write_timeout: cfg.smtp.write_timeout,
-        max_connections: unlimited(cfg.smtp.max_connections),
-        max_connections_per_ip: unlimited(cfg.smtp.max_connections_per_ip),
-        max_recipients: unlimited(cfg.smtp.max_recipients),
-        max_line_length: n(cfg.smtp.max_line_length),
-        session_timeout: cfg.smtp.session_timeout,
-        data_timeout: cfg.smtp.data_timeout,
+        read_timeout: time(cfg.smtp.read_timeout),
+        write_timeout: time(cfg.smtp.write_timeout),
+        max_connections: max(cfg.smtp.max_connections),
+        max_connections_per_ip: max(cfg.smtp.max_connections_per_ip),
+        max_recipients: max(cfg.smtp.max_recipients),
+        max_line_length: max(cfg.smtp.max_line_length),
+        session_timeout: time(cfg.smtp.session_timeout),
+        data_timeout: time(cfg.smtp.data_timeout),
         max_concurrent_data: n(cfg.smtp.max_concurrent_data),
         max_data_per_ip: n(cfg.smtp.max_data_per_ip),
         inflight: Some(budget.clone()),
@@ -140,43 +227,6 @@ fn hold_reviewer(
     }
 }
 
-/// Exports the NotAfter of the certificate `component` currently serves.
-fn cert_expiry_hook(metrics: &Arc<Metrics>, component: &'static str) -> secmail::tls::OnCertLoad {
-    let m = metrics.clone();
-    Arc::new(move |not_after| match not_after {
-        Some(t) => m.set_cert_expiry(component, t),
-        None => eprintln!("tls: {component}: could not read the certificate's expiry"),
-    })
-}
-
-/// Builds the Redis URL from host:port (or a full redis:// URL) plus auth/db.
-/// The password is percent-encoded so characters like '@', ':' or '/' in it
-/// cannot change the host the client connects to.
-fn redis_url(r: &config::Redis) -> String {
-    if r.addr.starts_with("redis://") || r.addr.starts_with("rediss://") {
-        return r.addr.clone();
-    }
-    let auth = if r.password.is_empty() {
-        String::new()
-    } else {
-        format!(":{}@", percent_encode(&r.password))
-    };
-    format!("redis://{auth}{}/{}", r.addr, r.db)
-}
-
-/// Percent-encodes everything but RFC 3986 unreserved characters.
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 /// Applies the reloadable settings of the config file on every SIGHUP (the
 /// DLP policy and the blocked extensions; see config.example.yaml). A file
 /// that is invalid changes nothing.
@@ -192,71 +242,107 @@ async fn reload_on_hangup(
         let new = match config::load(&cfg_path) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("error: config reload failed; keeping current policy: {e}");
+                tracing::error!(err = %e, "config reload failed; keeping current policy");
                 continue;
             }
         };
-        for w in &new.warnings {
-            eprintln!("config warning: {w}");
-        }
+        log_warnings(&new, &cfg_path);
         service.set_blocked_extensions(&new.rewrite.blocked_extensions);
         if let Some(o) = &outbound {
             o.reload_policy(secmail::outbound::Policy::from_config(&new.dlp));
         }
         let changed = config::restart_needed(&running, &new);
         if !changed.is_empty() {
-            eprintln!(
-                "config warning: changed settings need a restart to take effect: {}",
-                changed.join(", ")
-            );
+            tracing::warn!(settings = ?changed, "changed settings need a restart to take effect");
         }
-        eprintln!("config reloaded (dynamic DLP policy) from {cfg_path}");
+        tracing::info!(path = %cfg_path, "config reloaded (dynamic DLP policy)");
     }
 }
 
-async fn run(cfg_path: &str) -> Result<(), String> {
+fn log_warnings(cfg: &Config, path: &str) {
+    for w in &cfg.warnings {
+        tracing::warn!(path, "config: {w}");
+    }
+}
+
+/// Set to true by SIGINT or SIGTERM. (From here on they do not end the process
+/// by themselves.)
+fn stop_signal() -> Result<tokio::sync::watch::Receiver<bool>, String> {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let on = |k| signal(k).map_err(|e| format!("signal handler: {e}"));
+        let mut int = on(SignalKind::interrupt())?;
+        let mut term = on(SignalKind::terminate())?;
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = int.recv() => {}
+                _ = term.recv() => {}
+            }
+            let _ = tx.send(true);
+            // (The receivers must not see the sender gone before it is read.)
+            tx.closed().await;
+        });
+    }
+    #[cfg(not(unix))]
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = tx.send(true);
+        tx.closed().await;
+    });
+    Ok(rx)
+}
+
+/// `listen` with the listener's name in the error.
+async fn listen_for(name: &str, addr: &str) -> Result<Vec<tokio::net::TcpListener>, String> {
+    let l = listen(addr).await;
+    l.map_err(|e| format!("{name}: listen tcp {addr}: {e}"))
+}
+
+async fn run(cfg_path: &str, enabled: Components) -> Result<(), String> {
     // From here on a SIGHUP does not end the process; one that arrives while
     // it starts is handled once it runs.
     #[cfg(unix)]
     let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(|e| format!("signal handler: {e}"))?;
     let cfg: Config = config::load(cfg_path)?;
-    for w in &cfg.warnings {
-        eprintln!("config warning: {w}");
-    }
+    log_warnings(&cfg, cfg_path);
+    let mut stop = stop_signal()?;
     let metrics = Arc::new(Metrics::new());
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let upstream = smtp_opts(&cfg.upstream, &cfg.smtp.hostname);
 
     // ---- persistence ----
     let store: Arc<dyn secmail::store::Store> = if cfg.database.kind == "postgres" {
-        let pg = secmail::store::postgres::Postgres::connect_with(
-            &cfg.database.dsn,
-            secmail::store::postgres::PoolOptions {
-                max_conns: cfg.database.max_conns.max(1) as usize,
-                min_conns: cfg.database.min_conns.max(0) as usize,
-                max_lifetime: Some(cfg.database.conn_max_lifetime),
-            },
-        )
-        .await?;
-        eprintln!("store: postgres (migrations applied)");
-        Arc::new(pg)
+        use secmail::store::postgres::{PoolOptions, Postgres};
+        let dsn = &cfg.database.dsn;
+        // (Waiting does not mend a mistake in it.)
+        Postgres::check_dsn(dsn)?;
+        let opts = PoolOptions {
+            max_conns: cfg.database.max_conns.max(0) as usize,
+            min_conns: cfg.database.min_conns.max(0) as usize,
+            max_lifetime: Some(cfg.database.conn_max_lifetime),
+        };
+        let connect = || Postgres::connect_with(dsn, opts.clone());
+        Arc::new(wait_ready("postgres", READY_TIMEOUT, &mut stop, connect).await?)
     } else {
-        eprintln!("store: in-memory (data is lost on restart)");
+        tracing::warn!(
+            "using in-memory database: data is lost on restart and not shared between processes"
+        );
         Arc::new(secmail::store::Memory::new())
     };
-    let mut storage: Arc<dyn secmail::storage::Storage> = Arc::new(
-        secmail::storage::Fs::new(cfg.storage.dir())
-            .await
-            .map_err(|e| e.to_string())?,
-    );
-    eprintln!("storage: fs {}", cfg.storage.dir());
+    let open = || async {
+        let s = secmail::storage::open(&cfg.storage).await;
+        s.map_err(|e| e.to_string())
+    };
+    let mut storage = wait_ready("storage", READY_TIMEOUT, &mut stop, open).await?;
     if !cfg.storage.encryption_key.is_empty() {
         let key = hex_decode(&cfg.storage.encryption_key)
             .map_err(|e| format!("storage.encryption_key: {e}"))?;
         storage =
             Arc::new(secmail::storage::Encrypted::new(storage, &key).map_err(|e| e.to_string())?);
-        eprintln!("attachment at-rest encryption enabled (AES-256-GCM)");
+        tracing::info!("attachment at-rest encryption enabled (AES-256-GCM)");
     }
 
     // ---- security event webhook (MALICIOUS verdicts, DLP decisions) ----
@@ -264,10 +350,8 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         .map(|n| Arc::new(n.with_dropped_counter(metrics.webhook_dropped.clone())));
     if webhook.is_some() {
         // The path/query may carry a token: only scheme and host are logged.
-        eprintln!(
-            "webhook enabled: {}",
-            secmail::webhook::redacted_url(&cfg.webhook.url)
-        );
+        let url = secmail::webhook::redacted_url(&cfg.webhook.url);
+        tracing::info!(url = %url, "webhook enabled");
     }
 
     // ---- analysis queue ----
@@ -285,30 +369,45 @@ async fn run(cfg_path: &str) -> Result<(), String> {
                 },
             ),
     );
-    let queue: Arc<dyn secmail::queue::Queue> = if cfg.queue.kind == "redis" {
-        let rq = Arc::new(
-            secmail::redisq::RedisQueue::connect(&redis_url(&cfg.redis), &cfg.queue.key_prefix)
-                .await?,
-        );
-        let (c, h, sd) = (rq.clone(), verdicts.clone(), shutdown_rx.clone());
-        tokio::spawn(async move { c.consume_results(h.as_ref(), sd).await });
-        eprintln!(
-            "queue: redis {} (verdict consumer started)",
-            secmail::redisq::redact_url(&cfg.redis.addr)
-        );
-        rq
+    // The queue, and what the portal's instances share: download tickets and
+    // login codes.
+    let limits_otp = secmail::portal::codes::Limits::new(
+        cfg.portal.auth.otp_lockout_failures,
+        cfg.portal.auth.otp_lockout_window,
+    );
+    let prefix = &cfg.queue.key_prefix;
+    let queue: Arc<dyn secmail::queue::Queue>;
+    let tickets: Arc<dyn secmail::portal::tickets::Tickets>;
+    let codes: Arc<dyn secmail::portal::codes::CodeStore>;
+    if cfg.queue.kind == "redis" {
+        let r = &cfg.redis;
+        let url = secmail::redisq::url(&r.addr, &r.password, r.db);
+        let size = usize::try_from(cfg.redis.pool_size).unwrap_or(0);
+        let connect = || secmail::redisq::Pool::connect(&url, size);
+        let pool = wait_ready("redis", READY_TIMEOUT, &mut stop, connect).await?;
+        let rq = Arc::new(secmail::redisq::RedisQueue::new(pool.clone(), prefix));
+        if enabled.worker {
+            let (c, h, sd) = (rq.clone(), verdicts.clone(), shutdown_rx.clone());
+            tokio::spawn(async move { c.consume_results(h.as_ref(), sd).await });
+            tracing::info!("verdict consumer started");
+        }
+        queue = rq;
+        tickets = Arc::new(secmail::portal::tickets::RedisTickets::new(
+            pool.clone(),
+            prefix,
+        ));
+        codes = Arc::new(secmail::portal::codes::RedisCodes::new(
+            pool, prefix, limits_otp,
+        ));
     } else {
-        eprintln!("queue: in-memory (verdicts arrive via the internal API)");
-        Arc::new(secmail::queue::Memory::new())
-    };
+        tracing::warn!("using in-memory queue: jobs are not visible to an external analyzer");
+        queue = Arc::new(secmail::queue::Memory::new());
+        tickets = Arc::new(secmail::portal::tickets::MemoryTickets::new());
+        codes = Arc::new(secmail::portal::codes::MemoryCodes::new(limits_otp));
+    }
 
     // ---- background janitor ----
-    let audit_retention = match cfg.analysis.audit_retention.as_deref() {
-        Some(s) if !s.trim().is_empty() => {
-            Some(config::dur::parse(s).map_err(|e| format!("analysis.audit_retention: {e}"))?)
-        }
-        _ => None,
-    };
+    let audit_retention = Some(cfg.analysis.audit_retention).filter(|d| !d.is_zero());
     let tz = config::parse_timezone(&cfg.timezone)?;
     // DLP notices (detections, hold review links, expiries) only exist with
     // the outbound listener.
@@ -332,8 +431,8 @@ async fn run(cfg_path: &str) -> Result<(), String> {
     } else {
         None
     };
-    tokio::spawn(
-        secmail::janitor::Janitor {
+    if enabled.worker {
+        let janitor = secmail::janitor::Janitor {
             store: store.clone(),
             storage: storage.clone(),
             queue: queue.clone(),
@@ -343,9 +442,11 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             advertise_url: cfg.internal_api.advertise_url.clone(),
             hold_notifier: notifier.clone(),
             metrics: Some(metrics.clone()),
-        }
-        .run(cfg.analysis.janitor_interval, shutdown_rx.clone()),
-    );
+        };
+        let interval = cfg.analysis.janitor_interval;
+        tracing::info!(interval = nanos(interval), "janitor started");
+        tokio::spawn(janitor.run(interval, shutdown_rx.clone()));
+    }
 
     // ---- inbound quarantine ----
     let service = Arc::new(
@@ -403,6 +504,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
     let arc = if cfg.arc.sign {
         let pem = std::fs::read_to_string(&cfg.arc.private_key_file)
             .map_err(|e| format!("arc key: {e}"))?;
+        tracing::info!(domain = %cfg.arc.domain, selector = %cfg.arc.selector, "arc sealing enabled");
         Some(Arc::new(Sealer::load(
             &cfg.arc.domain,
             &cfg.arc.selector,
@@ -442,7 +544,8 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             }
         });
         greylist = Some(gl);
-        eprintln!("greylisting enabled");
+        let (delay, expiry) = (nanos(cfg.greylist.delay), nanos(cfg.greylist.expiry));
+        tracing::info!(delay, expiry, "greylisting enabled");
     }
     let mut rate_limit: Option<Arc<dyn secmail::gateway::RateLimiter>> = None;
     if let Some(rl) = secmail::ratelimit::Limiter::new(
@@ -459,24 +562,39 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             }
         });
         rate_limit = Some(rl);
-        eprintln!("inbound per-IP rate limit enabled");
+        tracing::info!(
+            rps = cfg.smtp.rate_limit_per_ip_rps,
+            burst = cfg.smtp.rate_limit_per_ip_burst,
+            "inbound per-IP rate limit enabled"
+        );
     }
     let mut conn_gate: Option<Arc<dyn secmail::gateway::ConnGate>> = None;
     if let Some(c) =
         secmail::dnsbl::AsyncChecker::new(&cfg.dnsbl.zones, resolver.clone(), cfg.dnsbl.timeout)
     {
         conn_gate = Some(Arc::new(c));
-        eprintln!("dnsbl enabled: {:?}", cfg.dnsbl.zones);
+        tracing::info!(zones = ?cfg.dnsbl.zones, "dnsbl enabled");
     }
-    let smtp_tls = if cfg.smtp.tls_cert_file.is_empty() {
+    let smtp_tls = if cfg.smtp.tls_cert_file.is_empty() || !enabled.smtp {
         None
     } else {
-        eprintln!("inbound STARTTLS enabled");
-        Some(secmail::tls::reloading_server_config(
-            &cfg.smtp.tls_cert_file,
-            &cfg.smtp.tls_key_file,
-            Some(cert_expiry_hook(&metrics, "smtp")),
-        )?)
+        let (cert, key) = (&cfg.smtp.tls_cert_file, &cfg.smtp.tls_key_file);
+        let check = secmail::tls::CERT_RELOAD_CHECK;
+        let tls = serving_cert(&metrics, "smtp", cert, key, check);
+        Some(tls.map_err(|e| format!("smtp tls: {e}"))?)
+    };
+    // The listeners' tasks; the first to end ends the process.
+    let mut tasks: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
+    let mut serve_smtp = |name: &'static str,
+                          b: &Arc<Backend>,
+                          listeners: Vec<tokio::net::TcpListener>,
+                          addr: &str,
+                          (max_conns, max_conns_per_ip): (i32, i32)| {
+        tracing::info!(addr, max_conns, max_conns_per_ip, "{name} listening");
+        for l in listeners {
+            let served = b.clone().serve(l);
+            tasks.spawn(async move { served.await.map_err(|e| format!("{name}: {e}")) });
+        }
     };
 
     // ---- inbound SMTP proxy ----
@@ -499,7 +617,6 @@ async fn run(cfg_path: &str) -> Result<(), String> {
 
     // ---- optional outbound DLP listener ----
     let next_hop = smtp_opts(&cfg.outbound.next_hop, &cfg.smtp.hostname);
-    let mut outbound_task: Option<tokio::task::JoinHandle<std::io::Result<()>>> = None;
     let mut outbound_svc: Option<Arc<secmail::outbound::Service>> = None;
     if cfg.outbound.enabled {
         let scanner = Arc::new(
@@ -549,43 +666,77 @@ async fn run(cfg_path: &str) -> Result<(), String> {
                 ..limits(&cfg, &budget)
             },
         ));
-        let out_listen = bind_addr(&cfg.outbound.listen);
-        let out_l = tokio::net::TcpListener::bind(&out_listen)
-            .await
-            .map_err(|e| format!("bind outbound {out_listen}: {e}"))?;
-        eprintln!(
-            "outbound DLP proxy listening on {out_listen} -> next-hop {}",
-            next_hop.addr
-        );
-        outbound_task = Some(tokio::spawn(obe.serve(out_l)));
-        if cfg.dlp.digest.enabled {
-            match secmail::notify::Digest::smtp(
-                store.clone(),
-                upstream.clone(),
-                &cfg.dlp.notify_from,
-                &cfg.dlp.digest.recipients,
-                &cfg.dlp.admins,
-                tz.clone(),
-            ) {
-                Some(d) => {
-                    tokio::spawn(d.run(cfg.dlp.digest.interval, shutdown_rx.clone()));
-                }
-                None => {
-                    eprintln!("dlp.digest enabled but no notify_from/recipients: digest disabled")
-                }
-            }
+        if enabled.smtp {
+            let (name, addr) = ("outbound DLP listener", cfg.outbound.listen.as_str());
+            let l = listen_for(name, addr).await?;
+            serve_smtp(name, &obe, l, addr, (cfg.smtp.max_connections, 0));
         }
     }
+    if enabled.smtp {
+        let (name, addr) = ("inbound smtp proxy", cfg.smtp.listen.as_str());
+        let l = listen_for(name, addr).await?;
+        let caps = (cfg.smtp.max_connections, cfg.smtp.max_connections_per_ip);
+        serve_smtp(name, &backend, l, addr, caps);
+    }
 
-    let smtp_listen = bind_addr(&cfg.smtp.listen);
-    let smtp_l = tokio::net::TcpListener::bind(&smtp_listen)
-        .await
-        .map_err(|e| format!("bind smtp {smtp_listen}: {e}"))?;
-    eprintln!(
-        "inbound SMTP proxy listening on {smtp_listen} -> upstream {}",
-        cfg.upstream.addr
-    );
-    let mut smtp_task = tokio::spawn(backend.serve(smtp_l));
+    // ---- held-mail digest: a regular reminder of what waits for a decision ----
+    if enabled.worker && cfg.dlp.digest.enabled {
+        let interval = match cfg.dlp.digest.interval {
+            d if d.is_zero() => Duration::from_secs(24 * 3600),
+            d => d,
+        };
+        match secmail::notify::Digest::smtp(
+            store.clone(),
+            upstream.clone(),
+            &cfg.dlp.notify_from,
+            &cfg.dlp.digest.recipients,
+            &cfg.dlp.admins,
+            tz.clone(),
+        ) {
+            Some(d) => {
+                let recipients = match cfg.dlp.digest.recipients.len() {
+                    0 => cfg.dlp.admins.len(),
+                    n => n,
+                };
+                tracing::info!(
+                    interval = nanos(interval),
+                    recipients,
+                    "held-mail digest enabled"
+                );
+                tokio::spawn(d.run(interval, shutdown_rx.clone()));
+            }
+            None => tracing::warn!(
+                "dlp.digest.enabled set but no notify_from/recipients; digest disabled"
+            ),
+        }
+    }
+    if enabled.worker && cfg.analyzer.enabled {
+        tracing::warn!(
+            "analyzer.enabled is set but secmail has no in-process analyzer; ignoring (use the external worker)"
+        );
+    }
+
+    // ---- HTTP servers: once told to stop they finish what they are sending ----
+    let (http_stop, http_stop_rx) = tokio::sync::watch::channel(false);
+    let mut http: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
+    let mut serve_http = |name: &'static str,
+                          listeners: Vec<tokio::net::TcpListener>,
+                          app: axum::Router,
+                          tls: Option<Arc<rustls::ServerConfig>>,
+                          max_per_ip: usize,
+                          per_ip_exempt: Vec<secmail::portal::Net>| {
+        let addr = listeners.first().and_then(|l| l.local_addr().ok());
+        let addr = addr.map_or(String::new(), |a| a.to_string());
+        tracing::info!(max_conns_per_ip = max_per_ip, "{name} connection cap");
+        tracing::info!(addr = %addr, tls = tls.is_some(), "{name} listening");
+        let opts = secmail::http::ServeOptions {
+            max_per_ip,
+            per_ip_exempt,
+            stop: Some(http_stop_rx.clone()),
+        };
+        let served = secmail::http::serve_with(listeners, app, tls, opts);
+        http.spawn(async move { served.await.map_err(|e| format!("{name}: {e}")) });
+    };
 
     // ---- recipient portal (downloads, OTP login, DLP review + dashboard) ----
     let mut portal =
@@ -605,6 +756,7 @@ async fn run(cfg_path: &str) -> Result<(), String> {
                 accepted_domains: cfg.smtp.accepted_domains.clone(),
                 dlp_admins: cfg.dlp.admins.clone(),
                 dlp_auditors: cfg.dlp.auditors.clone(),
+                ticket_ttl: cfg.portal.ticket_ttl,
                 public_base_url: cfg.portal.public_base_url.clone(),
                 tz,
                 rate_limit_rps: cfg.portal.rate_limit_rps,
@@ -614,10 +766,8 @@ async fn run(cfg_path: &str) -> Result<(), String> {
                 trust_proxy_headers: cfg.portal.trust_proxy_headers,
             })
             .with_trusted_proxies(&cfg.portal.trusted_proxies)?
-            .with_otp_lockout(
-                cfg.portal.auth.otp_lockout_failures,
-                cfg.portal.auth.otp_lockout_window,
-            );
+            .with_tickets(tickets)
+            .with_codes(codes);
     if !cfg.portal.auth.otp_from.is_empty() {
         portal = portal.with_mailer(Arc::new(secmail::janitor::SmtpMailer::new(
             upstream.clone(),
@@ -630,57 +780,39 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             &store, &storage, &next_hop, &notifier, &metrics,
         ));
     }
-    let portal_listen = bind_addr(&cfg.portal.listen);
-    let portal_l = tokio::net::TcpListener::bind(&portal_listen)
-        .await
-        .map_err(|e| format!("bind portal {portal_listen}: {e}"))?;
-    let portal_app = secmail::portal::router(portal);
-    // Trusted reverse proxies carry many clients' connections: no per-IP cap.
-    let portal_conn = secmail::http::ServeOptions {
-        max_per_ip: cfg.portal.max_connections_per_ip,
-        per_ip_exempt: secmail::portal::parse_nets(&cfg.portal.trusted_proxies)?,
-    };
-    let mut portal_task = if cfg.portal.tls_cert_file.is_empty() {
-        eprintln!("portal listening on http://{portal_listen}");
-        tokio::spawn(secmail::http::serve_with(
-            portal_l,
-            portal_app,
-            None,
-            portal_conn,
-        ))
-    } else {
-        let tls = secmail::tls::reloading_server_config(
-            &cfg.portal.tls_cert_file,
-            &cfg.portal.tls_key_file,
-            Some(cert_expiry_hook(&metrics, "portal")),
-        )?;
-        eprintln!("portal listening on https://{portal_listen}");
-        tokio::spawn(secmail::http::serve_with(
-            portal_l,
-            portal_app,
-            Some(tls),
-            portal_conn,
-        ))
-    };
+    if enabled.portal {
+        tracing::info!(mode = %cfg.portal.auth.mode, "portal recipient authentication");
+        let tls = if cfg.portal.tls_cert_file.is_empty() {
+            None
+        } else {
+            let (cert, key) = (&cfg.portal.tls_cert_file, &cfg.portal.tls_key_file);
+            let check = secmail::tls::CERT_RELOAD_CHECK;
+            let tls = serving_cert(&metrics, "portal", cert, key, check);
+            Some(tls.map_err(|e| format!("portal tls: {e}"))?)
+        };
+        let l = listen_for("portal", &cfg.portal.listen).await?;
+        // Trusted reverse proxies carry many clients' connections: no per-IP cap.
+        let exempt = secmail::portal::parse_nets(&cfg.portal.trusted_proxies)?;
+        let cap = cfg.portal.max_connections_per_ip;
+        serve_http(
+            "portal",
+            l,
+            secmail::portal::router(portal),
+            tls,
+            cap,
+            exempt,
+        );
+    }
 
     // ---- ops / internal API (metrics, health, analyzer verdicts, DLP admin) ----
-    let ops_listen = bind_addr(if cfg.internal_api.listen.is_empty() {
-        "127.0.0.1:8081"
-    } else {
-        &cfg.internal_api.listen
-    });
-    let ops_l = tokio::net::TcpListener::bind(&ops_listen)
-        .await
-        .map_err(|e| format!("bind ops {ops_listen}: {e}"))?;
-    let mut app = ops_router(AppState {
-        metrics: metrics.clone(),
-        ready: Some(secmail::http::Readiness {
-            store: store.clone(),
-            storage: storage.clone(),
-            queue: queue.clone(),
-        }),
-    });
-    if !cfg.internal_api.token.is_empty() {
+    if enabled.api && !cfg.internal_api.listen.is_empty() {
+        let mut app = ops_router(AppState {
+            metrics: metrics.clone(),
+            ready: Some(secmail::http::Readiness {
+                store: store.clone(),
+                storage: storage.clone(),
+            }),
+        });
         let mut api = secmail::internalapi::ApiState {
             store: store.clone(),
             token: cfg.internal_api.token.clone(),
@@ -696,27 +828,16 @@ async fn run(cfg_path: &str) -> Result<(), String> {
             advertise_url: cfg.internal_api.advertise_url.clone(),
         }));
         if let Some(s) = &outbound_svc {
-            api = api.with_outbound(s.clone());
-        }
-        if cfg.outbound.enabled {
-            api = api.with_holds(hold_reviewer(
-                &store, &storage, &next_hop, &notifier, &metrics,
-            ));
+            let holds = hold_reviewer(&store, &storage, &next_hop, &notifier, &metrics);
+            api = api.with_outbound(s.clone()).with_holds(holds);
         }
         app = app.merge(secmail::internalapi::router(api));
-        eprintln!("internal API mounted (/internal/v1/...)");
-        if cfg.internal_api.advertise_url.is_empty() {
-            eprintln!("internal_api.advertise_url not set: analysis jobs carry no content_url/verdict_url");
-        }
+        let l = listen_for("internal-api", &cfg.internal_api.listen).await?;
+        // Token-authenticated callers, often behind a mesh / SNAT: no per-IP
+        // cap unless configured.
+        let cap = cfg.internal_api.max_connections_per_ip;
+        serve_http("internal-api", l, app, None, cap, Vec::new());
     }
-    eprintln!("ops HTTP (/metrics, /healthz, /readyz) listening on {ops_listen}");
-    // Token-authenticated callers, often behind a mesh / SNAT: no per-IP
-    // cap unless configured.
-    let ops_conn = secmail::http::ServeOptions {
-        max_per_ip: cfg.internal_api.max_connections_per_ip,
-        per_ip_exempt: Vec::new(),
-    };
-    let http_task = tokio::spawn(secmail::http::serve_with(ops_l, app, None, ops_conn));
 
     #[cfg(unix)]
     tokio::spawn(reload_on_hangup(
@@ -727,50 +848,33 @@ async fn run(cfg_path: &str) -> Result<(), String> {
         outbound_svc,
     ));
 
-    // Run until Ctrl-C / SIGTERM or a listener fails.
-    let term = async {
-        #[cfg(unix)]
-        {
-            let mut s =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-            match s.as_mut() {
-                Some(s) => {
-                    s.recv().await;
-                }
-                None => std::future::pending::<()>().await,
-            }
-        }
-        #[cfg(not(unix))]
-        std::future::pending::<()>().await
-    };
+    // Run until told to stop or a listener fails.
     let res = tokio::select! {
-        _ = tokio::signal::ctrl_c() => { eprintln!("shutting down"); Ok(()) }
-        _ = term => { eprintln!("shutting down (SIGTERM)"); Ok(()) }
-        r = &mut smtp_task => flatten("smtp", r),
-        r = http_task => flatten("ops http", r),
-        r = &mut portal_task => flatten("portal", r),
-    };
-    // Stop accepting new SMTP and portal connections; sessions already
-    // running keep going while open SMTP transactions and hold releases
-    // drain (bounded), then the background workers are told to stop.
-    smtp_task.abort();
-    portal_task.abort();
-    if let Some(t) = &outbound_task {
-        t.abort();
-    }
-    let inflight = secmail::shutdown::global();
-    if inflight.count() > 0 {
-        eprintln!(
-            "waiting up to {:?} for {} in-flight transaction(s)",
-            secmail::shutdown::DRAIN_TIMEOUT,
-            inflight.count()
-        );
-        if !inflight.wait_idle(secmail::shutdown::DRAIN_TIMEOUT).await {
-            eprintln!(
-                "shutdown: {} transaction(s) still in flight; exiting",
-                inflight.count()
-            );
+        _ = stop.wait_for(|s| *s) => {
+            tracing::info!("shutting down");
+            Ok(())
         }
+        Some(r) = tasks.join_next() => ended(r),
+        Some(r) = http.join_next() => ended(r),
+    };
+    // Accept nothing new; SMTP transactions, hold releases and downloads
+    // already running are finished, within one bound. Then the background
+    // workers are told to stop.
+    tasks.abort_all();
+    let _ = http_stop.send(true);
+    let inflight = secmail::shutdown::global();
+    let max = secmail::shutdown::DRAIN_TIMEOUT;
+    let downloads = async {
+        let all = async { while http.join_next().await.is_some() {} };
+        tokio::time::timeout(max, all).await.is_ok()
+    };
+    let (mail, downloads) = tokio::join!(inflight.wait_idle(max), downloads);
+    if !mail || !downloads {
+        tracing::warn!(
+            waited = nanos(max),
+            transactions = inflight.count(),
+            "shutdown: transactions or downloads still running are given up"
+        );
     }
     let _ = shutdown_tx.send(true);
     // Give the queue consumer a moment to finish an in-flight verdict.
@@ -782,28 +886,27 @@ async fn run(cfg_path: &str) -> Result<(), String> {
     verdicts.flush_notices();
     let notices = secmail::shutdown::notices();
     if !notices.wait_idle(max).await {
-        eprintln!(
-            "shutdown: {} notice(s) still being sent are given up",
-            notices.count()
-        );
+        let waited = nanos(max);
+        tracing::warn!(waited, "shutdown: notices still being sent are given up");
     }
     if let Some(w) = &webhook {
         let left = w.close(max.saturating_sub(t.elapsed())).await;
         if left > 0 {
-            eprintln!("shutdown: {left} webhook event(s) still being delivered are given up");
+            tracing::warn!(
+                events = left,
+                "shutdown: webhook events still being delivered are given up"
+            );
         }
     }
     res
 }
 
-fn flatten(
-    name: &str,
-    r: Result<std::io::Result<()>, tokio::task::JoinError>,
-) -> Result<(), String> {
+/// Why a listener's task ended, which none should.
+fn ended(r: Result<Result<(), String>, tokio::task::JoinError>) -> Result<(), String> {
     match r {
-        Ok(Ok(())) => Err(format!("{name} listener stopped")),
-        Ok(Err(e)) => Err(format!("{name}: {e}")),
-        Err(e) => Err(format!("{name}: {e}")),
+        Ok(Ok(())) => Err("a listener stopped".into()),
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(format!("listener: {e}")),
     }
 }
 
@@ -812,18 +915,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn redis_password_is_percent_encoded() {
-        let r = config::Redis {
-            addr: "redis:6379".into(),
-            password: "p@ss:w/rd#?".into(),
-            db: 2,
+    fn components_named() {
+        let all = Components::parse("all");
+        assert!(all.smtp && all.portal && all.api && all.worker);
+        assert_eq!(Components::parse("worker, all"), all);
+        let some = Components {
+            portal: true,
+            worker: true,
             ..Default::default()
         };
-        assert_eq!(redis_url(&r), "redis://:p%40ss%3Aw%2Frd%23%3F@redis:6379/2");
-        let r = config::Redis {
-            addr: "redis:6379".into(),
-            ..Default::default()
-        };
-        assert_eq!(redis_url(&r), "redis://redis:6379/0");
+        assert_eq!(Components::parse(" portal ,worker,typo"), some);
+        assert_eq!(Components::parse(""), Components::default());
+    }
+
+    /// 0 lifts the SMTP limits, as in Go.
+    #[test]
+    fn zero_is_no_limit() {
+        let mut cfg = Config::default();
+        let budget = secmail::gateway::ByteBudget::new(1);
+        assert_eq!(limits(&cfg, &budget).max_connections, 1024);
+        let s = &mut cfg.smtp;
+        (s.max_connections, s.max_connections_per_ip) = (0, 0);
+        (s.max_recipients, s.max_line_length) = (0, 0);
+        (s.read_timeout, s.session_timeout) = (Duration::ZERO, Duration::ZERO);
+        let l = limits(&cfg, &budget);
+        for n in [
+            l.max_connections,
+            l.max_connections_per_ip,
+            l.max_recipients,
+            l.max_line_length,
+        ] {
+            assert!(n > 1 << 40);
+        }
+        let year = Duration::from_secs(365 * 86400);
+        assert!(l.read_timeout > year && l.session_timeout > year);
+        // (Big enough for no arithmetic to overflow: a backend can be made.)
+        let _ = tokio::sync::Semaphore::new(l.max_connections);
     }
 }

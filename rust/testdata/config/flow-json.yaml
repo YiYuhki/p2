@@ -1,0 +1,1 @@
+{"upstream": {"addr": "mail.test:25", "timeout": "5s"}, "smtp": {"max_recipients": 5, "accepted_domains": ["a.test"]}}

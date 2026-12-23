@@ -1,0 +1,8 @@
+upstream: {addr: "mail.test:25", starttls: yes, insecure_skip_verify: Off}
+rewrite: {keep_inline_images: no}
+dkim: {strip_original: off}
+spf: {verify_inbound: On}
+dmarc: {verify_inbound: TRUE}
+dlp: {scan_attachments: False, combine_pii: NO}
+smtp: {accepted_domains: [corp.test]}
+internal_api: {token: internal-token-0123456789}

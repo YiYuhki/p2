@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+mod yaml;
+
 pub mod dur {
     //! Go-style duration (`"60s"`, `"5m"`, `"72h"`, `"1h30m"`, `"0s"`) <-> Duration.
     use super::Duration;
@@ -22,7 +24,7 @@ pub mod dur {
         }
         let mut total = Duration::ZERO;
         let mut num = String::new();
-        let mut it = s.chars().peekable();
+        let mut it = s.strip_prefix('+').unwrap_or(s).chars().peekable();
         let mut saw = false;
         while let Some(&c) = it.peek() {
             if c.is_ascii_digit() || c == '.' {
@@ -52,7 +54,10 @@ pub mod dur {
                 "h" => 3600.0,
                 other => return Err(format!("unknown duration unit {other:?} in {s:?}")),
             };
-            total += Duration::from_secs_f64(v * mult);
+            total = Duration::try_from_secs_f64(v * mult)
+                .ok()
+                .and_then(|d| total.checked_add(d))
+                .ok_or_else(|| format!("duration {s:?} out of range"))?;
             num.clear();
             saw = true;
         }
@@ -60,15 +65,6 @@ pub mod dur {
             return Err(format!("missing unit in duration {s:?}"));
         }
         Ok(total)
-    }
-
-    /// Like [`de_opt`] but keeps "not set" distinguishable (`None`).
-    pub fn de_some<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
-        let s = Option::<String>::deserialize(d)?;
-        match s {
-            None => Ok(None),
-            Some(s) => parse(&s).map(Some).map_err(serde::de::Error::custom),
-        }
     }
 
     pub fn de_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
@@ -116,7 +112,8 @@ pub struct Config {
     pub dnsbl: Dnsbl,
     pub greylist: Greylist,
     pub analysis: Analysis,
-    /// Non-fatal findings of loading/validation (unknown or Go-only keys, a
+    pub analyzer: Analyzer,
+    /// Non-fatal findings of loading/validation (unknown keys, a
     /// relative storage directory). Printed by the binary at startup.
     #[serde(skip)]
     pub warnings: Vec<String>,
@@ -141,10 +138,14 @@ pub struct Smtp {
     pub tls_key_file: String,
     pub rate_limit_per_ip_rps: f64,
     pub rate_limit_per_ip_burst: i64,
-    /// Limit on a whole SMTP session (0 = 30m).
-    #[serde(deserialize_with = "dur::de_opt")]
+    /// Limit on a whole SMTP session, however active it is (0 = none).
+    #[serde(
+        rename = "max_session_duration",
+        alias = "session_timeout",
+        deserialize_with = "dur::de_opt"
+    )]
     pub session_timeout: Duration,
-    /// Limit on one DATA upload (0 = 10m).
+    /// Limit on one DATA upload (0 = none).
     #[serde(deserialize_with = "dur::de_opt")]
     pub data_timeout: Duration,
     /// Concurrent DATA phases, all clients (0 = 32).
@@ -231,10 +232,9 @@ pub struct Portal {
     pub public_base_url: String,
     #[serde(deserialize_with = "dur::de_opt")]
     pub link_ttl: Duration,
-    /// Go-only (one-time download tickets): the Rust portal serves the file
-    /// from the link itself. Only the Go default (60s) is accepted.
-    #[serde(deserialize_with = "dur::de_some")]
-    pub ticket_ttl: Option<Duration>,
+    /// Lifetime of a one-time download ticket.
+    #[serde(deserialize_with = "dur::de_opt")]
+    pub ticket_ttl: Duration,
     pub rate_limit_rps: f64,
     pub rate_limit_burst: i32,
     pub tls_cert_file: String,
@@ -290,17 +290,33 @@ pub struct InternalApi {
     pub max_connections_per_ip: usize,
 }
 
-/// Object storage. The Rust build implements only `type: fs` (S3/MinIO is
-/// Go-only); `storage.fs.dir` is the directory, `storage.dir` a legacy alias.
+/// Object storage: `fs` (a directory; `storage.dir` is a legacy alias of
+/// `storage.fs.dir`) or `s3`.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Storage {
     #[serde(rename = "type")]
     pub kind: String,
     pub encryption_key: String,
+    pub s3: S3Storage,
     pub fs: FsStorage,
     /// Legacy alias of `fs.dir` (used when `fs.dir` is empty).
     pub dir: String,
+}
+
+/// S3 / MinIO.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct S3Storage {
+    /// `host[:port]`.
+    pub endpoint: String,
+    pub region: String,
+    /// Created at startup if it does not exist.
+    pub bucket: String,
+    /// Empty: the credentials of the platform (IAM role).
+    pub access_key: String,
+    pub secret_key: String,
+    pub use_ssl: bool,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -341,6 +357,8 @@ pub struct Database {
 #[serde(default)]
 pub struct Redis {
     pub addr: String,
+    /// Connections for the commands of this instance (0: a few; each carries
+    /// many commands at once, so a Go value is more than enough).
     pub pool_size: i32,
     pub password: String,
     pub db: i64,
@@ -527,9 +545,26 @@ pub struct Analysis {
     pub verdict_reuse_window: Duration,
     #[serde(deserialize_with = "dur::de_opt")]
     pub janitor_interval: Duration,
-    pub audit_retention: Option<String>,
+    /// Audit records older than this are deleted (0: never).
+    #[serde(deserialize_with = "dur::de_opt")]
+    pub audit_retention: Duration,
     pub notify_recipients: bool,
     pub notify_from: String,
+}
+
+/// The optional in-process analyzer of the Go build tagged `malengine`: not in
+/// this program (nor in the default Go one), which works with the external
+/// analyzer. The settings are read and ignored, with a warning when enabled.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Analyzer {
+    pub enabled: bool,
+    pub yara_dir: String,
+    pub block_level: String,
+    pub threat_intel: bool,
+    pub sandbox: bool,
+    pub max_file_size: i64,
+    pub workers: i32,
 }
 
 // ---- defaults (mirror Go Default()) ----
@@ -601,10 +636,7 @@ impl Default for Outbound {
             max_message_bytes: 50 << 20,
             allowed_clients: Vec::new(),
             sender_domains: Vec::new(),
-            next_hop: Upstream {
-                timeout: Duration::from_secs(60),
-                ..Default::default()
-            },
+            next_hop: Upstream::default(),
             max_concurrent_per_sender: 0,
         }
     }
@@ -615,10 +647,7 @@ impl Default for Config {
         Config {
             timezone: "Asia/Seoul".into(),
             smtp: Smtp::default(),
-            upstream: Upstream {
-                timeout: Duration::from_secs(60),
-                ..Default::default()
-            },
+            upstream: Upstream::default(),
             rewrite: Rewrite::default(),
             dkim: Dkim::default(),
             arc: Arc::default(),
@@ -636,6 +665,7 @@ impl Default for Config {
             dnsbl: Dnsbl::default(),
             greylist: Greylist::default(),
             analysis: Analysis::default(),
+            analyzer: Analyzer::default(),
             warnings: Vec::new(),
         }
     }
@@ -658,9 +688,9 @@ impl Default for Smtp {
             tls_key_file: String::new(),
             rate_limit_per_ip_rps: 0.0,
             rate_limit_per_ip_burst: 0,
-            session_timeout: Duration::ZERO,
-            data_timeout: Duration::ZERO,
-            max_concurrent_data: 0,
+            session_timeout: Duration::from_secs(30 * 60),
+            data_timeout: Duration::from_secs(10 * 60),
+            max_concurrent_data: 32,
             max_data_per_ip: 0,
             max_inflight_bytes: 512 << 20,
         }
@@ -674,7 +704,7 @@ impl Default for Upstream {
             helo_name: String::new(),
             starttls: false,
             insecure_skip_verify: false,
-            timeout: Duration::ZERO,
+            timeout: Duration::from_secs(60),
             require_tls: false,
         }
     }
@@ -698,7 +728,7 @@ impl Default for Portal {
             listen: ":8080".into(),
             public_base_url: "http://localhost:8080".into(),
             link_ttl: Duration::from_secs(14 * 24 * 3600),
-            ticket_ttl: None,
+            ticket_ttl: Duration::from_secs(60),
             rate_limit_rps: 5.0,
             rate_limit_burst: 20,
             tls_cert_file: String::new(),
@@ -706,8 +736,8 @@ impl Default for Portal {
             auth: PortalAuth::default(),
             trust_proxy_headers: false,
             trusted_proxies: Vec::new(),
-            enum_per_ip_burst: 0,
-            enum_global_rps: 0.0,
+            enum_per_ip_burst: 10,
+            enum_global_rps: 20.0,
             max_connections_per_ip: crate::http::MAX_HTTP_CONNECTIONS_PER_IP,
         }
     }
@@ -736,6 +766,7 @@ impl Default for Storage {
         Storage {
             kind: "fs".into(),
             encryption_key: String::new(),
+            s3: S3Storage::default(),
             fs: FsStorage::default(),
             dir: String::new(),
         }
@@ -800,7 +831,7 @@ impl Default for Analysis {
             max_attempts: 3,
             verdict_reuse_window: Duration::from_secs(24 * 3600),
             janitor_interval: Duration::from_secs(60),
-            audit_retention: None,
+            audit_retention: Duration::ZERO,
             notify_recipients: false,
             notify_from: String::new(),
         }
@@ -855,16 +886,12 @@ pub fn restart_needed(running: &Config, new: &Config) -> Vec<String> {
 
 pub fn load_str(raw: &str) -> Result<Config, String> {
     let expanded = expand_env(raw)?;
-    let mut unknown: Vec<String> = Vec::new();
-    let de = serde_norway::Deserializer::from_str(&expanded);
-    let mut cfg: Config = serde_ignored::deserialize(de, |path| unknown.push(path.to_string()))
-        .map_err(|e| format!("parse config: {e}"))?;
-    // Configs are shared with the Go build: keys only it implements (S3,
-    // OCR, 7-Zip, ...) are accepted but reported, never silently dropped.
+    let (mut cfg, unknown) =
+        yaml::from_str::<Config>(&expanded).map_err(|e| format!("parse config: {e}"))?;
     cfg.warnings.extend(
         unknown
             .into_iter()
-            .map(|k| format!("config key {k:?} is not supported by the Rust build (ignored)")),
+            .map(|k| format!("unknown config key {k} is ignored")),
     );
     cfg.validate()?;
     Ok(cfg)
@@ -1044,15 +1071,47 @@ impl DisplayZone {
     }
 }
 
+/// The time zone of this machine: `TZ`, /etc/localtime or /etc/timezone. The
+/// present offset when none of them names it.
+fn system_zone() -> DisplayZone {
+    let link = std::fs::read_link("/etc/localtime").ok();
+    let link = link.and_then(|p| {
+        let p = p.to_string_lossy().into_owned();
+        p.split_once("zoneinfo/").map(|(_, n)| n.to_string())
+    });
+    let names = [
+        std::env::var("TZ").ok(),
+        link,
+        std::fs::read_to_string("/etc/timezone").ok(),
+    ];
+    for n in names.into_iter().flatten() {
+        match n.trim().trim_start_matches(':') {
+            "UTC" => return DisplayZone::default(),
+            n => {
+                if let Ok(z) = n.parse::<chrono_tz::Tz>() {
+                    return DisplayZone::Iana(z);
+                }
+            }
+        }
+    }
+    let secs = chrono::Local::now().offset().local_minus_utc();
+    match secs / 60 {
+        0 => DisplayZone::default(),
+        m => DisplayZone::Fixed(m, format!("UTC{}", chrono::Local::now().offset())),
+    }
+}
+
 /// Parses the configured display time zone: "UTC" (or empty), an IANA
-/// zone name (Europe/Berlin, America/New_York, Asia/Seoul, ...), or a fixed
+/// zone name (Europe/Berlin, America/New_York, Asia/Seoul, ...), "Local" (the
+/// zone of this machine), or a fixed
 /// offset written `±HH:MM`, `±HHMM` or `±HH` (labelled by the offset
 /// actually applied, e.g. "UTC+09:00"). Anything else is an error, never a
 /// silent UTC.
 pub fn parse_timezone(tz: &str) -> Result<DisplayZone, String> {
     let t = tz.trim();
     match t {
-        "" | "UTC" | "Etc/UTC" | "Z" => return Ok(DisplayZone::default()),
+        "" | "UTC" | "Etc/UTC" | "Z" | "Factory" => return Ok(DisplayZone::default()),
+        "Local" => return Ok(system_zone()),
         _ => {}
     }
     if let Ok(z) = t.parse::<chrono_tz::Tz>() {
@@ -1101,10 +1160,11 @@ impl Config {
         }
         match self.queue.kind.as_str() {
             "memory" => {}
-            "redis" if self.redis.addr.is_empty() => {
-                errs.push("redis.addr is required when queue.type is redis".into())
+            "redis" => {
+                if self.redis.addr.is_empty() {
+                    self.redis.addr = Redis::default().addr;
+                }
             }
-            "redis" => {}
             v => errs.push(format!("queue.type: unknown value {v:?} (memory|redis)")),
         }
         match self.database.kind.as_str() {
@@ -1137,9 +1197,19 @@ impl Config {
                     ));
                 }
             }
-            v => errs.push(format!(
-                "storage.type {v} is not supported by the Rust build (only fs)"
-            )),
+            "s3" => {
+                for (key, v) in [
+                    ("endpoint", &self.storage.s3.endpoint),
+                    ("bucket", &self.storage.s3.bucket),
+                ] {
+                    if v.is_empty() {
+                        errs.push(format!(
+                            "storage.s3.{key} is required when storage.type is s3"
+                        ));
+                    }
+                }
+            }
+            v => errs.push(format!("storage.type: unknown value {v:?} (fs|s3)")),
         }
         if !self.storage.encryption_key.is_empty() {
             let k = self.storage.encryption_key.trim();
@@ -1166,10 +1236,7 @@ impl Config {
             ("analysis.timeout", self.analysis.timeout.is_zero()),
             ("dlp.hold_ttl", self.dlp.hold_ttl.is_zero()),
             ("portal.link_ttl", self.portal.link_ttl.is_zero()),
-            (
-                "portal.ticket_ttl",
-                self.portal.ticket_ttl.is_some_and(|d| d.is_zero()),
-            ),
+            ("portal.ticket_ttl", self.portal.ticket_ttl.is_zero()),
             (
                 "portal.auth.session_ttl",
                 otp && self.portal.auth.session_ttl.is_zero(),
@@ -1194,7 +1261,6 @@ impl Config {
                 "smtp.max_connections_per_ip",
                 self.smtp.max_connections_per_ip,
             ),
-            ("smtp.max_concurrent_data", self.smtp.max_concurrent_data),
         ] {
             if v < 0 {
                 errs.push(format!("{key} must not be negative"));
@@ -1278,6 +1344,11 @@ impl Config {
             errs.push(format!("portal.trusted_proxies: {e}"));
         }
 
+        // (A listener that ignored a mistyped entry would be open to fewer
+        // or, with none left, to all.)
+        if let Err(e) = crate::portal::parse_nets(&self.outbound.allowed_clients) {
+            errs.push(format!("outbound.allowed_clients: {e}"));
+        }
         if self.outbound.enabled {
             if self.outbound.next_hop.addr.is_empty() {
                 errs.push("outbound.next_hop.addr is required".into());
@@ -1321,8 +1392,8 @@ impl Config {
                 errs.push("dlp.admins is required when an action is \"hold\"".into());
             }
             if any_hold && self.portal.public_base_url.trim().is_empty() {
-                errs.push(
-                    "portal.public_base_url is required when an action is \"hold\" (review links)"
+                self.warnings.push(
+                    "portal.public_base_url is empty: the review links of held mail lead nowhere"
                         .into(),
                 );
             }
@@ -1378,21 +1449,16 @@ impl Config {
                 );
             }
         }
-        if self.queue.kind == "redis" {
-            // An external analyzer consumes the jobs: it needs the content
-            // and verdict URLs, and a token to call them with.
-            if self.internal_api.advertise_url.is_empty() {
-                errs.push(
-                    "internal_api.advertise_url is required when queue.type is redis (the analyzer fetches content_url / posts verdict_url)"
-                        .into(),
-                );
-            }
-            if self.internal_api.listen.is_empty() || self.internal_api.token.is_empty() {
-                errs.push(
-                    "internal_api.listen and internal_api.token are required when queue.type is redis"
-                        .into(),
-                );
-            }
+        // An analyzer can do without the internal API (it reads the object
+        // store and answers through Redis), but not with encrypted objects.
+        if self.queue.kind == "redis"
+            && self.internal_api.advertise_url.is_empty()
+            && !self.storage.encryption_key.is_empty()
+        {
+            self.warnings.push(
+                "internal_api.advertise_url is empty: analysis jobs carry no content_url, and an analyzer cannot read the encrypted objects itself"
+                    .into(),
+            );
         }
         if !self.internal_api.advertise_url.is_empty() {
             let u = &self.internal_api.advertise_url;
@@ -1452,6 +1518,9 @@ impl Config {
             } else {
                 self.smtp.max_message_bytes
             };
+            if self.smtp.max_inflight_bytes == Smtp::default().max_inflight_bytes {
+                self.smtp.max_inflight_bytes = self.smtp.max_inflight_bytes.max(biggest);
+            }
             if self.smtp.max_inflight_bytes < biggest {
                 errs.push(format!(
                     "smtp.max_inflight_bytes ({}) must be at least the largest max_message_bytes ({biggest})",
@@ -1459,36 +1528,28 @@ impl Config {
                 ));
             }
         }
-        match self.portal.ticket_ttl {
-            None => {}
-            Some(d) if d == Duration::from_secs(60) => self.warnings.push(
-                "portal.ticket_ttl is ignored by the Rust build: downloads are served from the link itself (no ticket step)".into(),
-            ),
-            Some(_) => errs.push(
-                "portal.ticket_ttl is not supported by the Rust build (downloads are served from the link itself, there is no download ticket); remove it".into(),
-            ),
-        }
-        if self.redis.pool_size != 0 {
-            errs.push(
-                "redis.pool_size is not supported by the Rust build (it uses one multiplexed command connection plus one consumer connection); remove it or set 0".into(),
-            );
-        }
-        if self.database.min_conns < 0 || self.database.max_conns < 0 {
-            errs.push("database.min_conns and database.max_conns must not be negative".into());
-        } else if self.database.max_conns > 0 && self.database.min_conns > self.database.max_conns {
-            errs.push(format!(
-                "database.min_conns ({}) must not exceed database.max_conns ({})",
+        // Below 0 stands for the default, as for pgx; the pool never holds
+        // more than its maximum.
+        self.database.max_conns = self.database.max_conns.max(0);
+        self.database.min_conns = self.database.min_conns.max(0);
+        if self.database.max_conns > 0 && self.database.min_conns > self.database.max_conns {
+            self.warnings.push(format!(
+                "database.min_conns ({}) is more than database.max_conns ({1}); {1} is used",
                 self.database.min_conns, self.database.max_conns
             ));
+            self.database.min_conns = self.database.max_conns;
+        }
+        if self.analyzer.enabled {
+            self.warnings.push(
+                "analyzer.enabled is set but this build has no in-process analyzer; ignoring (use the external worker)".into(),
+            );
         }
         if !self.webhook.url.is_empty() {
             if let Err(e) = crate::webhook::parse_url(&self.webhook.url) {
                 errs.push(format!("webhook.url: {e}"));
             }
-            if self.webhook.retries < 0 {
-                errs.push("webhook.retries must not be negative".into());
-            }
         }
+        self.webhook.retries = self.webhook.retries.max(0);
         if self.analysis.max_attempts < 1 {
             self.analysis.max_attempts = 1;
         }
@@ -1501,6 +1562,8 @@ impl Config {
     }
 }
 
+#[cfg(test)]
+mod go_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1526,6 +1589,16 @@ mod tests {
         );
     }
 
+    /// Every name in the time zone data of Go 1.26 (`testdata/go-zones.txt`).
+    #[test]
+    fn every_zone_go_knows() {
+        let names = include_str!("../testdata/go-zones.txt");
+        assert_eq!(names.lines().count(), 598);
+        for n in names.lines() {
+            assert!(parse_timezone(n).is_ok(), "{n}");
+        }
+    }
+
     #[test]
     fn timezone_parsing() {
         use chrono::TimeZone;
@@ -1548,6 +1621,14 @@ mod tests {
                 "America/New_York",
                 DisplayZone::Iana(chrono_tz::America::New_York),
             ),
+            // Links and old names, as in Go's zone list.
+            ("US/Pacific", DisplayZone::Iana(chrono_tz::US::Pacific)),
+            ("ROK", DisplayZone::Iana(chrono_tz::ROK)),
+            (
+                "Asia/Calcutta",
+                DisplayZone::Iana(chrono_tz::Asia::Calcutta),
+            ),
+            ("Etc/GMT-9", DisplayZone::Iana(chrono_tz::Etc::GMTMinus9)),
         ] {
             assert_eq!(parse_timezone(tz).unwrap(), want, "{tz}");
         }
@@ -1838,12 +1919,19 @@ mod tests {
         let cfg = load_str(BASE).unwrap();
         assert_eq!(cfg.storage.dir(), DEFAULT_STORAGE_DIR);
         assert!(cfg.warnings.iter().any(|w| w.contains("storage.fs.dir")));
-        // S3 (Go-only) and unknown types are rejected.
-        let e = load_str(&format!("{BASE}storage: {{type: s3, s3: {{bucket: b}}}}\n")).unwrap_err();
-        assert!(
-            e.contains("storage.type s3 is not supported by the Rust build"),
-            "{e}"
+        let cfg = load_str(&format!(
+            "{BASE}storage:\n  type: s3\n  s3: {{endpoint: 'minio:9000', region: r, bucket: b, access_key: a, secret_key: 012, use_ssl: yes}}\n"
+        ))
+        .unwrap();
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+        let s3 = &cfg.storage.s3;
+        assert_eq!(
+            (s3.endpoint.as_str(), s3.secret_key.as_str()),
+            ("minio:9000", "012")
         );
+        assert!(s3.use_ssl);
+        let e = load_str(&format!("{BASE}storage: {{type: s3, s3: {{bucket: b}}}}\n")).unwrap_err();
+        assert!(e.contains("storage.s3.endpoint is required"), "{e}");
         assert!(load_str(&format!("{BASE}storage: {{type: gcs}}\n")).is_err());
     }
 
@@ -1863,20 +1951,20 @@ mod tests {
     }
 
     #[test]
-    fn redis_queue_needs_analyzer_endpoints() {
+    fn redis_queue_and_analyzer_endpoints() {
         let tok = "internal_api: {listen: ':8081', token: 0123456789abcdef0123";
         let base =
             "upstream: {addr: 'mx:25'}\nsmtp: {accepted_domains: [a.com]}\nqueue: {type: redis}\n";
-        let e = load_str(&format!("{base}{tok}}}\n")).unwrap_err();
-        assert!(e.contains("internal_api.advertise_url is required"), "{e}");
-        let e = load_str(&format!(
-            "{base}internal_api: {{listen: '', advertise_url: 'http://s:8081'}}\n"
+        // An analyzer that reads the object store needs no internal API.
+        let advertised = |c: Config| c.warnings.iter().all(|w| !w.contains("advertise_url"));
+        assert!(advertised(load_str(&format!("{base}{tok}}}\n")).unwrap()));
+        load_str(&format!(
+            "{base}internal_api: {{listen: ''}}\nredis: {{addr: ''}}\n"
         ))
-        .unwrap_err();
-        assert!(
-            e.contains("internal_api.listen and internal_api.token"),
-            "{e}"
-        );
+        .unwrap();
+        let key = "0".repeat(64);
+        let enc = format!("{base}{tok}}}\nstorage: {{encryption_key: '{key}'}}\n");
+        assert!(!advertised(load_str(&enc).unwrap()));
         let e = load_str(&format!("{base}{tok}, advertise_url: 'ftp://s'}}\n")).unwrap_err();
         assert!(e.contains("advertise_url"), "{e}");
         let cfg = load_str(&format!(
@@ -1951,7 +2039,9 @@ mod tests {
         // Defaults.
         let cfg = load_str(BASE).unwrap();
         assert_eq!(cfg.smtp.max_inflight_bytes, 512 << 20);
-        assert_eq!(cfg.portal.ticket_ttl, None);
+        assert_eq!(cfg.portal.ticket_ttl, Duration::from_secs(60));
+        assert_eq!(cfg.smtp.session_timeout, Duration::from_secs(30 * 60));
+        assert_eq!(cfg.smtp.data_timeout, Duration::from_secs(10 * 60));
         assert_eq!((cfg.database.min_conns, cfg.database.max_conns), (2, 20));
         assert_eq!(
             cfg.analysis.verdict_reuse_window,
@@ -1970,18 +2060,32 @@ mod tests {
         assert!(cfg.dlp.scan_internal);
         assert!(crate::webhook::from_config(&cfg.webhook).is_some());
 
-        // The Go default ticket lifetime is accepted (with a warning).
-        let cfg = load_str(&format!("{BASE}portal: {{ticket_ttl: 60s}}\n")).unwrap();
-        assert!(cfg.warnings.iter().any(|w| w.contains("portal.ticket_ttl")));
+        // What Go accepts is no error here either.
+        let cfg = load_str(&format!(
+            "{BASE}portal: {{ticket_ttl: 5m}}\nredis: {{pool_size: 20}}\n\
+             database: {{min_conns: 30, max_conns: 10}}\nwebhook: {{url: 'http://u:p@x/', retries: -1}}\n\
+             analyzer: {{enabled: true, yara_dir: /x}}\ntimezone: Local\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.portal.ticket_ttl, Duration::from_secs(300));
+        assert_eq!((cfg.database.min_conns, cfg.webhook.retries), (10, 0));
+        assert!(cfg.warnings.iter().any(|w| w.contains("analyzer.enabled")));
+        for (key, want) in [("max_session_duration", 0), ("session_timeout", 0)] {
+            let y = format!("upstream: {{addr: 'mx:25'}}\ninternal_api: {{listen: ''}}\nsmtp: {{accepted_domains: [a.com], {key}: 0s, max_message_bytes: 1073741824}}\n");
+            let cfg = load_str(&y).unwrap();
+            assert_eq!(cfg.smtp.session_timeout, Duration::from_secs(want));
+            assert_eq!(cfg.smtp.max_inflight_bytes, 1 << 30);
+            assert!(
+                !cfg.warnings.iter().any(|w| w.contains(key)),
+                "{:?}",
+                cfg.warnings
+            );
+        }
 
         for (bad, want) in [
-            ("portal: {ticket_ttl: 5m}", "portal.ticket_ttl is not supported"),
-            ("redis: {pool_size: 20}", "redis.pool_size is not supported"),
-            ("database: {min_conns: 30, max_conns: 10}", "database.min_conns (30) must not exceed"),
-            ("database: {min_conns: -1}", "must not be negative"),
+            ("analysis: {audit_retention: 5x}", "analysis.audit_retention"),
+            ("outbound: {allowed_clients: [10.0.0.300]}", "outbound.allowed_clients: invalid IP address"),
             ("webhook: {url: 'ftp://x'}", "webhook.url"),
-            ("webhook: {url: 'http://u:p@x/'}", "webhook.url"),
-            ("webhook: {url: 'http://x/', retries: -1}", "webhook.retries"),
             ("smtp: {accepted_domains: [a.com]}\ndlp: {scan_memory_mb: -1}", "dlp.scan_memory_mb must not be negative"),
             ("smtp: {accepted_domains: [a.com]}\noutbound: {max_concurrent_per_sender: -1}", "outbound.max_concurrent_per_sender must not be negative"),
             ("smtp: {accepted_domains: [a.com], max_inflight_bytes: 0}", "smtp.max_inflight_bytes must be positive"),
@@ -2006,8 +2110,7 @@ mod tests {
         assert!(e.contains("largest max_message_bytes (2000)"), "{e}");
     }
 
-    /// The shipped example configs validate with this build once the Go-only
-    /// S3 storage is swapped for fs (S3 is rejected with a clear error).
+    /// Go TestExampleConfigLoads.
     #[test]
     fn shipped_configs_validate() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
@@ -2027,23 +2130,27 @@ mod tests {
             ("${SECMAIL_REDIS_PASSWORD}", "pw"),
             ("${MAIL_DOMAIN}", "example.com"),
             ("${PORTAL_BASE_URL}", "https://mail.example.com"),
+            ("${MAIL_TIMEZONE}", "Asia/Seoul"),
+            ("${MAIL_CONTAINER_IP}", "172.29.0.10"),
         ];
-        // deploy/config.postfix.yaml is not listed: it sets
-        // portal.trust_proxy_headers without portal.trusted_proxies, which
-        // both builds reject (portal settings, tracked separately).
-        for f in ["config.example.yaml", "deploy/config.docker.yaml"] {
-            let Ok(mut raw) = std::fs::read_to_string(format!("{root}/{f}")) else {
-                continue;
-            };
+        for f in [
+            "config.example.yaml",
+            "deploy/config.docker.yaml",
+            "deploy/config.postfix.yaml",
+        ] {
+            let mut raw = std::fs::read_to_string(format!("{root}/{f}")).unwrap();
             for (k, v) in vars {
                 raw = raw.replace(k, v);
             }
-            let e = load_str(&raw).unwrap_err();
-            assert!(e.contains("storage.type s3 is not supported"), "{f}: {e}");
-            let fs = raw.replacen("\n  type: s3", "\n  type: fs", 1);
-            if let Err(e) = load_str(&fs) {
-                panic!("{f} (storage fs): {e}");
-            }
+            let cfg = load_str(&raw).unwrap_or_else(|e| panic!("{f}: {e}"));
+            assert_eq!(cfg.portal.auth.mode, AUTH_OTP, "{f}");
+            // (The DLP keys not read yet are the DLP module's.)
+            let w: Vec<_> = cfg
+                .warnings
+                .iter()
+                .filter(|w| !w.contains(" dlp."))
+                .collect();
+            assert!(w.is_empty(), "{f}: {w:?}");
         }
     }
 }

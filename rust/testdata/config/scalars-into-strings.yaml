@@ -1,0 +1,7 @@
+upstream: {addr: "mail.test:25", helo_name: 192.0}
+redis: {addr: "r:6379", password: 012345}
+webhook: {url: "https://h.test/x", secret: 1e3}
+rewrite: {gateway_id: yes}
+storage: {s3: {access_key: 0x1F, secret_key: 1_000}}
+smtp: {accepted_domains: [example.com, 2024-01-02, true], hostname: 007}
+internal_api: {token: internal-token-0123456789}

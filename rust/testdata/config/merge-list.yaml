@@ -1,0 +1,5 @@
+upstream: &one {addr: "one.test:25", helo_name: one}
+outbound:
+  next_hop:
+    helo_name: mine
+    <<: [*one, {addr: "two.test:25", timeout: 7s, starttls: true}]

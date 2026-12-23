@@ -1,0 +1,13 @@
+upstream: {addr: 'mail.test:25'}
+redis:
+  password: 'it''s "a" #1 \n'
+webhook:
+  secret: "tab\there \u00e9 \x41 \
+    joined"
+rewrite:
+  gateway_id: "게이트웨이"
+portal:
+  auth: {session_secret: plain # comment
+    }
+smtp: {accepted_domains: [corp.test]}
+internal_api: {token: internal-token-0123456789}

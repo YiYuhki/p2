@@ -132,7 +132,7 @@ async fn lookup_hold(st: &Portal, r: &Req, token: &str) -> Result<Hold, Response
         Ok(h) => Ok(h),
         Err(StoreError::NotFound) => Err(miss(st, r, false)),
         Err(e) => {
-            eprintln!("portal: hold lookup: {e}");
+            tracing::error!(err = %e, "portal: hold lookup");
             Err(fail(
                 st,
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -400,7 +400,7 @@ async fn hold_decide(st: Portal, token: String, req: Request, release: bool) -> 
             "",
         ),
         Err(e) => {
-            eprintln!("portal: hold decision failed hold={}: {e}", h.id);
+            tracing::error!(hold = %h.id, err = %e, "portal: hold decision failed");
             render_hold(
                 &st,
                 StatusCode::BAD_GATEWAY,

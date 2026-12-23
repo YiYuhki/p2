@@ -31,8 +31,8 @@
 //! new connection; a verdict the lost reply carried is on this consumer's
 //! processing list and is put back from there.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -84,12 +84,114 @@ fn cmd_conn_config() -> redis::AsyncConnectionConfig {
     conn_config(RESPONSE_TIMEOUT)
 }
 
+/// Connections for commands, shared by the queue and the portal's tickets and
+/// codes. Each carries any number of commands at once, so a few are enough.
+pub struct Pool {
+    client: redis::Client,
+    /// Each replaced after its socket drops.
+    conns: Vec<Mutex<MultiplexedConnection>>,
+    next: AtomicUsize,
+}
+
+/// Connections when `redis.pool_size` is 0.
+const DEFAULT_POOL_SIZE: usize = 4;
+
+/// The error is the connection's, not the server's answer.
+fn lost(e: &redis::RedisError) -> bool {
+    e.is_connection_dropped() || e.is_unrecoverable_error() || e.is_timeout()
+}
+
+impl Pool {
+    /// Opens `size` connections (0: the default number) to `url`.
+    pub async fn connect(url: &str, size: usize) -> Result<Arc<Self>, String> {
+        let client = redis::Client::open(url)
+            .map_err(|e| format!("redis: open {}: {e}", redact_url(url)))?;
+        let open = |_| async {
+            client
+                .get_multiplexed_async_connection_with_config(&cmd_conn_config())
+                .await
+        };
+        // One first: a server that is not there is tried once.
+        let first = open(0).await.map_err(|e| format!("redis: connect: {e}"))?;
+        let size = if size == 0 { DEFAULT_POOL_SIZE } else { size };
+        let more = futures_util::future::try_join_all((1..size).map(open))
+            .await
+            .map_err(|e| format!("redis: connect: {e}"))?;
+        let conns = std::iter::once(first).chain(more).map(Mutex::new);
+        Ok(Arc::new(Pool {
+            conns: conns.collect(),
+            client: client.clone(),
+            next: AtomicUsize::new(0),
+        }))
+    }
+
+    fn conn(&self, i: usize) -> MultiplexedConnection {
+        let c = self.conns[i].lock().unwrap_or_else(|e| e.into_inner());
+        c.clone()
+    }
+
+    /// Opens connection `i` again after it dropped.
+    async fn renew(&self, i: usize) {
+        match self
+            .client
+            .get_multiplexed_async_connection_with_config(&cmd_conn_config())
+            .await
+        {
+            Ok(c) => *self.conns[i].lock().unwrap_or_else(|e| e.into_inner()) = c,
+            Err(e) => tracing::warn!(err = %e, "redis: reconnect failed"),
+        }
+    }
+
+    /// Runs `f` on one of the connections and, when `again`, once more on a
+    /// new one if it was lost.
+    async fn with<T, F>(
+        &self,
+        again: bool,
+        f: impl Fn(MultiplexedConnection) -> F,
+    ) -> redis::RedisResult<T>
+    where
+        F: std::future::Future<Output = redis::RedisResult<T>>,
+    {
+        let i = self.next.fetch_add(1, Ordering::Relaxed) % self.conns.len();
+        match f(self.conn(i)).await {
+            Err(e) if lost(&e) => {
+                self.renew(i).await;
+                if again {
+                    f(self.conn(i)).await
+                } else {
+                    Err(e)
+                }
+            }
+            r => r,
+        }
+    }
+
+    /// Sends a command that can be repeated: after a lost connection the first
+    /// one may have been carried out.
+    pub async fn run<T: redis::FromRedisValue>(&self, cmd: &redis::Cmd) -> Result<T, String> {
+        self.with(true, |mut c| async move { cmd.query_async(&mut c).await })
+            .await
+            .map_err(|e| format!("redis: {e}"))
+    }
+
+    /// Sends a command that must not be repeated.
+    pub async fn run_once<T: redis::FromRedisValue>(&self, cmd: &redis::Cmd) -> Result<T, String> {
+        self.with(false, |mut c| async move { cmd.query_async(&mut c).await })
+            .await
+            .map_err(|e| format!("redis: {e}"))
+    }
+
+    /// Runs a script that returns a number.
+    pub async fn script(&self, call: &redis::ScriptInvocation<'_>) -> Result<i64, String> {
+        self.with(true, |mut c| async move { call.invoke_async(&mut c).await })
+            .await
+            .map_err(|e| format!("redis: {e}"))
+    }
+}
+
 /// Redis-backed [`Queue`] plus the job / verdict consumers.
 pub struct RedisQueue {
-    client: redis::Client,
-    /// Shared connection for non-blocking commands (LPUSH etc.). Replaced
-    /// after the underlying socket drops.
-    conn: Mutex<MultiplexedConnection>,
+    pool: Arc<Pool>,
     prefix: String,
     /// This process's verdict-consumer id (names its processing list).
     consumer_id: String,
@@ -100,6 +202,28 @@ pub struct RedisQueue {
     /// Verdicts that were handled but are still on the processing list (the
     /// ack failed): to be removed from it, not handled again.
     unacked: Mutex<Vec<String>>,
+}
+
+/// The URL for `host:port` (or a full `redis://` URL, returned as it is). The
+/// password is percent-encoded, so characters like '@', ':' or '/' in it cannot
+/// change the host the client connects to.
+pub fn url(addr: &str, password: &str, db: i64) -> String {
+    if addr.starts_with("redis://") || addr.starts_with("rediss://") {
+        return addr.to_string();
+    }
+    let mut auth = String::new();
+    if !password.is_empty() {
+        auth.push(':');
+        for b in password.bytes() {
+            match b {
+                b'-' | b'.' | b'_' | b'~' => auth.push(b as char),
+                b if b.is_ascii_alphanumeric() => auth.push(b as char),
+                b => auth.push_str(&format!("%{b:02X}")),
+            }
+        }
+        auth.push('@');
+    }
+    format!("redis://{auth}{addr}/{db}")
 }
 
 /// `url` with any `user:password@` userinfo replaced by `***@`, for logs and
@@ -117,28 +241,25 @@ pub fn redact_url(url: &str) -> String {
 }
 
 impl RedisQueue {
-    /// Opens `url` and establishes the shared command connection. An empty
-    /// `prefix` falls back to "secmail".
+    /// [`RedisQueue::new`] with a connection of its own.
     pub async fn connect(url: &str, prefix: &str) -> Result<Self, String> {
-        let client = redis::Client::open(url)
-            .map_err(|e| format!("redis: open {}: {e}", redact_url(url)))?;
-        let conn = client
-            .get_multiplexed_async_connection_with_config(&cmd_conn_config())
-            .await
-            .map_err(|e| format!("redis: connect: {e}"))?;
+        Ok(Self::new(Pool::connect(url, 1).await?, prefix))
+    }
+
+    /// The queue under `prefix` (empty: "secmail").
+    pub fn new(pool: Arc<Pool>, prefix: &str) -> Self {
         let prefix = if prefix.is_empty() {
             DEFAULT_PREFIX
         } else {
             prefix
         };
-        Ok(RedisQueue {
-            client,
-            conn: Mutex::new(conn),
+        RedisQueue {
+            pool,
             prefix: prefix.to_string(),
             consumer_id: uuid::Uuid::new_v4().to_string(),
             last_beat: Mutex::new(None),
             unacked: Mutex::new(Vec::new()),
-        })
+        }
     }
 
     /// This process's verdict-consumer id.
@@ -159,6 +280,13 @@ impl RedisQueue {
 
     pub fn results_key(&self) -> String {
         format!("{}:results", self.prefix)
+    }
+
+    /// Reports a verdict, as an analyzer does.
+    pub async fn push_result(&self, v: &Verdict) -> Result<(), String> {
+        let body = serde_json::to_string(v).map_err(|e| e.to_string())?;
+        let r = self.lpush(&self.results_key(), &body).await;
+        r.map_err(|e| e.to_string())
     }
 
     pub fn dead_key(&self) -> String {
@@ -235,7 +363,7 @@ impl RedisQueue {
         let mut conn = self.cmd_conn();
         let hb = self.heartbeat_key_for(&self.consumer_id);
         if let Err(e) = conn.del::<_, ()>(&hb).await {
-            eprintln!("redisq: results: drop heartbeat: {e}");
+            tracing::warn!(err = %e, "results: drop heartbeat failed");
             return;
         }
         match conn.llen::<_, usize>(self.processing_key()).await {
@@ -245,7 +373,7 @@ impl RedisQueue {
                     .await;
             }
             Ok(_) => {}
-            Err(e) => eprintln!("redisq: results: deregister: {e}"),
+            Err(e) => tracing::warn!(err = %e, "results: deregister failed"),
         }
     }
 
@@ -319,7 +447,7 @@ impl RedisQueue {
             r = conn.lrem::<_, _, ()>(&key, 1, payload).await;
         }
         if let Err(e) = r {
-            eprintln!("redisq: results: ack failed (will be retried): {e}");
+            tracing::warn!(err = %e, "results: ack failed, will be retried");
             self.unacked.lock().unwrap().push(payload.to_string());
         }
     }
@@ -350,8 +478,11 @@ impl RedisQueue {
         }
         match r {
             Ok(0) => {}
-            Ok(n) => eprintln!("redisq: results: put back {n} verdict(s) taken but not received"),
-            Err(e) => eprintln!("redisq: results: reclaim failed (will be retried): {e}"),
+            Ok(n) => tracing::warn!(
+                verdicts = n,
+                "results: put back verdicts taken but not received"
+            ),
+            Err(e) => tracing::warn!(err = %e, "results: reclaim failed, will be retried"),
         }
     }
 
@@ -363,7 +494,8 @@ impl RedisQueue {
         if conn.is_none() {
             let cfg = conn_config(BLOCKING_RESPONSE_TIMEOUT);
             *conn = Some(
-                self.client
+                self.pool
+                    .client
                     .get_multiplexed_async_connection_with_config(&cfg)
                     .await?,
             );
@@ -393,19 +525,12 @@ impl RedisQueue {
     }
 
     fn cmd_conn(&self) -> MultiplexedConnection {
-        self.conn.lock().unwrap().clone()
+        self.pool.conn(0)
     }
 
     /// Re-establishes the shared command connection after it dropped.
     async fn reconnect_cmd(&self) {
-        match self
-            .client
-            .get_multiplexed_async_connection_with_config(&cmd_conn_config())
-            .await
-        {
-            Ok(c) => *self.conn.lock().unwrap() = c,
-            Err(e) => eprintln!("redisq: reconnect failed: {e}"),
-        }
+        self.pool.renew(0).await
     }
 
     /// LPUSH on the shared connection, reconnecting once if it dropped or
@@ -413,20 +538,14 @@ impl RedisQueue {
     /// can be queued twice; that is harmless (a duplicate analysis yields a
     /// duplicate verdict, which the store ignores as already decided).
     async fn lpush(&self, key: &str, value: &str) -> redis::RedisResult<()> {
-        let mut conn = self.cmd_conn();
-        match conn.lpush::<_, _, ()>(key, value).await {
-            Err(e) if e.is_connection_dropped() || e.is_unrecoverable_error() || e.is_timeout() => {
-                self.reconnect_cmd().await;
-                let mut conn = self.cmd_conn();
-                conn.lpush::<_, _, ()>(key, value).await
-            }
-            r => r,
-        }
+        self.pool
+            .with(true, |mut c| async move { c.lpush(key, value).await })
+            .await
     }
 
     async fn dead_letter(&self, payload: &str) {
         if let Err(e) = self.lpush(&self.dead_key(), payload).await {
-            eprintln!("redisq: results: dead-letter push failed: {e}");
+            tracing::error!(err = %e, "results: dead-letter push failed");
         }
     }
 
@@ -458,8 +577,11 @@ impl RedisQueue {
     ) {
         match self.recover_results().await {
             Ok(0) => {}
-            Ok(n) => eprintln!("redisq: results: recovered {n} unacknowledged verdict(s)"),
-            Err(e) => eprintln!("redisq: results: recovery failed: {e}"),
+            Ok(n) => tracing::info!(
+                verdicts = n,
+                "results: recovered verdicts of dead consumers"
+            ),
+            Err(e) => tracing::warn!(err = %e, "results: recovery failed"),
         }
         let work = async {
             let mut blocking = None;
@@ -473,16 +595,19 @@ impl RedisQueue {
                     match self.recover_dead().await {
                         Ok(0) => {}
                         Ok(n) => {
-                            eprintln!("redisq: results: recovered {n} verdict(s) of dead consumers")
+                            tracing::info!(
+                                verdicts = n,
+                                "results: recovered verdicts of dead consumers"
+                            )
                         }
-                        Err(e) => eprintln!("redisq: results: recovery failed: {e}"),
+                        Err(e) => tracing::warn!(err = %e, "results: recovery failed"),
                     }
                 }
                 if !self.beat_fresh() {
                     // Prove liveness before taking work; otherwise another
                     // replica could recover what we hold and apply it too.
                     if let Err(e) = self.heartbeat().await {
-                        eprintln!("redisq: results: heartbeat failed, pausing: {e}");
+                        tracing::error!(err = %e, "results: heartbeat failed, pausing");
                         backoff(&mut shutdown).await;
                         continue;
                     }
@@ -491,7 +616,7 @@ impl RedisQueue {
                     Ok(Some(payload)) => payload,
                     Ok(None) => continue,
                     Err(e) => {
-                        eprintln!("redisq: results: blmove failed: {e}");
+                        tracing::error!(err = %e, "results: blmove failed");
                         self.reclaim().await;
                         backoff(&mut shutdown).await;
                         continue;
@@ -508,7 +633,7 @@ impl RedisQueue {
             loop {
                 tokio::time::sleep(HEARTBEAT_EVERY).await;
                 if let Err(e) = self.heartbeat().await {
-                    eprintln!("redisq: results: heartbeat failed: {e}");
+                    tracing::warn!(err = %e, "results: heartbeat failed");
                 }
             }
         };
@@ -523,12 +648,15 @@ impl RedisQueue {
         let v: Verdict = match serde_json::from_str::<Verdict>(payload) {
             Ok(v) if !v.attachment_id.is_empty() => v,
             Ok(_) => {
-                eprintln!("redisq: results: verdict without attachment_id, moved to dead list");
+                tracing::warn!(
+                    err = "no attachment_id",
+                    "results: undecodable verdict, moved to dead list"
+                );
                 self.dead_letter(payload).await;
                 return;
             }
             Err(e) => {
-                eprintln!("redisq: results: undecodable verdict, moved to dead list: {e}");
+                tracing::warn!(err = %e, "results: undecodable verdict, moved to dead list");
                 self.dead_letter(payload).await;
                 return;
             }
@@ -544,10 +672,6 @@ impl RedisQueue {
         )
         .await;
         if dead.load(Ordering::SeqCst) {
-            eprintln!(
-                "redisq: results: permanent verdict error, dead-lettering attachment {}",
-                v.attachment_id
-            );
             self.dead_letter(payload).await;
         }
     }
@@ -570,7 +694,7 @@ impl RedisQueue {
                 Ok(Some([_, payload])) => payload,
                 Ok(None) => continue,
                 Err(e) => {
-                    eprintln!("redisq: jobs: brpop failed: {e}");
+                    tracing::error!(err = %e, "jobs: brpop failed");
                     backoff(&mut shutdown).await;
                     continue;
                 }
@@ -578,14 +702,15 @@ impl RedisQueue {
             let job: Job = match serde_json::from_str(&payload) {
                 Ok(j) => j,
                 Err(e) => {
-                    eprintln!("redisq: jobs: undecodable job, dropped: {e}");
+                    tracing::warn!(err = %e, "jobs: undecodable job, dropped");
                     continue;
                 }
             };
             if let Err(e) = handler.handle(&job).await {
-                eprintln!(
-                    "redisq: jobs: handler failed for attachment {}; stale-job sweep will re-queue: {e}",
-                    job.attachment_id
+                tracing::warn!(
+                    attachment = %job.attachment_id,
+                    err = %e,
+                    "jobs: handler failed; stale-job sweep will re-queue"
                 );
             }
         }
@@ -602,17 +727,8 @@ impl Queue for RedisQueue {
     }
 
     async fn ping(&self) -> Result<(), String> {
-        let mut conn = self.cmd_conn();
-        let r: redis::RedisResult<String> = redis::cmd("PING").query_async(&mut conn).await;
-        match r {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                if e.is_connection_dropped() || e.is_unrecoverable_error() || e.is_timeout() {
-                    self.reconnect_cmd().await;
-                }
-                Err(format!("redisq: ping: {e}"))
-            }
-        }
+        self.pool.run::<String>(&redis::cmd("PING")).await?;
+        Ok(())
     }
 }
 
@@ -630,11 +746,51 @@ async fn backoff(rx: &mut watch::Receiver<bool>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Connections to the Redis for tests, if there is one, and a prefix whose
+    /// keys expire (the tests of the portal's stores).
+    pub(crate) async fn pool() -> Option<(Arc<Pool>, String)> {
+        let url = std::env::var("SECMAIL_TEST_REDIS").ok()?;
+        let prefix = format!("secmail-test-{}", uuid::Uuid::new_v4());
+        Some((Pool::connect(&url, 3).await.expect("connect"), prefix))
+    }
+
+    /// A pool whose connections were closed by the server works again.
+    #[tokio::test]
+    async fn pool_reconnects() {
+        let Some((p, _)) = pool().await else { return };
+        assert_eq!(p.conns.len(), 3);
+        let ids: Vec<i64> = futures_util::future::join_all((0..3).map(|i| {
+            let mut c = p.conn(i);
+            async move {
+                redis::cmd("CLIENT")
+                    .arg("ID")
+                    .query_async(&mut c)
+                    .await
+                    .unwrap()
+            }
+        }))
+        .await;
+        for id in ids {
+            let mut kill = redis::cmd("CLIENT");
+            kill.arg("KILL").arg("ID").arg(id);
+            let _ = p.run_once::<i64>(&kill).await;
+        }
+        for _ in 0..6 {
+            p.run::<String>(&redis::cmd("PING")).await.unwrap();
+        }
+    }
     use crate::model::{JobObject, Status};
     use crate::queue::HandlerError;
-    use std::sync::Arc;
+    #[test]
+    fn redis_password_is_percent_encoded() {
+        let with = url("redis:6379", "p@ss:w/rd#?", 2);
+        assert_eq!(with, "redis://:p%40ss%3Aw%2Frd%23%3F@redis:6379/2");
+        assert_eq!(url("redis:6379", "", 0), "redis://redis:6379/0");
+        assert_eq!(url("rediss://r/1", "x", 2), "rediss://r/1");
+    }
 
     #[test]
     fn redact_url_strips_credentials() {

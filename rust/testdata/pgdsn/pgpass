@@ -1,0 +1,4 @@
+# comment
+db1:5432:d:u:first\:pw
+db2:7000:*:u:second\\pw
+*:*:mail:u:third

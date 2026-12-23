@@ -713,7 +713,7 @@ impl Janitor {
             .list_expired_holds(now, 500)
             .await
             .unwrap_or_else(|e| {
-                tracing::error!(err = %e, "list expired holds");
+                tracing::error!(err = %e, "janitor: list expired holds");
                 st.errors += 1;
                 Vec::new()
             });
@@ -741,7 +741,13 @@ impl Janitor {
         if let Some(r) = self.audit_retention.filter(|d| !d.is_zero()) {
             let cutoff = now - chrono::Duration::from_std(r).unwrap_or(chrono::Duration::days(365));
             match self.store.prune_audit_events(cutoff).await {
-                Ok(n) => st.pruned = n,
+                Ok(n) => {
+                    st.pruned = n;
+                    if n > 0 {
+                        let older_than = crate::logging::nanos(r);
+                        tracing::info!(rows = n, older_than, "janitor: pruned audit events");
+                    }
+                }
                 Err(e) => tracing::error!(err = %e, "janitor: prune audit events"),
             }
         }

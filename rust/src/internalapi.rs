@@ -10,7 +10,8 @@
 //! POST /internal/v1/verdicts                  same, with "attachment_id" in the body
 //! ```
 //!
-//! and, guarded by the admin token:
+//! and, guarded by the admin token (and there only when one is configured; the
+//! `dlp` ones only with the outbound listener):
 //!
 //! ```text
 //! POST /internal/v1/attachments/{id}/reanalyze  ERROR -> PENDING, re-queued
@@ -42,6 +43,7 @@
 
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
@@ -96,8 +98,8 @@ pub struct Api {
     pub store: Arc<dyn Store>,
     pub token: String,
     pub admin_token: String,
-    /// Decides holds (release relays the mail). `None`: release answers 503
-    /// and reject only records the decision in the store.
+    /// Decides holds (release relays the mail). `None` (no outbound
+    /// listener): the `dlp` endpoints are not there.
     pub holds: Option<Arc<dyn HoldReviewer>>,
     /// Validates and applies analyzer verdicts.
     pub verdicts: Arc<VerdictHandler>,
@@ -167,7 +169,7 @@ impl Api {
 /// Builds the internal API router.
 pub fn router(state: impl Into<Api>) -> Router {
     let state: Api = state.into();
-    Router::new()
+    let mut app = Router::new()
         .route("/internal/v1/verdicts", post(post_verdict))
         .route("/internal/v1/attachments/{id}", get(attachment_meta))
         .route(
@@ -177,20 +179,25 @@ pub fn router(state: impl Into<Api>) -> Router {
         .route(
             "/internal/v1/attachments/{id}/verdict",
             post(attachment_verdict),
-        )
-        .route(
+        );
+    if !state.admin_token.is_empty() && state.reanalyzer.is_some() {
+        app = app.route(
             "/internal/v1/attachments/{id}/reanalyze",
             post(reanalyze_attachment),
-        )
-        .route("/internal/v1/dlp/policy", get(dlp_policy))
-        .route("/internal/v1/dlp/holds", get(list_holds))
-        .route("/internal/v1/dlp/holds/{id}", get(get_hold))
-        .route("/internal/v1/dlp/holds/{id}/release", post(release_hold))
-        .route("/internal/v1/dlp/holds/{id}/reject", post(reject_hold))
-        .route("/internal/v1/dlp/events", get(list_events))
-        .route("/internal/v1/dlp/audit", get(list_audit))
-        .route("/internal/v1/dlp/rules/test", post(test_rule))
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        );
+    }
+    if !state.admin_token.is_empty() && state.holds.is_some() {
+        app = app
+            .route("/internal/v1/dlp/policy", get(dlp_policy))
+            .route("/internal/v1/dlp/holds", get(list_holds))
+            .route("/internal/v1/dlp/holds/{id}", get(get_hold))
+            .route("/internal/v1/dlp/holds/{id}/release", post(release_hold))
+            .route("/internal/v1/dlp/holds/{id}/reject", post(reject_hold))
+            .route("/internal/v1/dlp/events", get(list_events))
+            .route("/internal/v1/dlp/audit", get(list_audit))
+            .route("/internal/v1/dlp/rules/test", post(test_rule));
+    }
+    app.layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Bodies arrive in full within a deadline before the handlers run.
         .layer(axum::middleware::from_fn_with_state(
             MAX_BODY_BYTES,
@@ -224,6 +231,21 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// A field that is null is as good as absent, as in Go.
+fn or_null<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// The JSON of a request, whatever its Content-Type says.
+fn json_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, axum::response::Response> {
+    let bad = |_| err(StatusCode::BAD_REQUEST, "invalid JSON").into_response();
+    serde_json::from_slice(body).map_err(bad)
+}
+
 fn err(code: StatusCode, msg: &str) -> (StatusCode, Json<serde_json::Value>) {
     (code, Json(json!({ "error": msg })))
 }
@@ -232,50 +254,44 @@ fn err(code: StatusCode, msg: &str) -> (StatusCode, Json<serde_json::Value>) {
 
 #[derive(Deserialize)]
 struct VerdictBody {
+    #[serde(default, deserialize_with = "or_null")]
     attachment_id: String,
+    #[serde(default, deserialize_with = "or_null")]
     status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_null")]
     threat_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_null")]
     detail: Option<serde_json::Value>,
 }
 
 async fn post_verdict(
     State(st): State<Api>,
     headers: HeaderMap,
-    Json(body): Json<VerdictBody>,
-) -> impl IntoResponse {
-    if !bearer(&headers, &st.token) {
-        return err(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
-    }
-    apply_verdict(&st, body).await
-}
-
-/// Body of `POST /internal/v1/attachments/{id}/verdict`: the id comes from
-/// the path (an `attachment_id` in the body, as the analyzer sends it, must
-/// match it).
-#[derive(Deserialize)]
-struct PathVerdictBody {
-    #[serde(default)]
-    attachment_id: String,
-    status: String,
-    #[serde(default)]
-    threat_name: String,
-    #[serde(default)]
-    detail: Option<serde_json::Value>,
-}
-
-async fn attachment_verdict(
-    State(st): State<Api>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    body: Result<Json<PathVerdictBody>, axum::extract::rejection::JsonRejection>,
+    body: Bytes,
 ) -> axum::response::Response {
     if !bearer(&headers, &st.token) {
         return err(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
-    let Ok(Json(body)) = body else {
-        return err(StatusCode::BAD_REQUEST, "invalid JSON").into_response();
+    match json_body(&body) {
+        Ok(v) => apply_verdict(&st, v).await,
+        Err(r) => r,
+    }
+}
+
+/// `POST /internal/v1/attachments/{id}/verdict`: the id comes from the path (an
+/// `attachment_id` in the body, as the analyzer sends it, must match it).
+async fn attachment_verdict(
+    State(st): State<Api>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> axum::response::Response {
+    if !bearer(&headers, &st.token) {
+        return err(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let body: VerdictBody = match json_body(&body) {
+        Ok(b) => b,
+        Err(r) => return r,
     };
     if !body.attachment_id.is_empty() && body.attachment_id != id {
         return err(
@@ -305,9 +321,7 @@ async fn attachment_verdict(
         &st,
         VerdictBody {
             attachment_id: id,
-            status: body.status,
-            threat_name: body.threat_name,
-            detail: body.detail,
+            ..body
         },
     )
     .await
@@ -327,14 +341,14 @@ async fn apply_verdict(st: &Api, body: VerdictBody) -> axum::response::Response 
         detail: body.detail,
     };
     match st.verdicts.apply(&v).await {
-        Ok(()) => (StatusCode::OK, Json(json!({ "result": "ok" }))).into_response(),
+        Ok(()) => (StatusCode::OK, Json(json!({ "result": "applied" }))).into_response(),
         Err(HandlerError::Permanent(m)) if m == "unknown attachment" => {
             err(StatusCode::NOT_FOUND, "not found").into_response()
         }
         Err(HandlerError::Permanent(m)) => err(StatusCode::BAD_REQUEST, &m).into_response(),
         Err(HandlerError::Transient(e)) => {
-            eprintln!("internalapi: verdict for {}: {e}", v.attachment_id);
-            err(StatusCode::SERVICE_UNAVAILABLE, "temporarily unavailable").into_response()
+            tracing::error!(attachment = %v.attachment_id, err = %e, "internalapi: apply verdict");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
         }
     }
 }
@@ -348,7 +362,7 @@ async fn lookup(st: &Api, id: &str) -> Result<crate::model::Attachment, axum::re
         Ok(a) => Ok(a),
         Err(StoreError::NotFound) => Err(err(StatusCode::NOT_FOUND, "not found").into_response()),
         Err(e) => {
-            eprintln!("internalapi: get attachment {id}: {e}");
+            tracing::error!(attachment = %id, err = %e, "internalapi: get");
             Err(err(StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response())
         }
     }
@@ -408,13 +422,17 @@ async fn attachment_content(
     // Already decided: a stale duplicate job is skipped without reading the
     // object. A timeout ERROR still accepts a late verdict, so it is served.
     if a.status != Status::Pending && !crate::store::is_timeout_error(&a) {
-        return err(StatusCode::CONFLICT, "verdict already recorded").into_response();
+        return err(
+            StatusCode::CONFLICT,
+            "attachment already has a final status",
+        )
+        .into_response();
     }
     // The analyzer is working on it now: stale-analysis detection runs
     // from here, not from when the job was queued (best effort).
     if a.status == Status::Pending {
         if let Err(e) = st.store.mark_picked(&a.id, chrono::Utc::now()).await {
-            eprintln!("internalapi: mark picked {}: {e}", a.id);
+            tracing::warn!(attachment = %a.id, err = %e, "internalapi: record picked_at");
         }
     }
     let stream = match storage.get_stream(&a.storage_key).await {
@@ -423,7 +441,7 @@ async fn attachment_content(
             return err(StatusCode::NOT_FOUND, "object not found").into_response()
         }
         Err(e) => {
-            eprintln!("internalapi: open object for {}: {e}", a.id);
+            tracing::error!(attachment = %a.id, err = %e, "internalapi: open object");
             return err(StatusCode::INTERNAL_SERVER_ERROR, "storage error").into_response();
         }
     };
@@ -601,7 +619,7 @@ async fn reanalyze_attachment(
     State(st): State<Api>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    body: axum::body::Bytes,
+    body: Bytes,
 ) -> axum::response::Response {
     if !bearer(&headers, &st.admin_token) {
         return err(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
@@ -632,7 +650,7 @@ async fn reanalyze_attachment(
             ),
         ),
         Err(e) => {
-            eprintln!("internalapi: reanalyze {id}: {e}");
+            tracing::error!(attachment = %id, err = %e, "internalapi: reanalyze");
             let e = err(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
             ("error", e)
         }
@@ -653,9 +671,9 @@ fn parse_hold_status(s: &str) -> Option<HoldStatus> {
 
 #[derive(Deserialize, Default)]
 struct DecideBody {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_null")]
     by: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_null")]
     reason: String,
 }
 
@@ -678,21 +696,12 @@ async fn decide(
     // after the decision can fail on the input.
     let by = admin_actor(&body.by);
     let reason = crate::portal::truncate_reason(body.reason.trim());
-    if status == HoldStatus::Released && st.holds.is_none() {
-        record_admin(st, &by, action, id, &reason, "unavailable").await;
-        return err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "release relay not configured",
-        );
-    }
-    let res = match (&st.holds, status) {
-        (Some(r), HoldStatus::Released) => r.release(id, &by).await,
-        (Some(r), _) => r.reject(id, &by, &reason).await,
-        (None, _) => {
-            st.store
-                .decide_hold(id, status, &by, &reason, Utc::now())
-                .await
-        }
+    let Some(holds) = &st.holds else {
+        return err(StatusCode::NOT_FOUND, "not found");
+    };
+    let res = match status {
+        HoldStatus::Released => holds.release(id, &by).await,
+        _ => holds.reject(id, &by, &reason).await,
     };
     let result = match &res {
         Ok(()) => "ok",
@@ -706,8 +715,8 @@ async fn decide(
         Err(StoreError::NotFound) => err(StatusCode::NOT_FOUND, "not found"),
         Err(StoreError::Conflict) => err(StatusCode::CONFLICT, "hold already decided or expired"),
         Err(e) => {
-            eprintln!("internalapi: hold {action} {id}: {e}");
-            err(StatusCode::BAD_GATEWAY, "decision failed")
+            tracing::error!(hold = %id, err = %e, "internalapi: hold decision");
+            err(StatusCode::BAD_GATEWAY, &e.to_string())
         }
     }
 }
@@ -734,7 +743,7 @@ async fn record_admin(
         })
         .await
     {
-        eprintln!("internalapi: admin audit record failed action={action}: {e}");
+        tracing::warn!(action, err = %e, "internalapi: admin audit record failed");
     }
 }
 
@@ -742,11 +751,13 @@ async fn release_hold(
     State(st): State<Api>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(body): Json<DecideBody>,
+    body: Bytes,
 ) -> impl IntoResponse {
     if !bearer(&headers, &st.admin_token) {
         return err(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
+    // (The body is optional.)
+    let body = serde_json::from_slice(&body).unwrap_or_default();
     decide(&st, &id, HoldStatus::Released, "release", &body)
         .await
         .into_response()
@@ -756,11 +767,13 @@ async fn reject_hold(
     State(st): State<Api>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(body): Json<DecideBody>,
+    body: Bytes,
 ) -> impl IntoResponse {
     if !bearer(&headers, &st.admin_token) {
         return err(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
+    // (The body is optional.)
+    let body = serde_json::from_slice(&body).unwrap_or_default();
     decide(&st, &id, HoldStatus::Rejected, "reject", &body)
         .await
         .into_response()
@@ -834,19 +847,20 @@ async fn list_audit(
 
 #[derive(Deserialize)]
 struct TestRuleBody {
+    #[serde(default, deserialize_with = "or_null")]
     pattern: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_null")]
     text: String,
 }
 
-async fn test_rule(
-    State(st): State<Api>,
-    headers: HeaderMap,
-    Json(body): Json<TestRuleBody>,
-) -> impl IntoResponse {
+async fn test_rule(State(st): State<Api>, headers: HeaderMap, body: Bytes) -> impl IntoResponse {
     if !bearer(&headers, &st.admin_token) {
         return err(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
+    let body: TestRuleBody = match json_body(&body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
     if body.pattern.is_empty() {
         return err(StatusCode::BAD_REQUEST, "pattern is required").into_response();
     }
@@ -1231,7 +1245,7 @@ mod tests {
 
     #[tokio::test]
     async fn lists_are_paged() {
-        let (addr, store) = serve().await;
+        let (addr, store, _) = serve_with_reviewer().await;
         let t0 = Utc::now();
         let mut want = Vec::new();
         for i in 0..120 {
@@ -1334,7 +1348,8 @@ mod tests {
             crate::outbound::Policy::from_config(&cfg),
             std::time::Duration::from_secs(3600),
         ));
-        let addr = serve_api(Api::from(base(&store)).with_outbound(svc.clone())).await;
+        let holds = Arc::new(crate::portal::StoreHoldReviewer::new(store.clone()));
+        let addr = serve_api(base(&store).with_holds(holds).with_outbound(svc.clone())).await;
         cfg.exempt_senders = vec!["bot@example.com".into()];
         cfg.dry_run = true;
         svc.reload_policy(crate::outbound::Policy::from_config(&cfg));
@@ -1451,35 +1466,84 @@ mod tests {
         assert!(body.contains("\"action\":\"release\"") && body.contains("\"actor\":\"sec\""));
     }
 
+    /// Without the outbound listener or an admin token there are no
+    /// administration endpoints.
     #[tokio::test]
-    async fn release_without_reviewer_is_refused() {
+    async fn admin_endpoints_are_there_only_when_configured() {
         let (addr, store) = serve().await;
         store.create_hold(&hold("h1")).await.unwrap();
-        let (code, body) = request(
-            &addr,
-            "POST",
-            "/internal/v1/dlp/holds/h1/release",
-            Some(ADMIN),
-            r#"{"by":"sec"}"#,
-        )
-        .await;
-        assert_eq!(code, 503);
-        assert!(body.contains("release relay not configured"));
+        let id = uuid::Uuid::new_v4();
+        for (method, path) in [
+            ("GET", "/internal/v1/dlp/holds".to_string()),
+            ("GET", "/internal/v1/dlp/audit".into()),
+            ("GET", "/internal/v1/dlp/policy".into()),
+            ("POST", "/internal/v1/dlp/holds/h1/release".into()),
+            ("POST", "/internal/v1/dlp/holds/h1/reject".into()),
+            ("POST", "/internal/v1/dlp/rules/test".into()),
+            ("POST", format!("/internal/v1/attachments/{id}/reanalyze")),
+        ] {
+            let r = request(&addr, method, &path, Some(ADMIN), "{}").await;
+            assert_eq!(r.0, 404, "{path}");
+        }
         assert_eq!(store.get_hold("h1").await.unwrap().status, HoldStatus::Held);
-        // Reject still works (records the decision in the store).
-        let (code, _) = request(
-            &addr,
-            "POST",
-            "/internal/v1/dlp/holds/h1/reject",
-            Some(ADMIN),
-            r#"{"by":"sec","reason":"pii"}"#,
-        )
-        .await;
-        assert_eq!(code, 200);
-        let h = store.get_hold("h1").await.unwrap();
-        assert_eq!((h.status, h.reason.as_str()), (HoldStatus::Rejected, "pii"));
-        let acts = store.list_admin_actions(10, Page::default()).await.unwrap();
-        assert!(acts.iter().any(|a| a.result == "unavailable"));
+        // An empty token lets nobody in.
+        let rec = crate::portal::StoreHoldReviewer::new(store.clone());
+        let mut api = base(&store).with_holds(Arc::new(rec));
+        api.admin_token = String::new();
+        let addr = serve_api(api).await;
+        for t in [None, Some("")] {
+            let r = request(&addr, "GET", "/internal/v1/dlp/holds", t, "").await;
+            assert_eq!(r.0, 404);
+        }
+    }
+
+    /// As in Go: JSON whatever the Content-Type, null as absent, a decision
+    /// needs no body.
+    #[tokio::test]
+    async fn bodies_are_read_as_go_reads_them() {
+        let (addr, store, _) = serve_with_reviewer().await;
+        let raw = |path: String, token: &'static str, head: &'static str, body: &'static str| {
+            let addr = addr.clone();
+            async move {
+                let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let req = format!(
+                    "POST {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+                     Authorization: Bearer {token}\r\n{head}Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(req.as_bytes()).await.unwrap();
+                let mut out = String::new();
+                s.read_to_string(&mut out).await.unwrap();
+                out
+            }
+        };
+        let ids: Vec<String> = (0..3).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        for h in &ids {
+            store.create_hold(&hold(h)).await.unwrap();
+        }
+        let form = "Content-Type: application/x-www-form-urlencoded\r\n";
+        for (i, action, head, body) in [
+            (0, "release", "", ""),
+            (1, "reject", form, r#"{"by":null,"reason":"pii"}"#),
+            (2, "reject", "", "not json"),
+        ] {
+            let path = format!("/internal/v1/dlp/holds/{}/{action}", ids[i]);
+            let r = raw(path, ADMIN, head, body).await;
+            assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+            let h = store.get_hold(&ids[i]).await.unwrap();
+            assert_eq!(h.decided_by, "admin-api");
+        }
+        assert_eq!(store.get_hold(&ids[1]).await.unwrap().reason, "pii");
+
+        let a = uuid::Uuid::new_v4().to_string();
+        seed_pending(&store, &[&a]).await;
+        let path = format!("/internal/v1/attachments/{a}/verdict");
+        let r = raw(path.clone(), ANALYZER, form, "{").await;
+        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+        let body = r#"{"status":"CLEAN","threat_name":null,"detail":null,"extra":1}"#;
+        let r = raw(path, ANALYZER, form, body).await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(r.ends_with(r#"{"result":"applied"}"#), "{r}");
     }
 
     /// Regression: a multibyte reason used to be sliced at byte 300 after the
@@ -1763,7 +1827,7 @@ Content-Transfer-Encoding: base64\r\n\r\n{b64}\r\n--B--\r\n"
 
     #[tokio::test]
     async fn rule_test_endpoint() {
-        let (addr, _store) = serve().await;
+        let (addr, _store, _) = serve_with_reviewer().await;
         let body = r#"{"pattern":"(\\d{3}-\\d{2}-\\d{4})","text":"111-22-3333 and 111-22-3333"}"#;
         let (code, out) = request(
             &addr,

@@ -1,0 +1,23 @@
+timezone: UTC
+upstream: {addr: "mail.test:25"}
+outbound: {enabled: true, allowed_clients: ["10.1.2.3", "2001:db8::/32", "::ffff:192.0.2.0/120"], next_hop: {addr: "o.test:25"}, max_concurrent_per_sender: 2}
+dlp:
+  actions: {high: block, uninspectable: hold}
+  hold_ttl: 48h
+  notify_sender: false
+  dry_run: true
+  scan_internal: true
+  exempt_recipient_domains: [Partner.test]
+  digest: {enabled: true, interval: 6h, recipients: [sec@corp.test]}
+  notify_from: gw@corp.test
+  admins: [sec@corp.test]
+  auditors: [audit@corp.test]
+portal:
+  public_base_url: "https://p.corp.test"
+  trust_proxy_headers: true
+  trusted_proxies: [10.0.0.1]
+  auth: {mode: otp, session_secret: 0123456789abcdef0123456789abcdef, otp_from: "gw@corp.test", otp_max_attempts: 3}
+dnsbl: {zones: [zen.test], timeout: 2s}
+greylist: {enabled: true, delay: 5m}
+smtp: {accepted_domains: [corp.test]}
+internal_api: {token: internal-token-0123456789}

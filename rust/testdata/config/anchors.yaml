@@ -1,0 +1,16 @@
+upstream: &up
+  addr: "mail.test:25"
+  starttls: true
+  timeout: 45s
+outbound:
+  enabled: true
+  allowed_clients: [10.0.0.0/8]
+  next_hop:
+    <<: *up
+    addr: "out.test:25"
+dlp:
+  admins: &people [a@corp.test, b@corp.test]
+  auditors: *people
+  notify_from: "gw@corp.test"
+smtp: {accepted_domains: [corp.test]}
+internal_api: {token: internal-token-0123456789}

@@ -1,0 +1,22 @@
+smtp:
+upstream:
+  addr: "mail.test:25"
+  timeout:
+  helo_name: ~
+rewrite:
+  signed_policy:
+  keep_inline_images: null
+portal:
+  listen:
+  auth:
+  link_ttl: ~
+storage:
+  type:
+  fs:
+dlp:
+  actions:
+    high:
+  admins:
+  rules:
+  min_counts:
+analysis: ~

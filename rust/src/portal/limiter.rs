@@ -57,16 +57,6 @@ impl<V> GenMap<V> {
         }
     }
 
-    /// The entry for `key` (promoted into the current generation), if any.
-    pub(crate) fn get_mut(&mut self, key: &str, now: Instant) -> Option<&mut V> {
-        if !self.cur.contains_key(key) {
-            let v = self.prev.remove(key)?;
-            self.maybe_rotate(now);
-            self.cur.insert(key.to_string(), v);
-        }
-        self.cur.get_mut(key)
-    }
-
     /// The entry for `key`, inserting `init()` when absent.
     pub(crate) fn entry(&mut self, key: &str, now: Instant, init: impl FnOnce() -> V) -> &mut V {
         if !self.cur.contains_key(key) {
@@ -75,11 +65,6 @@ impl<V> GenMap<V> {
             self.cur.insert(key.to_string(), v);
         }
         self.cur.get_mut(key).expect("just inserted")
-    }
-
-    pub(crate) fn remove(&mut self, key: &str) {
-        self.cur.remove(key);
-        self.prev.remove(key);
     }
 
     #[cfg(test)]
@@ -293,13 +278,7 @@ mod tests {
         for i in 0..9 {
             m.entry(&format!("x{i}"), now, || 0);
         }
-        assert_eq!(
-            m.get_mut("hot", now).copied(),
-            Some(1),
-            "survives one rotation"
-        );
-        m.remove("hot");
-        assert!(m.get_mut("hot", now).is_none());
+        assert_eq!(*m.entry("hot", now, || 0), 1, "survives one rotation");
     }
 
     #[test]
