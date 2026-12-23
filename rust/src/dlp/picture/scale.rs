@@ -1,6 +1,6 @@
-//! Scales pictures and prepares them for text recognition, with the numbers
-//! the Go gateway gets (golang.org/x/image/draw, BSD licence, The Go Authors;
-//! internal/dlp/preprocess.go): text recognition is sensitive to them.
+//! Scales pictures and prepares them for text recognition, with the numbers the
+//! Go gateway gets (golang.org/x/image/draw, BSD licence, The Go Authors): text
+//! recognition is sensitive to them.
 
 use super::{Pixels, Raster};
 

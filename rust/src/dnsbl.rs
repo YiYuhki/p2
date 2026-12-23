@@ -1,5 +1,4 @@
-//! Checks a connecting client IP against DNS block lists (RBLs). Port of the Go
-//! `internal/dnsbl` package.
+//! Checks a connecting client IP against DNS block lists (RBLs).
 //!
 //! [`AsyncChecker`] is the production checker: it queries every zone through
 //! the shared async [`crate::dns::Resolver`] with a per-lookup timeout and

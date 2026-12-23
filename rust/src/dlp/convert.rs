@@ -7,8 +7,7 @@
 //!                 anything poppler can open)
 //!   PDF text   -> poppler  (pdftotext; for files the built-in parser rejects)
 //!
-//! Without a program the files it is for are reported as uninspectable. The
-//! same as the Go internal/dlp/convert.go.
+//! Without a program the files it is for are reported as uninspectable.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};

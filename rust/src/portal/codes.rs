@@ -1,5 +1,5 @@
 //! One-time login codes: one pending code per address, and the limits on
-//! guessing. Port of the code stores of the Go `portal/auth.go`.
+//! guessing.
 //!
 //! Wrong guesses are limited at these levels:
 //!

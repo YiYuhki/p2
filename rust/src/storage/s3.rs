@@ -1,6 +1,6 @@
-//! S3 / MinIO object storage: the S3 backend of the Go `internal/storage` on a
-//! small signed HTTP client (see [`super::sigv4`]). Objects are the same as the
-//! Go version's: same bucket, keys and bytes.
+//! S3 / MinIO object storage on a small signed HTTP client (see
+//! [`super::sigv4`]). Objects are the same as the Go version's: same bucket,
+//! keys and bytes.
 
 use std::sync::RwLock;
 use std::time::Duration;

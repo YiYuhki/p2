@@ -330,10 +330,9 @@ mod tests {
         }
     }
 
-    /// Objects written by the Go implementation (fixtures generated with
-    /// internal/storage/encrypt.go: v1 before the key-bound AAD, v2 after;
-    /// key 0..32, object key [`K`], plaintext `i % 251`) decrypt here, and v2
-    /// ones only under their own key.
+    /// Objects written by the Go version (v1 before the key-bound AAD, v2
+    /// after; key 0..32, object key [`K`], plaintext `i % 251`) decrypt here,
+    /// and v2 ones only under their own key.
     #[test]
     fn go_fixtures_decrypt() {
         let e = Encryptor::new(&key()).unwrap();

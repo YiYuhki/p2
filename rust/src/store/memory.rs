@@ -1,4 +1,4 @@
-//! In-memory [`Store`] implementation. Port of the Go `internal/store` Memory.
+//! In-memory [`Store`] implementation.
 
 use std::collections::HashMap;
 use std::sync::Mutex;

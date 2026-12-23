@@ -1,6 +1,5 @@
-//! Reads the text in pictures: attached ones, those in documents and
-//! archives, scanned PDF pages, and photos (HEIC/AVIF). The same as the Go
-//! internal/dlp/ocr.go and the picture part of scan.go.
+//! Reads the text in pictures: attached ones, those in documents and archives,
+//! scanned PDF pages, and photos (HEIC/AVIF).
 
 use std::borrow::Cow;
 use std::collections::HashSet;

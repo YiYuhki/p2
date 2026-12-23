@@ -1,6 +1,6 @@
-//! Persistence interface for the gateway. Port of the Go `internal/store`.
-//! `Store` is the async trait implemented by the in-memory store (here) and,
-//! later, the Postgres store. Keyset pagination orders by (time DESC, id DESC).
+//! Persistence interface for the gateway: `Store` is the async trait that the
+//! in-memory and the Postgres store implement. Keyset pagination orders by
+//! (time DESC, id DESC).
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};

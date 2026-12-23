@@ -1,7 +1,6 @@
 //! Loads the gateway configuration from a YAML file. `${NAME}` and
 //! `${NAME:-default}` references are expanded from the environment before
 //! parsing so secrets need not be on disk (see [`expand_env`]).
-//! Port of the Go `internal/config` (full feature set).
 
 use std::time::Duration;
 

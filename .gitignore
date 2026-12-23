@@ -1,8 +1,7 @@
-/secmail
-/mock-analyzer
 /data/
 *.key
 *.eml
 config.yaml
 .ccr-ca.crt
 dump.rdb
+*.pid

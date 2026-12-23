@@ -1,6 +1,6 @@
-//! SPF (RFC 7208) evaluation with an injectable async resolver. Port of the Go
-//! `internal/spfutil` wrapper plus a native `check_host()` implementation
-//! (ip4/ip6/a/mx/ptr/include/exists/redirect/all, macros, the
+//! SPF (RFC 7208) evaluation with an injectable async resolver: a native
+//! `check_host()` implementation (ip4/ip6/a/mx/ptr/include/exists/redirect/all,
+//! macros, the
 //! 10-DNS-mechanism limit and the 2-void-lookup limit).
 
 use std::net::IpAddr;

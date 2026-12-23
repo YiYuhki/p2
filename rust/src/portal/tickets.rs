@@ -1,4 +1,4 @@
-//! One-time download tickets. Port of the Go `portal/tickets.go`.
+//! One-time download tickets.
 //!
 //! A ticket is issued only by POST, so that link scanners and mail preview bots
 //! that follow GET links cannot start or use up a download.

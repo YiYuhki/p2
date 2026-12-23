@@ -1,6 +1,6 @@
-//! The pictures of a PDF, so that scanned pages can be read. Their streams
-//! are always objects of their own, so looking for "obj ... stream" is enough
-//! and works on damaged files too. The same as the Go internal/dlp/pdfimg.go.
+//! The pictures of a PDF, so that scanned pages can be read. Their streams are
+//! always objects of their own, so looking for "obj ... stream" is enough and
+//! works on damaged files too.
 
 use std::io::Read;
 use std::sync::LazyLock;

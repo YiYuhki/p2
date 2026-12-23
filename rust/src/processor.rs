@@ -1,5 +1,4 @@
-//! The inbound message processor wired into the SMTP proxy. Port of the Go
-//! `internal/gateway` Processor:
+//! The inbound message processor wired into the SMTP proxy:
 //!
 //! 1. SPF / DKIM / DMARC run against the *original* bytes; an unambiguous DMARC
 //!    fail under `p=reject` is rejected when enforcement is on.

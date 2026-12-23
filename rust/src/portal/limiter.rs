@@ -1,5 +1,5 @@
-//! Token-lookup throttling for the portal. Port of the Go `portal/ratelimit.go`
-//! `ipLimiter`, built on the crate's token bucket (`crate::ratelimit::Limiter`).
+//! Token-lookup throttling for the portal, built on the crate's token bucket
+//! (`crate::ratelimit::Limiter`).
 //!
 //! Two independent budgets are kept:
 //!

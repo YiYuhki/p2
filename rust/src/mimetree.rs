@@ -1,5 +1,4 @@
-//! Structural MIME rewriting. Port of the Go `internal/mimeproc` Part tree,
-//! `Extract` and `InsertBanner`: the message is parsed into a tree of raw-byte
+//! Structural MIME rewriting: the message is parsed into a tree of raw-byte
 //! parts so that every part the gateway does not touch is re-serialized
 //! byte-for-byte, attachments are removed in place (multipart/signed wrappers
 //! are unwrapped when their content changes), and the download banner is

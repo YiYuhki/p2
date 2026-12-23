@@ -3,8 +3,7 @@
 //! accepted only when it is retried after a short delay. Legitimate MTAs retry
 //! and succeed; much spamware does not retry at all.
 //!
-//! State is kept in memory (per-instance, reset on restart). Port of the Go
-//! `internal/greylist` package.
+//! State is kept in memory (per-instance, reset on restart).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;

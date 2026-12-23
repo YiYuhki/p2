@@ -1,5 +1,5 @@
 //! Helpers shared by the Authentication-Results producers (SPF/DKIM/DMARC), so
-//! the header-injection guard stays identical. Port of the Go `internal/authres`.
+//! the header-injection guard stays identical.
 
 /// Strips characters that could break out of an Authentication-Results method
 /// value or inject an additional method: `;` (method separator), whitespace

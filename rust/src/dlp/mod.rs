@@ -1,5 +1,5 @@
 //! Data Loss Prevention: finds personal data and credentials in outgoing mail
-//! bodies and attachments. Port of the Go `internal/dlp`.
+//! bodies and attachments.
 //!
 //! [`extract`] pulls the text out of attachments: text files, archives (ZIP,
 //! tar, gzip, bzip2; 7z, RAR, xz and Zstandard with 7-Zip), documents (OOXML,

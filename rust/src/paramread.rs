@@ -1,5 +1,5 @@
 //! What other mail software may read as a Content-Type / Content-Disposition
-//! parameter. The same as the Go `internal/mimeproc/paramread.go`.
+//! parameter.
 //!
 //! The MIME tree ([`crate::mimetree`]) uses one reading of a header. Clients
 //! and servers differ on unquoted special characters, comments, quoted pairs,

@@ -1,5 +1,5 @@
-//! Internal API for the external analyzer and DLP administration. Port of the Go
-//! `internal/internalapi`. Analyzer endpoints (analyzer token):
+//! Internal API for the external analyzer and DLP administration. Analyzer
+//! endpoints (analyzer token):
 //!
 //! ```text
 //! GET  /internal/v1/attachments/{id}          metadata
@@ -1313,7 +1313,7 @@ mod tests {
         assert_eq!(request(&addr, "GET", &path, Some(ADMIN), "").await.0, 404);
     }
 
-    /// Tokens are those of the Go build (encodeCursor in dlp.go).
+    /// Tokens are those of the Go version.
     #[test]
     fn cursor_format() {
         let at = DateTime::from_timestamp_nanos(1_700_000_000_123_456_789);

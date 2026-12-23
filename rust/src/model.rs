@@ -1,4 +1,4 @@
-//! Domain types shared across the gateway. Port of the Go `internal/model`.
+//! Domain types shared across the gateway.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

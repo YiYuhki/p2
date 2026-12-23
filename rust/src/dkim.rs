@@ -1,9 +1,8 @@
-//! DKIM (RFC 6376) verification and signing. Port of the Go `internal/dkimutil`:
-//! verifies inbound signatures (rsa-sha256 and ed25519-sha256, simple/relaxed
-//! canonicalization,
-//! TXT key lookup) before the gateway modifies the message, and re-signs the
-//! rewritten message with the gateway key. Canonicalization works on raw bytes
-//! so 8-bit content hashes exactly as transmitted.
+//! DKIM (RFC 6376) verification and signing. Verifies inbound signatures
+//! (rsa-sha256 and ed25519-sha256, simple/relaxed canonicalization, TXT key
+//! lookup) before the gateway modifies the message, and re-signs the rewritten
+//! message with the gateway key. Canonicalization works on raw bytes so 8-bit
+//! content hashes exactly as transmitted.
 
 use base64::Engine;
 use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey};

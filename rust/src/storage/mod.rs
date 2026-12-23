@@ -1,6 +1,6 @@
-//! Object storage for quarantined attachments and held messages. Port of the Go
-//! `internal/storage`: an async `Storage` trait, a filesystem backend, an
-//! S3 / MinIO backend and an at-rest AES-256-GCM encryption wrapper.
+//! Object storage for quarantined attachments and held messages: an async
+//! `Storage` trait, a filesystem backend, an S3 / MinIO backend and an at-rest
+//! AES-256-GCM encryption wrapper.
 
 use std::pin::Pin;
 use std::sync::Arc;

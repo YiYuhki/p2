@@ -1,4 +1,4 @@
-//! Redis-backed analysis queue (port of the Go `internal/queue` Redis).
+//! Redis-backed analysis queue.
 //!
 //! Redis layout (prefix defaults to "secmail"):
 //!

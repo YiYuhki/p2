@@ -1,4 +1,4 @@
-//! DMARC (RFC 7489) evaluation. Port of the Go `internal/dmarc`: fetches the
+//! DMARC (RFC 7489) evaluation. Fetches the
 //! `_dmarc` policy (falling back to the organizational domain), checks DKIM and
 //! SPF identifier alignment, and reports the verdict plus the published policy.
 

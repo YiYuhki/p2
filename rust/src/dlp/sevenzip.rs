@@ -1,7 +1,6 @@
 //! 7z, RAR, xz and Zstandard archives, unpacked with the 7-Zip program (there
 //! are no decoders for all of them that could be trusted with hostile files in
 //! this process). Without it those archives are reported as uninspectable.
-//! The same as the Go internal/dlp/archive.go.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;

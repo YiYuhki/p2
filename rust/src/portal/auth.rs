@@ -1,4 +1,4 @@
-//! Recipient authentication for the portal. Port of the Go `portal/auth.go`.
+//! Recipient authentication for the portal.
 //!
 //! Modes: `none` (anyone holding the link), `otp` (a one-time code mailed to an
 //! envelope recipient, then an HMAC-signed session cookie) and `header` (an

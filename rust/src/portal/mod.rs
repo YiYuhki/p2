@@ -1,4 +1,4 @@
-//! The user-facing web portal. Port of the Go `internal/portal`.
+//! The user-facing web portal.
 //!
 //! ```text
 //! GET  /d/{token}             status page (PENDING polls, CLEAN has the download

@@ -1,5 +1,4 @@
-//! Portal tests over real HTTP (127.0.0.1:0, raw HTTP/1.1). Ports of the Go
-//! `internal/portal/*_test.go` that apply to the Rust download flow.
+//! Portal tests over real HTTP (127.0.0.1:0, raw HTTP/1.1).
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};

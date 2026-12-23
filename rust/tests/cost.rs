@@ -3,10 +3,9 @@
 //! every axis (parts, depth, parameters, sections, header fields, quotes,
 //! comments, encoded words, boundaries, lines of bodies, preambles and
 //! epilogues, messages in messages), alone and in pairs, and checks what all
-//! the work on one costs: per byte, and that twice the size costs about twice as
-//! much. It counts allocated bytes and the CPU time of its own thread, not the
-//! time on the clock, so a busy machine does not matter. The same as the Go
-//! internal/mimeproc/cost_test.go.
+//! the work on one costs: per byte, and that twice the size costs about twice
+//! as much. It counts allocated bytes and the CPU time of its own thread, not
+//! the time on the clock, so a busy machine does not matter.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

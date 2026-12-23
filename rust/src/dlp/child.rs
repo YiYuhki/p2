@@ -8,9 +8,8 @@
 //!
 //! A child serves one file at a time, and is kept for the next one for a
 //! moment: an archive may hold thousands of PDFs. Both talk over pipes in
-//! frames: a kind (one byte), the length (4 bytes, big endian) and the
-//! payload. Nothing is written to disk. The same as the Go
-//! internal/dlp/child.go.
+//! frames: a kind (one byte), the length (4 bytes, big endian) and the payload.
+//! Nothing is written to disk.
 
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::os::fd::AsFd;

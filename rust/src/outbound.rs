@@ -1,8 +1,8 @@
-//! Outbound Data Loss Prevention. Port of the Go `internal/outbound` decision
-//! core: scan an outgoing message, map findings to an action (allow/notify/
-//! hold/block) and apply it as the SMTP proxy's MessageProcessor — relaying,
-//! holding for review, or blocking. Admin review links and sender notices go
-//! through an optional [`Notifier`], always off the SMTP transaction.
+//! Outbound Data Loss Prevention: scan an outgoing message, map findings to an
+//! action (allow/notify/hold/block) and apply it as the SMTP proxy's
+//! MessageProcessor — relaying, holding for review, or blocking. Admin review
+//! links and sender notices go through an optional [`Notifier`], always off the
+//! SMTP transaction.
 
 use std::sync::{Arc, RwLock};
 
@@ -2080,8 +2080,7 @@ mod tests {
         }
     }
 
-    /// One row of testdata/detection/cases.json, the table the
-    /// Go and Rust scanners are both tested with (see the README there).
+    /// One row of testdata/detection/cases.json (see the README there).
     #[derive(serde::Deserialize)]
     struct DetectionCase {
         name: String,

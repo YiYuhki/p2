@@ -1,5 +1,5 @@
-//! Filesystem object store. Port of the Go `storage.FS`: atomic writes via a
-//! temp file + rename, and path-traversal-safe keys.
+//! Filesystem object store: atomic writes via a temp file + rename, and
+//! path-traversal-safe keys.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

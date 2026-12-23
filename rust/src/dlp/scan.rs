@@ -1,7 +1,5 @@
 //! The DLP text scanner: runs detectors over text, aggregates findings into a
 //! report, escalates identity-revealing datasets, and tests a candidate rule.
-//! Port of the Go `internal/dlp/scan.go` (text-scanning core; the MIME/OCR
-//! extraction side lands with the mimeproc port).
 
 use std::collections::{HashMap, HashSet};
 

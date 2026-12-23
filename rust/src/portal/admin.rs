@@ -1,4 +1,4 @@
-//! DLP admin dashboard. Port of the Go `portal/dlp_admin.go`.
+//! DLP admin dashboard.
 //!
 //! ```text
 //! GET  /dlp/admin                      dashboard page (viewers)

@@ -1,5 +1,4 @@
-//! Outbound DLP notifications. Port of the Go `internal/outbound/notices.go`
-//! and `internal/digest`.
+//! Outbound DLP notifications.
 //!
 //! * DLP admins get a mail for every notify/hold/block decision; for a hold it
 //!   carries the `/dlp/{token}` review link (the only place the plaintext
@@ -567,7 +566,7 @@ impl HoldReviewer for NotifyingHoldReviewer {
     }
 }
 
-/// Periodic summary of mail held for review (port of Go `internal/digest`).
+/// Periodic summary of mail held for review.
 pub struct Digest {
     store: Arc<dyn Store>,
     sender: Arc<dyn NoticeSender>,

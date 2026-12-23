@@ -1,6 +1,6 @@
-//! ARC (RFC 8617) sealing. Port of the Go `internal/arc` sealer: builds the
-//! next ARC set (ARC-Authentication-Results, ARC-Message-Signature, ARC-Seal)
-//! and signs it with the gateway RSA key (RSA-SHA256).
+//! ARC (RFC 8617) sealing: builds the next ARC set (ARC-Authentication-Results,
+//! ARC-Message-Signature, ARC-Seal) and signs it with the gateway RSA key
+//! (RSA-SHA256).
 //!
 //! Canonicalization works on the raw bytes (the DKIM relaxed canonicalization
 //! in [`crate::dkim`]), so 8-bit content is hashed and relayed exactly as

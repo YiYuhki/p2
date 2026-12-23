@@ -1,9 +1,9 @@
 //! Private directories for the files external tools read and write. They hold
-//! decrypted attachments, in a directory of their own below one that belongs
-//! to this process ([`PREFIX`]*). The process holds a lock (flock) on it, so
-//! after a crash the next one can tell it from the directory of a process that
-//! runs, also one in another container that shares the file system. The same
-//! as the Go internal/dlp/tempdir.go, whose leftovers are recognized too.
+//! decrypted attachments, in a directory of their own below one that belongs to
+//! this process ([`PREFIX`]*). The process holds a lock (flock) on it, so after
+//! a crash the next one can tell it from the directory of a process that runs,
+//! also one in another container that shares the file system. Leftovers of the
+//! Go version are recognized too.
 
 use std::fs::{DirBuilder, File};
 use std::io;

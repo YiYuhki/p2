@@ -1,5 +1,4 @@
-//! PostgreSQL [`Store`](super::Store) implementation. Port of the Go
-//! `internal/store` Postgres (`postgres.go`, `postgres_dlp.go`).
+//! PostgreSQL [`Store`](super::Store) implementation.
 //!
 //! Schema migrations are embedded from `rust/migrations/*.sql` and applied in
 //! lexical order, tracked in `schema_migrations` and serialised across

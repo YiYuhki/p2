@@ -1,7 +1,6 @@
 //! Built-in DLP detectors (personal data and credentials) and their validators
-//! and maskers. Port of the Go `internal/dlp/detectors.go`. The regex crate is
-//! RE2-based like Go's regexp, and [`super::pattern`] gives the patterns their
-//! meaning in Go.
+//! and maskers. The regex crate is RE2-based like Go's regexp, and
+//! [`super::pattern`] gives the patterns their meaning in Go.
 
 use regex::Regex;
 

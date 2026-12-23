@@ -1,4 +1,4 @@
-//! DLP hold review page (`/dlp/{token}`). Port of the Go `portal/dlp.go`.
+//! DLP hold review page (`/dlp/{token}`).
 //!
 //! The review link mailed to the DLP admins shows the held message's envelope
 //! and (masked) findings and lets an admin release or reject it. With

@@ -1,5 +1,4 @@
-//! Prometheus collectors for the gateway, on a private registry. Port of the Go
-//! `internal/metrics` (same metric names and labels).
+//! Prometheus collectors for the gateway, on a private registry.
 
 use std::time::Instant;
 

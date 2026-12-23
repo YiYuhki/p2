@@ -1,6 +1,5 @@
-//! End to end through the SMTP listener: what the gateway inspects is what
-//! the next hop receives, as every parser reads it. Port of the Go
-//! `internal/gateway/lineending_test.go`.
+//! End to end through the SMTP listener: what the gateway inspects is what the
+//! next hop receives, as every parser reads it.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

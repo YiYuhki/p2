@@ -1,5 +1,5 @@
 //! Per-key token-bucket limiter used to cap the message rate of a single
-//! inbound client IP. Port of the Go `internal/ratelimit` package.
+//! inbound client IP.
 //!
 //! A self-contained token bucket (no external crate) refills continuously at
 //! `rps` tokens/second up to `burst`.

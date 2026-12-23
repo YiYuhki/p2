@@ -1,6 +1,6 @@
 //! Minimal async SMTP client used to relay to the upstream (internal) mail
-//! server. Port of the Go `internal/smtpclient` (plaintext + the EHLO/MAIL/RCPT/
-//! DATA dialog) with required STARTTLS via tokio-rustls.
+//! server (plaintext + the EHLO/MAIL/RCPT/DATA dialog) with required STARTTLS
+//! via tokio-rustls.
 
 use std::time::Duration;
 

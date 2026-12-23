@@ -1,8 +1,8 @@
-//! Inbound quarantine service. Port of the Go `internal/service` Quarantine: it
-//! extracts attachments from an inbound message, stores them in the object
-//! store, records them, enqueues analysis, and rewrites the message so the
-//! attachments are replaced by download links (a banner). Blocked extensions are
-//! marked MALICIOUS up front and never enqueued.
+//! Inbound quarantine service: it extracts attachments from an inbound message,
+//! stores them in the object store, records them, enqueues analysis, and
+//! rewrites the message so the attachments are replaced by download links (a
+//! banner). Blocked extensions are marked MALICIOUS up front and never
+//! enqueued.
 //!
 //! The rewrite is structural (see [`crate::mimetree`]): attachments are removed
 //! in place, every other part is preserved byte-for-byte, and the banner is

@@ -1,6 +1,6 @@
 //! Posts security events (DLP decisions, malware verdicts) to an external
 //! endpoint (SIEM/chat-ops) as JSON, with HMAC-SHA256 signing, bounded retries
-//! and a dead-letter sink. Port of the Go `internal/webhook`.
+//! and a dead-letter sink.
 //!
 //! Signing: when a secret is configured each attempt carries
 //! `X-Secmail-Timestamp: <unix seconds>` and

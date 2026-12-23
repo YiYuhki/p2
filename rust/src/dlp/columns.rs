@@ -1,8 +1,8 @@
 //! Reads a location's text as tables, line by line, to use what a column's
-//! header says about the values far below it: mobile numbers that a
-//! spreadsheet stripped of their leading 0 ("1020003000"), accounts (also
-//! written without hyphens) and licence numbers, resident numbers that could
-//! be barcodes, and reference numbers that only look like accounts. The Go `internal/dlp/columns.go` is the same.
+//! header says about the values far below it: mobile numbers that a spreadsheet
+//! stripped of their leading 0 ("1020003000"), accounts (also written without
+//! hyphens) and licence numbers, resident numbers that could be barcodes, and
+//! reference numbers that only look like accounts.
 //!
 //! A line with a single cell is a header only for the bare values right below
 //! it (see [`ColumnScan::end_single`]): it may as well be a sentence or a

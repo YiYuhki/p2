@@ -1,5 +1,5 @@
 //! Relaxed header/body canonicalization per RFC 6376 §3.4.2 / §3.4.4, shared by
-//! the ARC-Message-Signature and ARC-Seal. Port of the Go `internal/arc` canon.
+//! the ARC-Message-Signature and ARC-Seal.
 
 /// Relaxed canonical form of one header as "name:value" WITHOUT a trailing CRLF.
 pub fn relaxed_header(name: &str, value: &str) -> String {

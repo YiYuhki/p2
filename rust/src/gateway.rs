@@ -1,7 +1,7 @@
-//! The inbound SMTP proxy. Port of the Go `internal/gateway` server: a before-
-//! queue, lock-step proxy — MAIL and RCPT are forwarded to the upstream mail
-//! server immediately, and the (possibly rewritten) message is relayed during
-//! DATA, so the gateway needs no local spool.
+//! The inbound SMTP proxy: a before-queue, lock-step proxy — MAIL and RCPT are
+//! forwarded to the upstream mail server immediately, and the (possibly
+//! rewritten) message is relayed during DATA, so the gateway needs no local
+//! spool.
 //!
 //! Hardening: optional client allow-list (outbound listener open-relay
 //! protection), global and per-IP connection caps, idle and whole-session

@@ -1,8 +1,7 @@
 //! Attachment extraction for DLP: ZIP archives (nested) and ZIP-packaged
 //! documents — OOXML (docx/xlsx/pptx), ODF and HWPX — whose XML parts are
-//! reduced to text. Port of the ZIP/OOXML path of the Go
-//! `internal/dlp/extract.go` with the same kind of bounds: a total inflate
-//! budget, an entry count and a nesting depth. Entry names are only used as location labels, never as paths.
+//! reduced to text. The bounds: a total inflate budget, an entry count and a
+//! nesting depth. Entry names are only used as location labels, never as paths.
 //!
 //! Password-protected entries are reported as encrypted; anything that cannot
 //! be read (corrupt archive) as a problem, which the policy treats as

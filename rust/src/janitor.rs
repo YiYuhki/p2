@@ -1,7 +1,7 @@
-//! Background workers and adapters that tie the services together. Port of the
-//! Go `Service.ResultHandler`/`ApplyVerdict`, `Service.Janitor`/`SweepOnce`,
-//! the outbound hold janitor, `notify.SMTPSender`, and the release path of the
-//! DLP review (a released hold is relayed to the outbound next hop).
+//! Background workers and adapters that tie the services together: verdicts are
+//! applied, stalled analyses and expired files and holds dealt with, notices
+//! sent, and held mail released after the DLP review (a released hold is
+//! relayed to the outbound next hop).
 
 use std::sync::Arc;
 use std::time::Duration;

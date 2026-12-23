@@ -1,8 +1,8 @@
-//! MIME parsing and filename sanitization. Port of the Go `internal/mimeproc`
-//! parsing/extraction surface used by the DLP scanner. Structure comes from
-//! [`crate::mimetree`] (the same parser the quarantine rewrite uses, so DLP
-//! inspects exactly what recipients receive). RFC 2047 header decoding and
-//! charset decoding are done here in linear time ([`decode_header`], [`decode_text`]).
+//! MIME parsing and filename sanitization. What the DLP scanner reads a message
+//! with. Structure comes from [`crate::mimetree`] (the same parser the
+//! quarantine rewrite uses, so DLP inspects exactly what recipients receive).
+//! RFC 2047 header decoding and charset decoding are done here in linear time
+//! ([`decode_header`], [`decode_text`]).
 
 use base64::Engine;
 
@@ -1428,13 +1428,13 @@ pub(crate) const MAX_RAW_NAME: usize = 8 * 1024;
 /// Longest sanitized name, in characters.
 const MAX_NAME_CHARS: usize = 200;
 
-/// Strips directories, control and format characters (incl. every bidi
-/// control such as RLO/LRI and zero-width characters), Windows-reserved
-/// characters and trailing dots/spaces so the name is safe to show and to use
-/// in Content-Disposition, and the blocked-extension gate sees the name the OS
+/// Strips directories, control and format characters (incl. every bidi control
+/// such as RLO/LRI and zero-width characters), Windows-reserved characters and
+/// trailing dots/spaces so the name is safe to show and to use in
+/// Content-Disposition, and the blocked-extension gate sees the name the OS
 /// resolves. Windows device names (CON, NUL, COM1, ...) are prefixed with "_".
-/// Port of the Go `SanitizeFilename` (with the trailing-dot normalization).
-/// Runs in linear time.
+/// A safe name for a file (with the trailing-dot normalization). Runs in linear
+/// time.
 pub fn sanitize_filename(name: &str) -> String {
     // Only the tail can hold the base name; cap the work on hostile input.
     let name = if name.len() > MAX_RAW_NAME {

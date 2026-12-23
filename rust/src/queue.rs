@@ -1,7 +1,7 @@
 //! Publishes analysis jobs to, and consumes verdicts from, the external
-//! analysis engine. Port of the Go `internal/queue`. The in-memory queue (dev/
-//! tests) and the verdict retry/dead-letter logic are ported here; the Redis
-//! transport lands with the Redis wiring.
+//! analysis engine. The in-memory queue (dev/tests) and the verdict
+//! retry/dead-letter logic are here, the Redis transport is in
+//! [`crate::redisq`].
 
 use std::sync::Mutex;
 use std::time::Duration;

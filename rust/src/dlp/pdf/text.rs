@@ -9,7 +9,7 @@
 //! apart. A second reading ([`Readings::join`]) joins what looks like the
 //! pieces of one value (see [`Piece::joins`]). It is scanned under the same
 //! location, where equal values count once, and only when it differs from the
-//! first. The same as the Go internal/dlp/pdftext.go.
+//! first.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
