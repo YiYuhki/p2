@@ -167,9 +167,9 @@ pub fn is_zip(d: &[u8]) -> bool {
 
 /// Collects documents into [`Extracted::texts`].
 #[derive(Default)]
-struct Collect {
+pub(super) struct Collect {
     open: Vec<(String, String)>,
-    done: Vec<(String, String)>,
+    pub done: Vec<(String, String)>,
 }
 
 impl TextSink for Collect {
@@ -247,24 +247,7 @@ pub(super) fn inspect<'a>(
     budget: &mut u64,
     sink: &mut dyn TextSink,
 ) -> (Extracted, Vec<Image<'a>>) {
-    let mut x = Extractor {
-        tools: cx.tools,
-        lim: cx.lim,
-        deadline: cx.deadline,
-        mem: cx.mem,
-        budget: *budget,
-        start: *budget,
-        size: data.len() as u64,
-        archive_left: (data.len() as u64)
-            .saturating_mul(cx.lim.max_ratio)
-            .max(ARCHIVE_RATIO_FLOOR),
-        sink,
-        out: Extracted::default(),
-        images: Vec::new(),
-        image_budget: MAX_IMAGE_INFLATE,
-        decoded: 0,
-        unlisted: 0,
-    };
+    let mut x = Extractor::new(cx, *budget, data.len() as u64, sink);
     x.file(loc, name, data, 0, true);
     if x.unlisted > 0 {
         let more = format!("{loc}: 그 밖의 검사 불가 항목 {}개", x.unlisted);
@@ -432,7 +415,28 @@ enum ReadErr {
     Limit(String),
 }
 
-impl<'a> Extractor<'a, '_> {
+impl<'a, 's> Extractor<'a, 's> {
+    fn new(cx: &Context<'a>, budget: u64, size: u64, sink: &'s mut dyn TextSink) -> Self {
+        Extractor {
+            tools: cx.tools,
+            lim: cx.lim,
+            deadline: cx.deadline,
+            mem: cx.mem,
+            budget,
+            start: budget,
+            size,
+            archive_left: size
+                .saturating_mul(cx.lim.max_ratio)
+                .max(ARCHIVE_RATIO_FLOOR),
+            sink,
+            out: Extracted::default(),
+            images: Vec::new(),
+            image_budget: MAX_IMAGE_INFLATE,
+            decoded: 0,
+            unlisted: 0,
+        }
+    }
+
     fn problem(&mut self, loc: &str, why: &str) {
         if self.out.problems.len() >= MAX_PROBLEMS {
             self.unlisted += 1;
@@ -2294,7 +2298,7 @@ pub(crate) mod tests {
             true
         };
         let mut out = XmlOut::new(&mut emit);
-        let mut expand = Expansion::of(b.len() as u64, u64::MAX);
+        let mut expand = Expansion::of(b.len() as u64, u64::MAX, "");
         xml_text_shared(&mut out, b, shared, &mut expand);
         out.flush();
         (s, expand.hit)
@@ -2369,10 +2373,10 @@ pub(crate) mod tests {
         }
         // Past the message's budget it is that limit.
         let b = sheet("<c t=\"s\"><v>0</v>", 70_000);
-        let mut e = Expansion::of(b.len() as u64, 1000);
+        let mut e = Expansion::of(b.len() as u64, 1000, "over");
         let mut emit = |_: &str| true;
         xml_text_shared(&mut XmlOut::new(&mut emit), &b, Some(&table), &mut e);
-        assert_eq!(e.hit, Some(BUDGET_MSG));
+        assert_eq!(e.hit, Some("over"));
         assert!(e.used <= 1000);
 
         let book = build_zip(&[
@@ -2521,16 +2525,13 @@ pub(crate) mod tests {
         // raised so it is the one hit).
         let lim = Limits::default();
         let mut c = Collect::default();
-        let mut x = Extractor {
+        let cx = Context {
+            tools: &Tools::new(&Default::default()),
             lim: &lim,
             deadline: &Deadline::default(),
-            budget: 1 << 30,
-            archive_left: 1 << 30,
             mem: &MemBudget::new(1 << 30).lease(""),
-            sink: &mut c,
-            out: Extracted::default(),
-            unlisted: 0,
         };
+        let mut x = Extractor::new(&cx, 1 << 30, 1 << 24, &mut c);
         x.zip("a", &z, 0);
         assert!(
             x.out
@@ -2655,7 +2656,7 @@ pub(crate) mod tests {
             assert!(
                 x.incomplete
                     .iter()
-                    .any(|p| p.contains("메일 전체 압축 해제 한도")),
+                    .any(|p| p.contains("압축 해제 한도 초과")),
                 "{}: {x:?}",
                 pad.len()
             );
@@ -2735,7 +2736,13 @@ pub(crate) mod tests {
         let mut budget = 1 << 20;
         let mut c = Collect::default();
         let mem = MemBudget::new(1 << 30).lease("");
-        let x = extract_budgeted("a", &z, &Limits::default(), &mut budget, &dl, &mem, &mut c);
+        let cx = Context {
+            tools: &Tools::new(&Default::default()),
+            lim: &Limits::default(),
+            deadline: &dl,
+            mem: &mem,
+        };
+        let (x, _) = inspect(&cx, "a", "a.zip", &z, &mut budget, &mut c);
         assert!(c.done.is_empty());
         assert_eq!(x.incomplete.len(), 1, "{x:?}");
         assert!(x.incomplete[0].contains("검사 시간"), "{x:?}");
@@ -2823,21 +2830,21 @@ pub(crate) mod tests {
             let run = |stream: bool| {
                 let (mut c, dl) = (Collect::default(), Deadline::default());
                 let mem = MemBudget::new(1 << 30).lease("");
-                let mut x = Extractor {
+                let cx = Context {
+                    tools: &Tools::new(&Default::default()),
                     lim: &lim,
                     deadline: &dl,
-                    budget: 1 << 30,
-                    archive_left: 1 << 30,
                     mem: &mem,
-                    sink: &mut c,
-                    out: Extracted::default(),
-                    unlisted: 0,
                 };
+                let mut x = Extractor::new(&cx, 1 << 30, 1 << 24, &mut c);
                 let mut za = zip::ZipArchive::new(Cursor::new(&z[..])).unwrap();
-                let streamed = stream && matches!(x.stream(&mut za, 0, "a", name), Ok(true));
+                let mut entry = ZipEntry::new(&mut za, 0);
+                let streamed = stream && matches!(x.stream(&mut entry, "a", name), Ok(true));
                 if !streamed {
-                    let b = x.read(&mut za, 0).ok().unwrap();
-                    x.file("a", name, &b, 1, true);
+                    let b = x.read(&mut entry).ok().unwrap();
+                    if !x.file("a", name, &b, 1, true) {
+                        x.problem("a", NO_TEXT);
+                    }
                 }
                 let left = x.budget;
                 (streamed, left, x.out.problems, c.done)
@@ -2847,11 +2854,12 @@ pub(crate) mod tests {
             assert_eq!(streamed, streams, "{what}");
             assert_eq!((left, problems), (whole_left, whole_problems), "{what}");
             // (A reading may come again.)
-            let same = |g: &(String, String), w: &(String, String)| g.1.starts_with(&w.1);
-            assert!(
-                got.iter().zip(&want).all(|(g, w)| g.0 == w.0 && same(g, w)),
-                "{what}: the texts differ"
-            );
+            let lines = |t: &[(String, String)]| -> std::collections::BTreeSet<String> {
+                t.iter()
+                    .flat_map(|t| t.1.lines().map(|l| format!("{}: {l}", t.0)))
+                    .collect()
+            };
+            assert!(lines(&got) == lines(&want), "{what}: the texts differ");
             assert_eq!(got.len(), want.len(), "{what}");
         }
     }

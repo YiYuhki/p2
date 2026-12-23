@@ -15,6 +15,8 @@ mod context;
 mod convert;
 pub mod detectors;
 pub mod extract;
+#[cfg(test)]
+mod fixtures;
 mod inflate;
 pub mod memory;
 mod ocr;
