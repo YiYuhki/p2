@@ -1,0 +1,29 @@
+Content-Type: multipart/related;
+ boundary="===============3336405987522687448=="
+MIME-Version: 1.0
+From: alice@example.org
+To: bob@example.com
+Date: Mon, 21 Dec 2026 10:00:00 +0900
+Subject: =?utf-8?b?7YyM7J207I2sIOuplOydvA==?=
+
+--===============3336405987522687448==
+Content-Type: text/html; charset="utf-8"
+MIME-Version: 1.0
+Content-Transfer-Encoding: base64
+
+PGh0bWw+PGJvZHk+PHA+7JWI64WV7ZWY7IS47JqUIOuzuOusuDwvcD48aW1nIHNyYz0iY2lkOmxv
+Z28xIj48L2JvZHk+PC9odG1sPg==
+
+--===============3336405987522687448==
+Content-Type: image/png
+MIME-Version: 1.0
+Content-Transfer-Encoding: base64
+Content-ID: <logo1>
+Content-Disposition: inline;
+ filename="=?utf-8?b?7ZqM7IKs66Gc6rOgX+y1nOyihV8yMDI064WEX+yEnOuqheyaqV/snbTrr7jsp4Au?=
+ =?utf-8?b?cG5n?="
+
+iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGP4z8AARGDiPwMAHfAD
+/aAzCYkAAAAASUVORK5CYII=
+
+--===============3336405987522687448==--

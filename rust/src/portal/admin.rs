@@ -162,7 +162,7 @@ pub(crate) async fn holds(State(st): State<Portal>, req: Request) -> Response {
     {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("portal: admin list holds: {e}");
+            tracing::error!(err = %e, "portal: admin list holds");
             return internal();
         }
     };
@@ -202,7 +202,7 @@ pub(crate) async fn events(State(st): State<Portal>, req: Request) -> Response {
     {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("portal: admin list events: {e}");
+            tracing::error!(err = %e, "portal: admin list events");
             return internal();
         }
     };
@@ -239,7 +239,7 @@ pub(crate) async fn audit(State(st): State<Portal>, req: Request) -> Response {
     {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("portal: admin list audit: {e}");
+            tracing::error!(err = %e, "portal: admin list audit");
             return internal();
         }
     };
@@ -318,13 +318,22 @@ pub(crate) async fn export(State(st): State<Portal>, req: Request) -> Response {
     if kind != "holds" && kind != "events" {
         return json_error(StatusCode::BAD_REQUEST, "kind must be holds or events");
     }
+    if !st.exports.allow(&user) {
+        let mut resp = json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "export rate limit exceeded, retry later",
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+        return resp;
+    }
     // Collected whole before anything is sent: an export cut short by a store
     // error must not look like a complete file, to the client or in the audit
     // log.
     let out = match export_csv(&st, &r, kind).await {
         Ok(out) => out,
         Err(e) => {
-            eprintln!("portal: admin export {kind}: {e}");
+            tracing::error!(kind, err = %e, "portal: admin export");
             record_admin(&st, &user, "export", kind, kind, "error").await;
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "export failed");
         }
@@ -477,9 +486,11 @@ async fn decide(st: Portal, id: String, req: Request, release: bool) -> Response
                 HoldStatus::Rejected
             };
             record_admin(&st, &user, action, &id, &reason, "ok").await;
-            eprintln!(
-                "portal: admin hold decision hold={id} by={user} status={}",
-                st_.as_str()
+            tracing::info!(
+                hold = %id,
+                by = %user,
+                status = st_.as_str(),
+                "portal: admin hold decision"
             );
             json_response(
                 StatusCode::OK,
@@ -496,7 +507,7 @@ async fn decide(st: Portal, id: String, req: Request, release: bool) -> Response
         }
         Err(e) => {
             record_admin(&st, &user, action, &id, &reason, "error").await;
-            eprintln!("portal: admin hold decision failed hold={id}: {e}");
+            tracing::error!(hold = %id, err = %e, "portal: admin hold decision failed");
             json_error(StatusCode::BAD_GATEWAY, "decision failed")
         }
     }
@@ -539,7 +550,7 @@ pub(crate) async fn record_admin(
         result: result.into(),
     };
     if let Err(e) = st.store.record_admin_action(a).await {
-        eprintln!("portal: admin audit record failed action={action}: {e}");
+        tracing::warn!(action, err = %e, "portal: admin audit record failed");
     }
 }
 

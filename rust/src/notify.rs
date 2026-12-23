@@ -305,7 +305,7 @@ impl Notifier {
         match self.sender.send(to, subject, body).await {
             Ok(()) => true,
             Err(e) => {
-                eprintln!("notify: send notice to {to:?} failed: {e}");
+                tracing::error!(?to, err = e, "send notice failed");
                 false
             }
         }
@@ -400,6 +400,11 @@ impl Notifier {
             return false;
         }
         let what = match status {
+            HoldStatus::Released
+                if reason.starts_with(crate::janitor::RELEASED_WITH_FAILURES) =>
+            {
+                "보안 담당자가 승인하여 메일이 발송되었으나, 일부 수신자에게는 전달되지 않았습니다(수신 서버 거부)."
+            }
             HoldStatus::Released => "보안 담당자가 승인하여 메일이 발송되었습니다.",
             HoldStatus::Rejected => {
                 "보안 담당자가 발송을 반려했습니다. 메일은 전달되지 않았습니다."
@@ -435,7 +440,7 @@ impl Notifier {
     {
         if self.pending.fetch_add(1, Ordering::AcqRel) >= MAX_PENDING {
             self.pending.fetch_sub(1, Ordering::AcqRel);
-            eprintln!("notify: too many pending notices; dropping one");
+            tracing::error!("too many pending notices; one is dropped");
             return None;
         }
         let me = self.clone();
@@ -503,7 +508,13 @@ impl NotifyingHoldReviewer {
         reason: &str,
     ) -> Option<tokio::task::JoinHandle<bool>> {
         let h = self.store.get_hold(id).await.ok()?;
-        self.notifier.spawn_decision(h, status, reason.to_string())
+        let mut reason = reason.to_string();
+        if status == HoldStatus::Released
+            && h.reason.starts_with(crate::janitor::RELEASED_WITH_FAILURES)
+        {
+            reason = h.reason.clone(); // who did not get it
+        }
+        self.notifier.spawn_decision(h, status, reason)
     }
 }
 
@@ -683,7 +694,7 @@ impl Digest {
             tokio::select! {
                 _ = t.tick() => {
                     if let Err(e) = self.send_once().await {
-                        eprintln!("notify: held-mail digest failed: {e}");
+                        tracing::warn!(err = e, "held-mail digest failed");
                     }
                 }
                 r = shutdown.changed() => {

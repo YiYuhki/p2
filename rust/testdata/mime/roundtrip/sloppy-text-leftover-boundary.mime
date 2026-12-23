@@ -1,0 +1,11 @@
+From: a@b.c
+To: x@y.z
+Subject: s
+MIME-Version: 1.0
+Content-Type: text/plain; charset=us-ascii; boundary="B"
+
+hello
+--
+sig
+-- 
+--C

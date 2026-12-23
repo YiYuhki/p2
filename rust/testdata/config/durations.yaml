@@ -1,0 +1,5 @@
+upstream: {addr: "mail.test:25", timeout: 1h2m3.5s}
+smtp: {accepted_domains: [corp.test], read_timeout: 90000ms, write_timeout: 1.5m, max_session_duration: 0s, data_timeout: 250us}
+portal: {link_ttl: 336h, ticket_ttl: "45s"}
+analysis: {timeout: 100ms, audit_retention: 8760h, janitor_interval: +30s, verdict_reuse_window: "0"}
+internal_api: {token: internal-token-0123456789}

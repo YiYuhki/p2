@@ -407,10 +407,7 @@ async fn dmarc_subdomain_policy() {
 #[tokio::test]
 async fn ordinary_mail_is_byte_exact() {
     let mut msgs: Vec<(String, Vec<u8>)> = Vec::new();
-    let corpus = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../internal/mimeproc/testdata/roundtrip"
-    );
+    let corpus = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/mime/roundtrip");
     for f in std::fs::read_dir(corpus).unwrap() {
         let f = f.unwrap();
         let name = f.file_name().into_string().unwrap();

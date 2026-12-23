@@ -1,0 +1,30 @@
+From: Alice <alice@example.org>
+To: bob@example.com
+Subject: =?UTF-8?B?7JWI64WV7ZWY7IS47JqU?=
+Date: Mon, 21 Dec 2026 10:00:00 +0900
+Message-ID: <n2@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/mixed;
+	 boundary="----=_Part_0_1"
+
+------=_Part_0_1
+Content-Type: text/html; charset="UTF-8"
+Content-Transfer-Encoding: base64
+
+PGh0bWw+PGJvZHk+PHA+7JWI64WV7ZWY7IS47JqUIOuzuOusuDwvcD48aW1nIHNyYz0iY2lkOmxv
+Z28xIj48L2JvZHk+PC9odG1sPg==
+
+------=_Part_0_1
+Content-Type: application/pdf;
+ name="=?utf-8?Q?2024=EB=85=84=204=EB=B6=84=EA=B8=B0=20=EC=98=81=EC=97=85?=
+ =?utf-8?Q?=EC=8B=A4=EC=A0=81=20=EB=B3=B4=EA=B3=A0=EC=84=9C=20=28=EC=B5=9C=EC=A2=85=EB=B3=B8=29?=
+ =?utf-8?Q?=20=EA=B2=80=ED=86=A0=EC=9A=A9=2Epdf?="
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment;
+ filename="=?utf-8?Q?2024=EB=85=84=204=EB=B6=84=EA=B8=B0=20=EC=98=81=EC=97=85?=
+ =?utf-8?Q?=EC=8B=A4=EC=A0=81=20=EB=B3=B4=EA=B3=A0=EC=84=9C=20=28=EC=B5=9C=EC=A2=85=EB=B3=B8=29?=
+ =?utf-8?Q?=20=EA=B2=80=ED=86=A0=EC=9A=A9=2Epdf?="
+
+JVBERi0xLjQgcmVwb3J0
+
+------=_Part_0_1--

@@ -1,5 +1,6 @@
 //! DKIM (RFC 6376) verification and signing. Port of the Go `internal/dkimutil`:
-//! verifies inbound signatures (rsa-sha256, simple/relaxed canonicalization,
+//! verifies inbound signatures (rsa-sha256 and ed25519-sha256, simple/relaxed
+//! canonicalization,
 //! TXT key lookup) before the gateway modifies the message, and re-signs the
 //! rewritten message with the gateway key. Canonicalization works on raw bytes
 //! so 8-bit content hashes exactly as transmitted.
@@ -56,6 +57,39 @@ pub fn auth_results(rs: &[Result]) -> String {
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+// ---------------------------------------------------------------------------
+// Keys
+
+/// A new RSA key for signing: the private key (PKCS#8 PEM) and the `p=` value
+/// of its DNS record.
+pub fn generate_key(bits: u32) -> std::result::Result<(String, String), String> {
+    use aws_lc_rs::encoding::AsDer;
+    use aws_lc_rs::rsa::{KeyPair, KeySize};
+    use aws_lc_rs::signature::KeyPair as _;
+    let size = match bits {
+        2048 => KeySize::Rsa2048,
+        3072 => KeySize::Rsa3072,
+        4096 => KeySize::Rsa4096,
+        8192 => KeySize::Rsa8192,
+        _ => return Err(format!("-bits {bits}: must be 2048, 3072, 4096 or 8192")),
+    };
+    let failed = |_| "generating the key failed".to_string();
+    let key = KeyPair::generate(size).map_err(failed)?;
+    let private = key.as_der().map_err(failed)?;
+    let public = key.public_key().as_der().map_err(failed)?;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let text = b64(private.as_ref());
+    let lines: Vec<&str> = (0..text.len())
+        .step_by(64)
+        .map(|i| &text[i..text.len().min(i + 64)])
+        .collect();
+    let pem = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        lines.join("\n")
+    );
+    Ok((pem, b64(public.as_ref())))
 }
 
 // ---------------------------------------------------------------------------
@@ -437,6 +471,7 @@ pub(crate) const MAX_H: usize = 64;
 /// the key lookup and the RSA verification remain.
 struct Pending {
     selector: String,
+    alg: Alg,
     /// SHA-256 of the canonicalized signed headers + signature field.
     digest: Vec<u8>,
     b: Vec<u8>,
@@ -589,10 +624,7 @@ fn prepare_one(
         if tag(&tags, "v") != Some("1") {
             return Err(Fail::Perm);
         }
-        let alg = tag(&tags, "a").ok_or(Fail::Perm)?.to_ascii_lowercase();
-        if alg != "rsa-sha256" {
-            return Err(Fail::Perm);
-        }
+        let alg = tag(&tags, "a").and_then(Alg::parse).ok_or(Fail::Perm)?;
         let selector = tag(&tags, "s").ok_or(Fail::Perm)?.trim();
         if domain.is_empty() || selector.is_empty() {
             return Err(Fail::Perm);
@@ -658,6 +690,7 @@ fn prepare_one(
         data.extend_from_slice(&own);
         Ok(Pending {
             selector: selector.to_string(),
+            alg,
             digest: Sha256::digest(&data).to_vec(),
             b,
         })
@@ -681,18 +714,63 @@ async fn finish_one<R: Resolver + ?Sized>(
     resolver: &R,
 ) -> std::result::Result<(), Fail> {
     let key = lookup_key(resolver, &p.selector, domain).await?;
-    verify_digest(&key, &p.digest, &p.b)
+    verify_digest(&key, p.alg, &p.digest, &p.b)
 }
 
-/// RSA-SHA256 PKCS#1 v1.5 verification of a precomputed digest.
+/// Signature algorithm of a DKIM or ARC signature (a=).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Alg {
+    RsaSha256,
+    Ed25519Sha256,
+}
+
+impl Alg {
+    /// None for anything else (rsa-sha1 must not be used, RFC 8301 §3.1).
+    pub(crate) fn parse(a: &str) -> Option<Alg> {
+        match strip_fws(a).to_ascii_lowercase().as_str() {
+            "rsa-sha256" => Some(Alg::RsaSha256),
+            "ed25519-sha256" => Some(Alg::Ed25519Sha256),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Alg::RsaSha256 => "rsa-sha256",
+            Alg::Ed25519Sha256 => "ed25519-sha256",
+        }
+    }
+}
+
+/// A public key from a DKIM key record.
+pub(crate) enum Key {
+    Rsa(Box<PublicKey>),
+    /// The 32 bytes of the public key (RFC 8463 §4).
+    Ed25519(Vec<u8>),
+}
+
+/// Verifies `sig` over a precomputed SHA-256 `digest` (Ed25519 signs the
+/// digest itself, RFC 8463 §3). A key of another type than the algorithm's is
+/// a permanent error.
 pub(crate) fn verify_digest(
-    key: &PublicKey,
+    key: &Key,
+    alg: Alg,
     digest: &[u8],
     sig: &[u8],
 ) -> std::result::Result<(), Fail> {
-    key.verify(Pkcs1v15Sign::new::<Sha256>(), digest, sig)
-        .map_err(|_| Fail::Bad)
+    match (key, alg) {
+        (Key::Rsa(k), Alg::RsaSha256) => k
+            .verify(Pkcs1v15Sign::new::<Sha256>(), digest, sig)
+            .map_err(|_| Fail::Bad),
+        (Key::Ed25519(k), Alg::Ed25519Sha256) => {
+            aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, k)
+                .verify(digest, sig)
+                .map_err(|_| Fail::Bad)
+        }
+        _ => Err(Fail::Perm),
+    }
 }
+
 pub(crate) fn parse_canon(s: &str) -> std::result::Result<Canon, Fail> {
     match s {
         "simple" => Ok(Canon::Simple),
@@ -705,23 +783,30 @@ pub(crate) async fn lookup_key<R: Resolver + ?Sized>(
     r: &R,
     selector: &str,
     domain: &str,
-) -> std::result::Result<PublicKey, Fail> {
+) -> std::result::Result<Key, Fail> {
     let txts = match r.txt(&format!("{selector}._domainkey.{domain}")).await {
         Ok(t) => t,
         Err(DnsError::NotFound) => return Err(Fail::Perm),
         Err(DnsError::Temp(_)) => return Err(Fail::Temp),
     };
-    let rec = txts.first().ok_or(Fail::Perm)?;
+    // RFC 6376 §3.6.2.2: with several records the result is undefined; none
+    // is preferred over the others.
+    let [rec] = txts.as_slice() else {
+        return Err(Fail::Perm);
+    };
     let tags = parse_tags(rec).ok_or(Fail::Perm)?;
     if let Some(v) = tag(&tags, "v") {
         if v != "DKIM1" {
             return Err(Fail::Perm);
         }
     }
-    if let Some(k) = tag(&tags, "k") {
-        if !k.eq_ignore_ascii_case("rsa") {
-            return Err(Fail::Perm);
-        }
+    // Tag lists of the record (colon-separated): the hash algorithms the key
+    // may be used with, and the services it is for.
+    let allows = |t: &str, any: &[&str]| {
+        tag(&tags, t).map_or(true, |v| strip_fws(v).split(':').any(|x| any.contains(&x)))
+    };
+    if !allows("h", &["sha256"]) || !allows("s", &["email", "*"]) {
+        return Err(Fail::Perm);
     }
     let p = strip_fws(tag(&tags, "p").ok_or(Fail::Perm)?);
     if p.is_empty() {
@@ -730,44 +815,109 @@ pub(crate) async fn lookup_key<R: Resolver + ?Sized>(
     let der = base64::engine::general_purpose::STANDARD
         .decode(p)
         .map_err(|_| Fail::Perm)?;
+    match tag(&tags, "k").unwrap_or("rsa") {
+        k if k.is_empty() || k.eq_ignore_ascii_case("rsa") => {}
+        k if k.eq_ignore_ascii_case("ed25519") => {
+            return if der.len() == 32 {
+                Ok(Key::Ed25519(der))
+            } else {
+                Err(Fail::Perm)
+            };
+        }
+        _ => return Err(Fail::Perm),
+    }
     let key = PublicKey::from_public_key_der(&der)
         .or_else(|_| PublicKey::from_pkcs1_der(&der))
         .map_err(|_| Fail::Perm)?;
     if rsa::traits::PublicKeyParts::n(&key).bit_width() < MIN_KEY_BITS {
         return Err(Fail::Perm); // weak key
     }
-    Ok(key)
+    Ok(Key::Rsa(Box::new(key)))
 }
 
 // ---------------------------------------------------------------------------
 // Signing
 
-/// Signs outgoing (rewritten) messages with relaxed/relaxed rsa-sha256.
+/// The gateway's DKIM signing key.
+pub enum SigningKey {
+    Rsa(Box<PrivateKey>),
+    Ed25519(aws_lc_rs::signature::Ed25519KeyPair),
+}
+
+impl From<PrivateKey> for SigningKey {
+    fn from(k: PrivateKey) -> Self {
+        SigningKey::Rsa(Box::new(k))
+    }
+}
+
+impl From<aws_lc_rs::signature::Ed25519KeyPair> for SigningKey {
+    fn from(k: aws_lc_rs::signature::Ed25519KeyPair) -> Self {
+        SigningKey::Ed25519(k)
+    }
+}
+
+impl SigningKey {
+    /// A PEM private key: RSA (PKCS#1 or PKCS#8) or Ed25519 (PKCS#8).
+    pub fn from_pem(pem: &str) -> std::result::Result<Self, String> {
+        let e = match PrivateKey::from_pkcs1_pem(pem).or_else(|_| PrivateKey::from_pkcs8_pem(pem)) {
+            Ok(k) => return Ok(k.into()),
+            Err(e) => e,
+        };
+        use rustls::pki_types::{pem::PemObject, PrivatePkcs8KeyDer};
+        PrivatePkcs8KeyDer::from_pem_slice(pem.as_bytes())
+            .ok()
+            .and_then(|der| {
+                aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(
+                    der.secret_pkcs8_der(),
+                )
+                .ok()
+            })
+            .map(Into::into)
+            .ok_or_else(|| format!("not an RSA or Ed25519 private key: {e}"))
+    }
+
+    fn alg(&self) -> Alg {
+        match self {
+            SigningKey::Rsa(_) => Alg::RsaSha256,
+            SigningKey::Ed25519(_) => Alg::Ed25519Sha256,
+        }
+    }
+
+    fn sign_digest(&self, digest: &[u8]) -> std::result::Result<Vec<u8>, String> {
+        match self {
+            SigningKey::Rsa(k) => k
+                .sign(Pkcs1v15Sign::new::<Sha256>(), digest)
+                .map_err(|e| e.to_string()),
+            SigningKey::Ed25519(k) => Ok(k.sign(digest).as_ref().to_vec()),
+        }
+    }
+}
+
+/// Signs outgoing (rewritten) messages with relaxed/relaxed canonicalization,
+/// rsa-sha256 or ed25519-sha256 by the type of the key.
 pub struct Signer {
     domain: String,
     selector: String,
-    key: PrivateKey,
+    key: SigningKey,
     now: fn() -> i64,
 }
 
 impl Signer {
-    pub fn new(domain: &str, selector: &str, key: PrivateKey) -> Self {
+    pub fn new(domain: &str, selector: &str, key: impl Into<SigningKey>) -> Self {
         Signer {
             domain: domain.into(),
             selector: selector.into(),
-            key,
+            key: key.into(),
             now: || chrono::Utc::now().timestamp(),
         }
     }
 
-    /// Loads a PEM private key (PKCS#1 or PKCS#8 RSA).
+    /// Loads a PEM private key (see [`SigningKey::from_pem`]).
     pub fn load(domain: &str, selector: &str, pem: &str) -> std::result::Result<Self, String> {
         if domain.is_empty() || selector.is_empty() {
             return Err("dkim: domain and selector are required".into());
         }
-        let key = PrivateKey::from_pkcs1_pem(pem)
-            .or_else(|_| PrivateKey::from_pkcs8_pem(pem))
-            .map_err(|e| format!("dkim: parse key: {e}"))?;
+        let key = SigningKey::from_pem(pem).map_err(|e| format!("dkim: parse key: {e}"))?;
         Ok(Self::new(domain, selector, key))
     }
 
@@ -799,7 +949,8 @@ impl Signer {
         let t = (self.now)();
         let x = t + 30 * 24 * 3600;
         let head = format!(
-            "DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d={}; s={};\r\n\tt={}; x={}; h={};\r\n\tbh={};\r\n\tb=",
+            "DKIM-Signature: v=1; a={}; c=relaxed/relaxed; d={}; s={};\r\n\tt={}; x={}; h={};\r\n\tbh={};\r\n\tb=",
+            self.key.alg().name(),
             self.domain,
             self.selector,
             t,
@@ -812,7 +963,7 @@ impl Signer {
         data.extend_from_slice(&own);
         let sig = self
             .key
-            .sign(Pkcs1v15Sign::new::<Sha256>(), &Sha256::digest(&data))
+            .sign_digest(&Sha256::digest(&data))
             .map_err(|e| format!("dkim: sign: {e}"))?;
         let b64 = base64::engine::general_purpose::STANDARD.encode(sig);
         let mut header = head;
@@ -911,6 +1062,67 @@ mod tests {
             .unwrap()
             .replace("To: bob", "To: eve");
         assert_eq!(verify(tampered.as_bytes(), &r).await[0].value, "fail");
+    }
+
+    /// RFC 8463 appendix A: the message carries an ed25519-sha256 and an
+    /// rsa-sha256 signature.
+    #[tokio::test]
+    async fn rfc8463_example() {
+        const RFC: &str = include_str!("../testdata/rfc8463.eml");
+        let msg = RFC.replace('\n', "\r\n");
+        let r = Static::default()
+            .with_txt(
+                "brisbane._domainkey.football.example.com",
+                &["v=DKIM1; k=ed25519; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="],
+            )
+            .with_txt(
+                "test._domainkey.football.example.com",
+                &["v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDkHlOQoBTzWRiGs5V6NpP3idY6Wk08a5qhdR6wy5bdOKb2jLQiY/J16JYi0Qvx/byYzCNb3W91y3FutACDfzwQ/BC/e/8uBsCR+yz1Lxj+PL6lHvqMKrM3rG4hstT5QjvHO9PzoxZyVYLzBfO2EeC3Ip3G+2kryOTIKT+l/K4w3QIDAQAB"],
+            );
+        let values = |rs: Vec<Result>| rs.into_iter().map(|r| r.value).collect::<Vec<_>>();
+        assert_eq!(values(verify(msg.as_bytes(), &r).await), ["pass", "pass"]);
+        let bad = msg.replace("Joe.", "Jim.");
+        assert_eq!(values(verify(bad.as_bytes(), &r).await), ["fail", "fail"]);
+    }
+
+    #[tokio::test]
+    async fn ed25519_signing_and_key_records() {
+        // openssl genpkey -algorithm ed25519 (the RFC 8463 key).
+        let pem = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g\n-----END PRIVATE KEY-----\n";
+        let signed = Signer::load("example.com", "e", pem)
+            .unwrap()
+            .sign(MSG)
+            .unwrap();
+        assert!(signed.starts_with(b"DKIM-Signature: v=1; a=ed25519-sha256; "));
+        let p = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
+        let rsa = txt_for(&key());
+        let ok = format!("v=DKIM1; k=ed25519; p={p}");
+        for (recs, want) in [
+            (vec![ok.clone()], "pass"),
+            (
+                vec![format!("k=ed25519; h=sha1:sha256; s=email; p={p}")],
+                "pass",
+            ),
+            (vec![format!("k=ed25519; s=*; p={p}")], "pass"),
+            (vec![format!("k=ed25519; h=sha1; p={p}")], "permerror"),
+            (vec![format!("k=ed25519; s=tlsrpt; p={p}")], "permerror"),
+            (vec!["k=ed25519; p=AAAA".into()], "permerror"),
+            (vec!["k=ed25519; p=".into()], "permerror"),
+            (vec![format!("k=ed448; p={p}")], "permerror"),
+            // An RSA key for an Ed25519 signature, and several records.
+            (vec![rsa.clone()], "permerror"),
+            (vec![ok.clone(), rsa.clone()], "permerror"),
+            (vec![ok.clone(), ok.clone()], "permerror"),
+            (
+                vec![format!("k=ed25519; p={}", p.replace("11q", "21q"))],
+                "fail",
+            ),
+        ] {
+            let recs: Vec<&str> = recs.iter().map(String::as_str).collect();
+            let r = Static::default().with_txt("e._domainkey.example.com", &recs);
+            assert_eq!(verify(&signed, &r).await[0].value, want, "{recs:?}");
+        }
+        assert!(Signer::load("example.com", "e", "nonsense").is_err());
     }
 
     #[tokio::test]

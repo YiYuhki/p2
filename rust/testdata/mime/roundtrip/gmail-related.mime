@@ -1,0 +1,32 @@
+From: Alice <alice@example.org>
+To: bob@example.com
+Subject: Gmail
+Date: Mon, 21 Dec 2026 10:00:00 +0900
+Message-ID: <g1@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/related; boundary="000000000000c1a2b3"
+
+--000000000000c1a2b3
+Content-Type: multipart/alternative; boundary="000000000000c1a2b2"
+
+--000000000000c1a2b2
+Content-Type: text/plain; charset="UTF-8"
+
+See the logo
+[image: logo.png]
+
+--000000000000c1a2b2
+Content-Type: text/html; charset="UTF-8"
+
+<div dir="ltr">See the logo<br><img src="cid:ii_m1" alt="logo"></div>
+
+--000000000000c1a2b2--
+--000000000000c1a2b3
+Content-Type: image/png
+Content-Disposition: inline
+Content-ID: <ii_m1>
+X-Attachment-Id: ii_m1
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGP4z8AARGDiPwMAHfAD/aAzCYkAAAAASUVORK5CYII=
+--000000000000c1a2b3--

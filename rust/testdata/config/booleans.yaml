@@ -1,0 +1,6 @@
+upstream: {addr: "mail.test:25", starttls: yes, insecure_skip_verify: Off}
+rewrite: {keep_inline_images: no}
+dkim: {strip_original: N}
+spf: {verify_inbound: On}
+dmarc: {verify_inbound: TRUE}
+dlp: {scan_attachments: "false" , combine_pii: no}

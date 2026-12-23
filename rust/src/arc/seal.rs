@@ -140,7 +140,8 @@ impl Sealer {
         if cv == Cv::None && has_arc {
             cv = Cv::Fail; // never claim "no chain" over existing ARC headers
         }
-        let i = status.instances + 1;
+        // (The instance is the sender's to choose, up to the largest number.)
+        let i = status.instances.saturating_add(1);
         if i > MAX_INSTANCES {
             return Err("arc: chain already has 50 sets; not sealed".into());
         }
@@ -439,6 +440,25 @@ mod tests {
             "arc1._domainkey.gw.example.com",
             &[&format!("v=DKIM1; k=rsa; p={}", b64(der.as_bytes()))],
         )
+    }
+
+    #[tokio::test]
+    async fn largest_instance_number_fails_the_chain() {
+        for i in ["18446744073709551615", "18446744073709551616", "51", "0"] {
+            let raw = format!("ARC-Seal: i={i}; cv=none\r\nFrom: a@b.c\r\n\r\nx\r\n");
+            let r = crate::dns::Static::default();
+            let st = validate::validate(raw.as_bytes(), &r).await;
+            assert_eq!(st.cv, Cv::Fail, "{i}");
+        }
+        let st = ChainStatus {
+            cv: Cv::Fail,
+            instances: usize::MAX,
+        };
+        let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 1024).unwrap();
+        let s = Sealer::new("b.c", "s", "gw", key).unwrap();
+        assert!(s
+            .seal_with(b"From: a@b.c\r\n\r\nx\r\n", "none", &st)
+            .is_err());
     }
 
     #[tokio::test]

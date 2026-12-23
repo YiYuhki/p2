@@ -1,0 +1,17 @@
+From: Alice <alice@example.org>
+To: bob@example.com
+Subject: NoCRLF
+Date: Mon, 21 Dec 2026 10:00:00 +0900
+Message-ID: <n1@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="nf"
+
+--nf
+Content-Type: text/plain
+
+last line
+--nf
+Content-Type: text/html
+
+<p>last</p>
+--nf--

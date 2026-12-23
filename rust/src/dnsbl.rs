@@ -8,14 +8,14 @@
 //! lookup. Both only count answers that are real listings (see
 //! [`is_listing_answer`]), not DNSBL error codes or hijacked NXDOMAINs.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 
 /// Default per-lookup timeout for [`AsyncChecker`].
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Looks up A records for a host (blocking). Tests inject a fake.
 pub trait Resolver {
@@ -48,21 +48,20 @@ fn clean_zones(zones: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Whether a DNSBL A-record answer means "listed": an address in 127.0.0.0/8
-/// at or above 127.0.0.2, excluding 127.255.255.0/24 (the range Spamhaus and
-/// others use for query errors such as "public resolver blocked"). Anything
-/// else (e.g. an ISP resolver's NXDOMAIN-hijack address, or 127.0.0.1) is
-/// ignored.
+/// Whether a DNSBL A-record answer means "listed": 127.0.0.2 to 127.0.0.255.
+/// Everything else is ignored: an ISP resolver's NXDOMAIN-hijack address,
+/// 127.0.0.1, and in particular 127.255.255.0/24 (see [`error_code`]), which
+/// would otherwise refuse every client.
 pub fn is_listing_answer(ip: IpAddr) -> bool {
-    let v4 = match ip {
-        IpAddr::V4(v4) => v4,
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => v4,
-            None => return false,
-        },
-    };
-    let o = v4.octets();
-    o[0] == 127 && v4 >= Ipv4Addr::new(127, 0, 0, 2) && !(o[1] == 255 && o[2] == 255)
+    matches!(ip.to_canonical(), IpAddr::V4(v4)
+        if v4.octets()[..3] == [127, 0, 0] && v4.octets()[3] >= 2)
+}
+
+/// Whether an answer is in 127.255.255.0/24, the range Spamhaus and others
+/// use for query errors: "typing error in the zone name", "query via a public
+/// resolver", "excessive number of queries".
+fn error_code(ip: IpAddr) -> bool {
+    matches!(ip.to_canonical(), IpAddr::V4(v4) if v4.octets()[..3] == [127, 255, 255])
 }
 
 /// Queries one or more DNSBL zones with a blocking resolver.
@@ -110,6 +109,8 @@ pub struct AsyncChecker {
     zones: Vec<String>,
     resolver: Arc<dyn crate::dns::Resolver>,
     timeout: Duration,
+    /// Per zone: an error code of it was logged.
+    warned: Vec<std::sync::atomic::AtomicBool>,
 }
 
 impl AsyncChecker {
@@ -125,6 +126,7 @@ impl AsyncChecker {
             return None;
         }
         Some(AsyncChecker {
+            warned: clean.iter().map(|_| Default::default()).collect(),
             zones: clean,
             resolver,
             timeout: if timeout.is_zero() {
@@ -145,17 +147,37 @@ impl AsyncChecker {
             let resolver = self.resolver.clone();
             let to = self.timeout;
             set.spawn(async move {
-                let hit = match tokio::time::timeout(to, resolver.ip(&query)).await {
-                    Ok(Ok(addrs)) => addrs.into_iter().any(is_listing_answer),
-                    _ => false,
+                let addrs = match tokio::time::timeout(to, resolver.ip(&query)).await {
+                    Ok(r) => r,
+                    Err(_) => Err(crate::dns::DnsError::Temp("timed out".into())),
                 };
-                (i, hit)
+                (i, addrs)
             });
         }
         let mut first: Option<usize> = None;
         while let Some(res) = set.join_next().await {
-            if let Ok((i, true)) = res {
-                first = Some(first.map_or(i, |f| f.min(i)));
+            let Ok((i, addrs)) = res else { continue };
+            let zone = self.zones[i].as_str();
+            match addrs {
+                Ok(a) if a.iter().copied().any(is_listing_answer) => {
+                    first = Some(first.map_or(i, |f| f.min(i)));
+                }
+                Ok(a) => {
+                    // The operator's way of saying that the list does not
+                    // work for us: told once.
+                    let code = a.into_iter().find(|&a| error_code(a));
+                    if let Some(code) = code {
+                        if !self.warned[i].swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            tracing::warn!(
+                                zone,
+                                %code,
+                                "dnsbl returned an error code; listings from this zone are ignored"
+                            );
+                        }
+                    }
+                }
+                Err(crate::dns::DnsError::NotFound) => {}
+                Err(err) => tracing::debug!(zone, %err, "dnsbl lookup error"),
             }
         }
         first.map(|i| self.zones[i].clone())
@@ -168,7 +190,7 @@ impl crate::gateway::ConnGate for AsyncChecker {
         let zone = self.listed(ip).await?;
         Some(crate::gateway::SmtpError::new(
             554,
-            &format!("Client host [{ip}] blocked by {zone}"),
+            &format!("5.7.1 Client host [{ip}] blocked by {zone}"),
         ))
     }
 }
@@ -275,7 +297,10 @@ mod tests {
         for (ip, want) in [
             ("127.0.0.2", true),
             ("127.0.0.11", true),
-            ("127.0.1.2", true),
+            ("127.0.1.2", false),
+            ("127.0.255.2", false),
+            ("127.2.0.2", false),
+            ("::ffff:127.0.0.4", true),
             ("127.0.0.255", true),
             ("127.0.0.1", false),
             ("127.0.0.0", false),
@@ -348,7 +373,10 @@ mod tests {
         assert_eq!(c.listed("192.0.2.2".parse().unwrap()).await, None);
         assert_eq!(c.listed("10.0.0.1".parse().unwrap()).await, None);
         let e = c.gate("192.0.2.1".parse().unwrap()).await.unwrap();
-        assert_eq!(e.code, 554);
+        assert_eq!(
+            (e.code, &e.message[..]),
+            (554, "5.7.1 Client host [192.0.2.1] blocked by bl.example")
+        );
         assert!(c.gate("192.0.2.9".parse().unwrap()).await.is_none());
     }
 
@@ -363,6 +391,9 @@ mod tests {
             Ok(vec!["127.0.0.2".parse().unwrap()])
         }
         async fn mx(&self, _: &str) -> crate::dns::Result<Vec<String>> {
+            Err(crate::dns::DnsError::NotFound)
+        }
+        async fn ptr(&self, _: std::net::IpAddr) -> crate::dns::Result<Vec<String>> {
             Err(crate::dns::DnsError::NotFound)
         }
     }

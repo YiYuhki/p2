@@ -687,7 +687,7 @@ impl<'a, 's> Extractor<'a, 's> {
             readings.push(read(plain, 0, Nuls::Kept));
         } else if !euc_kr.errors {
             readings.push(read(korean, 0, Nuls::Kept));
-        } else if !TEXT_EXTS.contains(&ext_of(name).as_str()) {
+        } else if !looks_like_text(name, &head) {
             self.problem(loc, NO_TEXT);
             return Ok(true);
         } else {
@@ -792,6 +792,10 @@ impl<'a, 's> Extractor<'a, 's> {
         }
         if n > self.lim.max_entries {
             self.limit(loc, "압축파일 내 파일 수 한도 초과 (나머지 미검사)");
+        }
+        let marked = ["[Content_Types].xml", "mimetype", "META-INF/manifest.xml"];
+        if marked.iter().any(|m| za.index_for_name(m).is_some()) {
+            self.loose_office(loc, &mut za);
         }
     }
 
@@ -1491,6 +1495,55 @@ impl<'a, 's> Extractor<'a, 's> {
         self.sink.end();
     }
 
+    /// The text of an XML part of the document at `loc`.
+    fn xml_part(&mut self, loc: &str, b: &[u8], shared: &StringTable) {
+        let deadline = self.deadline;
+        let mut expand = Expansion::of(b.len() as u64, self.budget, self.over_budget(self.budget));
+        let sink = &mut *self.sink;
+        let sheet = b.windows(9).any(|w| w == b"sheetData");
+        if sheet {
+            sink.text(TABLE);
+        }
+        let mut emit = |t: &str| {
+            sink.text(&super::scan::normalize_cells(t));
+            !deadline.expired()
+        };
+        let mut out = XmlOut::new(&mut emit);
+        xml_text_shared(&mut out, b, Some(shared).filter(|_| sheet), &mut expand);
+        out.push_str("\n");
+        out.flush();
+        self.budget -= expand.used;
+        if let Some(why) = expand.hit {
+            self.limit(loc, why);
+        }
+    }
+
+    /// The XML of an archive that has the marker of a document without being
+    /// one: its files were read as they are, but some program may show them as
+    /// a document.
+    fn loose_office(&mut self, loc: &str, za: &mut Archive<'_>) {
+        self.sink.begin(loc);
+        for i in 0..za.len().min(self.lim.max_entries) {
+            let xml = za.by_index_raw(i).is_ok_and(|f| {
+                let name = f.name().map(|n| n.to_ascii_lowercase());
+                !f.encrypted() && name.is_ok_and(|n| n.ends_with(".xml"))
+            });
+            if !xml {
+                continue;
+            }
+            match self.read(&mut ZipEntry::new(za, i)) {
+                Ok(b) => self.xml_part(loc, &b, &StringTable::default()),
+                Err(e) => {
+                    self.read_failed(loc, e);
+                    if self.exhausted() {
+                        break;
+                    }
+                }
+            }
+        }
+        self.sink.end();
+    }
+
     fn office_parts(&mut self, loc: &str, za: &mut Archive<'_>, depth: usize) {
         let n = za.len();
         // The string table of a workbook is needed to read its sheets, which
@@ -1543,9 +1596,6 @@ impl<'a, 's> Extractor<'a, 's> {
             if name == "mimetype" {
                 continue; // already checked by is_office_package
             }
-            if is_package_internal(&name) {
-                continue; // printer settings, embedded fonts, caches: no user content
-            }
             let xml = name.ends_with(".xml") || name.ends_with(".rels");
             let sub = format!("{loc} > {}", label(&raw_name));
             let b = match table.take_if(|(t, _)| *t == i) {
@@ -1563,29 +1613,10 @@ impl<'a, 's> Extractor<'a, 's> {
                 }
             };
             if xml {
-                let mut expand =
-                    Expansion::of(b.len() as u64, self.budget, self.over_budget(self.budget));
-                let sink = &mut *self.sink;
-                let sheet = b.windows(9).any(|w| w == b"sheetData");
-                if sheet {
-                    sink.text(TABLE);
-                }
-                let mut emit = |t: &str| {
-                    sink.text(&super::scan::normalize_cells(t));
-                    !deadline.expired()
-                };
-                let mut out = XmlOut::new(&mut emit);
-                if sheet {
-                    xml_text_shared(&mut out, &b, Some(&shared), &mut expand);
-                } else {
-                    xml_text_shared(&mut out, &b, None, &mut expand);
-                }
-                out.push_str("\n");
-                out.flush();
-                self.budget -= expand.used;
-                if let Some(why) = expand.hit {
-                    self.limit(loc, why);
-                }
+                self.xml_part(loc, &b, &shared);
+            } else if is_package_internal(&name) && !is_container(&b) && !looks_like_text(&name, &b)
+            {
+                // Printer settings, embedded fonts, caches: no user content.
             } else if is_preview(&name) && (is_image(&b) || is_media(&b) || b.is_empty()) {
                 // A picture of what the document shows.
             } else if picture::is_picture(&b) {
@@ -2329,12 +2360,11 @@ fn xml_text_sheet(out: &mut XmlOut<'_>, s: &str, sheet: &mut Option<Sheet<'_>>) 
 /// extracted or reported; macros (`vbaProject.bin`) stay reported.
 fn is_package_internal(lower_name: &str) -> bool {
     let base = lower_name.rsplit('/').next().unwrap_or(lower_name);
-    (lower_name.contains("printersettings/") && base.ends_with(".bin"))
-        || ((lower_name.contains("/fonts/") || lower_name.starts_with("fonts/"))
-            && [".odttf", ".ttf", ".otf", ".fntdata", ".eot"]
-                .iter()
-                .any(|e| base.ends_with(e)))
-        || base == "layout-cache"
+    base.starts_with("printersettings")
+        || base.starts_with("binaryindex")
+        || lower_name == "layout-cache"
+        || ["odttf", "fntdata", "ttf", "otf", "woff", "woff2", "eot"]
+            .contains(&ext_of(lower_name).as_str())
 }
 
 #[cfg(test)]
@@ -2524,10 +2554,7 @@ pub(crate) mod tests {
         let z = build_zip(&[
             ("a.txt", "주민 900101-1234567".as_bytes()),
             ("dir/inner.zip", &inner),
-            (
-                "img.bin",
-                &[0x89u8, b'P', b'N', b'G', 0xff, 0x80, 0xc8, 0xff],
-            ),
+            ("img.bin", &[0x89u8, b'P', b'N', b'G', 0, 0x80, 0xc8, 0xff]),
         ]);
         let x = extract("첨부 a.zip", &z, &Limits::default());
         assert!(x
@@ -2880,7 +2907,18 @@ pub(crate) mod tests {
             ("utf-8", "a.txt", text.as_bytes(), true),
             ("euc-kr", "a.csv", &*euc_kr, true),
             ("neither", "a.txt", &broken, true),
-            ("no text", "a.bin", &broken, true),
+            (
+                "no text",
+                "a.bin",
+                &[&broken[..], &[0, 1, 2]].concat(),
+                true,
+            ),
+            (
+                "no text at once",
+                "a.bin",
+                &[&[0, 1, 2, 0xff], &broken[..]].concat(),
+                true,
+            ),
             ("utf-16", "a.txt", &utf16, true),
             ("a mark", "a.txt", &marked, true),
             ("a page", "a.html", text.as_bytes(), false),
@@ -2919,7 +2957,10 @@ pub(crate) mod tests {
             // (A reading may come again.)
             let lines = |t: &[(String, String)]| -> std::collections::BTreeSet<String> {
                 t.iter()
-                    .flat_map(|t| t.1.lines().map(|l| format!("{}: {l}", t.0)))
+                    .flat_map(|t| {
+                        t.1.lines()
+                            .map(|l| format!("{}: {}", t.0, l.replace('\0', "")))
+                    })
                     .collect()
             };
             assert!(lines(&got) == lines(&want), "{what}: the texts differ");

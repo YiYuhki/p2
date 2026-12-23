@@ -1,0 +1,2 @@
+upstream: {addr: "mail.test:25"}
+smtp: {max_recipients: "100"}

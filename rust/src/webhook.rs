@@ -248,7 +248,11 @@ impl Notifier {
                     c.inc();
                 }
                 if n.is_power_of_two() {
-                    eprintln!("webhook: delivery queue full; {n} event(s) dropped so far");
+                    tracing::warn!(
+                        "type" = ev.kind,
+                        dropped = n,
+                        "webhook: queue full, event dropped"
+                    );
                 }
                 if let Some(dlq) = &self.d.dlq {
                     let body = serde_json::to_vec(&ev).unwrap_or_default();
@@ -302,7 +306,7 @@ impl Notifier {
                     }
                 });
             if let Err(e) = spawned {
-                eprintln!("webhook: cannot start delivery thread: {e}");
+                tracing::error!(err = %e, "webhook: cannot start delivery thread");
             }
         }
         tx
@@ -335,6 +339,7 @@ impl Delivery {
         let mut delay = self.backoff;
         let mut slept = Duration::ZERO;
         let mut last_err = String::from("shutting down");
+        let mut attempts = 0u32;
         for attempt in 0..=self.retries {
             if attempt > 0 {
                 if slept + delay > MAX_TOTAL_BACKOFF {
@@ -357,20 +362,32 @@ impl Delivery {
                     signature: sign(&self.secret, ts, &body),
                 })
             };
-            match self.transport.post(&self.url, &body, sig.as_ref()) {
+            attempts += 1;
+            let (err, again) = match self.transport.post(&self.url, &body, sig.as_ref()) {
                 PostOutcome::Ok => return,
-                PostOutcome::Terminal(e) => {
-                    last_err = e;
-                    break;
+                PostOutcome::Terminal(e) => (e, false),
+                PostOutcome::Retryable(e) => (e, true),
+            };
+            match err.strip_prefix("HTTP ") {
+                Some(status) => {
+                    tracing::warn!("type" = event.kind, status, "webhook: non-2xx response")
                 }
-                PostOutcome::Retryable(e) => {
-                    last_err = e;
-                }
+                None => tracing::warn!("type" = event.kind, err, "webhook: deliver failed"),
+            }
+            last_err = err;
+            if !again {
+                break;
             }
         }
         if let Some(dlq) = &self.dlq {
             dlq.fail(&event, &body, &last_err);
         }
+        tracing::warn!(
+            "type" = event.kind,
+            attempts,
+            err = last_err,
+            "webhook: giving up"
+        );
     }
 }
 
@@ -424,13 +441,15 @@ pub fn parse_url(u: &str) -> Result<Url, String> {
     } else {
         path.to_string()
     };
-    if auth.is_empty()
-        || auth.contains('@')
-        || path.contains('#')
-        || u.contains(char::is_whitespace)
-    {
+    // (A user name and password go into a header, see `basic_auth`; error
+    // messages must not show them.)
+    let (u, auth) = match auth.rsplit_once('@') {
+        Some((cred, host)) => (u.replacen(cred, "***", 1), host),
+        None => (u.to_string(), auth),
+    };
+    if auth.is_empty() || path.contains('#') || u.contains(char::is_whitespace) {
         return Err(format!(
-            "webhook url {u:?}: needs a host, no credentials, fragment or spaces"
+            "webhook url {u:?}: needs a host, no fragment or spaces"
         ));
     }
     let default_port = if tls { 443 } else { 80 };
@@ -460,6 +479,20 @@ pub fn parse_url(u: &str) -> Result<Url, String> {
     })
 }
 
+/// The Authorization header of a URL with `user:password@`.
+fn basic_auth(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let cred = rest.split(['/', '?']).next()?.rsplit_once('@')?.0;
+    let (user, password) = cred.split_once(':').unwrap_or((cred, ""));
+    use base64::Engine;
+    let decode = crate::httpclient::pct;
+    let plain = format!("{}:{}", decode(user), decode(password));
+    Some(format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(plain)
+    ))
+}
+
 /// `scheme://host[:port]` of a webhook URL, for logs: the path and query
 /// (which may carry a token) are left out.
 pub fn redacted_url(u: &str) -> String {
@@ -482,88 +515,374 @@ pub fn redacted_url(u: &str) -> String {
     }
 }
 
-/// Minimal blocking HTTP/1.1 POST client (`Connection: close`), with TLS
-/// verified against the web PKI roots for `https://` URLs.
-pub struct HttpTransport {
-    timeout: Duration,
+/// The proxies the environment names, read as Go's net/http does:
+/// `HTTPS_PROXY` / `HTTP_PROXY` by the scheme of the target, `NO_PROXY` for
+/// the hosts reached directly (the lower-case names too, after the others).
+#[derive(Clone, Debug, Default)]
+struct ProxyEnv {
+    http: String,
+    https: String,
+    no: String,
 }
+
+/// A proxy to go through.
+#[derive(Debug, PartialEq, Eq)]
+struct Proxy {
+    /// `http(s)://`: how the proxy itself is spoken to. False for SOCKS 5.
+    http: bool,
+    at: Url,
+    /// "user:password".
+    credentials: Option<String>,
+}
+
+impl ProxyEnv {
+    fn from_env() -> Self {
+        let var = |name: &str| {
+            [name.to_string(), name.to_lowercase()]
+                .iter()
+                .find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()))
+                .unwrap_or_default()
+        };
+        ProxyEnv {
+            http: var("HTTP_PROXY"),
+            https: var("HTTPS_PROXY"),
+            no: var("NO_PROXY"),
+        }
+    }
+
+    /// The proxy for `u`, if any. This host is always reached directly.
+    fn for_url(&self, u: &Url) -> Result<Option<Proxy>, String> {
+        let proxy = if u.tls { &self.https } else { &self.http };
+        if proxy.is_empty() || self.bypassed(&u.host, u.port) {
+            return Ok(None);
+        }
+        let (scheme, rest) = proxy.split_once("://").unwrap_or(("http", proxy));
+        let (http, tls, port) = match scheme {
+            "http" => (true, false, 80),
+            "https" => (true, true, 443),
+            "socks5" | "socks5h" => (false, false, 1080),
+            _ => return Err(format!("proxy: unsupported scheme {scheme:?}")),
+        };
+        let bad = || "proxy: malformed URL".to_string();
+        let end = rest.find(['/', '?']).unwrap_or(rest.len());
+        let (credentials, rest) = match rest[..end].rfind('@') {
+            Some(i) => (
+                Some(proxy_auth(&rest[..i]).ok_or_else(bad)?),
+                &rest[i + 1..],
+            ),
+            None => (None, rest),
+        };
+        let as_url = format!("{}{rest}", if tls { "https://" } else { "http://" });
+        let mut at = parse_url(&as_url).map_err(|_| bad())?;
+        if !http && at.port == 80 && !rest.trim_end_matches('/').ends_with(":80") {
+            at.port = port;
+        }
+        Ok(Some(Proxy {
+            http,
+            at,
+            credentials,
+        }))
+    }
+
+    fn bypassed(&self, host: &str, port: u16) -> bool {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let ip = host.parse::<std::net::IpAddr>().ok();
+        if host == "localhost" || ip.is_some_and(|i| i.to_canonical().is_loopback()) {
+            return true;
+        }
+        self.no.split(',').any(|entry| {
+            let e = entry.trim().to_ascii_lowercase();
+            if e.is_empty() {
+                return false;
+            }
+            if e == "*" {
+                return true;
+            }
+            if e.contains('/') {
+                let net = crate::gateway::IpNet::parse(&e);
+                return ip.is_some_and(|i| net.is_ok_and(|n| n.contains(i)));
+            }
+            // host[:port], [v6][:port], v6
+            let (e, only) = match e.strip_prefix('[').and_then(|r| r.split_once(']')) {
+                Some((h, p)) => (h.to_string(), p.strip_prefix(':').map(str::to_string)),
+                None => match e.split_once(':') {
+                    Some((h, p)) if !p.contains(':') => (h.to_string(), Some(p.to_string())),
+                    _ => (e.clone(), None),
+                },
+            };
+            if only.is_some_and(|p| p != port.to_string()) {
+                return false;
+            }
+            if let Ok(e) = e.parse::<std::net::IpAddr>() {
+                return ip.is_some_and(|i| i.to_canonical() == e.to_canonical());
+            }
+            // "example.com" also stands for what is below it, ".example.com"
+            // and "*.example.com" only for that.
+            let e = e.strip_prefix('*').unwrap_or(&e);
+            match e.strip_prefix('.') {
+                Some(_) => host.ends_with(e),
+                None => host == e || host.ends_with(&format!(".{e}")),
+            }
+        })
+    }
+}
+
+/// "host:port", an IPv6 address in brackets.
+fn authority(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// A TCP connection on which everything must be done by `until`.
+struct Timed {
+    tcp: std::net::TcpStream,
+    until: std::time::Instant,
+}
+
+impl Timed {
+    fn left(&self) -> std::io::Result<Option<Duration>> {
+        match self.until.checked_duration_since(std::time::Instant::now()) {
+            Some(d) if !d.is_zero() => Ok(Some(d)),
+            _ => Err(std::io::ErrorKind::TimedOut.into()),
+        }
+    }
+}
+
+impl std::io::Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.tcp.set_read_timeout(self.left()?)?;
+        self.tcp.read(buf)
+    }
+}
+
+impl std::io::Write for Timed {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.tcp.set_write_timeout(self.left()?)?;
+        self.tcp.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+/// Minimal blocking HTTP/1.1 POST client (`Connection: close`), with TLS
+/// verified against the system's CA certificates for `https://` URLs, going
+/// through the proxy the environment names.
+pub struct HttpTransport {
+    /// For one attempt in all.
+    timeout: Duration,
+    proxy: ProxyEnv,
+}
+
+type Stream = Box<dyn ReadWrite>;
 
 impl HttpTransport {
     pub fn new(timeout: Duration) -> Self {
-        HttpTransport { timeout }
+        HttpTransport {
+            timeout,
+            proxy: ProxyEnv::from_env(),
+        }
     }
 
-    fn connect(&self, u: &Url) -> std::io::Result<std::net::TcpStream> {
+    fn connect(&self, u: &Url, until: std::time::Instant) -> std::io::Result<Stream> {
         use std::net::ToSocketAddrs;
         let mut last = std::io::Error::other("no address");
         for addr in (u.host.as_str(), u.port).to_socket_addrs()? {
-            match std::net::TcpStream::connect_timeout(&addr, self.timeout) {
-                Ok(s) => {
-                    s.set_read_timeout(Some(self.timeout))?;
-                    s.set_write_timeout(Some(self.timeout))?;
-                    return Ok(s);
-                }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            match std::net::TcpStream::connect_timeout(&addr, left) {
+                Ok(tcp) => return Ok(Box::new(Timed { tcp, until })),
                 Err(e) => last = e,
             }
         }
         Err(last)
     }
 
-    fn exchange(&self, u: &Url, body: &[u8], signature: Option<&Signature>) -> Result<u16, String> {
-        let host_hdr = if (u.tls && u.port == 443) || (!u.tls && u.port == 80) {
-            u.host.clone()
-        } else if u.host.contains(':') {
-            format!("[{}]:{}", u.host, u.port)
-        } else {
-            format!("{}:{}", u.host, u.port)
+    fn exchange(
+        &self,
+        u: &Url,
+        auth: Option<String>,
+        body: &[u8],
+        signature: Option<&Signature>,
+    ) -> Result<u16, String> {
+        let until = std::time::Instant::now() + self.timeout;
+        let host_hdr = match (u.tls, u.port) {
+            (true, 443) | (false, 80) if u.host.contains(':') => format!("[{}]", u.host),
+            (true, 443) | (false, 80) => u.host.clone(),
+            _ => authority(&u.host, u.port),
         };
-        let mut req = format!(
-            "POST {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: secmail-webhook\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-            u.path,
-            body.len()
-        );
+        let proxy = self.proxy.for_url(u)?;
+        let mut target = u.path.clone();
+        // (For the receiver; a proxy that only tunnels never sees it.)
+        let mut extra = auth.map_or(String::new(), |a| format!("Authorization: {a}\r\n"));
+        let mut s = match proxy {
+            None => self
+                .connect(u, until)
+                .map_err(|e| format!("connect: {e}"))?,
+            Some(p) => {
+                let mut s = self
+                    .connect(&p.at, until)
+                    .map_err(|e| format!("connect to proxy: {e}"))?;
+                if p.at.tls {
+                    s = start_tls(s, &p.at.host).map_err(|e| format!("proxy: {e}"))?;
+                }
+                let auth = p.credentials.as_deref();
+                if !p.http {
+                    socks5(&mut s, u, auth).map_err(|e| format!("socks proxy: {e}"))?;
+                } else {
+                    let auth = auth.map_or(String::new(), |c| {
+                        format!("Proxy-Authorization: {}\r\n", basic(c))
+                    });
+                    if u.tls {
+                        let to = authority(&u.host, u.port);
+                        let req = format!("CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n{auth}\r\n");
+                        let head = round_trip(&mut s, &[req.as_bytes()], b"\r\n\r\n")
+                            .map_err(|e| format!("proxy: {e}"))?;
+                        match parse_status(&head) {
+                            Some(200..=299) => {}
+                            Some(c) => return Err(format!("proxy refused CONNECT: {c}")),
+                            None => return Err("proxy: malformed HTTP response".into()),
+                        }
+                    } else {
+                        target = format!("http://{host_hdr}{target}");
+                        extra.push_str(&auth);
+                    }
+                }
+                s
+            }
+        };
         if let Some(sig) = signature {
-            req.push_str(&format!(
+            extra.push_str(&format!(
                 "{TIMESTAMP_HEADER}: {}\r\n{SIGNATURE_HEADER}: {}\r\n",
                 sig.timestamp, sig.signature
             ));
         }
-        req.push_str("\r\n");
-        let tcp = self.connect(u).map_err(|e| format!("connect: {e}"))?;
-        let mut head = Vec::new();
-        let rw = |s: &mut dyn ReadWrite, head: &mut Vec<u8>| -> std::io::Result<()> {
-            s.write_all(req.as_bytes())?;
-            s.write_all(body)?;
-            s.flush()?;
-            // The status line is all that is needed.
-            let mut buf = [0u8; 512];
-            while !head.windows(2).any(|w| w == b"\r\n") && head.len() < 4096 {
-                let n = s.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                head.extend_from_slice(&buf[..n]);
-            }
-            Ok(())
-        };
+        let req = format!(
+            "POST {target} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: secmail-webhook\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\
+             {extra}\r\n",
+            body.len()
+        );
         if u.tls {
-            let name = rustls::pki_types::ServerName::try_from(u.host.clone())
-                .map_err(|e| format!("tls name: {e}"))?;
-            let conn = rustls::ClientConnection::new(crate::tls::client_config(false), name)
-                .map_err(|e| format!("tls: {e}"))?;
-            let mut s = rustls::StreamOwned::new(conn, tcp);
-            rw(&mut s, &mut head).map_err(|e| format!("https: {e}"))?;
-        } else {
-            let mut s = tcp;
-            rw(&mut s, &mut head).map_err(|e| format!("http: {e}"))?;
+            s = start_tls(s, &u.host)?;
         }
+        // The status line is all that is needed.
+        let head = round_trip(&mut s, &[req.as_bytes(), body], b"\r\n")
+            .map_err(|e| format!("{}: {e}", if u.tls { "https" } else { "http" }))?;
         parse_status(&head).ok_or_else(|| "malformed HTTP response".to_string())
     }
 }
 
-trait ReadWrite: std::io::Read + std::io::Write {}
-impl<T: std::io::Read + std::io::Write> ReadWrite for T {}
+/// The Proxy-Authorization value for a proxy URL's userinfo
+/// (`user:password`, percent-encoded).
+fn proxy_auth(userinfo: &str) -> Option<String> {
+    let mut out = Vec::new();
+    let mut it = userinfo.bytes();
+    while let Some(b) = it.next() {
+        if b != b'%' {
+            out.push(b);
+            continue;
+        }
+        let hex = [it.next()?, it.next()?];
+        out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+    }
+    if !userinfo.contains(':') {
+        out.push(b':');
+    }
+    String::from_utf8(out).ok()
+}
+
+fn basic(credentials: &str) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(credentials);
+    format!("Basic {b64}")
+}
+
+fn start_tls(s: Stream, host: &str) -> Result<Stream, String> {
+    let name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|e| format!("tls name: {e}"))?;
+    let conn = rustls::ClientConnection::new(crate::tls::client_config(false), name)
+        .map_err(|e| format!("tls: {e}"))?;
+    Ok(Box::new(rustls::StreamOwned::new(conn, s)))
+}
+
+/// Sends `req` and reads until `end` was seen (or 4 KiB, or the end).
+fn round_trip(s: &mut Stream, req: &[&[u8]], end: &[u8]) -> std::io::Result<Vec<u8>> {
+    for part in req {
+        s.write_all(part)?;
+    }
+    s.flush()?;
+    let mut head = Vec::new();
+    let mut buf = [0u8; 512];
+    while !head.windows(end.len()).any(|w| w == end) && head.len() < 4096 {
+        let n = s.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        head.extend_from_slice(&buf[..n]);
+    }
+    Ok(head)
+}
+
+/// Asks a SOCKS 5 proxy (RFC 1928, 1929) for a connection to `u`'s host,
+/// which the proxy resolves.
+fn socks5(s: &mut Stream, u: &Url, credentials: Option<&str>) -> std::io::Result<()> {
+    let bad = |m: &str| Err(std::io::Error::other(m.to_string()));
+    let method = if credentials.is_some() { 2 } else { 0 };
+    s.write_all(&[5, 1, method])?;
+    s.flush()?;
+    let mut two = [0u8; 2];
+    s.read_exact(&mut two)?;
+    if two != [5, method] {
+        return bad("authentication method refused");
+    }
+    if let Some((user, pass)) = credentials.and_then(|c| c.split_once(':')) {
+        let (Ok(ul), Ok(pl)) = (u8::try_from(user.len()), u8::try_from(pass.len())) else {
+            return bad("credentials too long");
+        };
+        let req = [&[1, ul], user.as_bytes(), &[pl], pass.as_bytes()].concat();
+        s.write_all(&req)?;
+        s.flush()?;
+        s.read_exact(&mut two)?;
+        if two[1] != 0 {
+            return bad("credentials refused");
+        }
+    }
+    let Ok(len) = u8::try_from(u.host.len()) else {
+        return bad("host name too long");
+    };
+    let mut req = match u.host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(a)) => [&[5, 1, 0, 1][..], &a.octets()].concat(),
+        Ok(std::net::IpAddr::V6(a)) => [&[5, 1, 0, 4][..], &a.octets()].concat(),
+        Err(_) => [&[5, 1, 0, 3, len][..], u.host.as_bytes()].concat(),
+    };
+    req.extend_from_slice(&u.port.to_be_bytes());
+    s.write_all(&req)?;
+    s.flush()?;
+    let mut head = [0u8; 4];
+    s.read_exact(&mut head)?;
+    if head[1] != 0 {
+        return bad(&format!("connection refused ({})", head[1]));
+    }
+    let rest = match head[3] {
+        1 => 4,
+        4 => 16,
+        _ => {
+            let mut n = [0u8; 1];
+            s.read_exact(&mut n)?;
+            usize::from(n[0])
+        }
+    };
+    s.read_exact(&mut vec![0; rest + 2])
+}
+
+trait ReadWrite: std::io::Read + std::io::Write + Send {}
+impl<T: std::io::Read + std::io::Write + Send> ReadWrite for T {}
 
 /// Status code of an "HTTP/1.x NNN ..." status line.
 fn parse_status(head: &[u8]) -> Option<u16> {
@@ -591,7 +910,7 @@ impl Transport for HttpTransport {
             Ok(u) => u,
             Err(e) => return PostOutcome::Terminal(e),
         };
-        match self.exchange(&u, body, signature) {
+        match self.exchange(&u, basic_auth(url), body, signature) {
             Ok(code) => classify(code),
             Err(e) => PostOutcome::Retryable(e),
         }
@@ -650,12 +969,16 @@ impl DeadLetter for FileDeadLetter {
             Err(_) => return,
         };
         let _g = self.lock.lock().unwrap();
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
+        let mut o = std::fs::OpenOptions::new();
+        o.create(true).append(true);
+        // Events carry addresses and subjects.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        if let Err(e) = o
             .open(&self.path)
+            .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()))
         {
-            let _ = writeln!(f, "{line}");
+            tracing::error!(err = %e, "webhook: dead letter not written");
         }
     }
 }
@@ -944,7 +1267,7 @@ mod tests {
                 },
             )
             .unwrap()
-            .with_dropped_counter(m.webhook_dropped.with_label_values(&["queue_full"])),
+            .with_dropped_counter(m.webhook_dropped.clone()),
         );
         // Two in flight (both workers stuck), five queued, the rest dropped.
         for _ in 0..2 {
@@ -961,9 +1284,7 @@ mod tests {
         }
         assert_eq!(n.dropped(), 5);
         assert_eq!(dn.load(Ordering::SeqCst), 5, "dropped events dead-lettered");
-        assert!(m
-            .render()
-            .contains(r#"secmail_webhook_events_dropped_total{reason="queue_full"} 5"#));
+        assert!(m.render().contains(r#"secmail_webhook_dropped_total 5"#));
         // Release: everything queued is delivered, on the webhook threads.
         *open.0.lock().unwrap() = true;
         open.1.notify_all();
@@ -1090,10 +1411,22 @@ mod tests {
         assert_eq!((u.tls, u.port, u.path.as_str()), (false, 8088, "/"));
         let u = parse_url("http://[::1]:9/h").unwrap();
         assert_eq!((u.host.as_str(), u.port), ("::1", 9));
+        let u = parse_url("https://us%40er:p%3Aw@siem:8443/h").unwrap();
+        assert_eq!(
+            (u.host.as_str(), u.port, u.path.as_str()),
+            ("siem", 8443, "/h")
+        );
+        assert_eq!(
+            basic_auth("https://us%40er:p%3Aw@siem:8443/h").as_deref(),
+            Some("Basic dXNAZXI6cDp3")
+        );
+        assert_eq!(basic_auth("https://siem/a@b"), None);
+        assert_eq!(redacted_url("http://u:p@x/"), "http://x");
+        let e = parse_url("http://u:secret@x/ y").unwrap_err();
+        assert!(!e.contains("secret"), "{e}");
         for bad in [
             "ftp://x/",
             "http://",
-            "http://u:p@x/",
             "http://x/#f",
             "http://x:port/",
             "x/y",
@@ -1171,6 +1504,144 @@ mod tests {
             t.post(&format!("http://{dead}/"), b"{}", None),
             PostOutcome::Retryable(_)
         ));
+    }
+
+    #[test]
+    fn proxy_selection() {
+        let env = ProxyEnv {
+            http: "proxy.test:3128".into(),
+            https: "http://u:p%40@proxy.test:8080/".into(),
+            no: "internal.test, .sub.test,10.0.0.0/8,192.0.2.1,port.test:8443,*.star.test".into(),
+        };
+        let proxy = |u: &str| env.for_url(&parse_url(u).unwrap()).unwrap();
+        let p = proxy("https://siem.test/hook").unwrap();
+        assert_eq!((p.http, p.at.tls, p.at.port), (true, false, 8080));
+        assert_eq!(p.credentials.as_deref(), Some("u:p@"));
+        assert_eq!(proxy("http://siem.test/").unwrap().at.port, 3128);
+        for direct in [
+            "https://localhost/",
+            "https://127.0.0.1:9/",
+            "https://[::1]/",
+            "https://internal.test/",
+            "https://a.INTERNAL.test/",
+            "https://a.sub.test/",
+            "https://10.1.2.3/",
+            "https://192.0.2.1/",
+            "https://port.test:8443/",
+            "https://x.star.test/",
+        ] {
+            assert_eq!(proxy(direct), None, "{direct}");
+        }
+        for proxied in [
+            "https://notinternal.test/",
+            "https://sub.test/",
+            "https://11.1.2.3/",
+            "https://port.test/",
+            "https://star.test/",
+        ] {
+            assert!(proxy(proxied).is_some(), "{proxied}");
+        }
+        let with = |https: &str, no: &str| ProxyEnv {
+            https: https.into(),
+            no: no.into(),
+            ..Default::default()
+        };
+        let u = parse_url("https://siem.test/").unwrap();
+        assert_eq!(with("", "").for_url(&u), Ok(None));
+        assert_eq!(with("p:1", "*").for_url(&u), Ok(None));
+        assert!(with("ftp://p", "").for_url(&u).is_err());
+        let p = with("socks5://p", "").for_url(&u).unwrap().unwrap();
+        assert_eq!((p.http, p.at.port), (false, 1080));
+    }
+
+    /// Accepts one connection and plays `script`: (read until, answer).
+    fn play(
+        script: Vec<(&'static [u8], &'static [u8])>,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<u8>>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut got = Vec::new();
+            for (until, answer) in script {
+                let mut b = [0u8; 1];
+                while !got.ends_with(until) {
+                    if s.read(&mut b).unwrap() == 0 {
+                        return got;
+                    }
+                    got.push(b[0]);
+                }
+                s.write_all(answer).unwrap();
+            }
+            got
+        });
+        (addr, h)
+    }
+
+    #[test]
+    fn posts_through_proxies() {
+        let t = |http: String, https: String| HttpTransport {
+            timeout: Duration::from_secs(5),
+            proxy: ProxyEnv {
+                http,
+                https,
+                no: String::new(),
+            },
+        };
+        const OK: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
+        // Plain: the whole URL is asked of the proxy.
+        let (p, h) = play(vec![(b"{}", OK)]);
+        let out = t(format!("http://u:p@{p}"), String::new()).post(
+            "http://siem.test:8088/h?x=1",
+            b"{}",
+            None,
+        );
+        assert!(matches!(out, PostOutcome::Ok));
+        let req = String::from_utf8(h.join().unwrap()).unwrap();
+        assert!(req.starts_with("POST http://siem.test:8088/h?x=1 HTTP/1.1\r\n"));
+        assert!(req.contains("Host: siem.test:8088\r\n"), "{req}");
+        assert!(req.contains("Proxy-Authorization: Basic dTpw\r\n"), "{req}");
+        // TLS: a tunnel, then a handshake (which this proxy ends).
+        let connected: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n";
+        let (p, h) = play(vec![(b"\r\n\r\n", connected), (b"\x16\x03\x01", b"")]);
+        let out = t(String::new(), p.to_string()).post("https://siem.test/h", b"{}", None);
+        assert!(matches!(&out, PostOutcome::Retryable(e) if e.starts_with("https: ")));
+        let req = h.join().unwrap();
+        assert!(req.starts_with(b"CONNECT siem.test:443 HTTP/1.1\r\nHost: siem.test:443\r\n"));
+        let (p, h) = play(vec![(b"\r\n\r\n", b"HTTP/1.1 403 No\r\n\r\n")]);
+        let out = t(String::new(), p.to_string()).post("https://siem.test/h", b"{}", None);
+        assert!(matches!(&out, PostOutcome::Retryable(e) if e.contains("CONNECT: 403")));
+        h.join().unwrap();
+        // SOCKS 5.
+        let (p, h) = play(vec![
+            (b"\x05\x01\x00", b"\x05\x00"),
+            (b"\x00\x50", b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50"),
+            (b"{}", OK),
+        ]);
+        let out = t(format!("socks5://{p}"), String::new()).post("http://siem.test/", b"{}", None);
+        assert!(matches!(out, PostOutcome::Ok));
+        let got = h.join().unwrap();
+        assert!(got[3..].starts_with(b"\x05\x01\x00\x03\x09siem.test\x00\x50POST / HTTP/1.1"));
+    }
+
+    /// An answer that trickles in does not hold the attempt past its time.
+    #[test]
+    fn attempt_is_bounded_in_all() {
+        use std::io::Write;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            while s.write_all(b"x").is_ok() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let started = std::time::Instant::now();
+        let t = HttpTransport::new(Duration::from_millis(400));
+        let out = t.post(&format!("http://{addr}/"), b"{}", None);
+        assert!(matches!(out, PostOutcome::Retryable(_)));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

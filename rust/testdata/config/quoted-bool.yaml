@@ -1,0 +1,1 @@
+upstream: {addr: "mail.test:25", starttls: "true"}

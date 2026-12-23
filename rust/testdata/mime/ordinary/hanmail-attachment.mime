@@ -1,0 +1,32 @@
+From: Alice <alice@example.org>
+To: bob@example.com
+Subject: =?UTF-8?B?7JWI64WV7ZWY7IS47JqU?=
+Date: Mon, 21 Dec 2026 10:00:00 +0900
+Message-ID: <n2@example.org>
+MIME-Version: 1.0
+X-Mailer: Daum Web Mailer 1.1
+X-HM-UT: x
+Content-Type: multipart/mixed;
+	 boundary="----=_Part_0_1"
+
+------=_Part_0_1
+Content-Type: text/html; charset="UTF-8"
+Content-Transfer-Encoding: base64
+
+PGh0bWw+PGJvZHk+PHA+7JWI64WV7ZWY7IS47JqUIOuzuOusuDwvcD48aW1nIHNyYz0iY2lkOmxv
+Z28xIj48L2JvZHk+PC9odG1sPg==
+
+------=_Part_0_1
+Content-Type: application/pdf;
+ name="=?utf-8?B?MjAyNOuFhCA067aE6riwIOyYgeyXhQ==?=
+ =?utf-8?B?7Iuk7KCBIOuztOqzoOyEnCAo7LWc7KKF67O4KQ==?=
+ =?utf-8?B?IOqygO2GoOyaqS5wZGY=?="
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment;
+ filename="=?utf-8?B?MjAyNOuFhCA067aE6riwIOyYgeyXhQ==?=
+ =?utf-8?B?7Iuk7KCBIOuztOqzoOyEnCAo7LWc7KKF67O4KQ==?=
+ =?utf-8?B?IOqygO2GoOyaqS5wZGY=?="
+
+JVBERi0xLjQgcmVwb3J0
+
+------=_Part_0_1--

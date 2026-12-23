@@ -1,0 +1,50 @@
+From: Alice <alice@example.org>
+To: bob@example.com
+Subject: =?UTF-8?B?7JWI64WV7ZWY7IS47JqU?=
+Date: Mon, 21 Dec 2026 10:00:00 +0900
+Message-ID: <o1@example.org>
+MIME-Version: 1.0
+X-Mailer: Microsoft Outlook 16.0
+Thread-Index: AdtTxyz=
+Content-Language: ko
+Content-Type: multipart/related;
+	type="multipart/alternative";
+	 boundary="----=_NextPart_000_0012_01DB5349.1A2B3C40"
+
+This is a multipart message in MIME format.
+
+------=_NextPart_000_0012_01DB5349.1A2B3C40
+Content-Type: multipart/alternative;
+	 boundary="----=_NextPart_001_0013_01DB5349.1A2B3C40"
+
+------=_NextPart_001_0013_01DB5349.1A2B3C40
+Content-Type: text/plain; charset="UTF-8"
+Content-Transfer-Encoding: base64
+
+7JWI64WV7ZWY7IS47JqUIOuzuOusuAo=
+
+------=_NextPart_001_0013_01DB5349.1A2B3C40
+Content-Type: text/html; charset="UTF-8"
+Content-Transfer-Encoding: base64
+
+PGh0bWw+PGJvZHk+PHA+7JWI64WV7ZWY7IS47JqUIOuzuOusuDwvcD48aW1nIHNyYz0iY2lkOmxv
+Z28xIj48L2JvZHk+PC9odG1sPg==
+
+------=_NextPart_001_0013_01DB5349.1A2B3C40--
+
+------=_NextPart_000_0012_01DB5349.1A2B3C40
+Content-Type: image/png;
+ name="=?utf-8?B?7ZqM7IKs66Gc6rOgX+y1nOyihV8yMDI0?=
+ =?utf-8?B?64WEX+yEnOuqheyaqV/snbTrr7jsp4AucG4=?=
+ =?utf-8?B?Zw==?="
+Content-Transfer-Encoding: base64
+Content-ID: <logo1>
+Content-Disposition: inline;
+ filename="=?utf-8?B?7ZqM7IKs66Gc6rOgX+y1nOyihV8yMDI0?=
+ =?utf-8?B?64WEX+yEnOuqheyaqV/snbTrr7jsp4AucG4=?=
+ =?utf-8?B?Zw==?="
+
+iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGP4z8AARGDiPwMAHfAD
+/aAzCYkAAAAASUVORK5CYII=
+
+------=_NextPart_000_0012_01DB5349.1A2B3C40--

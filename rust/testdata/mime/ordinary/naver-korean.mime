@@ -1,0 +1,42 @@
+From: Alice <alice@example.org>
+To: bob@example.com
+Subject: =?UTF-8?B?7JWI64WV7ZWY7IS47JqU?=
+Date: Mon, 21 Dec 2026 10:00:00 +0900
+Message-ID: <n1@example.org>
+MIME-Version: 1.0
+X-Originating-IP: 203.0.113.9
+X-Naver-CIP: x
+Content-Type: multipart/related;
+	 boundary="----=_Part_1_1"
+
+------=_Part_1_1
+Content-Type: multipart/alternative;
+	 boundary="----=_Part_2_1"
+
+------=_Part_2_1
+Content-Type: text/plain; charset="UTF-8"
+Content-Transfer-Encoding: base64
+
+7JWI64WV7ZWY7IS47JqUIOuzuOusuAo=
+
+------=_Part_2_1
+Content-Type: text/html; charset="UTF-8"
+Content-Transfer-Encoding: base64
+
+PGh0bWw+PGJvZHk+PHA+7JWI64WV7ZWY7IS47JqUIOuzuOusuDwvcD48aW1nIHNyYz0iY2lkOmxv
+Z28xIj48L2JvZHk+PC9odG1sPg==
+
+------=_Part_2_1--
+
+------=_Part_1_1
+Content-Type: image/png;
+ name="=?utf-8?B?66Gc6rOgLnBuZw==?="
+Content-Transfer-Encoding: base64
+Content-ID: <logo1>
+Content-Disposition: inline;
+ filename="=?utf-8?B?66Gc6rOgLnBuZw==?="
+
+iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGP4z8AARGDiPwMAHfAD
+/aAzCYkAAAAASUVORK5CYII=
+
+------=_Part_1_1--

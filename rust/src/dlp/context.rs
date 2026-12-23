@@ -1,7 +1,6 @@
 //! What surrounds a number decides whether it is a mobile number, an account
-//! or a reference. The Go `internal/dlp/context.go` holds the same rules;
-//! both are tested with `internal/dlp/testdata/detection/cases.json`, and what
-//! differs here with `rust/testdata/detection/cases.json`.
+//! or a reference. Tested with `testdata/detection/cases.json`, which the Go
+//! version passed too, and `own.json` for what is different here.
 
 use super::detectors::{digits, is_barcode, valid_biz_reg, valid_card, valid_ean13};
 use super::scan::{has_context, CELL};

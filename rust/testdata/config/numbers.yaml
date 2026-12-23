@@ -1,0 +1,12 @@
+smtp:
+  accepted_domains: [corp.test]
+  max_message_bytes: 0x3200000
+  max_recipients: 0o144
+  max_line_length: 2_000
+  max_connections: +512
+  max_connections_per_ip: 0b110010
+  rate_limit_per_ip_rps: 1e1
+  rate_limit_per_ip_burst: 20
+upstream: {addr: "mail.test:25"}
+portal: {rate_limit_rps: .5, rate_limit_burst: 010, enum_global_rps: 3}
+internal_api: {token: internal-token-0123456789}

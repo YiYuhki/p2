@@ -1,5 +1,5 @@
 //! SMTP greylisting: the first delivery attempt for an unseen
-//! (client IP, sender, recipient) triplet is deferred, and the triplet is
+//! (client network, sender, recipient) triplet is deferred, and the triplet is
 //! accepted only when it is retried after a short delay. Legitimate MTAs retry
 //! and succeed; much spamware does not retry at all.
 //!
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 /// A triplet key: the first 16 bytes of a per-process salted SHA-256 of
-/// (client IP, sender, recipient), so per-entry memory does not depend on
+/// (client network, sender, recipient), so per-entry memory does not depend on
 /// address length.
 type Key = [u8; 16];
 
@@ -64,16 +64,22 @@ struct Entry {
     /// Order stamp: insertion order while pending (oldest evicted first),
     /// last use once passed (LRU).
     seq: u64,
-    /// The client IP key (for the per-IP / per-network indexes).
+    /// The client that sent it first (for the per-IP / per-network
+    /// indexes): a retry may come from another address of its network.
     ip: Addr,
     passed: bool,
 }
 
 /// Tracks triplets. Construct with [`Greylist::new`].
 ///
+/// A triplet's client is its network (IPv4 /24, IPv6 /64), the way retries
+/// arrive: legitimate senders often retry from another host of the same
+/// pool, and one subscriber owns a whole IPv6 /64. The quotas below still
+/// count the address that sent a triplet first, so they bound what one host
+/// can fill the table with, not what a pool may retry.
+///
 /// Bounds:
-/// 1. per client IP key (IPv6 keyed by /64): at `max_pending_per_ip`
-///    pending entries a new triplet from it is deferred without being
+/// 1. per client address: at `max_pending_per_ip` pending entries a new triplet from it is deferred without being
 ///    recorded (its own expired pending entries are dropped first);
 /// 2. per network (IPv4 /24, IPv6 /64): at `max_pending_per_net` the
 ///    oldest pending entry of the network's IP with the most pending
@@ -128,6 +134,8 @@ struct State {
     seq: u64,
     /// When a full table was last logged.
     full_logged: Option<Instant>,
+    /// [`Greylist::full`] then.
+    full_at_log: u64,
 }
 
 impl State {
@@ -210,7 +218,7 @@ impl State {
     }
 }
 
-/// Unpassed triplets one client IP (or /64) may have outstanding.
+/// Unpassed triplets one client address may have outstanding.
 pub const DEFAULT_MAX_PENDING_PER_IP: usize = 200;
 
 /// Unpassed triplets all clients of one network (IPv4 /24, IPv6 /64) may
@@ -392,10 +400,10 @@ impl Greylist {
         let now = (self.clock)();
         let ipa = self.addr(ip);
         let net = ipa.net();
-        let k = self.key(ipa, from, to);
+        let k = self.key(net, from, to);
         let mut st = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = st.entries.get(&k) {
-            let (passed, seq, first) = (e.passed, e.seq, e.first);
+            let (passed, seq, first, sender) = (e.passed, e.seq, e.first, e.ip);
             if self.expired(e, now) {
                 // Not swept yet: treat as unseen.
                 st.remove_entry(&k);
@@ -409,7 +417,7 @@ impl Greylist {
                 }
                 return true;
             } else if now.duration_since(first) >= self.delay {
-                st.remove_pending(ipa, seq);
+                st.remove_pending(sender, seq);
                 let new = st.next_seq();
                 st.passed.insert(new, k);
                 if let Some(e) = st.entries.get_mut(&k) {
@@ -457,10 +465,13 @@ impl Greylist {
                 .map_or(true, |t| now.duration_since(t) >= FULL_LOG_EVERY)
             {
                 st.full_logged = Some(now);
-                eprintln!(
-                    "greylist: table full ({} entries); letting new triplets through unrecorded",
-                    st.entries.len()
+                let total = self.full.load(Ordering::Relaxed);
+                tracing::warn!(
+                    entries = st.entries.len(),
+                    allowed_since_last_log = total - st.full_at_log,
+                    "greylist table full: new triplets allowed without greylisting"
                 );
+                st.full_at_log = total;
             }
             return true;
         }
@@ -605,9 +616,27 @@ mod tests {
         // Parts are length-delimited: moving a byte between sender and
         // recipient is another triplet.
         assert!(!g.allow("192.0.2.1", "a@extb", "@us"));
-        assert!(!g.allow("192.0.2.2", "a@ext", "b@us"), "other IP");
+        assert!(!g.allow("192.0.3.1", "a@ext", "b@us"), "other network");
         assert_eq!(g.len(), 4);
         check(&g);
+    }
+
+    /// TestNetworkKeying: a retry may come from another host of the pool; it
+    /// frees the quota of the one that was deferred.
+    #[test]
+    fn retries_from_the_same_network_pass() {
+        let (off, f) = clock();
+        let g = Greylist::new(Duration::from_secs(60), Duration::from_secs(3600)).with_clock(f);
+        assert!(!g.allow("192.0.2.1", "a@ext", "b@us"));
+        assert!(!g.allow("2001:db8:1:2::1", "a@ext", "b@us"));
+        assert!(!g.allow("192.0.2.9", "a@ext", "b@us"), "too soon");
+        assert_eq!(g.len(), 2);
+        off.store(120 * SEC, Ordering::SeqCst);
+        assert!(g.allow("192.0.2.200", "a@ext", "b@us"), "same /24");
+        assert!(g.allow("2001:db8:1:2:ffff::9", "a@ext", "b@us"), "same /64");
+        assert!(!g.allow("192.0.3.1", "a@ext", "b@us"), "another /24");
+        check(&g);
+        assert_eq!(g.seen.lock().unwrap().ip_count(g.addr("192.0.2.1")), 0);
     }
 
     #[test]
@@ -851,7 +880,7 @@ mod tests {
             for h in 0..256u32 {
                 for r in 0..4u32 {
                     let ip = format!("203.{n}.0.{h}");
-                    g.allow(&ip, "spam@x", &format!("r{r}@us"));
+                    g.allow(&ip, "spam@x", &format!("r{h}-{r}@us"));
                 }
             }
         }
@@ -958,14 +987,14 @@ mod tests {
             .with_max_pending_per_net(3);
         assert!(!g.allow("192.0.2.1", "a@x", "b@us"));
         assert!(!g.allow("192.0.2.1", "a@x", "c@us"));
-        assert!(!g.allow("192.0.2.2", "a@x", "b@us"));
+        assert!(!g.allow("192.0.2.2", "a@x", "d@us"));
         // At the cap: .1 (the largest) gives way, .3 is recorded.
-        assert!(!g.allow("192.0.2.3", "a@x", "b@us"));
+        assert!(!g.allow("192.0.2.3", "a@x", "e@us"));
         assert_eq!(g.len(), 3);
         {
             let st = g.seen.lock().unwrap();
             assert_eq!(st.ip_count(g.addr("192.0.2.1")), 1);
-            let kept = g.key(g.addr("192.0.2.1"), "a@x", "c@us");
+            let kept = g.key(g.addr("192.0.2.1").net(), "a@x", "c@us");
             assert!(st.entries.contains_key(&kept), "oldest went");
             assert_eq!(st.ip_count(g.addr("192.0.2.3")), 1);
         }
@@ -973,7 +1002,7 @@ mod tests {
         assert!(!g.allow("198.51.100.1", "a@x", "b@us"), "other network");
         assert_eq!(g.len(), 4);
         off.store(61 * SEC, Ordering::SeqCst);
-        assert!(g.allow("192.0.2.3", "a@x", "b@us"));
+        assert!(g.allow("192.0.2.3", "a@x", "e@us"));
         check(&g);
         off.store(2 * 3600 * SEC, Ordering::SeqCst);
         g.sweep();

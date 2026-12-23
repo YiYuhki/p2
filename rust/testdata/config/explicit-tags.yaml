@@ -1,0 +1,4 @@
+upstream: {addr: !!str "mail.test:25"}
+redis: {password: !!str 123}
+smtp: {accepted_domains: [corp.test]}
+internal_api: {token: internal-token-0123456789}

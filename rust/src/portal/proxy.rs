@@ -27,7 +27,10 @@ impl Net {
             .trim()
             .parse()
             .map_err(|_| format!("invalid IP address {ip:?}"))?;
+        let mapped = addr.is_ipv6() && addr.to_canonical().is_ipv4();
         let addr = addr.to_canonical();
+        // An IPv4-mapped network (::ffff:a.b.c.d/96+n) is a.b.c.d/n.
+        let skip = if mapped { 96 } else { 0 };
         let max = if addr.is_ipv4() { 32 } else { 128 };
         let len = match len {
             None => max,
@@ -35,6 +38,7 @@ impl Net {
                 .trim()
                 .parse::<u8>()
                 .ok()
+                .and_then(|l| l.checked_sub(skip))
                 .filter(|l| *l <= max)
                 .ok_or_else(|| format!("invalid prefix length in {s:?}"))?,
         };

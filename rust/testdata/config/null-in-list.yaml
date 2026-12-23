@@ -1,0 +1,2 @@
+upstream: {addr: "mail.test:25"}
+smtp: {accepted_domains: [example.com, null]}

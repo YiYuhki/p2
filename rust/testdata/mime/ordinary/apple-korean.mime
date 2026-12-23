@@ -1,0 +1,46 @@
+From: Alice <alice@example.org>
+To: bob@example.com
+Subject: =?UTF-8?B?7JWI64WV7ZWY7IS47JqU?=
+Date: Mon, 21 Dec 2026 10:00:00 +0900
+Message-ID: <a1@example.org>
+MIME-Version: 1.0
+X-Mailer: Apple Mail (2.3774.100.2)
+Content-Type: multipart/alternative;
+	 boundary="Apple-Mail=_1A"
+
+
+
+--Apple-Mail=_1A
+Content-Type: text/plain; charset="UTF-8"
+Content-Transfer-Encoding: base64
+
+7JWI64WV7ZWY7IS47JqUIOuzuOusuAo=
+
+--Apple-Mail=_1A
+Content-Type: multipart/related;
+	type="text/html";
+	 boundary="Apple-Mail=_2B"
+
+
+--Apple-Mail=_2B
+Content-Type: text/html; charset="UTF-8"
+Content-Transfer-Encoding: base64
+
+PGh0bWw+PGJvZHk+PHA+7JWI64WV7ZWY7IS47JqUIOuzuOusuDwvcD48aW1nIHNyYz0iY2lkOmxv
+Z28xIj48L2JvZHk+PC9odG1sPg==
+
+--Apple-Mail=_2B
+Content-Type: image/png;
+ x-unix-mode=0644;
+ name="=?utf-8?B?4YSF4YWp4YSA4YWpLnBuZw==?="
+Content-Transfer-Encoding: base64
+Content-ID: <logo1>
+Content-Disposition: inline;
+ filename*=UTF-8''%E1%84%85%E1%85%A9%E1%84%80%E1%85%A9.png
+
+iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGP4z8AARGDiPwMAHfAD
+/aAzCYkAAAAASUVORK5CYII=
+
+--Apple-Mail=_2B--
+
+--Apple-Mail=_1A--

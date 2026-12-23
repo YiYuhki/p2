@@ -1,0 +1,4 @@
+upstream: {addr: "mail.test:25"}
+smtp: {hostname: first}
+---
+smtp: {hostname: second}

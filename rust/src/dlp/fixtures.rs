@@ -207,7 +207,13 @@ fn compare(go: &Dump, ours: &Dump) -> BTreeMap<&'static str, String> {
     };
     let (a, b) = (texts(go), texts(ours));
     let lines = |s: &str| -> BTreeSet<String> {
-        let line = |l: &str| l.trim_matches([' ', '\t', '\r', scan::CELL]).to_string();
+        let blank = |c: char| c.is_whitespace() || c == scan::CELL || c == '\0';
+        let line = |l: &str| {
+            l.split(blank)
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         s.lines().map(line).filter(|l| !l.is_empty()).collect()
     };
     let empty = String::new();

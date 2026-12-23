@@ -21,7 +21,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 
-use crate::arc::{ChainStatus, Cv, Sealer};
+use crate::arc::{ChainStatus, Sealer};
 use crate::dns::Resolver;
 use crate::gateway::{Envelope, MessageProcessor, ProcessError, SmtpError};
 use crate::metrics::Metrics;
@@ -129,9 +129,6 @@ impl InboundProcessor {
                 Some(res) => crate::arc::validate::verify(&prepared, res.as_ref()).await,
                 None => prepared.unverified(),
             };
-            if arc.cv != Cv::None {
-                methods.push(format!("arc={}", arc.cv.as_str()));
-            }
         }
         let mut rejects = false;
         let mut dmarc_pass = false;
@@ -190,6 +187,9 @@ impl InboundProcessor {
                 }
             }
         }
+        if self.arc.is_some() {
+            methods.push(format!("arc={}", arc.cv.as_str()));
+        }
         let results = methods.join("; ");
         if let Some(m) = &self.opts.metrics {
             record_auth_metrics(m, &results);
@@ -213,8 +213,9 @@ impl InboundProcessor {
         });
         let proto = if env.tls { "ESMTPS" } else { "ESMTP" };
         format!(
-            "from {helo} ([{ip}]) by {} (secmail) with {proto}; {}",
+            "from {helo} ([{ip}]) by {} (secmail) with {proto} id {}; {}",
             self.opts.hostname,
+            env.queue_id,
             chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S +0000")
         )
     }
@@ -240,16 +241,28 @@ impl MessageProcessor for InboundProcessor {
         // From field to it), so none of the checks below could be relied on.
         // (One in the header of a MIME part gets that part quarantined.)
         if nul_in_header(&raw) {
+            tracing::info!(
+                queue_id = env.queue_id,
+                from = env.mail_from,
+                rcpt = ?env.rcpt_to,
+                "rejected: NUL in the message header"
+            );
             return Err(ProcessError::Reject(SmtpError::new(
                 550,
-                "5.6.0 Malformed message: NUL in the header",
+                "5.6.0 Malformed message",
             )));
         }
         let auth = self.authenticate(env, &raw).await;
         if auth.dmarc_rejects {
+            tracing::info!(
+                queue_id = env.queue_id,
+                from = env.mail_from,
+                rcpt = ?env.rcpt_to,
+                "rejected by DMARC policy"
+            );
             return Err(ProcessError::Reject(SmtpError::new(
                 550,
-                "5.7.1 Message rejected due to DMARC policy",
+                "5.7.1 Message rejected by DMARC policy (p=reject)",
             )));
         }
 
@@ -276,14 +289,17 @@ impl MessageProcessor for InboundProcessor {
         // Quarantine (None = the message is relayed unchanged). Original
         // DKIM signatures of a rewritten message are renamed on the same
         // MIME tree, before it is serialized.
+        let mut marks = String::new();
         let body = match &self.service {
             Some(s) => {
                 let rename = self.opts.strip_original_dkim;
-                match s.quarantine_shared(env, cleaned.clone(), rename).await? {
-                    Some(q) => {
+                let q = s.quarantine_shared(env, cleaned.clone(), rename).await?;
+                marks = q.headers;
+                match q.message {
+                    Some(m) => {
                         drop(cleaned);
                         modified = true;
-                        Bytes::from(q)
+                        Bytes::from(m)
                     }
                     None => cleaned,
                 }
@@ -300,6 +316,7 @@ impl MessageProcessor for InboundProcessor {
                 &format!("{}; {}", self.opts.hostname, auth.results),
             ));
         }
+        head.push_str(&marks);
         let mut out = Vec::with_capacity(head.len() + body.len());
         out.extend_from_slice(head.as_bytes());
         out.extend_from_slice(&body);
@@ -316,9 +333,13 @@ impl MessageProcessor for InboundProcessor {
             };
             let sealer = sealer.clone();
             let status = auth.arc;
+            let queue_id = env.queue_id.clone();
             out = tokio::task::spawn_blocking(move || match sealer.seal_with(&out, &ar, &status) {
                 Ok(sealed) => sealed,
-                Err(_) => out,
+                Err(err) => {
+                    tracing::warn!(queue_id, %err, "arc seal failed");
+                    out
+                }
             })
             .await
             .map_err(|_| ProcessError::TempFail)?;
@@ -335,7 +356,10 @@ impl MessageProcessor for InboundProcessor {
             out = tokio::task::spawn_blocking(move || signer.sign(&out))
                 .await
                 .map_err(|_| ProcessError::TempFail)?
-                .map_err(|_| ProcessError::TempFail)?;
+                .map_err(|err| {
+                    tracing::error!(queue_id = env.queue_id, %err, "dkim sign failed");
+                    ProcessError::TempFail
+                })?;
         }
         Ok(Bytes::from(out))
     }
@@ -655,6 +679,7 @@ mod tests {
             remote_addr: "192.0.2.10:52000".into(),
             helo: "mx.example.com".into(),
             tls: true,
+            queue_id: "Q1".into(),
         }
     }
 
@@ -693,7 +718,7 @@ mod tests {
         );
         let out = String::from_utf8(p.process(&env(), MSG).await.unwrap()).unwrap();
         assert!(out.starts_with(
-            "Received: from mx.example.com ([192.0.2.10]) by gw.corp.test (secmail) with ESMTPS;"
+            "Received: from mx.example.com ([192.0.2.10]) by gw.corp.test (secmail) with ESMTPS id Q1; "
         ));
         assert!(out.contains(
             "Authentication-Results: gw.corp.test; spf=pass smtp.mailfrom=example.com; dkim=none; dmarc=pass header.from=example.com\r\n"
@@ -919,6 +944,7 @@ mod tests {
             remote_addr: "203.0.113.66:40000".into(),
             helo: "attacker.example".into(),
             tls: false,
+            queue_id: "Q1".into(),
         };
         for msg in [
             &b"From: CEO <ceo@corp.test>\r\nTo: cfo@corp.test\r\nSubject: urgent wire\r\n\r\nPlease wire 50k today.\r\n"[..],
@@ -1157,6 +1183,7 @@ mod r2_tests {
             remote_addr: "192.0.2.10:52000".into(),
             helo: "mx.attacker.net".into(),
             tls: true,
+            queue_id: "Q1".into(),
         }
     }
 
@@ -1251,7 +1278,7 @@ mod r2_tests {
         );
         assert!(out.contains("arc=pass"));
         let v = crate::arc::validate::validate(out.as_bytes(), &r).await;
-        assert_eq!(v.cv, Cv::Pass);
+        assert_eq!(v.cv, crate::arc::Cv::Pass);
         assert_eq!(v.instances, 2);
         // No chain: i=1, cv=none, and no arc= result.
         let out = String::from_utf8(
@@ -1261,7 +1288,7 @@ mod r2_tests {
         )
         .unwrap();
         assert!(out.starts_with("ARC-Seal: i=1; a=rsa-sha256; cv=none;"));
-        assert!(!out.contains("arc="));
+        assert!(out.contains("; arc=none\r\n"));
     }
 }
 
@@ -1344,6 +1371,7 @@ mod r3_tests {
             remote_addr: "192.0.2.10:5".into(),
             helo: "mx.site.net".into(),
             tls: true,
+            queue_id: "Q1".into(),
         };
         let msg = b"From: \"bob@yahoo.com via Contact Form\" <noreply@site.net>\r\nSubject: inquiry\r\n\r\nhi\r\n";
         let out = p.process(&env, msg).await.expect("delivered");
@@ -1379,6 +1407,7 @@ mod r3_tests {
             remote_addr: "192.0.2.1:1".into(),
             helo: "h".into(),
             tls: false,
+            queue_id: "Q1".into(),
         };
         let dkim = "DKIM-Signature: v=1; a=rsa-sha256; d=x; s=s; h=from; bh=AAAA; b=AAAA\r\n";
         let with_att = format!(
@@ -1428,6 +1457,7 @@ mod r3_tests {
             remote_addr: "192.0.2.1:1".into(),
             helo: "h".into(),
             tls: true,
+            queue_id: "Q1".into(),
         };
         for sealer in [None, Some(sealer)] {
             let sealed = sealer.is_some();
@@ -1488,6 +1518,7 @@ mod r3_tests {
             remote_addr: "192.0.2.1:1".into(),
             helo: "h".into(),
             tls: false,
+            queue_id: "Q1".into(),
         };
         let p = InboundProcessor::with_options(
             Some(svc),
@@ -1644,6 +1675,7 @@ mod r4_tests {
             remote_addr: "192.0.2.10:5".into(),
             helo: "mx.site.net".into(),
             tls: true,
+            queue_id: "Q1".into(),
         }
     }
 

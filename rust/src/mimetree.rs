@@ -2412,6 +2412,26 @@ pub struct ExtractResult {
     /// A multipart got a new boundary because a line could pass for its
     /// delimiter (see [`CollisionSink`]): the message was modified.
     pub boundary_changed: bool,
+    /// Why the whole message was extracted as [`ORIGINAL_NAME`]: its own
+    /// structure cannot be told.
+    pub whole: Option<&'static str>,
+}
+
+/// Name of a message quarantined whole.
+pub const ORIGINAL_NAME: &str = "original-message.eml";
+
+/// Why the structure of the message `root` cannot be told (clients would
+/// disagree on it), if so.
+fn unreadable(root: &Part) -> Option<&'static str> {
+    match root.opaque {
+        Some(Opaque::Ambiguous) => Some("conflicting duplicate Content-* headers"),
+        Some(Opaque::Headers) => Some("too many header fields"),
+        Some(_) => Some("too many or too deeply nested parts"),
+        None if !root.is_multipart() && root.mt().starts_with("multipart/") => {
+            Some("multipart without boundary")
+        }
+        None => None,
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3160,7 +3180,16 @@ pub fn extract_until(
         return Ok(res);
     }
     if !root.is_multipart() {
-        if is_attachment(root, &ctx) {
+        ctx.res.whole = unreadable(root);
+        // (One with a blocked name keeps it, and is blocked.)
+        if ctx.res.whole.is_some() && !blocked(&extracted_name(root, blocked)) {
+            ctx.push(Extracted {
+                filename: ORIGINAL_NAME.into(),
+                content_type: "message/rfc822".into(),
+                data: root.to_bytes(),
+            });
+            root.make_multipart_mixed();
+        } else if is_attachment(root, &ctx) {
             ctx.push(extract_leaf(root, ctx.blocked));
             root.make_multipart_mixed();
         } else {
@@ -5501,6 +5530,44 @@ mod r2_tests {
         })
     }
 
+    /// The corpus of Go's FuzzParseMatchesMultipartReader (messages both the
+    /// old parser and Go's mime/multipart read alike), with the leaves they
+    /// have: "depth:body".
+    const PARSE_CORPUS: &[(&str, &[&str])] = &[
+        ("From: a@b\r\n\r\nbody", &["0:body"]),
+        ("Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhi\r\n--x--\r\n", &["1:hi"]),
+        ("Content-Type: multipart/mixed; boundary=x\n\n--x\nContent-Type: text/plain\n\nhi\n--x\n\nbare\n--x--\n", &["1:hi", "1:bare"]),
+        ("Content-Type: multipart/mixed; boundary=x\r\n\r\npreamble\r\n--x \t\r\n\r\n\r\n--x\r\nA: b\r\n\r\n--x--", &["1:", "1:"]),
+        ("Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\nbody --x inline\r\n--xy\r\n--x-\r\n--x--  \r\nepilogue", &["1:body --x inline\r\n--xy\r\n--x-"]),
+        ("Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\na\r\n--x--\r\n", &["1:a"]),
+        ("Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: multipart/alternative; boundary=y\r\n\r\n--y\r\n\r\nin\r\n--y--\r\n--x--\r\n", &["2:in"]),
+        ("Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\nA: b\n\nlf\r\n--x--\r\n", &["1:lf"]),
+        // Not closed: the rest of the message.
+        ("Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\nno close", &["1:no close"]),
+    ];
+
+    #[test]
+    fn parse_corpus_reads_as_mime_multipart() {
+        fn leaves(p: &Part, depth: usize, out: &mut Vec<String>) {
+            if !p.is_multipart() {
+                out.push(format!("{depth}:{}", String::from_utf8_lossy(p.raw_body())));
+            }
+            for c in p.children() {
+                leaves(c, depth + 1, out);
+            }
+        }
+        for (raw, want) in PARSE_CORPUS {
+            let mut got = Vec::new();
+            leaves(&parse(raw.as_bytes()), 0, &mut got);
+            assert_eq!(got, *want, "{raw:?}");
+        }
+        // Go rejects (and quarantines whole) a repeated boundary parameter.
+        for b in ["x", "z"] {
+            let raw = format!("Content-Type: multipart/mixed; boundary=x; boundary=z\r\n\r\n--{b}\r\n\r\na\r\n--{b}--\r\n");
+            assert!(parse(raw.as_bytes()).opaque().is_some());
+        }
+    }
+
     /// Random and mutated messages: no panics anywhere in parse / extract /
     /// banner / DLP, and CRLF input round-trips byte for byte.
     #[test]
@@ -5512,9 +5579,36 @@ mod r2_tests {
             .unwrap_or(3000);
         let mut r = rand::rngs::StdRng::seed_from_u64(42);
         let s = crate::dlp::Scanner::new(Default::default()).unwrap();
+        // Go's FuzzParse seeds, and mail of the corpora.
+        let mut seeds: Vec<Vec<u8>> = [
+            "",
+            "From: a@b\r\n\r\nbody",
+            "Content-Type: multipart/mixed; boundary=\"\"\r\n\r\n----\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n!!!!notbase64!!!!",
+            "Subject: =?utf-8?B?bad==?=\r\n\r\n",
+            &"A:".repeat(1000),
+            "Content-Type: multipart/mixed; boundary=b\r\n\r\npre\r\n\r\n--b\r\n\r\nx\r\n--b--",
+            "Content-Type: multipart/related; boundary=R\n\n\n--R\nContent-Type: multipart/alternative; boundary=R0\n\n--R0\n\np\n--R0--\n--R \n\nz\n--R--\nepi",
+        ]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+        seeds.extend(PARSE_CORPUS.iter().map(|(m, _)| m.as_bytes().to_vec()));
+        for d in ["roundtrip", "readings/attack", "readings/signed"] {
+            let d = format!("{}/testdata/mime/{d}", env!("CARGO_MANIFEST_DIR"));
+            let mut files: Vec<_> = std::fs::read_dir(d)
+                .unwrap()
+                .map(|f| f.unwrap().path())
+                .collect();
+            files.sort();
+            seeds.extend(files.iter().map(|f| std::fs::read(f).unwrap()));
+        }
+        assert!(seeds.len() > 80);
         for i in 0..iters {
             let mut v: Vec<u8> = if i % 10 == 0 {
                 (0..r.gen_range(0..200)).map(|_| r.gen()).collect()
+            } else if i % 2 == 0 {
+                seeds[i / 2 % seeds.len()].clone()
             } else {
                 SEEDS[r.gen_range(0..SEEDS.len())].to_vec()
             };
@@ -6730,10 +6824,7 @@ Content-Type: multipart/alternative; boundary=\"{i}\"\r\n\r\n--{i}\r\nContent-Ty
     /// extracted, while the body and the inline images stay.
     #[test]
     fn ordinary_mail_survives() {
-        let dir = format!(
-            "{}/../internal/mimeproc/testdata/ordinary",
-            env!("CARGO_MANIFEST_DIR")
-        );
+        let dir = format!("{}/testdata/mime/ordinary", env!("CARGO_MANIFEST_DIR"));
         let expect = std::fs::read(format!("{dir}/expect.json")).unwrap();
         let expect: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&expect).unwrap();
         assert!(expect.len() >= 90);
@@ -6876,7 +6967,7 @@ Content-Type: image/png\r\nContent-ID: <x>\r\nContent-Transfer-Encoding: base64\
     /// and no other content. The same table as in the Go `TestSignatureNames`.
     #[test]
     fn signature_names() {
-        let sig = include_str!("../../internal/mimeproc/testdata/pgp-detached.asc");
+        let sig = include_str!("../testdata/mime/pgp-detached.asc");
         let sig = sig.trim().replace('\n', "\r\n");
         let big = format!("{sig}{}", "\r\n".repeat(MAX_SIGNATURE));
         let asc = |n: &str| n.to_ascii_lowercase().ends_with(".asc");
@@ -7064,7 +7155,7 @@ Content-Disposition: attachment; filename=\"{name}\"\r\n\r\n{sig}\r\n--S--\r\n"
 
     fn readings_corpus(dir: &str) -> Vec<(String, Vec<u8>)> {
         let d = format!(
-            "{}/../internal/mimeproc/testdata/readings/{dir}",
+            "{}/testdata/mime/readings/{dir}",
             env!("CARGO_MANIFEST_DIR")
         );
         let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(d)
