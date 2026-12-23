@@ -227,34 +227,6 @@ fn hold_reviewer(
     }
 }
 
-/// Builds the Redis URL from host:port (or a full redis:// URL) plus auth/db.
-/// The password is percent-encoded so characters like '@', ':' or '/' in it
-/// cannot change the host the client connects to.
-fn redis_url(r: &config::Redis) -> String {
-    if r.addr.starts_with("redis://") || r.addr.starts_with("rediss://") {
-        return r.addr.clone();
-    }
-    let auth = if r.password.is_empty() {
-        String::new()
-    } else {
-        format!(":{}@", percent_encode(&r.password))
-    };
-    format!("redis://{auth}{}/{}", r.addr, r.db)
-}
-
-/// Percent-encodes everything but RFC 3986 unreserved characters.
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 /// Applies the reloadable settings of the config file on every SIGHUP (the
 /// DLP policy and the blocked extensions; see config.example.yaml). A file
 /// that is invalid changes nothing.
@@ -409,7 +381,8 @@ async fn run(cfg_path: &str, enabled: Components) -> Result<(), String> {
     let tickets: Arc<dyn secmail::portal::tickets::Tickets>;
     let codes: Arc<dyn secmail::portal::codes::CodeStore>;
     if cfg.queue.kind == "redis" {
-        let url = redis_url(&cfg.redis);
+        let r = &cfg.redis;
+        let url = secmail::redisq::url(&r.addr, &r.password, r.db);
         let size = usize::try_from(cfg.redis.pool_size).unwrap_or(0);
         let connect = || secmail::redisq::Pool::connect(&url, size);
         let pool = wait_ready("redis", READY_TIMEOUT, &mut stop, connect).await?;
@@ -940,22 +913,6 @@ fn ended(r: Result<Result<(), String>, tokio::task::JoinError>) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn redis_password_is_percent_encoded() {
-        let r = config::Redis {
-            addr: "redis:6379".into(),
-            password: "p@ss:w/rd#?".into(),
-            db: 2,
-            ..Default::default()
-        };
-        assert_eq!(redis_url(&r), "redis://:p%40ss%3Aw%2Frd%23%3F@redis:6379/2");
-        let r = config::Redis {
-            addr: "redis:6379".into(),
-            ..Default::default()
-        };
-        assert_eq!(redis_url(&r), "redis://redis:6379/0");
-    }
 
     #[test]
     fn components_named() {

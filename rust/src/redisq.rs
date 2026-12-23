@@ -204,6 +204,28 @@ pub struct RedisQueue {
     unacked: Mutex<Vec<String>>,
 }
 
+/// The URL for `host:port` (or a full `redis://` URL, returned as it is). The
+/// password is percent-encoded, so characters like '@', ':' or '/' in it cannot
+/// change the host the client connects to.
+pub fn url(addr: &str, password: &str, db: i64) -> String {
+    if addr.starts_with("redis://") || addr.starts_with("rediss://") {
+        return addr.to_string();
+    }
+    let mut auth = String::new();
+    if !password.is_empty() {
+        auth.push(':');
+        for b in password.bytes() {
+            match b {
+                b'-' | b'.' | b'_' | b'~' => auth.push(b as char),
+                b if b.is_ascii_alphanumeric() => auth.push(b as char),
+                b => auth.push_str(&format!("%{b:02X}")),
+            }
+        }
+        auth.push('@');
+    }
+    format!("redis://{auth}{addr}/{db}")
+}
+
 /// `url` with any `user:password@` userinfo replaced by `***@`, for logs and
 /// errors. Strings without a userinfo part are returned unchanged.
 pub fn redact_url(url: &str) -> String {
@@ -258,6 +280,13 @@ impl RedisQueue {
 
     pub fn results_key(&self) -> String {
         format!("{}:results", self.prefix)
+    }
+
+    /// Reports a verdict, as an analyzer does.
+    pub async fn push_result(&self, v: &Verdict) -> Result<(), String> {
+        let body = serde_json::to_string(v).map_err(|e| e.to_string())?;
+        let r = self.lpush(&self.results_key(), &body).await;
+        r.map_err(|e| e.to_string())
     }
 
     pub fn dead_key(&self) -> String {
@@ -755,6 +784,14 @@ pub(crate) mod tests {
     }
     use crate::model::{JobObject, Status};
     use crate::queue::HandlerError;
+    #[test]
+    fn redis_password_is_percent_encoded() {
+        let with = url("redis:6379", "p@ss:w/rd#?", 2);
+        assert_eq!(with, "redis://:p%40ss%3Aw%2Frd%23%3F@redis:6379/2");
+        assert_eq!(url("redis:6379", "", 0), "redis://redis:6379/0");
+        assert_eq!(url("rediss://r/1", "x", 2), "rediss://r/1");
+    }
+
     #[test]
     fn redact_url_strips_credentials() {
         assert_eq!(
