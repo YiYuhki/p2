@@ -137,6 +137,13 @@ The DLP tests that need Tesseract, poppler, libheif or 7-Zip skip themselves
 when the program is not installed
 ([packages](../docs/dlp.md#외부-도구-설치)).
 
+### All checks
+
+`scripts/gate.sh` runs everything a change must pass: format, clippy, all tests
+(debug and release, with PostgreSQL and Redis), known vulnerabilities, and
+`scripts/live-check.py`, which sends the release build ordinary and hostile
+mail and looks at what arrives. It ends with `GATE: 0 failure(s)`.
+
 ### Fuzzing
 
 `fuzz/` has [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets, a
