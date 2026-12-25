@@ -9,7 +9,7 @@
 //! which ends loops ([`Fail::Stop`]).
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufReader, Read};
 use std::rc::Rc;
 
@@ -39,11 +39,21 @@ const MAX_NESTING: usize = 1000;
 const MAX_LOOKUPS: usize = 32;
 
 /// The allowance for reading a file: far more than reading every object many
-/// times over. Each read is charged at least [`READ_MIN`] bytes (the size of a
-/// buffer), so a loop over a tiny section runs out too.
+/// times over. Each read is charged what it returns and [`READ_COST`] on top,
+/// so a loop over a tiny section runs out too. Files of a hundred thousand
+/// small objects, each looked up several times, take 11 to 18 times their
+/// size.
 const READ_FACTOR: i64 = 64;
-const READ_FLOOR: i64 = 512 << 20;
-const READ_MIN: i64 = 4 << 10;
+const READ_FLOOR: i64 = 256 << 20;
+const READ_COST: i64 = 256;
+
+/// Object streams kept decompressed: every object in one is looked up by
+/// itself. Of what is larger, or more than fits, each lookup reads the stream
+/// again.
+const MAX_KEPT_STREAM: usize = 4 << 20;
+const MAX_KEPT: usize = 32 << 20;
+/// What an object listed in one takes of that.
+const KEPT_ENTRY: usize = 32;
 
 /// A size no memory has: asking for it is an error of the file.
 const ABSURD: i64 = 1 << 42;
@@ -161,11 +171,26 @@ pub(super) struct Doc<'a> {
     data: &'a [u8],
     left: Cell<i64>,
     lookups: Cell<usize>,
+    kept: RefCell<Kept>,
     xref: Vec<Xref>,
     trailer: Obj,
     trailer_ptr: Ptr,
     /// The key of an encrypted file, and whether it is for AES.
     key: Option<(Vec<u8>, bool)>,
+}
+
+/// The object streams kept (see [`MAX_KEPT`]); None: read it each time.
+#[derive(Default)]
+struct Kept {
+    streams: HashMap<Ptr, Option<Rc<ObjStream>>>,
+    size: usize,
+}
+
+/// A decompressed object stream.
+struct ObjStream {
+    data: Rc<[u8]>,
+    /// Where each object is.
+    index: HashMap<u32, i64>,
 }
 
 /// Part of the file.
@@ -190,11 +215,15 @@ impl Read for Section<'_> {
 // ---- tokens and objects ----
 
 const BUF: usize = 4096;
+/// What is read first where an object is looked up: most are shorter.
+const FIRST: usize = 256;
 
 struct Buffer<'d> {
     r: Box<dyn Read + 'd>,
     buf: Vec<u8>,
     pos: usize,
+    /// The size of the next read.
+    step: usize,
     /// The offset of the end of `buf`.
     offset: i64,
     unread: Vec<Obj>,
@@ -241,8 +270,9 @@ impl<'d> Buffer<'d> {
     fn new(r: impl Read + 'd, offset: i64) -> Self {
         Buffer {
             r: Box::new(r),
-            buf: Vec::with_capacity(BUF),
+            buf: Vec::new(),
             pos: 0,
+            step: BUF,
             offset,
             unread: Vec::new(),
             allow_eof: false,
@@ -257,8 +287,11 @@ impl<'d> Buffer<'d> {
 
     /// Reads on; false at the end.
     fn reload(&mut self) -> Res<bool> {
-        let offset = usize::try_from(self.offset).map_err(|_| Fail::Bad("negative offset"))?;
-        self.buf.resize(BUF - offset % BUF, 0);
+        if self.offset < 0 {
+            return Err(Fail::Bad("negative offset"));
+        }
+        self.buf.resize(self.step, 0);
+        self.step = (2 * self.step).min(BUF);
         self.pos = 0;
         let res = self.r.read(&mut self.buf);
         self.buf.truncate(*res.as_ref().unwrap_or(&0));
@@ -609,6 +642,7 @@ impl<'a> Doc<'a> {
             data,
             left: Cell::new((READ_FACTOR * data.len() as i64).max(READ_FLOOR)),
             lookups: Cell::new(0),
+            kept: RefCell::default(),
             xref: Vec::new(),
             trailer: Obj::Null,
             trailer_ptr: Ptr::default(),
@@ -666,16 +700,23 @@ impl<'a> Doc<'a> {
     /// Reads from the file. Every lookup of an object reads the file again,
     /// so a loop over cyclic references shows up as reading without end.
     fn read_at(&self, out: &mut [u8], at: i64) -> io::Result<usize> {
-        let left = self.left.get();
-        if left <= 0 {
-            return Err(io::Error::other(Exhausted));
-        }
-        self.left.set(left - READ_MIN.max(out.len() as i64));
+        self.charge(0)?;
         let at = usize::try_from(at).map_err(|_| io::ErrorKind::InvalidInput)?;
         let rest = self.data.get(at..).unwrap_or(&[]);
         let n = rest.len().min(out.len());
         out[..n].copy_from_slice(&rest[..n]);
+        self.left.set(self.left.get() - n as i64);
         Ok(n)
+    }
+
+    /// Takes a read of `n` bytes from the allowance.
+    fn charge(&self, n: usize) -> io::Result<()> {
+        let left = self.left.get();
+        if left <= 0 {
+            return Err(io::Error::other(Exhausted));
+        }
+        self.left.set(left - READ_COST - n as i64);
+        Ok(())
     }
 
     fn section(&self, at: i64, len: i64) -> Section<'_> {
@@ -689,7 +730,16 @@ impl<'a> Doc<'a> {
     /// The tokens of the file from offset `at` on.
     fn buffer(&self, at: i64) -> Buffer<'_> {
         let end = self.data.len() as i64;
-        Buffer::new(self.section(at, end.saturating_sub(at)), at)
+        let mut b = Buffer::new(self.section(at, end.saturating_sub(at)), at);
+        b.step = FIRST;
+        b
+    }
+
+    /// The share of the allowance that was used.
+    #[cfg(test)]
+    pub fn used(&self) -> f64 {
+        let all = (READ_FACTOR * self.data.len() as i64).max(READ_FLOOR);
+        1.0 - self.left.get() as f64 / all as f64
     }
 
     pub fn trailer(&self) -> Value<'_> {
@@ -850,11 +900,74 @@ impl<'a> Doc<'a> {
             return Err(Fail::Loop);
         }
         self.lookups.set(self.lookups.get() + 1);
-        let res = self
-            .resolve(parent, &Obj::Ptr(holder))
-            .and_then(|s| find_in_stream(s, ptr.id));
+        let res = self.in_stream(parent, holder, ptr.id);
         self.lookups.set(self.lookups.get() - 1);
         value(ptr, res?)
+    }
+
+    /// The object `id` in the object stream `holder`.
+    fn in_stream(&self, parent: Ptr, holder: Ptr, id: u32) -> Res<Obj> {
+        let known = self.kept.borrow().streams.get(&holder).cloned();
+        let kept = match known {
+            Some(k) => k,
+            None => {
+                let s = self.resolve(parent, &Obj::Ptr(holder))?;
+                let k = self.keep(&s)?.map(Rc::new);
+                self.kept.borrow_mut().streams.insert(holder, k.clone());
+                k
+            }
+        };
+        if let Some((s, &at)) = kept.as_ref().and_then(|s| Some((s, s.index.get(&id)?))) {
+            let data = usize::try_from(at).ok().and_then(|at| s.data.get(at..));
+            let data = data.ok_or(Fail::Bad("unexpected end"))?;
+            self.charge(0)?;
+            let mut b = Buffer::new(data, at);
+            b.step = FIRST;
+            b.allow_eof = true;
+            let obj = b.object();
+            self.charge(usize::try_from(b.offset - at).unwrap_or(0))?;
+            return obj;
+        }
+        // (One that extends another, or that is broken or large.)
+        let s = self.resolve(parent, &Obj::Ptr(holder))?;
+        find_in_stream(s, id)
+    }
+
+    /// Decompresses an object stream if it is whole and there is room.
+    fn keep(&self, s: &Value<'_>) -> Res<Option<ObjStream>> {
+        if s.kind() != Kind::Stream || !s.key("Type")?.is_name("ObjStm") {
+            return Ok(None);
+        }
+        let (n, first) = (s.key("N")?.int(), s.key("First")?.int());
+        let room = MAX_KEPT.saturating_sub(self.kept.borrow().size);
+        let most = room.min(MAX_KEPT_STREAM);
+        let mut data = Vec::new();
+        let read = s.reader()?.take(most as u64 + 1).read_to_end(&mut data);
+        match read.map_err(Fail::from) {
+            Err(Fail::Bad(_)) => return Ok(None),
+            Err(e) => return Err(e),
+            Ok(_) if data.len() > most || first <= 0 => return Ok(None),
+            Ok(_) => {}
+        }
+        // (The table of contents is in front of the first object.)
+        let mut index = HashMap::new();
+        let mut b = Buffer::new(&data[..], 0);
+        for _ in 0..n {
+            let (Ok(id), Ok(at)) = (b.token(), b.token()) else {
+                return Ok(None);
+            };
+            if data.len() + KEPT_ENTRY * index.len() > most {
+                return Ok(None);
+            }
+            let (id, at) = (id.int().unwrap_or(0) as u32, at.int().unwrap_or(0));
+            index.entry(id).or_insert(first.wrapping_add(at));
+        }
+        drop(b);
+        self.kept.borrow_mut().size += data.len() + KEPT_ENTRY * index.len();
+        Ok(Some(ObjStream {
+            data: data.into(),
+            index,
+        }))
     }
 
     // ---- encryption (PDF 32000-1:2008, 7.6) ----

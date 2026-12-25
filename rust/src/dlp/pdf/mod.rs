@@ -6,6 +6,8 @@ mod cmap;
 mod font;
 mod image;
 mod object;
+#[cfg(test)]
+mod tests;
 mod text;
 
 pub(super) use image::MAX_IMAGES;
