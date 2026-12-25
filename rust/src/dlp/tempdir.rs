@@ -228,7 +228,14 @@ mod tests {
             assert_eq!(dir.exists(), there, "{dir:?}");
         }
         drop(lock);
-        assert_eq!(remove_stale_in(&tmp), 1);
+        // (A child that another test starts right now has the lock too, until
+        // it runs its program.)
+        let start = std::time::Instant::now();
+        while remove_stale_in(&tmp) == 0 {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!mine.exists());
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
