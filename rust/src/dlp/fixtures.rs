@@ -326,6 +326,7 @@ fn scanner(ocr: bool) -> (Scanner, Tools) {
     opts.ocr.enabled = ocr;
     // (Without optimizations, next to other tests, some take half a minute.)
     opts.parsers.timeout = std::time::Duration::from_secs(100);
+    opts.scan_timeout = std::time::Duration::from_secs(600);
     let mut tools = Tools::new(&opts);
     // Every picture is wanted for the list.
     tools.ocr.enabled = true;

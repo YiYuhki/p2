@@ -14,6 +14,7 @@ import http.client
 import io
 import json
 import os
+import random
 import re
 import resource
 import signal
@@ -39,9 +40,15 @@ def check(name, ok, detail=""):
 
 
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """One below those the system gives to connections, which could take it."""
+    while True:
+        port = random.randrange(20000, 32000)
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                pass
 
 
 class Sink(socketserver.StreamRequestHandler):
