@@ -189,7 +189,10 @@ impl Engine {
             PrepareError::Child(_) => OcrError::Timeout,
             PrepareError::Picture(_) => OcrError::Failed,
         })?;
-        let _slot = self.slots.take(deadline).ok_or(OcrError::Timeout)?;
+        let _slot = self
+            .slots
+            .take(&mem.sender(), deadline)
+            .ok_or(OcrError::Timeout)?;
         let psm = o.psm.to_string();
         let args = ["stdin", "stdout", "-l", &o.languages, "--psm", &psm].map(OsStr::new);
         let lim = ToolLimits::default();
@@ -355,7 +358,7 @@ fn convert<'a>(
                     rep.uninspectable.push(format!("{loc}: {}", im.reason));
                     continue;
                 }
-                let files = conv.heif(&im.data, &deadline.within(o.timeout), &time);
+                let files = conv.heif(&im.data, &mem.sender(), &deadline.within(o.timeout), &time);
                 let (files, more) = files.unwrap_or_default();
                 if more {
                     let why = format!("{loc}: 이미지 {}개만 변환하여 검사", files.len());
@@ -381,7 +384,7 @@ fn convert<'a>(
                     continue;
                 }
                 let own = deadline.within(2 * o.timeout);
-                let p = conv.pdf(&im.data, need_text, o.enabled, &own, &time);
+                let p = conv.pdf(&im.data, &mem.sender(), need_text, o.enabled, &own, &time);
                 if !p.text.trim().is_empty() {
                     scan(rep, loc, &p.text);
                 }

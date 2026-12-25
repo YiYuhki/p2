@@ -1022,7 +1022,7 @@ impl<'a, 's> Extractor<'a, 's> {
         let time = |t| tools.time("archive", t);
         let unpacked = tools
             .seven_zip
-            .unpack(name, data, &max, self.deadline, time)
+            .unpack(name, data, &max, &self.mem.sender(), self.deadline, time)
             .and_then(|u| Ok((u.files(&max)?, u)));
         let (files, dir) = match unpacked {
             Ok(u) => u,
@@ -1170,7 +1170,9 @@ impl<'a, 's> Extractor<'a, 's> {
             }
             Ok(())
         };
-        let res = tools.parsers.call(&req, data, most, deadline, &mut frame);
+        let res = tools
+            .parsers
+            .call(&mem.sender(), &req, data, most, deadline, &mut frame);
         tools.time("parser_pdf", start.elapsed());
         // (What a child that failed has read counts.)
         if !joined.is_empty() {
@@ -1210,7 +1212,9 @@ impl<'a, 's> Extractor<'a, 's> {
         };
         let start = std::time::Instant::now();
         let most = self.budget + (64 << 20);
-        let res = tools.parsers.call(&req, data, most, deadline, &mut frame);
+        let res = tools
+            .parsers
+            .call(&mem.sender(), &req, data, most, deadline, &mut frame);
         tools.time("parser_ole", start.elapsed());
         let Some(a) = self.answered(loc, res) else {
             return;

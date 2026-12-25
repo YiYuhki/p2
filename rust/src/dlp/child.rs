@@ -303,18 +303,19 @@ impl Pool {
         }
     }
 
-    /// Has a child read `data`. Every frame but the last goes to `frame`,
+    /// Has a child read `data`, of a message from `sender`. Every frame but the last goes to `frame`,
     /// which may stop the child; the time it takes does not count against
     /// the child. `most` bounds what the child may send.
     pub fn call(
         &self,
+        sender: &str,
         req: &Request,
         data: &[u8],
         most: u64,
         deadline: &Deadline,
         frame: Frames<'_>,
     ) -> Result<Answer, ChildError> {
-        let Some(_slot) = self.slots.take(deadline) else {
+        let Some(_slot) = self.slots.take(sender, deadline) else {
             return Err(ChildError::Deadline);
         };
         let mut answered = false;
@@ -522,7 +523,7 @@ pub(super) fn prepare(
         return Err(PrepareError::Child(ChildError::Deadline));
     };
     let mut out = Vec::new();
-    let res = pool.call(&req, b, 64 << 20, deadline, &mut |_, b| {
+    let res = pool.call(&mem.sender(), &req, b, 64 << 20, deadline, &mut |_, b| {
         out = b;
         Ok(())
     });

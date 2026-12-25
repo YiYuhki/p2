@@ -661,7 +661,7 @@ impl MessageProcessor for Service {
             t => (t + SCAN_GRACE).min(MAX_SCAN_WAIT),
         };
         let started = std::time::Instant::now();
-        let sender = env.mail_from.to_lowercase();
+        let sender = crate::gateway::sender_key(&env.mail_from);
         let scan = tokio::task::spawn_blocking(move || scanner.scan_message_of(&sender, &shared));
         let report = match tokio::time::timeout(wait, scan).await {
             Ok(r) => r.map_err(|_| ProcessError::TempFail)?,

@@ -8,6 +8,7 @@
 //! becomes the tool. (That needs no `prlimit` to be installed, and unlike
 //! limits set from outside there is no moment without them.)
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -370,51 +371,127 @@ pub(super) fn find_tool(command: &str, names: &[&str], fall_back: bool) -> Optio
     }
 }
 
-/// Slots for programs that run at the same time.
+/// Slots for programs that run at the same time, shared fairly between the
+/// senders of the messages they are for: a free one goes to the waiting sender
+/// that holds the fewest (and has waited longest since its last), and one sender never holds all (of three or more).
 #[derive(Debug)]
 pub(super) struct Slots {
-    free: std::sync::Mutex<usize>,
+    size: usize,
+    state: std::sync::Mutex<Holders>,
     freed: std::sync::Condvar,
+}
+
+#[derive(Debug, Default)]
+struct Holders {
+    used: usize,
+    /// Slots by sender.
+    held: HashMap<String, usize>,
+    /// Requests in order.
+    waiting: Vec<(u64, String)>,
+    requests: u64,
+    /// When the senders that hold or wait were last served.
+    served: HashMap<String, u64>,
+}
+
+impl Holders {
+    fn of(&self, sender: &str) -> usize {
+        self.held.get(sender).copied().unwrap_or(0)
+    }
+
+    /// The request that is served next.
+    fn next(&self, size: usize) -> Option<u64> {
+        // (Two are not kept apart: that would halve what one sender gets.)
+        let others = if size < 3 { 0 } else { size.div_ceil(4) };
+        let may = |held: usize| self.used < size && held < size - others;
+        let last = |s: &String| self.served.get(s).copied().unwrap_or(0);
+        let waiting = self
+            .waiting
+            .iter()
+            .map(|(id, s)| (self.of(s), last(s), *id));
+        waiting.filter(|w| may(w.0)).min().map(|w| w.2)
+    }
+
+    /// Forgets a sender that neither holds nor waits.
+    fn forget(&mut self, sender: &str) {
+        if self.of(sender) == 0 && !self.waiting.iter().any(|w| w.1 == sender) {
+            self.held.remove(sender);
+            self.served.remove(sender);
+        }
+    }
 }
 
 /// A slot, given back when it is dropped. Nothing may wait for another slot,
 /// or read what it unpacked, while it holds one: nested files would wait for
 /// themselves.
-pub(super) struct Slot<'a>(&'a Slots);
+pub(super) struct Slot<'a> {
+    slots: &'a Slots,
+    sender: String,
+}
 
 impl Slots {
     pub fn new(n: usize) -> Slots {
         Slots {
-            free: std::sync::Mutex::new(n.max(1)),
+            size: n.max(1),
+            state: Default::default(),
             freed: Default::default(),
         }
     }
 
-    /// Waits for a slot; None when the time is over.
-    pub fn take(&self, deadline: &Deadline) -> Option<Slot<'_>> {
-        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
-        while *free == 0 {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Holders> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits for a slot for a message of `sender`; None when the time is over.
+    pub fn take(&self, sender: &str, deadline: &Deadline) -> Option<Slot<'_>> {
+        let mut s = self.lock();
+        s.requests += 1;
+        let id = s.requests;
+        s.waiting.push((id, sender.to_string()));
+        loop {
+            let ok = s.next(self.size) == Some(id);
             let left = deadline.left().unwrap_or(Duration::from_secs(3600));
-            if left.is_zero() {
-                return None;
+            if ok || left.is_zero() {
+                s.waiting.retain(|w| w.0 != id);
+                if ok {
+                    s.used += 1;
+                    *s.held.entry(sender.to_string()).or_default() += 1;
+                    s.requests += 1;
+                    let now = s.requests;
+                    s.served.insert(sender.to_string(), now);
+                }
+                s.forget(sender);
+                // (It may be another's turn now.)
+                self.freed.notify_all();
+                return ok.then(|| Slot {
+                    slots: self,
+                    sender: sender.to_string(),
+                });
             }
-            let got = self.freed.wait_timeout(free, left);
-            free = got.unwrap_or_else(|e| e.into_inner()).0;
+            let woken = self.freed.wait_timeout(s, left);
+            s = woken.unwrap_or_else(|e| e.into_inner()).0;
         }
-        *free -= 1;
-        Some(Slot(self))
     }
 
     #[cfg(test)]
     pub fn free(&self) -> usize {
-        *self.free.lock().unwrap()
+        self.size - self.lock().used
+    }
+
+    #[cfg(test)]
+    pub fn waiting(&self) -> usize {
+        self.lock().waiting.len()
     }
 }
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        *self.0.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        self.0.freed.notify_one();
+        let mut s = self.slots.lock();
+        s.used -= 1;
+        if let Some(n) = s.held.get_mut(&self.sender) {
+            *n -= 1;
+        }
+        s.forget(&self.sender);
+        self.slots.freed.notify_all();
     }
 }
 
@@ -496,15 +573,60 @@ mod tests {
     #[test]
     fn slots_are_given_back() {
         let s = Slots::new(1);
-        let a = s.take(&Deadline::default()).unwrap();
-        assert!(s
-            .take(&Deadline::after(Duration::from_millis(20)))
-            .is_none());
+        let a = s.take("a", &Deadline::default()).unwrap();
+        let soon = Deadline::after(Duration::from_millis(20));
+        assert!(s.take("b", &soon).is_none());
         std::thread::scope(|t| {
-            t.spawn(|| assert!(s.take(&Deadline::after(Duration::from_secs(20))).is_some()));
+            t.spawn(|| {
+                let long = Deadline::after(Duration::from_secs(20));
+                assert!(s.take("a", &long).is_some());
+            });
             std::thread::sleep(Duration::from_millis(20));
             drop(a);
         });
         assert_eq!(s.free(), 1);
+        let left = s.lock();
+        assert!(left.held.is_empty() && left.waiting.is_empty() && left.served.is_empty());
+    }
+
+    /// Much work of one sender: another gets a slot at once if there are
+    /// several, and else the next one.
+    #[test]
+    fn senders_share_the_slots() {
+        for (size, most) in [(1, 1), (2, 2), (3, 2), (4, 3), (8, 6)] {
+            let s = Slots::new(size);
+            let long = || Deadline::after(Duration::from_secs(20));
+            let mut held: Vec<_> = (0..most)
+                .map(|_| s.take("a", &long()).expect("not granted"))
+                .collect();
+            std::thread::scope(|t| {
+                let (order, got) = std::sync::mpsc::channel();
+                let work = |who: &'static str| {
+                    let (order, s) = (order.clone(), &s);
+                    t.spawn(move || {
+                        let slot = s.take(who, &long()).expect("not granted");
+                        order.send(who).unwrap();
+                        std::thread::sleep(Duration::from_millis(5));
+                        drop(slot);
+                    });
+                };
+                let waiting = |n| {
+                    while s.lock().waiting.len() < n {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                };
+                (0..8).for_each(|_| work("a"));
+                waiting(8);
+                work("b");
+                if most == size {
+                    waiting(9);
+                    held.pop();
+                }
+                assert_eq!(got.recv().unwrap(), "b", "{size}");
+                held.clear();
+                assert_eq!(got.iter().take(8).count(), 8);
+            });
+            assert_eq!(s.free(), size);
+        }
     }
 }

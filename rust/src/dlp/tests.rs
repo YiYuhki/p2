@@ -138,23 +138,23 @@ fn children_are_replaced_and_bounded() {
     let small = gray(60, 30, 200);
     let mut ok = |_, _| Ok(());
     // More output than allowed.
-    let e = pool.call(&req, &gray(400, 300, 200), 10, &dl, &mut ok);
+    let e = pool.call("", &req, &gray(400, 300, 200), 10, &dl, &mut ok);
     assert_eq!(
         e.unwrap_err(),
         ChildError::Failed("분석 프로세스 출력 한도 초과")
     );
     // Nobody takes what it sends.
-    let e = pool.call(&req, &small, 1 << 20, &dl, &mut |_, _| {
+    let e = pool.call("", &req, &small, 1 << 20, &dl, &mut |_, _| {
         Err(ChildError::Stopped)
     });
     assert_eq!(e.unwrap_err(), ChildError::Stopped);
     assert!(pool.idle_pids().is_empty());
-    pool.call(&req, &small, 1 << 20, &dl, &mut ok).unwrap();
+    pool.call("", &req, &small, 1 << 20, &dl, &mut ok).unwrap();
     // Killed while it was idle.
     let pid = pool.idle_pids()[0];
     let pid = rustix::process::Pid::from_raw(pid as i32).unwrap();
     rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
-    pool.call(&req, &small, 1 << 20, &dl, &mut ok).unwrap();
+    pool.call("", &req, &small, 1 << 20, &dl, &mut ok).unwrap();
     // Idle ones go away, and none is left as a zombie.
     std::thread::sleep(Duration::from_secs(7));
     assert!(pool.idle_pids().is_empty());
@@ -228,7 +228,7 @@ fn waiting_ends_with_the_scan() {
     let s = Scanner::new(o).unwrap();
     let t = s.tools();
     let long = Deadline::default();
-    let _parser = t.parsers.slots().take(&long);
+    let _parser = t.parsers.slots().take("", &long);
     let rep = s.scan_message(&mail("a.pdf", &page("900101-1234567")));
     assert!(
         !rep.incomplete.is_empty() && rrn_at(&rep).is_empty(),
@@ -1293,4 +1293,33 @@ fn poppler_does_not_count_twice() {
         .map(|f| (f.detector.as_str(), f.count))
         .collect();
     assert_eq!(found, [("kr_rrn", 3)], "{rep:?}");
+}
+
+/// Whoever keeps the parsers busy leaves one for the other senders.
+#[test]
+fn heavy_files_do_not_hold_up_other_senders() {
+    let mut o = Options::default();
+    o.parsers.processes = 4;
+    let s = Scanner::new(o).unwrap();
+    let slots = s.tools().parsers.slots();
+    let long = Deadline::after(Duration::from_secs(60));
+    let done = std::sync::RwLock::new(());
+    let busy = done.write().unwrap();
+    std::thread::scope(|t| {
+        for _ in 0..8 {
+            t.spawn(|| {
+                let slot = slots.take("a@x.com", &long);
+                drop(done.read());
+                drop(slot);
+            });
+        }
+        while slots.free() != 1 || slots.waiting() != 5 {
+            assert!(!long.expired(), "{} free", slots.free());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let rep = s.scan_message_of("b@x.com", &mail("a.pdf", &page("900101-1234567")));
+        assert_eq!(rrn_at(&rep).len(), 1, "{rep:?}");
+        assert_eq!((slots.free(), slots.waiting()), (1, 5));
+        drop(busy);
+    });
 }

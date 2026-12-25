@@ -175,6 +175,13 @@ pub struct Lease {
 }
 
 impl Lease {
+    /// Whose mail is scanned.
+    pub fn sender(&self) -> String {
+        let s = self.budget.lock();
+        let scan = s.scans.get(&self.id);
+        scan.map_or_else(String::new, |s| s.sender.clone())
+    }
+
     /// Takes `n` bytes, waiting for them until `deadline`; None after that.
     /// They are given back when the [`Hold`] is dropped.
     pub fn hold(&self, n: u64, deadline: &Deadline) -> Option<Hold<'_>> {

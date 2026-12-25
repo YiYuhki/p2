@@ -502,7 +502,7 @@ type SenderSlots = Arc<Mutex<HashMap<String, (Arc<Semaphore>, usize)>>>;
 
 /// The mailbox an envelope sender stands for: a tag ("user+tag@") does not
 /// make another one.
-fn sender_key(from: &str) -> String {
+pub(crate) fn sender_key(from: &str) -> String {
     let from = from.to_lowercase();
     match (from.find('+'), from.rfind('@')) {
         (Some(plus), Some(at)) if plus > 0 && plus < at => {

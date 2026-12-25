@@ -82,12 +82,16 @@ impl Converter {
     pub fn heif(
         &self,
         data: &[u8],
+        sender: &str,
         deadline: &Deadline,
         time: &dyn Fn(&str, Duration),
     ) -> Result<(Vec<Vec<u8>>, bool), ToolError> {
         let program = self.heif.as_deref();
         let program = program.ok_or_else(not_installed)?;
-        let _slot = self.slots.take(deadline).ok_or(ToolError::Timeout)?;
+        let _slot = self
+            .slots
+            .take(sender, deadline)
+            .ok_or(ToolError::Timeout)?;
         let dir = WorkDir::new()?;
         let input = dir.write("in.heic", data)?;
         let out = dir.path().join("out.png");
@@ -109,13 +113,14 @@ impl Converter {
     pub fn pdf(
         &self,
         data: &[u8],
+        sender: &str,
         with_text: bool,
         with_pages: bool,
         deadline: &Deadline,
         time: &dyn Fn(&str, Duration),
     ) -> Pdf {
         let mut p = Pdf::default();
-        let slot = self.slots.take(deadline).ok_or(ToolError::Timeout);
+        let slot = self.slots.take(sender, deadline).ok_or(ToolError::Timeout);
         let input = slot.and_then(|slot| {
             let dir = WorkDir::new()?;
             Ok((slot, dir.write("in.pdf", data)?, dir))

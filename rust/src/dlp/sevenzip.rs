@@ -90,12 +90,13 @@ impl SevenZip {
         name: &str,
         data: &[u8],
         max: &Bounds,
+        sender: &str,
         deadline: &Deadline,
         time: impl FnOnce(Duration),
     ) -> Result<Unpacked, Refused> {
         let none = Refused::Problem("압축 형식 해제 도구(7-Zip) 없음 (검사 불가)");
         let program = self.program.as_deref().ok_or(none)?;
-        let _slot = self.slots.take(deadline).ok_or(Refused::Deadline)?;
+        let _slot = self.slots.take(sender, deadline).ok_or(Refused::Deadline)?;
         let dir = WorkDir::new().and_then(|d| Ok((d.write(&safe_name(name), data)?, d)));
         let (file, dir) = dir.map_err(|_| Refused::Problem("임시 파일 생성 실패"))?;
         let own = deadline.within(self.timeout);
