@@ -52,6 +52,12 @@
 | 첨부된 메일(.eml) | 재귀 검사. `message/rfc822`로 선언된 것뿐 아니라 `application/octet-stream`·`text/plain` 등으로 선언된 첨부나 압축파일 안의 항목도, 이름이 `.eml`이거나 내용이 메일 헤더(From·Subject·Received 등)로 시작하면 메일로 풀어 base64·quoted-printable 파트를 디코딩해 검사합니다(원문 텍스트 검사도 함께 수행). 첨부 메일 1단계가 중첩 1단계로 계산되고 디코딩한 크기는 해제 한도에 포함됩니다 |
 | **이미지** (png/jpg/gif/bmp/tiff/webp) | **OCR** (아래 참고) |
 | 동영상·음성·실행파일 | 검사 대상 아님. 메일에 직접 첨부된 것은 검사 불가로 보고하고, 압축파일 안에 든 것은 보고하지 않습니다 |
+| 그 밖의 형식 | 내용을 읽을 수 없으므로 **검사 불가**로 보고합니다. 압축파일이나 HWP 문서 안에 든 것도 같습니다(아래 참고) |
+
+압축파일 안의 파일이 읽지 못하는 형식이면 다음과 같이 합니다. 이름이 아니라 내용(첫 바이트)으로 판별합니다.
+- **항상 보고**: SQLite, Access(mdb·accdb), Outlook(pst·ost), OneNote, KeePass, 한글 3.0 이하, EGG·ALZ·ARJ·LZH·ACE 압축파일, 디스크 이미지(iso), Apple iWork 문서(numbers·pages·keynote, 문서마다 한 번).
+- **보고하지 않음**: 동영상·음성, 실행파일·라이브러리(exe·dll·so·class·deb·rpm 등), 글꼴, 도면·3D 모델(dwg·dwf·skp·stl·blend 등), OCR하지 않는 그림(EMF/WMF, ico, psd, 카메라 RAW), 인증서·공개키, 시스템이 남긴 파일(`.DS_Store`, `._*`), 16바이트 미만의 파일.
+- **그 밖의 알 수 없는 파일**: 보고합니다. 단, 같은 압축파일(또는 그것을 담은 압축파일)에 프로그램이나 소스 코드가 있으면 그 프로그램의 데이터일 것이므로 보고하지 않습니다. 앞의 5개는 이름을, 나머지는 개수를 적습니다.
 
 **선언된 charset**: 본문·텍스트 첨부·첨부 메일 안의 파트·제목(encoded-word)에 선언된 charset은 발신자가 고르는 값이고, 수신자의 프로그램(엑셀·메모장 등)은 이를 무시하고 바이트를 그대로 보여 주기도 합니다. 그래서 선언된 charset으로 디코딩한 텍스트와 함께, charset과 무관한 해석(BOM → 유효한 UTF-8 → EUC-KR(CP949) → 손실 UTF-8)이 다르면 그것도 **같은 위치에서** 검사합니다. 같은 값은 위치마다 한 번만 세므로 두 해석에 모두 있어도 대량 판정 개수가 늘지 않습니다. 또 내용을 가리는 charset은 믿지 않고 자동 판별합니다: 어떤 데이터든 U+FFFD 하나로 디코딩되는 WHATWG "replacement" 레이블(`iso-2022-kr`, `csiso2022kr`, `hz-gb-2312`, `iso-2022-cn`, `iso-2022-cn-ext`), BOM·NUL 없이 유효한 UTF-8(ASCII) 데이터에 선언된 `utf-16le`/`utf-16be`, 디코딩 결과의 10%를 넘는 문자가 U+FFFD인 경우입니다. 본문·파일에서는 UTF-8/UTF-16 BOM이 선언된 charset보다 우선하지만, 헤더 값(encoded-word·RFC 2231 파일명)은 메일 클라이언트처럼 **선언된 charset으로만** 디코딩합니다: `filename="=?windows-1252?B?//5ldmlsLmV4ZQ==?="`는 `ÿþevil.exe`이지 UTF-16이 아닙니다.
 

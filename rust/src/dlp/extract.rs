@@ -5,8 +5,8 @@
 //!
 //! Password-protected entries are reported as encrypted; anything that cannot
 //! be read (corrupt archive) as a problem, which the policy treats as
-//! uninspectable; files in an archive that hold no text (programs, media) are
-//! not reported. The limits are far above what real mail needs,
+//! uninspectable; programs, media and the like in an archive are not reported
+//! (see [`super::formats`]). The limits are far above what real mail needs,
 //! so hitting one is itself a sign of evasion: nesting depth, entry count,
 //! the message's inflate budget or the scan deadline make the part incomplete, which the policy escalates to its strictest action.
 
@@ -21,7 +21,7 @@ use super::scan::{decode_entities, CELL, TABLE as TABLE_MARK, TEXT_EXTS};
 
 use super::sevenzip::{self, Refused};
 use super::untar::{Tar, TarData};
-use super::{ole, pdf, picture, Tools};
+use super::{formats, ole, pdf, picture, Tools};
 
 /// Stands where a table or a worksheet starts or ends.
 const TABLE: &str = "\u{FDD0}";
@@ -252,6 +252,14 @@ pub(super) fn inspect<'a>(
     let budget = cx.lim.attachment_budget(size, *left);
     let mut x = Extractor::new(cx, budget, size, sink);
     x.file(loc, name, data, 0, true);
+    let unread = std::mem::take(&mut x.unread);
+    for loc in &unread.first {
+        x.problem(loc, NO_TEXT);
+    }
+    let more = unread.count - unread.first.len();
+    if more > 0 {
+        x.problem(loc, &format!("그 밖의 {NO_TEXT} {more}개"));
+    }
     if x.unlisted > 0 {
         let more = format!("{loc}: 그 밖의 검사 불가 항목 {}개", x.unlisted);
         x.out.problems.push(more);
@@ -283,6 +291,25 @@ struct Extractor<'a, 's> {
     over: bool,
     /// Problems past [`MAX_PROBLEMS`].
     unlisted: usize,
+    /// Files of the archive being read that are in no known format.
+    unread: Unread,
+}
+
+/// Files of an archive in no known format.
+#[derive(Default)]
+struct Unread {
+    /// The locations of the first ones.
+    first: Vec<String>,
+    count: usize,
+    /// The archive holds a program or its source, which these belong to.
+    software: bool,
+    /// It is a document of Apple's, which was reported.
+    iwork: bool,
+}
+
+impl Unread {
+    /// Files listed for one attachment; the others are counted.
+    const LISTED: usize = 5;
 }
 
 /// Bytes decompressed for the pictures of the PDFs of one attachment. Running
@@ -425,6 +452,39 @@ impl<'a, 's> Extractor<'a, 's> {
             decoded: 0,
             over: false,
             unlisted: 0,
+            unread: Unread::default(),
+        }
+    }
+
+    /// Reads an archive; what is unknown in it is reported unless it is that
+    /// of a program.
+    fn archive(&mut self, read: impl FnOnce(&mut Self)) {
+        let outer = std::mem::take(&mut self.unread);
+        read(self);
+        let inner = std::mem::replace(&mut self.unread, outer);
+        if !inner.software {
+            let room = Unread::LISTED - self.unread.first.len();
+            self.unread.first.extend(inner.first.into_iter().take(room));
+            self.unread.count += inner.count;
+        }
+    }
+
+    /// A file of `size` bytes, starting with `head`, that is in no format read
+    /// here.
+    fn unread(&mut self, loc: &str, name: &str, head: &[u8], size: u64) {
+        match formats::kind(name, head, size) {
+            formats::Kind::Data(what) => self.problem(loc, &format!("{what} (검사 불가)")),
+            formats::Kind::Program => self.unread.software = true,
+            formats::Kind::Other => {}
+            formats::Kind::Unknown if self.unread.iwork => {}
+            // (Too short to hold anything.)
+            formats::Kind::Unknown if size < MIN_ENCODED_FILE as u64 => {}
+            formats::Kind::Unknown => {
+                self.unread.count += 1;
+                if self.unread.first.len() < Unread::LISTED {
+                    self.unread.first.push(loc.to_string());
+                }
+            }
         }
     }
 
@@ -636,7 +696,7 @@ impl<'a, 's> Extractor<'a, 's> {
         } else if !euc_kr.errors {
             readings.push(read(korean, 0, Nuls::Kept));
         } else if !looks_like_text(name, &head) {
-            // Programs, media: no text to inspect.
+            self.unread(loc, name, &head, size);
             return Ok(true);
         } else {
             readings.push(read(plain, 0, Nuls::After));
@@ -710,6 +770,12 @@ impl<'a, 's> Extractor<'a, 's> {
             return self.office(loc, &mut za, depth);
         }
         let n = za.len();
+        self.unread.iwork = za
+            .file_names()
+            .any(|n| n.is_ok_and(|n| n.ends_with(".iwa")));
+        if self.unread.iwork {
+            self.problem(loc, "Apple iWork 문서 (Numbers·Pages·Keynote, 검사 불가)");
+        }
         for i in 0..n.min(self.lim.max_entries) {
             let (name, is_dir, encrypted) = match za.by_index_raw(i) {
                 Ok(f) => match f.name() {
@@ -749,6 +815,7 @@ impl<'a, 's> Extractor<'a, 's> {
 
     /// A file of an archive; false when nothing more can be read.
     fn member(&mut self, src: &mut dyn Source, loc: &str, name: &str, depth: usize) -> bool {
+        self.unread.software |= formats::is_source(name);
         let read = match self.stream(src, loc, name) {
             Ok(true) => return true,
             Ok(false) => self.read(src),
@@ -756,7 +823,9 @@ impl<'a, 's> Extractor<'a, 's> {
         };
         match read {
             Ok(b) => {
-                self.file(loc, name, &b, depth + 1, true);
+                if !self.file(loc, name, &b, depth + 1, true) {
+                    self.unread(loc, name, &b, b.len() as u64);
+                }
             }
             Err(e) => {
                 self.read_failed(loc, e);
@@ -844,7 +913,9 @@ impl<'a, 's> Extractor<'a, 's> {
             if self.too_deep(&sub, depth + 1) {
                 return;
             }
-            self.file(&sub, &name, &b.data, depth + 1, true);
+            if !self.file(&sub, &name, &b.data, depth + 1, true) && b.well_formed {
+                self.unread(&sub, &name, &b.data, n);
+            }
         }
         if more.is_some() {
             let why =
@@ -857,7 +928,7 @@ impl<'a, 's> Extractor<'a, 's> {
     /// with text after its header is both.
     fn binary(&mut self, loc: &str, name: &str, data: &[u8], depth: usize) -> bool {
         if is_zip(data) {
-            self.zip(loc, data, depth);
+            self.archive(|x| x.zip(loc, data, depth));
         } else if data.starts_with(ole::MAGIC) {
             self.ole(loc, data, depth);
         } else if data.starts_with(b"%PDF") {
@@ -869,9 +940,9 @@ impl<'a, 's> Extractor<'a, 's> {
             let mut open = || Ok(Box::new(Bunzip::new(data)) as Box<dyn Read>);
             self.compressed(loc, inner, &mut Stream(&mut open), depth);
         } else if is_tar(data) {
-            self.tar(loc, data, depth);
+            self.archive(|x| x.tar(loc, data, depth));
         } else if sevenzip::is_archive(data) {
-            self.seven_zip(loc, name, data, depth);
+            self.archive(|x| x.seven_zip(loc, name, data, depth));
         } else if picture::is_picture(data) {
             self.image(loc, data, ImageKind::Raster, "");
             return !looks_like_text(name, data);
@@ -944,7 +1015,7 @@ impl<'a, 's> Extractor<'a, 's> {
             return;
         }
         match self.read(src) {
-            Ok(b) => self.tar(&sub, &b, depth + 1),
+            Ok(b) => self.archive(|x| x.tar(&sub, &b, depth + 1)),
             Err(e) => self.read_failed(&sub, e),
         }
     }
@@ -972,6 +1043,7 @@ impl<'a, 's> Extractor<'a, 's> {
                 return self.limit(loc, "압축파일 내 파일 수 한도 초과 (일부 미검사)");
             }
             let sub = format!("{loc} > {}", label(&f.name));
+            self.unread.software |= formats::is_source(&f.name);
             let name = f.name.trim_end_matches('/').rsplit('/').next();
             let name = name.unwrap_or("").to_string();
             match f.data {
@@ -982,7 +1054,9 @@ impl<'a, 's> Extractor<'a, 's> {
                     if let Err(e) = taken {
                         return self.read_failed(&sub, e);
                     }
-                    self.file(&sub, &name, b, depth + 1, true);
+                    if !self.file(&sub, &name, b, depth + 1, true) {
+                        self.unread(&sub, &name, b, n);
+                    }
                 }
                 TarData::Read(r) => {
                     let mut once = Some(Box::new(r) as Box<dyn Read>);
@@ -990,7 +1064,9 @@ impl<'a, 's> Extractor<'a, 's> {
                     let mut open = || once.take().ok_or_else(gone);
                     match self.read(&mut Stream(&mut open)) {
                         Ok(b) => {
-                            self.file(&sub, &name, &b, depth + 1, true);
+                            if !self.file(&sub, &name, &b, depth + 1, true) {
+                                self.unread(&sub, &name, &b, b.len() as u64);
+                            }
                         }
                         Err(e) => {
                             self.read_failed(&sub, e);
@@ -1338,8 +1414,7 @@ impl<'a, 's> Extractor<'a, 's> {
         Ok(b.data.into())
     }
 
-    /// A picture or object of an HWP document. What is in no known format is
-    /// skipped (it may be a drawing).
+    /// A picture or object of an HWP document.
     fn hwp_binary(&mut self, loc: &str, name: &str, b: &[u8], depth: usize) {
         if picture::is_picture(b) {
             self.image(loc, b, ImageKind::Raster, "");
@@ -1354,6 +1429,8 @@ impl<'a, 's> Extractor<'a, 's> {
                 &crate::mimeproc::decode_text_all(b, None).into_string(),
                 false,
             );
+        } else {
+            self.unread(loc, name, b, b.len() as u64);
         }
     }
 
@@ -1681,7 +1758,7 @@ fn without_ext(name: &str) -> &str {
 }
 
 /// The lower-case extension of a file name, or "".
-fn ext_of(name: &str) -> String {
+pub(super) fn ext_of(name: &str) -> String {
     let name = name.to_ascii_lowercase();
     name.rsplit_once('.')
         .map(|(_, e)| e.to_string())
@@ -1705,7 +1782,7 @@ pub(crate) const DEADLINE_MSG: &str = "검사 시간 한도 초과 (나머지 �
 /// The data is a raster/vector picture (by magic bytes and a plausible
 /// header): PNG, JPEG, GIF, BMP, TIFF, WebP, EMF, WMF, JPEG XR / HD Photo
 /// (.wdp/.jxr), StarView metafile (ODF ObjectReplacements) or ICO.
-fn is_image(d: &[u8]) -> bool {
+pub(super) fn is_image(d: &[u8]) -> bool {
     d.starts_with(b"II\xbc\x01")
         || d.starts_with(b"II\xbc\x00")
         || d.starts_with(b"VCLMTF")
@@ -1779,7 +1856,7 @@ fn is_mpeg_frame(d: &[u8]) -> bool {
 /// The data is audio or video (by magic bytes and a plausible header):
 /// MP4/MOV/M4A (ISO base media), WAV/AVI (RIFF), MP3, ASF (WMV/WMA), Ogg,
 /// FLAC, MIDI, Matroska / WebM, MPEG program stream.
-fn is_media(d: &[u8]) -> bool {
+pub(super) fn is_media(d: &[u8]) -> bool {
     let at = |i: usize, m: &[u8]| d.len() >= i + m.len() && &d[i..i + m.len()] == m;
     // ISO base media: a first box of a sane size (text would give a huge
     // ASCII "size").
@@ -3012,6 +3089,53 @@ pub(crate) mod tests {
         let docx = build_zip(&[("[Content_Types].xml", CT), ("word/embeddings/x.zip", &z)]);
         let x = extract("a.docx", &docx, &Limits::default());
         assert!(x.problems.iter().any(|p| p.contains("중첩 한도")), "{x:?}");
+    }
+
+    /// Files that are not read are reported, but not what belongs to a
+    /// program, nor media.
+    #[test]
+    fn unknown_files_in_archives_are_reported() {
+        let problems =
+            |files: &[(&str, &[u8])]| extract("a", &build_zip(files), &Limits::default()).problems;
+        let data = [&[0u8, 1, 0xff, 0xfe, 0x81][..], &[0xff; 40]].concat();
+        let exe = [b"MZ\x90\0", &data[..]].concat();
+        let db = [b"SQLite format 3\0", &data[..]].concat();
+        let photo = b"\0\0\0\x18ftypcrx \0\0\0\x01\xff\xff\xff\xff\0\0\0\0";
+        assert_eq!(
+            problems(&[("명단.xyz", &data), ("a.txt", b"a"), ("a.CR3", photo)]),
+            ["a > 명단.xyz: 텍스트로 해석할 수 없는 파일"]
+        );
+        // Next to a program, only what holds data for sure.
+        let app: [(&str, &[u8]); 3] = [("a.dat", &data), ("a.exe", &exe), ("b", &db)];
+        let want = "b: SQLite 데이터베이스 (검사 불가)";
+        assert_eq!(problems(&app), [format!("a > {want}")]);
+        assert!(problems(&[("a.dat", &data), ("src/a.c", b"int a;")]).is_empty());
+        // That is so for the inner one of two archives, and for what is in the
+        // archive of a program.
+        let (app, other) = (build_zip(&app), build_zip(&[("명단.xyz", &data)]));
+        let both: [(&str, &[u8]); 2] = [("app.zip", &app), ("o.zip", &other)];
+        assert_eq!(
+            problems(&both),
+            [
+                format!("a > app.zip > {want}"),
+                "a > o.zip > 명단.xyz: 텍스트로 해석할 수 없는 파일".into()
+            ]
+        );
+        assert!(problems(&[("o.zip", &other), ("a.c", b"int a;")]).is_empty());
+        // Many are counted; a long one is not read whole.
+        let names: Vec<String> = (0..9).map(|i| format!("{i}.xyz")).collect();
+        let long = data.repeat(STREAM_MIN as usize / 40);
+        let mut many: Vec<(&str, &[u8])> = names.iter().map(|n| (&n[..], &data[..])).collect();
+        many[4].1 = &long;
+        let got = problems(&many);
+        assert_eq!(got.len(), 6, "{got:?}");
+        assert_eq!(got[4], "a > 4.xyz: 텍스트로 해석할 수 없는 파일");
+        assert_eq!(got[5], "a: 그 밖의 텍스트로 해석할 수 없는 파일 4개");
+        // A spreadsheet of Numbers is one thing.
+        assert_eq!(
+            problems(&[("Index/Document.iwa", &data), ("Metadata/a.plist", &data)]),
+            ["a: Apple iWork 문서 (Numbers·Pages·Keynote, 검사 불가)"]
+        );
     }
 
     fn mail_with(name: &str, ct: &str, data: &[u8]) -> Vec<u8> {

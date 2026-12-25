@@ -17,6 +17,7 @@ pub mod detectors;
 pub mod extract;
 #[cfg(test)]
 mod fixtures;
+mod formats;
 #[cfg(test)]
 mod fuzz;
 mod inflate;
