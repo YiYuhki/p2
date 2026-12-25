@@ -1005,6 +1005,7 @@ pub(super) fn read(doc: &Doc<'_>, m: &mut Meter, out: &mut dyn Output) -> Res<()
         nodes: 0,
         notes: HashSet::new(),
         fields: HashSet::new(),
+        files: HashSet::new(),
         dr: Value::null(),
         unread: false,
         broken: false,
@@ -1016,7 +1017,7 @@ pub(super) fn read(doc: &Doc<'_>, m: &mut Meter, out: &mut dyn Output) -> Res<()
         w.m.problem("PDF 페이지 트리 순환 참조 (반복 부분 무시)");
     }
     if res.is_ok() && w.unread {
-        w.m.problem("PDF 주석·양식 필드 해석 실패 (일부 미검사)");
+        w.m.problem("PDF 주석·양식 필드·첨부 파일 해석 실패 (일부 미검사)");
     }
     w.w.close();
     if w.broken {
@@ -1042,9 +1043,11 @@ struct Walk<'d, 'o> {
     /// Annotations and lists of them, and form fields already read.
     notes: HashSet<Ptr>,
     fields: HashSet<Ptr>,
+    /// Attached files handed over.
+    files: HashSet<Ptr>,
     /// The resources of the form for fields without their own.
     dr: Value<'d>,
-    /// Text of a comment or a field could not be read.
+    /// A comment, a field or an attached file could not be read.
     unread: bool,
     /// Nor a page, or what an annotation looks like: poppler gets the file.
     broken: bool,
@@ -1064,15 +1067,17 @@ impl<'d> Walk<'d, '_> {
 
     fn document(&mut self, doc: &'d Doc<'d>) -> Res<()> {
         let catalog = doc.trailer().key("Root")?;
-        let root = catalog.key("Pages")?;
-        if root.kind() != Kind::Dict {
-            return Err(Fail::Bad("no pages"));
-        }
+        let root = self.or_broken(catalog.key("Pages"))?;
         let form = catalog.key("AcroForm").or_else(|e| self.failed(e))?;
         self.dr = form.key("DR").or_else(|e| self.failed(e))?;
         let mut visited = HashSet::from([root.ptr]);
-        self.pages(&root, 0, &mut visited)?;
-        self.form_fields(&form)
+        if root.kind() == Kind::Dict {
+            self.pages(&root, 0, &mut visited)?;
+        } else {
+            self.broken = true;
+        }
+        self.form_fields(&form)?;
+        self.embedded_files(&catalog)
     }
 
     /// Goes on without a part of a page: poppler gets the file.
@@ -1133,6 +1138,9 @@ impl<'d> Walk<'d, '_> {
                 self.value(&a, key, "")?;
             }
             self.rich(&a, "RC")?;
+            // (An attached file, shown as an icon.)
+            let file = self.part(&a, "FS")?;
+            self.embedded_file(&file)?;
             // What a field does not say its parents do.
             self.fields.extend(list.reference(i));
             let mut field = a;
@@ -1168,6 +1176,60 @@ impl<'d> Walk<'d, '_> {
         match res {
             Err(Fail::Bad(_)) => self.broken = true,
             res => return res,
+        }
+        Ok(())
+    }
+
+    /// Hands over the files attached to a document.
+    fn embedded_files(&mut self, catalog: &Value<'d>) -> Res<()> {
+        let names = self.part(catalog, "Names")?;
+        let mut left = vec![(self.part(&names, "EmbeddedFiles")?, 0)];
+        let mut seen = HashSet::new();
+        while let Some((node, depth)) = left.pop() {
+            if depth > MAX_TREE_DEPTH || seen.len() > MAX_FIELDS {
+                self.limit("PDF 첨부 파일 수·중첩 한도 초과 (일부 미검사)");
+                return Ok(());
+            }
+            // Pairs of a name and a file.
+            let list = self.part(&node, "Names")?;
+            for i in (1..list.len()).step_by(2) {
+                let file = self.element(&list, i)?;
+                self.embedded_file(&file)?;
+            }
+            let kids = self.part(&node, "Kids")?;
+            for i in 0..kids.len() {
+                if kids.reference(i).is_some_and(|p| seen.insert(p)) {
+                    left.push((self.element(&kids, i)?, depth + 1));
+                }
+            }
+        }
+        // (Mostly the same ones.)
+        let list = self.part(catalog, "AF")?;
+        for i in 0..list.len() {
+            let file = self.element(&list, i)?;
+            self.embedded_file(&file)?;
+        }
+        Ok(())
+    }
+
+    /// Hands over an attached file, once.
+    fn embedded_file(&mut self, spec: &Value<'d>) -> Res<()> {
+        if spec.kind() != Kind::Dict {
+            return Ok(());
+        }
+        let data = self.part(spec, "EF")?;
+        let mut name = String::new();
+        for key in ["UF", "F", "Desc"] {
+            if name.is_empty() {
+                name = text_string(&self.part(spec, key)?.string());
+            }
+        }
+        for key in ["UF", "F", "DOS", "Mac", "Unix"] {
+            let file = self.part(&data, key)?;
+            if file.kind() == Kind::Stream && self.files.insert(file.ptr) {
+                let b = self.stream_text(&file)?;
+                self.w.out.file(&name, &b);
+            }
         }
         Ok(())
     }

@@ -96,6 +96,8 @@ pub(super) trait Output {
     fn text(&mut self, joined: bool, text: &str);
     /// A picture (a file), and its number.
     fn image(&mut self, number: usize, data: &[u8]);
+    /// A file attached to the document.
+    fn file(&mut self, name: &str, data: &[u8]);
     /// The file is to be rendered by poppler: why, and whether it is to read
     /// the text as well.
     fn render(&mut self, why: &str, need_text: bool);

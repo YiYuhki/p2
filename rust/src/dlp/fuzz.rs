@@ -38,6 +38,22 @@ const WORDS: &[&[u8]] = &[
     b"/XRefStm",
     b"/ObjStm",
     b"/Extends",
+    b"/Annots 6 0 R",
+    b"/AcroForm",
+    b"/AP << /N 7 0 R >>",
+    b"/V 8 0 R",
+    b"/V (a)",
+    b"/RV",
+    b"/Opt [6 0 R",
+    b"/EmbeddedFiles",
+    b"/Names",
+    b"/EF",
+    b"/AESV3",
+    b"BI /W 90 /H 90 ID ",
+    b" EI ",
+    b"6 0 R",
+    b"8 0 R",
+    b"%PDF-1.7\n",
     b"/Length",
     b"/Filter",
     b"/FlateDecode",
@@ -204,6 +220,9 @@ impl pdf::Output for Out {
     fn image(&mut self, _: usize, data: &[u8]) {
         self.1 += data.len();
     }
+    fn file(&mut self, _: &str, data: &[u8]) {
+        self.0 += data.len();
+    }
     fn render(&mut self, _: &str, _: bool) {}
 }
 
@@ -300,6 +319,25 @@ fn pdf_contents() {
         read_pdf(&pdf_page(b, HELVETICA, b"BT (x) Tj ET /X Do"));
         read_pdf(&pdf_page(b"BT /F1 9 Tf ET /X Do", HELVETICA, b));
     });
+}
+
+/// Form fields, comments, attached files, and what may surround a file.
+#[test]
+fn pdf_notes() {
+    let mut seeds = pdf::tests::notes();
+    let mut more: Vec<_> = seeds
+        .iter()
+        .map(|b| [b"\xef\xbb\xbf\n", &b[..]].concat())
+        .collect();
+    // (Without its tables: the objects are looked for.)
+    more.extend(seeds.iter().map(|b| b[..b.len() - 40].to_vec()));
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/dlp/encrypted");
+    for e in std::fs::read_dir(dir).unwrap() {
+        more.push(std::fs::read(e.unwrap().path()).unwrap());
+    }
+    more.sort();
+    seeds.extend(more);
+    fuzz("pdf notes", seeds, read_pdf);
 }
 
 #[test]

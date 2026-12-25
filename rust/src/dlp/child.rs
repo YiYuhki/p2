@@ -151,6 +151,8 @@ pub(super) mod frame {
     pub const JOINED: u8 = b'J';
     /// A picture: its number (4 bytes), and the file.
     pub const IMAGE: u8 = b'I';
+    /// A file attached to a PDF: its name, NUL, data.
+    pub const FILE: u8 = b'F';
     /// The PDF is to be rendered: 1 if its text is needed as well, and why.
     pub const RENDER: u8 = b'P';
     /// A stream of a compound file (its key, NUL, data), or a prepared
@@ -617,6 +619,11 @@ impl<W: Write> pdf::Output for Sender<W> {
 
     fn image(&mut self, number: usize, data: &[u8]) {
         self.send(frame::IMAGE, &[&(number as u32).to_be_bytes(), data]);
+    }
+
+    fn file(&mut self, name: &str, data: &[u8]) {
+        let name = name.replace('\0', "");
+        self.send(frame::FILE, &[name.as_bytes(), b"\0", data]);
     }
 
     fn render(&mut self, why: &str, need_text: bool) {

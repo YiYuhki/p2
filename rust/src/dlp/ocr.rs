@@ -212,6 +212,13 @@ fn is_icon(o: &OcrOptions, w: usize, h: usize) -> bool {
     w.saturating_mul(h) < o.min_pixels || w < 40 || h < 16
 }
 
+impl Tools {
+    /// The picture is too small to hold text.
+    pub(super) fn is_icon(&self, image: &[u8]) -> bool {
+        picture::size(image).is_some_and(|(w, h)| is_icon(&self.ocr, w, h))
+    }
+}
+
 /// Reads the text of the distinct pictures of a message that are large enough
 /// to hold some, within the limits, and hands it to `scan` with its location.
 /// What is skipped because of a limit or an error is reported.
@@ -352,7 +359,9 @@ fn convert<'a>(
             },
             ImageKind::Heif => {
                 if !o.enabled {
-                    continue; // photos only matter for text recognition
+                    let why = format!("{loc}: 이미지 (OCR 비활성화로 검사 불가)");
+                    rep.uninspectable.push(why);
+                    continue;
                 }
                 if conv.heif.is_none() {
                     rep.uninspectable.push(format!("{loc}: {}", im.reason));

@@ -15,6 +15,7 @@ struct Out {
     text: String,
     joined: String,
     images: Vec<Vec<u8>>,
+    files: Vec<(String, Vec<u8>)>,
     render: Vec<(String, bool)>,
     problems: Vec<String>,
     limits: Vec<String>,
@@ -26,6 +27,9 @@ impl Output for Out {
     }
     fn image(&mut self, _: usize, data: &[u8]) {
         self.images.push(data.to_vec());
+    }
+    fn file(&mut self, name: &str, data: &[u8]) {
+        self.files.push((name.into(), data.to_vec()));
     }
     fn render(&mut self, why: &str, need_text: bool) {
         self.render.push((why.into(), need_text));
@@ -590,7 +594,10 @@ fn damaged_annotations() {
         "{:?}",
         out.text
     );
-    assert_eq!(out.problems, ["PDF 주석·양식 필드 해석 실패 (일부 미검사)"]);
+    assert_eq!(
+        out.problems,
+        ["PDF 주석·양식 필드·첨부 파일 해석 실패 (일부 미검사)"]
+    );
     // What is drawn poppler can read.
     let b = noted(
         "/Annots [6 0 R]",
@@ -688,4 +695,79 @@ fn damaged_files_are_searched() {
     assert!(read_all(&cut(&sample("password"), b"startxref"))
         .text
         .is_empty());
+}
+
+// ---- attached files ----
+
+/// A document with an attached file, listed in the name tree.
+pub(in crate::dlp) fn with_file(name: &str, data: &[u8]) -> Vec<u8> {
+    let spec = format!("<< /Type /Filespec /UF ({name}) /EF << /F 8 0 R /UF 8 0 R >> >>");
+    let names = b"<< /Names [(1) 7 0 R] >>".to_vec();
+    let root = "/Names << /EmbeddedFiles << /Kids [6 0 R] >> >>";
+    noted("", root, &[names, spec.into(), stream("", data)])
+}
+
+#[test]
+fn attached_files() {
+    let spec = |rest: &str| format!("<< /F (a.txt) {rest} /EF << /F 7 0 R >> >>").into_bytes();
+    let data = || stream("", b"data");
+    let note = "/Annots [<< /Subtype /FileAttachment /FS 6 0 R >>]";
+    // A tree in a circle, and the same file again.
+    let tree = b"<< /Kids [8 0 R 8 0 R] /Names [(x) 6 0 R (y) 6 0 R] >>";
+    let all = "/AF [6 0 R] /Names << /EmbeddedFiles 8 0 R >>";
+    for (what, b) in [
+        ("in the name tree", with_file("a.txt", b"data")),
+        ("of a comment", noted(note, "", &[spec(""), data()])),
+        (
+            "associated",
+            noted("", "/AF [6 0 R]", &[spec("/Desc (x)"), data()]),
+        ),
+        (
+            "several times",
+            noted(note, all, &[spec(""), data(), tree.to_vec()]),
+        ),
+    ] {
+        let out = read_all(&b);
+        let want = [("a.txt".to_string(), b"data".to_vec())];
+        assert_eq!(out.files, want, "{what}");
+        let said = [out.problems, out.limits].concat();
+        assert!(said.is_empty() && out.render.is_empty(), "{what}: {said:?}");
+    }
+    let bad = [spec(""), stream("/Filter /LZWDecode", b"xx")];
+    assert_eq!(read_all(&noted("", "/AF [6 0 R]", &bad)).problems.len(), 1);
+}
+
+#[test]
+fn pictures_are_found_however_they_are_written() {
+    let head = "/Subtype /Image /Width 200 /Height 100 /BitsPerComponent 8";
+    let of = |head: &str| noted("", "", &[stream(head, &[0x55; 200 * 100])]);
+    let instead = |a: &str, b: &str| String::from_utf8(of(head)).unwrap().replace(a, b).into();
+    let long = format!("{head} /Metadata [{}]", "0 ".repeat(5000));
+    let escaped = head.replace("/Im", "/#49m").replace("/Wi", "/#57i");
+    for (what, b) in [
+        ("plain", of(head)),
+        ("a long dictionary", of(&long)),
+        ("escaped names", of(&escaped)),
+        ("a line break", instead("6 0 obj", "6 0\nobj")),
+        ("no end mark", instead("endstream", "endstrxxx")),
+    ] {
+        assert_eq!(read_all(&b).images.len(), 1, "{what}");
+    }
+}
+
+/// Files with all of the above, for the tests with damaged ones.
+pub(in crate::dlp) fn notes() -> Vec<Vec<u8>> {
+    let form = "/AcroForm << /Fields [6 0 R 8 0 R] /DR << >> /XFA [(datasets) 10 0 R] >> /AF [9 0 R] /Names << /EmbeddedFiles 9 0 R >>";
+    let objects = [
+        format!("<< /Subtype /Widget /FT /Tx /T (a) /V ({NUMBER}) /AP << /N 7 0 R >> /Parent 8 0 R /RV (<p>a</p>) >>").into(),
+        look(NUMBER),
+        b"<< /T (b) /V [(x) (y)] /Opt [[(a) (b)] (c)] /Kids [6 0 R 8 0 R] /Parent 6 0 R >>".to_vec(),
+        b"<< /Kids [9 0 R] /Names [(a) 9 0 R] /UF (a.txt) /EF << /F 10 0 R >> /FS 9 0 R /Contents <feff0041> >>".to_vec(),
+        stream("", b"<xfa:datasets><a>1</a></xfa:datasets>"),
+        stream("/Subtype /Image /Width 90 /Height 90 /BitsPerComponent 8", &[9; 8100]),
+    ];
+    let whole = noted("/Annots [6 0 R 8 0 R 9 0 R]", form, &objects);
+    let kids =
+        String::from_utf8_lossy(&whole).replace("/Kids [3 0 R]", "/Kids [3 0 R 2 0 R 3 0 R]");
+    vec![whole, kids.into(), with_file("a.pdf", b"%PDF-1.4")]
 }

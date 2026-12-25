@@ -12,7 +12,7 @@ use super::fixtures::mail;
 use super::fuzz::pdf_page;
 use super::memory::MemBudget;
 use super::process::find_program;
-use super::{picture, OcrOptions, Options, ParserLimits, Report, Scanner};
+use super::{pdf, picture, OcrOptions, Options, ParserLimits, Report, Scanner};
 
 fn file(name: &str) -> Vec<u8> {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/dlp/files/");
@@ -552,6 +552,9 @@ fn recognized_text_is_scanned_once_for_each_picture() {
 #[test]
 fn photos_are_converted() {
     let heic = file("rrn.heic");
+    let rep = scan(Options::default(), "a.heic", &heic);
+    let off = ["첨부 a.heic: 이미지 (OCR 비활성화로 검사 불가)"];
+    assert_eq!(rep.uninspectable, off);
     let rep = scan(with_ocr("true".into()), "a.heic", &heic);
     assert_eq!(
         rep.uninspectable,
@@ -1179,7 +1182,9 @@ fn all_pages_are_read_by_poppler() {
     assert_eq!(rrn_at(&rep), ["첨부 a.pdf"], "{rep:?}");
     assert!(rep.uninspectable.is_empty(), "{rep:?}");
     // With text recognition, that of the last pages is still to be said.
-    let rep = scan(with_ocr("true".into()), "a.pdf", &b);
+    let mut o = with_ocr("true".into());
+    o.ocr.timeout = Duration::from_secs(60);
+    let rep = scan(o, "a.pdf", &b);
     assert_eq!(rrn_at(&rep), ["첨부 a.pdf"], "{rep:?}");
     assert_eq!(
         rep.uninspectable,
@@ -1322,4 +1327,39 @@ fn heavy_files_do_not_hold_up_other_senders() {
         assert_eq!((slots.free(), slots.waiting()), (1, 5));
         drop(busy);
     });
+}
+
+#[test]
+fn files_attached_to_pdfs_are_read() {
+    let with_file = pdf::tests::with_file;
+    let hidden = with_file("list.txt", b"900101-1234568");
+    let rep = scan(Options::default(), "a.pdf", &hidden);
+    assert_eq!(rrn_at(&rep), ["첨부 a.pdf > list.txt"], "{rep:?}");
+    // (They are unpacked like others.)
+    let twice = with_file("inner.pdf", &hidden);
+    let rep = scan(Options::default(), "a.pdf", &twice);
+    let want = ["첨부 a.pdf > inner.pdf > list.txt"];
+    assert_eq!(rrn_at(&rep), want, "{rep:?}");
+    let noise: Vec<u8> = (0..4096u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let unknown = with_file("a.bin", &noise);
+    let rep = scan(Options::default(), "a.pdf", &unknown);
+    let want = ["첨부 a.pdf > a.bin: 검사할 수 없는 내장 개체"];
+    assert_eq!(rep.uninspectable, want);
+}
+
+/// Pictures left out for their number are reported, but not icons.
+#[test]
+fn too_many_pictures_are_reported() {
+    let many = |w, h| {
+        let png = gray(w, h, 200);
+        let names: Vec<_> = (0..201).map(|i| format!("{i}.png")).collect();
+        let files: Vec<_> = names.iter().map(|n| (n.as_str(), &png[..])).collect();
+        let mut o = with_ocr("true".into());
+        o.ocr.max_images = 1000;
+        scan(o, "a.zip", &build_zip(&files)).uninspectable
+    };
+    assert_eq!(many(300, 200), ["이미지 200개만 검사 (메일당 한도)"]);
+    assert!(many(20, 10).is_empty());
 }

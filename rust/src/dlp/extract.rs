@@ -861,7 +861,7 @@ impl<'a, 's> Extractor<'a, 's> {
         } else if data.starts_with(ole::MAGIC) {
             self.ole(loc, data, depth);
         } else if let Some(at) = pdf::start(data) {
-            self.pdf(loc, data);
+            self.pdf(loc, data, depth);
             // With something in front of it, it may be a text or a message as
             // well.
             return at == 0
@@ -891,6 +891,9 @@ impl<'a, 's> Extractor<'a, 's> {
     /// Keeps a picture for text recognition, or a PDF to render.
     fn image(&mut self, loc: &str, data: &[u8], kind: ImageKind, reason: &str) {
         if kind == ImageKind::Raster && self.images.len() >= pdf::MAX_IMAGES {
+            if !self.tools.is_icon(data) {
+                self.too_many_images();
+            }
             return;
         }
         match self.memory(data.len()) {
@@ -902,6 +905,14 @@ impl<'a, 's> Extractor<'a, 's> {
                 hold: Some(hold),
             }),
             Err(e) => self.read_failed(loc, e),
+        }
+    }
+
+    /// Says once that pictures are left out.
+    fn too_many_images(&mut self) {
+        let why = format!("이미지 {}개만 검사 (메일당 한도)", pdf::MAX_IMAGES);
+        if !self.out.problems.contains(&why) {
+            self.out.problems.push(why);
         }
     }
 
@@ -1112,8 +1123,8 @@ impl<'a, 's> Extractor<'a, 's> {
     }
 
     /// The text of a PDF as it is read by position, then with the values that
-    /// it splits joined, and its pictures.
-    fn pdf(&mut self, loc: &str, data: &[u8]) {
+    /// it splits joined, its pictures and the files attached to it.
+    fn pdf(&mut self, loc: &str, data: &[u8], depth: usize) {
         let Ok(mut held) = self.memory(0) else {
             return self.limit(loc, MEMORY_MSG);
         };
@@ -1124,6 +1135,8 @@ impl<'a, 's> Extractor<'a, 's> {
         let req = self.request(Kind::Pdf);
         let (images, sink) = (&mut self.images, &mut *self.sink);
         let mut render: Option<(String, bool)> = None;
+        let mut files: Vec<(String, Vec<u8>, Hold<'_>)> = Vec::new();
+        let mut left_out = false;
         let text = |b| String::from_utf8(b).map_err(|_| BAD_ANSWER);
         sink.begin(loc);
         let start = std::time::Instant::now();
@@ -1157,7 +1170,17 @@ impl<'a, 's> Extractor<'a, 's> {
                             reason: String::new(),
                             hold: Some(hold),
                         });
+                    } else {
+                        left_out |= !tools.is_icon(&data);
                     }
+                }
+                frame::FILE => {
+                    let name = b.iter().position(|&c| c == 0).ok_or(BAD_ANSWER)?;
+                    let data = b.split_off(name + 1);
+                    b.pop();
+                    let hold = mem.hold(data.len() as u64, deadline);
+                    let hold = hold.ok_or(ChildError::Stopped)?;
+                    files.push((text(b)?, data, hold));
                 }
                 frame::RENDER if !b.is_empty() => {
                     let need_text = b.remove(0) != 0;
@@ -1181,10 +1204,16 @@ impl<'a, 's> Extractor<'a, 's> {
         }
         sink.end();
         drop(held);
+        if left_out {
+            self.too_many_images();
+        }
         if self.answered(loc, res).is_some() {
             if let Some((why, need_text)) = render {
                 self.image(loc, data, ImageKind::Pdf { need_text }, &why);
             }
+        }
+        for (name, b, _hold) in &files {
+            self.embedded(&format!("{loc} > {}", label(name)), name, b, depth);
         }
     }
 

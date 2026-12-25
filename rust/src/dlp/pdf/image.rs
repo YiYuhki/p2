@@ -2,6 +2,7 @@
 //! always objects of their own, so looking for "obj ... stream" is enough and
 //! works on damaged files too.
 
+use std::borrow::Cow;
 use std::io::Read;
 use std::sync::LazyLock;
 
@@ -48,11 +49,12 @@ pub(super) fn read(
             None => match inline.next() {
                 Some(i) => {
                     own = i;
-                    (None, &own.0[..], &own.1[..])
+                    (None, Cow::from(&own.0[..]), &own.1[..])
                 }
                 None => break,
             },
         };
+        let dict = &dict[..];
         n += 1;
         if !m.ocr {
             let size = (int(dict, &WIDTH), int(dict, &HEIGHT));
@@ -164,7 +166,7 @@ re! {
 impl<'a> Scan<'a> {
     /// The number and the dictionary of the next picture, and its (still
     /// encoded) data.
-    fn next(&mut self) -> Option<(Ptr, &'a [u8], &'a [u8])> {
+    fn next(&mut self) -> Option<(Ptr, Cow<'a, [u8]>, &'a [u8])> {
         let data = self.data;
         while self.work >= 0 {
             let start = STREAM.find_at(data, self.at)?.start();
@@ -172,14 +174,20 @@ impl<'a> Scan<'a> {
             if data[..start].ends_with(b"end") {
                 continue;
             }
-            let before = &data[start.saturating_sub(4096)..start];
-            self.work -= before.len() as i64 / 4; // faster than the patterns
-            let Some(at) = before.windows(4).rposition(|w| w == b" obj") else {
+            // (The word is mostly in a text or in data, unless this is the end
+            // of a dictionary.)
+            let is_dict = data[..start].trim_ascii_end().ends_with(b">>");
+            let most = if is_dict { 64 << 10 } else { 4096 };
+            let before = &data[start.saturating_sub(most)..start];
+            let is_obj = |w: &[u8]| &w[1..] == b"obj" && w[0].is_ascii_whitespace();
+            let Some(at) = before.windows(4).rposition(is_obj) else {
+                self.work -= before.len() as i64 / 4; // faster than the patterns
                 continue;
             };
             let (head, dict) = before.split_at(at);
             self.work -= dict.len() as i64;
-            if !IS_IMAGE.is_match(dict) {
+            let dict = plain_names(dict);
+            if !IS_IMAGE.is_match(&dict) {
                 continue;
             }
             self.work -= 2 * dict.len() as i64;
@@ -191,24 +199,51 @@ impl<'a> Scan<'a> {
                 body += 1;
             }
             // (A length that is another object's: up to the end mark.)
-            let length = LENGTH.captures(dict).filter(|c| c.get(2).is_none());
-            let length = length.and(int(dict, &LENGTH)).map(|n| body + n);
+            let length = LENGTH.captures(&dict).filter(|c| c.get(2).is_none());
+            let length = length.and(int(&dict, &LENGTH)).map(|n| body + n);
             let end = match length.filter(|&e| e > body && e <= data.len()) {
                 Some(e) => e,
-                None if self.no_end => continue,
-                None => match END_STREAM.find_at(data, body.min(data.len())) {
-                    Some(e) => e.start(),
-                    None => {
-                        self.no_end = true;
-                        continue;
+                None => {
+                    let from = body.min(data.len());
+                    let e = (!self.no_end).then(|| END_STREAM.find_at(data, from));
+                    match e.flatten() {
+                        Some(e) => e.start(),
+                        // Cut off, or without the mark: others may follow.
+                        None => {
+                            self.no_end = true;
+                            self.work -= (data.len() - from) as i64;
+                            return Some((number(head), dict, &data[from..]));
+                        }
                     }
-                },
+                }
             };
             self.at = end;
             return Some((number(head), dict, &data[body.min(end)..end]));
         }
         None
     }
+}
+
+/// A dictionary without escapes in its names ("/Subtype/#49mage").
+fn plain_names(dict: &[u8]) -> Cow<'_, [u8]> {
+    if !dict.contains(&b'#') {
+        return dict.into();
+    }
+    let hex = |c: u8| char::from(c).to_digit(16);
+    let (mut out, mut at) = (Vec::with_capacity(dict.len()), 0);
+    while at < dict.len() {
+        match dict[at..] {
+            [b'#', a, b, ..] if hex(a).is_some() && hex(b).is_some() => {
+                out.push((hex(a).unwrap_or(0) * 16 + hex(b).unwrap_or(0)) as u8);
+                at += 3;
+            }
+            _ => {
+                out.push(dict[at]);
+                at += 1;
+            }
+        }
+    }
+    out.into()
 }
 
 /// The first number of a pattern, at most 2^30 (the product of any two fits).
