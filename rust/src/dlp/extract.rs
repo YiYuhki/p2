@@ -222,7 +222,7 @@ const MIN_ENCODED_FILE: usize = 16;
 pub(super) fn is_container(d: &[u8]) -> bool {
     is_zip(d)
         || d.starts_with(ole::MAGIC)
-        || d.starts_with(b"%PDF")
+        || pdf::start(d).is_some()
         || d.starts_with(b"\x1f\x8b")
         || is_bzip2(d)
         || is_tar(d)
@@ -860,8 +860,13 @@ impl<'a, 's> Extractor<'a, 's> {
             self.zip(loc, data, depth);
         } else if data.starts_with(ole::MAGIC) {
             self.ole(loc, data, depth);
-        } else if data.starts_with(b"%PDF") {
+        } else if let Some(at) = pdf::start(data) {
             self.pdf(loc, data);
+            // With something in front of it, it may be a text or a message as
+            // well.
+            return at == 0
+                || !looks_like_text(name, data)
+                    && !crate::mimeproc::looks_like_message(name, data);
         } else if data.starts_with(b"\x1f\x8b") {
             self.gzip(loc, name, data, depth);
         } else if is_bzip2(data) {

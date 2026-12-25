@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 use png::ColorType;
 use regex::bytes::Regex;
 
+use super::object::{Doc, Ptr};
 use super::{Meter, Output};
 use crate::dlp::inflate::Zlib;
 use crate::dlp::picture::{self, fax};
@@ -22,11 +23,17 @@ pub(in crate::dlp) const MAX_IMAGES: usize = 200;
 /// They have a budget of their own: pixels never take from that for text, and
 /// running out only leaves the other pictures unread, which is no sign of
 /// evasion. Without text recognition nothing is decoded: pictures of a size to
-/// hold text are counted.
-pub(super) fn read(data: &[u8], m: &mut Meter, out: &mut dyn Output) -> Option<String> {
+/// hold text are counted. `doc` decrypts them.
+pub(super) fn read(
+    data: &[u8],
+    doc: Option<&Doc<'_>>,
+    m: &mut Meter,
+    out: &mut dyn Output,
+) -> Option<String> {
     let (mut n, mut counted, mut unsupported) = (0, 0, 0);
     let min = m.min_pixels;
-    let icon = |w: usize, h: usize| w * h < min || w < 40 || h < 16;
+    let icon = |w, h| is_small(min, w, h);
+    let mut inline = std::mem::take(&mut m.inline).into_iter();
     let mut scan = Scan {
         data,
         at: 0,
@@ -34,11 +41,17 @@ pub(super) fn read(data: &[u8], m: &mut Meter, out: &mut dyn Output) -> Option<S
         work: 64 * data.len() as i64 + (64 << 20),
     };
     loop {
-        let Some((dict, raw)) = scan.next() else {
-            if scan.work < 0 {
-                m.limit("PDF 이미지 탐색 한도 초과 (일부 미검사)");
-            }
-            break;
+        // Those that are objects, then those in the pages.
+        let own;
+        let (ptr, dict, raw) = match scan.next() {
+            Some((ptr, dict, raw)) => (Some(ptr), dict, raw),
+            None => match inline.next() {
+                Some(i) => {
+                    own = i;
+                    (None, &own.0[..], &own.1[..])
+                }
+                None => break,
+            },
         };
         n += 1;
         if !m.ocr {
@@ -56,7 +69,11 @@ pub(super) fn read(data: &[u8], m: &mut Meter, out: &mut dyn Output) -> Option<S
             break;
         }
         let mut left = m.image_budget.max(0);
-        let image = decode(dict, raw, &mut left);
+        let raw = match (doc, ptr) {
+            (Some(d), Some(ptr)) if !is_plain(dict) => d.decrypt(ptr, raw),
+            _ => raw.into(),
+        };
+        let image = decode(dict, &raw, &mut left);
         m.image_budget = left;
         if left < 0 {
             m.problem("이미지 일부 미검사 (이미지 압축 해제 한도 초과)");
@@ -72,12 +89,40 @@ pub(super) fn read(data: &[u8], m: &mut Meter, out: &mut dyn Output) -> Option<S
         m.images += 1;
         out.image(n, &image);
     }
+    if scan.work < 0 {
+        m.limit("PDF 이미지 탐색 한도 초과 (일부 미검사)");
+    }
     if counted > 0 {
         m.problem(format!("이미지 {counted}개 (OCR 비활성화로 검사 불가)"));
     }
     (unsupported > 0).then(|| {
         format!("이미지 {unsupported}개가 JBIG2/JPEG2000 등 형식 (렌더링 도구 없음, 검사 불가)")
     })
+}
+
+fn is_small(min: usize, w: usize, h: usize) -> bool {
+    w * h < min || w < 40 || h < 16
+}
+
+/// A picture of this size holds no text.
+pub(super) fn is_icon(m: &Meter, w: usize, h: usize) -> bool {
+    is_small(m.min_pixels, w, h)
+}
+
+/// It says that it is not encrypted, whatever the rest of the file is.
+fn is_plain(dict: &[u8]) -> bool {
+    let c = FILTER.captures(dict);
+    c.is_some_and(|c| c[1].windows(6).any(|w| w == b"/Crypt"))
+}
+
+/// The number of the object that starts with the end of `b` ("7 0", without
+/// the " obj" after it).
+fn number(b: &[u8]) -> Ptr {
+    let mut words = b.rsplit(|c| !c.is_ascii_digit());
+    let mut next = || std::str::from_utf8(words.next()?).ok();
+    let gen = next().and_then(|w| w.parse().ok()).unwrap_or(0);
+    let id = next().and_then(|w| w.parse().ok()).unwrap_or(0);
+    Ptr { id, gen }
 }
 
 /// Finds the picture streams of a file.
@@ -117,8 +162,9 @@ re! {
 }
 
 impl<'a> Scan<'a> {
-    /// The dictionary of the next picture and its (still encoded) data.
-    fn next(&mut self) -> Option<(&'a [u8], &'a [u8])> {
+    /// The number and the dictionary of the next picture, and its (still
+    /// encoded) data.
+    fn next(&mut self) -> Option<(Ptr, &'a [u8], &'a [u8])> {
         let data = self.data;
         while self.work >= 0 {
             let start = STREAM.find_at(data, self.at)?.start();
@@ -128,10 +174,10 @@ impl<'a> Scan<'a> {
             }
             let before = &data[start.saturating_sub(4096)..start];
             self.work -= before.len() as i64 / 4; // faster than the patterns
-            let Some(dict) = before.windows(4).rposition(|w| w == b" obj") else {
+            let Some(at) = before.windows(4).rposition(|w| w == b" obj") else {
                 continue;
             };
-            let dict = &before[dict..];
+            let (head, dict) = before.split_at(at);
             self.work -= dict.len() as i64;
             if !IS_IMAGE.is_match(dict) {
                 continue;
@@ -159,7 +205,7 @@ impl<'a> Scan<'a> {
                 },
             };
             self.at = end;
-            return Some((dict, &data[body.min(end)..end]));
+            return Some((number(head), dict, &data[body.min(end)..end]));
         }
         None
     }
@@ -204,7 +250,11 @@ fn decode(dict: &[u8], raw: &[u8], left: &mut i64) -> Option<Vec<u8>> {
                 }
                 data = out.into();
             }
-            b"DCTDecode" | b"DCT" => return last.then(|| data.into_owned()),
+            b"DCTDecode" | b"DCT" => {
+                let whole = last && data.starts_with(b"\xff\xd8");
+                return whole.then(|| data.into_owned());
+            }
+            b"Crypt" => {}
             b"CCITTFaxDecode" | b"CCF" if last => {
                 let (w, h, page) = fax_page(dict, &data)?;
                 return picture::encode(&page, w, h, ColorType::Grayscale).ok();

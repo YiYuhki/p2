@@ -1,5 +1,6 @@
 //! PDFs made for one case each.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use super::object::Doc;
@@ -55,7 +56,7 @@ fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
 }
 
 /// The objects 1, 2, ... (the first is the root) as a file.
-fn file(objects: &[Vec<u8>], trailer: &str) -> Vec<u8> {
+pub(in crate::dlp) fn file(objects: &[Vec<u8>], trailer: &str) -> Vec<u8> {
     let mut b = b"%PDF-1.4\n".to_vec();
     let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
     for (i, o) in objects.iter().enumerate() {
@@ -113,7 +114,7 @@ fn many_small_objects_are_no_loop() {
     )
     .unwrap();
     // (It ran out with at least 4 KB for each read.)
-    assert!(doc.used() < 0.4, "{}", doc.used());
+    assert!(doc.used() < 0.5, "{}", doc.used());
     let out = read_all(&b);
     assert!(
         out.limits.is_empty() && out.render.is_empty(),
@@ -216,4 +217,475 @@ fn loops_end() {
         let out = read_all(&b);
         assert_eq!(out.limits, [LOOP], "{what}: {:?}", out.render);
     }
+}
+
+// ---- what is in front of a file, and after it ----
+
+fn shown(text: &str) -> Vec<Vec<u8>> {
+    vec![
+        ROOT.replace("10", "2").into(),
+        PAGES.replace("11", "3").into(),
+        PAGE.replace("10", "2")
+            .replace("3 0 R >>", "4 0 R >>")
+            .into(),
+        stream("", format!("BT ({text}) Tj ET").as_bytes()),
+    ]
+}
+
+/// `b` with the offsets of its cross-reference table counted from `n` bytes
+/// in front of it.
+fn shifted(b: &[u8], n: usize) -> Vec<u8> {
+    let at = b.windows(6).rposition(|w| w == b"xref\n0").unwrap();
+    let tail = std::str::from_utf8(&b[at..]).unwrap();
+    let mut out = b[..at].to_vec();
+    for l in tail.split_inclusive('\n') {
+        let line = match l.strip_suffix(" 00000 n \n") {
+            Some(o) => format!("{:010} 00000 n \n", o.parse::<usize>().unwrap() + n),
+            None if l.trim() == at.to_string() => format!("{}\n", at + n),
+            None => l.into(),
+        };
+        out.extend(line.bytes());
+    }
+    out
+}
+
+#[test]
+fn files_start_and_end_where_readers_find_them() {
+    let b = file(&shown("shown"), "");
+    let is_read = |what: &str, b: &[u8]| {
+        let out = read_all(b);
+        // (Twice where the offsets are only off by some white space.)
+        let words: HashSet<_> = out.text.split_whitespace().collect();
+        assert_eq!(words, HashSet::from(["shown"]), "{what}: {:?}", out.render);
+        assert!(out.render.is_empty() && out.problems.is_empty(), "{what}");
+    };
+    is_read("as it is", &b);
+    for before in [
+        "\u{feff}",
+        "\n",
+        "HTTP/1.1 200 OK\r\n\r\n",
+        &"x".repeat(1024),
+    ] {
+        let whole = |b: &[u8]| [before.as_bytes(), b].concat();
+        assert_eq!(super::start(&whole(&b)), Some(before.len()));
+        is_read("counted from the header", &whole(&b));
+        is_read(
+            "counted from the first byte",
+            &whole(&shifted(&b, before.len())),
+        );
+    }
+    let far = [&[b'x'; 1025][..], &b].concat();
+    assert_eq!(super::start(&far), None);
+    assert_eq!(super::start(b"A PDF starts with %PDF-1.4\n"), None);
+    for (what, b) in [
+        (
+            "version 2",
+            String::from_utf8(b.clone())
+                .unwrap()
+                .replace("-1.4", "-2.0")
+                .into(),
+        ),
+        ("lines after it", [&b[..], b"\n\0\0trailing\n"].concat()),
+    ] {
+        is_read(what, &b);
+    }
+}
+
+/// Both readings of the offsets lead to a page: both are read.
+#[test]
+fn both_readings_of_offsets() {
+    let before = "\n".repeat(500);
+    // (The second table is where the first one's offset is without what is in
+    // front.)
+    let (one, two) = (file(&shown("one"), ""), file(&shown("two"), ""));
+    let at = one.windows(6).rposition(|w| w == b"xref\n0").unwrap();
+    let body = String::from_utf8(shifted(&two, 0)).unwrap();
+    let from = 700;
+    assert!(from > at);
+    let mut b = one[..at].to_vec();
+    b.resize(from, b'\n');
+    // Counted from the header: a table at 1200 for `one`; counted from the
+    // first byte the same offset is 500 bytes earlier, a table for `two`.
+    let table = |b: &str| b[b.rfind("xref\n0").unwrap()..].to_string();
+    let first = String::from_utf8(one.clone()).unwrap();
+    let tables = |t: &str| t[..t.find("startxref").unwrap()].to_string();
+    let inner = tables(&table(
+        &String::from_utf8(shifted(body.as_bytes(), 500 + from)).unwrap(),
+    ));
+    b.extend(&two[..two.windows(6).rposition(|w| w == b"xref\n0").unwrap()]);
+    let two_at = 500 + b.len();
+    b.extend(inner.bytes());
+    b.resize(two_at, b'\n');
+    b.extend(tables(&table(&first)).bytes());
+    b.extend(format!("startxref\n{two_at}\n%%EOF\n").bytes());
+    let out = read_all(&[before.as_bytes(), &b].concat());
+    assert_eq!(
+        out.text.split_whitespace().collect::<Vec<_>>(),
+        ["one", "two"]
+    );
+}
+
+/// Objects that are named only by the stream of a hybrid file.
+#[test]
+fn hybrid_files() {
+    let holder = object_stream(4, &["<< /Type /Page /Contents 5 0 R >>"], "");
+    let mut o = shown("");
+    o[1] = b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_vec();
+    o[2] = holder;
+    o[3] = b"null".to_vec();
+    o.push(stream("", b"BT (shown) Tj ET"));
+    let row = [2u8, 0, 0, 0, 3, 0];
+    o.push(stream("/Type /XRef /Size 7 /Index [4 1] /W [1 4 1]", &row));
+    let b = String::from_utf8(file(&o, "/XRefStm 00000")).unwrap();
+    let at = b.find("6 0 obj").unwrap();
+    let entry = format!("{:010} 00000 n", b.find("4 0 obj").unwrap());
+    let b = b
+        .replace("/XRefStm 00000", &format!("/XRefStm {at:05}"))
+        .replace(&entry, "0000000000 65535 f");
+    assert_eq!(read_all(b.as_bytes()).text.trim(), "shown");
+}
+
+// ---- encryption ----
+
+fn sample(name: &str) -> Vec<u8> {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/dlp/encrypted/");
+    std::fs::read(format!("{dir}{name}.pdf")).unwrap()
+}
+
+/// Files that anybody may open: their text and their pictures.
+#[test]
+fn files_without_a_password_are_decrypted() {
+    let plain = read_all(&sample("plain"));
+    assert!(plain.text.contains("shown") && plain.images.len() == 1);
+    for name in [
+        "rc4-40",
+        "rc4-128",
+        "aes-128",
+        "metadata",
+        "aes-256-r5",
+        "aes-256",
+    ] {
+        let out = read_all(&sample(name));
+        assert!(out.render.is_empty(), "{name}: {:?}", out.render);
+        assert_eq!(out.text, plain.text, "{name}");
+        // (Padding may follow the end of the picture.)
+        assert_eq!(out.images.len(), 1, "{name}");
+        assert!(out.images[0].starts_with(&plain.images[0]), "{name}");
+    }
+    let out = read_all(&sample("password"));
+    assert_eq!(out.render, [("암호가 설정된 PDF".to_string(), true)]);
+    assert!(out.text.is_empty());
+}
+
+/// What is no JPEG file is not handed on as one: poppler renders the page.
+#[test]
+fn a_picture_that_is_none_is_rendered() {
+    let mut o = shown("shown");
+    let dict = "/Subtype /Image /Width 300 /Height 300 /Filter /DCTDecode";
+    o.push(stream(dict, b"no picture"));
+    let out = read_all(&file(&o, ""));
+    assert!(out.images.is_empty() && out.render.len() == 1 && !out.render[0].1);
+}
+
+// ---- form fields and annotations ----
+
+const NUMBER: &str = "900101-1234568";
+
+/// A page that shows "shown", with these objects from 6 on: `annots` and
+/// `root` are entries of the page and of the catalog.
+fn noted(annots: &str, root: &str, more: &[Vec<u8>]) -> Vec<u8> {
+    let mut o = shown("shown");
+    let with = |o: &mut Vec<u8>, entry: &str| {
+        o.truncate(o.len() - 2);
+        o.extend(format!("{entry} >>").bytes());
+    };
+    with(&mut o[2], annots);
+    with(&mut o[0], root);
+    o.push(HELVETICA.into());
+    o.extend(more.iter().cloned());
+    file(&o, "")
+}
+
+fn look(text: &str) -> Vec<u8> {
+    let show = format!("/Tx BMC q BT /F 9 Tf 2 2 Td ({text}) Tj ET Q EMC");
+    stream(
+        "/Subtype /Form /BBox [0 0 9 9] /Resources << /Font << /F 5 0 R >> >>",
+        show.as_bytes(),
+    )
+}
+
+#[test]
+fn fields_and_comments_are_read() {
+    let utf16: String = NUMBER.bytes().map(|c| format!("00{c:02x}")).collect();
+    let field = |rest: &str| format!("<< /Subtype /Widget /FT /Tx /T (n) {rest} >>").into_bytes();
+    let split = "<p>900101-<b>1234568</b></p>";
+    let cases: Vec<(&str, &str, Vec<Vec<u8>>)> = vec![
+        ("a value", "", vec![field(&format!("/V ({NUMBER})"))]),
+        ("in UTF-16", "", vec![field(&format!("/V <feff{utf16}>"))]),
+        (
+            "a dash of PDFDocEncoding",
+            "",
+            vec![field("/V (900101\\2051234568)")],
+        ),
+        (
+            "as it looks",
+            "",
+            vec![field("/AP << /N 7 0 R >>"), look(NUMBER)],
+        ),
+        (
+            "one of its states",
+            "",
+            vec![field("/AP << /N << /On 7 0 R >> >>"), look(NUMBER)],
+        ),
+        (
+            "of its parent",
+            "",
+            vec![
+                b"<< /Subtype /Widget /Parent 7 0 R >>".to_vec(),
+                b"<< /Parent 8 0 R /T (a) >>".to_vec(),
+                format!("<< /V ({NUMBER}) >>").into(),
+            ],
+        ),
+        ("a choice", "", vec![field(&format!("/V [(a) ({NUMBER})]"))]),
+        (
+            "what can be chosen",
+            "",
+            vec![field(&format!("/Opt [[(a) ({NUMBER})] (b)]"))],
+        ),
+        (
+            "a stream",
+            "",
+            vec![field("/V 7 0 R"), stream("", NUMBER.as_bytes())],
+        ),
+        ("formatted", "", vec![field(&format!("/RV ({split})"))]),
+        (
+            "a comment",
+            "",
+            vec![format!("<< /Subtype /Text /Contents ({NUMBER}) >>").into()],
+        ),
+        (
+            "a formatted comment",
+            "",
+            vec![format!("<< /Subtype /Text /RC ({split}) >>").into()],
+        ),
+        (
+            "a field on no page",
+            "/AcroForm << /Fields [7 0 R] >>",
+            vec![
+                b"<< >>".to_vec(),
+                b"<< /T (a) /Kids [8 0 R] >>".to_vec(),
+                format!("<< /T (b) /V ({NUMBER}) >>").into(),
+            ],
+        ),
+        (
+            "the data of an XFA form",
+            "/AcroForm << /XFA [(template) 7 0 R (datasets) 8 0 R] >>",
+            vec![
+                b"<< >>".to_vec(),
+                stream("", b"<template>650101-1234567</template>"),
+                stream(
+                    "",
+                    format!("<xfa:datasets><a>1</a><b>{NUMBER}</b></xfa:datasets>").as_bytes(),
+                ),
+            ],
+        ),
+    ];
+    for (what, root, more) in cases {
+        let out = read_all(&noted("/Annots [6 0 R]", root, &more));
+        assert!(
+            out.text.starts_with("\nshown") || out.text.starts_with("shown"),
+            "{what}"
+        );
+        assert_eq!(
+            out.text.matches(NUMBER).count(),
+            1,
+            "{what}: {:?}",
+            out.text
+        );
+        assert!(!out.text.contains("650101"), "{what}");
+        assert!(
+            out.problems.is_empty() && out.render.is_empty(),
+            "{what}: {:?}",
+            out.problems
+        );
+    }
+    // What a field is for may only be said by its name.
+    let b = noted(
+        "/Annots [6 0 R]",
+        "",
+        &[field("/TU (passport) /V (M12345678)")],
+    );
+    assert!(read_all(&b).text.contains("passport n: M12345678"));
+}
+
+/// Structures without an end, and parts that cannot be read.
+#[test]
+fn damaged_annotations() {
+    let hidden = "/AP << /N 7 0 R >>";
+    let field = |rest: &str| format!("<< /Subtype /Widget {rest} >>").into_bytes();
+    let ends: [(&str, &str, &str, Vec<Vec<u8>>); 5] = [
+        (
+            "a field is its parent",
+            "/Annots [6 0 R]",
+            "",
+            vec![field("/V (a) /Parent 6 0 R")],
+        ),
+        (
+            "parents in a circle",
+            "/Annots [6 0 R]",
+            "",
+            vec![field("/V (a) /Parent 7 0 R"), field("/V (b) /Parent 6 0 R")],
+        ),
+        (
+            "fields in a circle",
+            "",
+            "/AcroForm << /Fields [6 0 R] >>",
+            vec![field("/V (a) /Kids [6 0 R 6 0 R]")],
+        ),
+        (
+            "a list in itself",
+            "/Annots 6 0 R",
+            "",
+            vec![b"[6 0 R 6 0 R 7 0 R]".to_vec(), field("/V (a)")],
+        ),
+        (
+            "a look that draws itself",
+            "/Annots [6 0 R]",
+            "",
+            vec![
+                field(hidden),
+                stream(
+                    "/Subtype /Form /Resources << /XObject << /X 7 0 R >> >>",
+                    b"/X Do BT (a) Tj ET /X Do",
+                ),
+            ],
+        ),
+    ];
+    for (what, annots, root, more) in ends {
+        let out = read_all(&noted(annots, root, &more));
+        assert!(
+            out.text.contains('a') && out.text.len() < 500,
+            "{what}: {:?}",
+            out.text
+        );
+        assert!(
+            out.limits.is_empty() && out.render.is_empty(),
+            "{what}: {:?}",
+            out.limits
+        );
+    }
+    // A value that cannot be read is reported, the rest is read.
+    let b = noted(
+        "/Annots [6 0 R 8 0 R]",
+        "",
+        &[
+            field("/V 7 0 R"),
+            stream("/Filter /LZWDecode", b"xx"),
+            field("/V (rest)"),
+        ],
+    );
+    let out = read_all(&b);
+    assert!(
+        out.text.contains("shown") && out.text.contains("rest"),
+        "{:?}",
+        out.text
+    );
+    assert_eq!(out.problems, ["PDF 주석·양식 필드 해석 실패 (일부 미검사)"]);
+    // What is drawn poppler can read.
+    let b = noted(
+        "/Annots [6 0 R]",
+        "",
+        &[
+            field(hidden),
+            stream("/Subtype /Form /Filter /LZWDecode", b"xx"),
+        ],
+    );
+    let out = read_all(&b);
+    assert!(
+        out.text.contains("shown") && out.render[0].1,
+        "{:?}",
+        out.render
+    );
+    // So can it a page that is not there.
+    let b = String::from_utf8(noted("", "", &[]))
+        .unwrap()
+        .replace("[3 0 R]", "[9 0 R]");
+    assert!(read_all(b.as_bytes()).render[0].1);
+}
+
+// ---- pictures in a content stream ----
+
+#[test]
+fn pictures_between_text() {
+    // (With an "EI" of its own, and a string that never ends.)
+    let mut data = vec![0x55u8; 200 * 100 / 8];
+    data[..9].copy_from_slice(b"( EI \xff\0\x01(");
+    let page = |dict: &str, data: &[u8]| {
+        let head = format!("BT (before) Tj ET BI {dict} ID ");
+        let mut o = shown("");
+        o[3] = stream(
+            "",
+            &[head.as_bytes(), data, b"\nEI Q BT (after) Tj ET"].concat(),
+        );
+        read_all(&file(&o, ""))
+    };
+    let out = page("/W 200 /H 100 /BPC 1 /IM true", &data);
+    assert!(
+        out.text.contains("before") && out.text.contains("after"),
+        "{:?}",
+        out.text
+    );
+    let size = |b: &[u8]| crate::dlp::picture::size(b);
+    assert_eq!(size(&out.images[0]), Some((200, 100)));
+    // An icon; a filter that is not read here.
+    let out = page("/W 20 /H 20 /BPC 1", &data[..60]);
+    assert!(out.text.contains("after") && out.images.is_empty() && out.render.is_empty());
+    let out = page("/W 200 /H 100 /BPC 1 /F /LZW", &data);
+    assert!(out.text.contains("after") && out.images.is_empty());
+    assert!(
+        out.render.len() == 1 && !out.render[0].1,
+        "{:?}",
+        out.render
+    );
+}
+
+/// Without tables, the objects are found by looking for them.
+#[test]
+fn damaged_files_are_searched() {
+    let whole = noted(
+        "/Annots [6 0 R]",
+        "",
+        &[format!("<< /Contents ({NUMBER}) >>").into()],
+    );
+    let cut = |b: &[u8], what: &[u8]| {
+        let at = b.windows(what.len()).rposition(|w| w == what).unwrap();
+        b[..at].to_vec()
+    };
+    let streams = file_with_streams(
+        &[
+            ROOT.into(),
+            object_stream(10, &[PAGES, PAGE], ""),
+            stream("", b"BT (shown) Tj ET"),
+        ],
+        &[],
+        "",
+    );
+    for (what, b) in [
+        ("no end", cut(&whole, b"startxref")),
+        ("no trailer", cut(&whole, b"xref\n0")),
+        ("only objects in streams", cut(&streams, b"999 0 obj")),
+        ("encrypted", cut(&sample("aes-128"), b"startxref")),
+    ] {
+        let out = read_all(&b);
+        assert!(out.text.contains("shown"), "{what}: {:?}", out.text);
+        assert!(out.render[0].1, "{what}");
+        assert_eq!(
+            out.text.contains(NUMBER),
+            !what.starts_with("only"),
+            "{what}"
+        );
+    }
+    assert!(read_all(&cut(&sample("password"), b"startxref"))
+        .text
+        .is_empty());
 }

@@ -708,7 +708,7 @@ fn answer<W: Write>(req: &Request, data: &[u8], w: &mut Sender<W>) -> Answer {
 /// process: a fuzzer does not see into others.
 #[doc(hidden)]
 pub fn parse_here(data: &[u8]) {
-    let kind = if data.starts_with(b"%PDF") {
+    let kind = if pdf::start(data).is_some() {
         Kind::Pdf
     } else if data.starts_with(ole::MAGIC) {
         Kind::Ole

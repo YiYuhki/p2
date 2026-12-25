@@ -1127,3 +1127,170 @@ fn hostile_files_cost_little() {
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
+
+// ---- PDFs read by poppler ----
+
+/// Pages with these texts, in a filter that is not read here.
+fn lzw_pdf(pages: &[&str]) -> Vec<u8> {
+    let lzw = |text: &[u8]| {
+        let (mut out, mut bits, mut n) = (Vec::new(), 0u32, 0);
+        // (Started again before the codes grow longer than 9 bits.)
+        let codes = text.chunks(200).flat_map(|c| {
+            [
+                &[256][..],
+                &c.iter().map(|&b| u32::from(b)).collect::<Vec<_>>(),
+            ]
+            .concat()
+        });
+        for code in codes.chain([257, 0]) {
+            bits = bits << 9 | code;
+            n += 9;
+            while n >= 8 {
+                n -= 8;
+                out.push((bits >> n) as u8);
+            }
+            bits &= (1 << n) - 1;
+        }
+        out
+    };
+    let mut o = vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(), Vec::new()];
+    let mut kids = String::new();
+    for text in pages {
+        let n = o.len() + 1;
+        kids += &format!("{n} 0 R ");
+        o.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents {} 0 R /Resources << /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>", n + 1).into());
+        let data = lzw(format!("BT /F 12 Tf 20 200 Td ({text}) Tj ET").as_bytes());
+        let head = format!("<< /Filter /LZWDecode /Length {} >>\nstream\n", data.len());
+        o.push([head.as_bytes(), &data, b"\nendstream"].concat());
+    }
+    o[1] = format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", pages.len()).into();
+    super::pdf::tests::file(&o, "")
+}
+
+#[test]
+fn all_pages_are_read_by_poppler() {
+    if find_program("pdftotext").is_none() || find_program("pdftoppm").is_none() {
+        return;
+    }
+    let mut pages = ["nothing"; 12];
+    pages[11] = "900101-1234568";
+    let b = lzw_pdf(&pages);
+    let rep = scan(Options::default(), "a.pdf", &b);
+    assert_eq!(rrn_at(&rep), ["첨부 a.pdf"], "{rep:?}");
+    assert!(rep.uninspectable.is_empty(), "{rep:?}");
+    // With text recognition, that of the last pages is still to be said.
+    let rep = scan(with_ocr("true".into()), "a.pdf", &b);
+    assert_eq!(rrn_at(&rep), ["첨부 a.pdf"], "{rep:?}");
+    assert_eq!(
+        rep.uninspectable,
+        ["첨부 a.pdf: 앞 10페이지만 렌더링하여 검사"]
+    );
+}
+
+/// Whatever poppler did not do is said.
+#[test]
+fn failures_of_poppler_are_reported() {
+    let icon = Script::new("");
+    let png = icon.marker();
+    std::fs::write(&png, gray(30, 10, 9)).unwrap();
+    let text = |pages: usize| {
+        Script::new(&format!(
+            "for i in $(seq {pages}); do printf 'text\\f'; done"
+        ))
+    };
+    let blank = Script::new("printf '\\f'");
+    let render = |pages: usize| {
+        let copy = format!(
+            "for i in $(seq {pages}); do cp {} $out-$i.png; done",
+            png.display()
+        );
+        Script::new(&format!("for a; do out=$a; done\n{copy}"))
+    };
+    let (fails, hangs) = (Script::new("exit 1"), Script::new("sleep 30"));
+    let locked = Script::new("echo a warning >&2; echo Incorrect password >&2; exit 1");
+    let (two, ten, twelve) = (text(2), text(10), text(12));
+    let (one_page, two_pages, ten_pages) = (render(1), render(2), render(10));
+    let b = lzw_pdf(&["a", "b"]);
+    let none = "";
+    for (what, ocr, text, render, want) in [
+        ("only text", false, &two, &fails, none),
+        (
+            "nothing",
+            false,
+            &blank,
+            &two_pages,
+            "텍스트를 읽지 못한 PDF",
+        ),
+        ("no text", false, &fails, &two_pages, "PDF 텍스트 추출 실패"),
+        ("all", true, &two, &two_pages, none),
+        ("no pages", true, &two, &fails, "PDF 페이지 렌더링 실패"),
+        (
+            "a page missing",
+            true,
+            &two,
+            &one_page,
+            "PDF 페이지 렌더링 실패",
+        ),
+        (
+            "only pages",
+            true,
+            &fails,
+            &two_pages,
+            "PDF 텍스트 추출 실패 (렌더링한",
+        ),
+        ("neither", true, &fails, &fails, "PDF 텍스트 추출 실패"),
+        ("exactly ten pages", true, &ten, &ten_pages, none),
+        ("more pages", true, &twelve, &ten_pages, "앞 10페이지만"),
+        (
+            "no time for the pages",
+            true,
+            &two,
+            &hangs,
+            "렌더링 시간 한도 초과",
+        ),
+        (
+            "no time for the text",
+            false,
+            &hangs,
+            &two_pages,
+            "텍스트 추출 시간 한도 초과",
+        ),
+        ("a password", false, &locked, &locked, "암호가 설정된 PDF"),
+    ] {
+        let mut o = with_ocr("true".into());
+        o.ocr.enabled = ocr;
+        if [text.path(), render.path()].contains(&hangs.path()) {
+            o.ocr.timeout = Duration::from_millis(1500);
+        }
+        o.ocr.convert.pdf_text_command = text.command();
+        o.ocr.convert.pdf_render_command = render.command();
+        let rep = scan(o, "a.pdf", &b);
+        let said = [&rep.uninspectable[..], &rep.encrypted].concat().join("\n");
+        assert_eq!(said.is_empty(), want.is_empty(), "{what}: {said}");
+        assert!(said.contains(want), "{what}: {said}");
+        assert_eq!(
+            rep.incomplete.is_empty(),
+            what != "no time for the text",
+            "{what}"
+        );
+    }
+}
+
+/// The values that both readings of a file find are counted once.
+#[test]
+fn poppler_does_not_count_twice() {
+    let twice = Script::new("printf '900101-1234568 850505-1234567\\f'");
+    let mut o = Options::default();
+    o.ocr.convert.pdf_text_command = twice.command();
+    let mut b = page("900101-1234568 and 800101-1234567");
+    // (The table of its objects is lost.)
+    let at = b.windows(9).rposition(|w| w == b"startxref").unwrap();
+    b.truncate(at);
+    let rep = scan(o, "a.pdf", &b);
+    let found: Vec<_> = rep
+        .findings
+        .iter()
+        .map(|f| (f.detector.as_str(), f.count))
+        .collect();
+    assert_eq!(found, [("kr_rrn", 3)], "{rep:?}");
+}

@@ -312,7 +312,8 @@ fn convert<'a>(
     scan: &mut dyn FnMut(&mut Report, &str, &str),
 ) -> Vec<Image<'a>> {
     let (o, conv) = (&t.ocr, &t.converter);
-    // The pictures of PDFs that are rendered page by page are redundant.
+    // The pictures of PDFs that are rendered page by page are redundant,
+    // unless that fails.
     let mut rendered = HashSet::new();
     if o.enabled && conv.pdf_render.is_some() {
         let pdfs = images
@@ -320,7 +321,7 @@ fn convert<'a>(
             .filter(|i| matches!(i.kind, ImageKind::Pdf { .. }));
         rendered.extend(pdfs.map(|i| i.location.clone()));
     }
-    let mut out = Vec::new();
+    let (mut out, mut redundant) = (Vec::new(), Vec::new());
     // Takes memory for converted pictures until the end of the scan.
     let add = |out: &mut Vec<Image<'a>>, name: &dyn Fn(usize) -> String, files: Vec<Vec<u8>>| {
         let size = files.iter().map(|f| f.len() as u64).sum();
@@ -342,12 +343,10 @@ fn convert<'a>(
     for im in images {
         let loc = &im.location;
         match im.kind {
-            ImageKind::Raster => {
-                let pdf = loc.find(" > 이미지 ").map(|i| &loc[..i]);
-                if !pdf.is_some_and(|p| rendered.contains(p)) {
-                    out.push(im);
-                }
-            }
+            ImageKind::Raster => match loc.rfind(" > 이미지 ") {
+                Some(i) if rendered.contains(&loc[..i]) => redundant.push(im),
+                _ => out.push(im),
+            },
             ImageKind::Heif => {
                 if !o.enabled {
                     continue; // photos only matter for text recognition
@@ -357,7 +356,11 @@ fn convert<'a>(
                     continue;
                 }
                 let files = conv.heif(&im.data, &deadline.within(o.timeout), &time);
-                let files = files.unwrap_or_default();
+                let (files, more) = files.unwrap_or_default();
+                if more {
+                    let why = format!("{loc}: 이미지 {}개만 변환하여 검사", files.len());
+                    rep.uninspectable.push(why);
+                }
                 let many = files.len() > 1;
                 let name = |i| {
                     if many {
@@ -372,50 +375,73 @@ fn convert<'a>(
                 }
             }
             ImageKind::Pdf { need_text } => {
-                // (Without text recognition, pictures alone are nothing to
-                // gain.)
-                if conv.pdf_render.is_none() || !o.enabled && !need_text {
+                // (Without text recognition, pictures are nothing to gain.)
+                if !o.enabled && !need_text {
                     note_unreadable(rep, loc, &im.reason);
                     continue;
                 }
                 let own = deadline.within(2 * o.timeout);
-                let p = conv.pdf(&im.data, need_text, &own, &time);
-                if !p.text.is_empty() {
+                let p = conv.pdf(&im.data, need_text, o.enabled, &own, &time);
+                if !p.text.trim().is_empty() {
                     scan(rep, loc, &p.text);
                 }
-                if p.text_cut {
-                    let why = format!("{loc}: PDF 텍스트 한도 초과 (일부 미검사)");
-                    rep.uninspectable.push(why.clone());
-                    rep.incomplete.push(why);
+                let of = |i: &Image<'_>| {
+                    i.location
+                        .strip_prefix(loc.as_str())
+                        .is_some_and(|l| l.starts_with(" > 이미지 "))
+                };
+                let (own, others) = redundant.into_iter().partition::<Vec<_>, _>(of);
+                redundant = others;
+                if p.pages.is_empty() {
+                    out.extend(own);
+                }
+                let (n, none) = (p.pages.len(), p.text.trim().is_empty());
+                let name = |i| format!("{loc} > 페이지 {}", i + 1);
+                let mut failed = p.pages_failed;
+                if n > 0 && !add(&mut out, &name, p.pages) {
+                    failed = Some(ToolError::Failed("no memory".into()));
+                }
+                let errors = [&p.text_failed, &failed];
+                let locked = errors.iter().any(|e| {
+                    matches!(e, Some(ToolError::Failed(e)) if e.to_lowercase().contains("password"))
+                });
+                if none && locked {
+                    note_unreadable(rep, loc, "암호가 설정된 PDF");
                     continue;
                 }
-                let n = p.pages.as_ref().map_or(0, Vec::len);
-                let name = |i| format!("{loc} > 페이지 {}", i + 1);
-                let failed = match p.pages {
-                    Ok(pages) if !o.enabled => {
-                        drop(pages);
-                        continue;
-                    }
-                    Ok(pages) => (!add(&mut out, &name, pages)).then(String::new),
-                    Err(ToolError::Timeout) => Some(String::new()),
-                    Err(ToolError::Failed(e)) => Some(e.to_lowercase()),
-                };
-                match failed {
-                    Some(e) if p.text.is_empty() => {
-                        let password = e.contains("password");
-                        let why = if password {
-                            "암호가 설정된 PDF"
-                        } else {
-                            &im.reason
-                        };
-                        note_unreadable(rep, loc, why);
-                    }
-                    Some(_) => {}
-                    None if n >= conv.max_pages => rep.uninspectable.push(format!(
-                        "{loc}: 앞 {}페이지만 렌더링하여 검사",
-                        conv.max_pages
-                    )),
-                    None => {}
+                if none && n == 0 && errors.iter().any(|e| e.is_some()) {
+                    note_unreadable(rep, loc, &im.reason);
+                } else if none && !o.enabled {
+                    let why = format!("{loc}: 텍스트를 읽지 못한 PDF (OCR 비활성화로 검사 불가)");
+                    rep.uninspectable.push(why);
+                }
+                // Whatever was not done is said, however much the rest gave.
+                let late = |e: &Option<ToolError>| *e == Some(ToolError::Timeout);
+                if p.text_cut || late(&p.text_failed) {
+                    let why = if p.text_cut {
+                        "텍스트"
+                    } else {
+                        "텍스트 추출 시간"
+                    };
+                    let why = format!("{loc}: PDF {why} 한도 초과 (일부 미검사)");
+                    rep.uninspectable.push(why.clone());
+                    rep.incomplete.push(why);
+                } else if p.text_failed.is_some() && n > 0 {
+                    let why = format!("{loc}: PDF 텍스트 추출 실패 (렌더링한 페이지만 검사)");
+                    rep.uninspectable.push(why);
+                }
+                if failed.is_some() && (n > 0 || !none) {
+                    let why = if late(&failed) {
+                        "시간 한도 초과"
+                    } else {
+                        "실패"
+                    };
+                    let why = format!("{loc}: PDF 페이지 렌더링 {why} (이미지 일부 미검사)");
+                    rep.uninspectable.push(why);
+                }
+                if p.pages_left && n > 0 {
+                    rep.uninspectable
+                        .push(format!("{loc}: 앞 {n}페이지만 렌더링하여 검사"));
                 }
             }
         }

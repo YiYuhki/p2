@@ -200,7 +200,7 @@ pub(super) fn read_some(r: &mut dyn Read, buf: &mut [u8]) -> std::io::Result<Opt
 }
 
 /// Why a tool gave nothing.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum ToolError {
     /// The time was over.
     Timeout,

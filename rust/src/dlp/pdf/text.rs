@@ -21,7 +21,7 @@ use super::font::Font;
 use super::object::{interpret, Doc, Fail, Kind, Ptr, Res, Value};
 use super::{Meter, Output};
 use crate::dlp::detectors::{builtin, valid_iban, Detector};
-use crate::dlp::scan::{card_spans, number_spans, CELL};
+use crate::dlp::scan::{card_spans, normalize_text, number_spans, CELL};
 
 /// [`crate::dlp::scan::JOINED`].
 const JOINED: &str = "\u{1E}";
@@ -322,6 +322,16 @@ impl<'o> Readings<'o> {
             self.join.guess(sep, self.spaced);
         }
         self.write_join(&text);
+    }
+
+    /// Writes text that is on no page, in lines of its own.
+    fn note(&mut self, m: &mut Meter, text: &str) -> Res<()> {
+        self.break_text();
+        let text = format!("\n{text}\n");
+        self.write_pos(m, &text)?;
+        self.write_join(&text);
+        self.last = b'\n';
+        Ok(())
     }
 
     /// Ends the line where the document says nothing about positions (the
@@ -918,6 +928,50 @@ impl<'d> Place<'d> {
     }
 }
 
+/// A text string outside of the pages: UTF-16 or UTF-8 if it says so,
+/// PDFDocEncoding (which is ASCII but for a few signs), or what a program
+/// wrote instead.
+fn text_string(b: &[u8]) -> String {
+    let (utf8, utf16le, utf16be) = (
+        encoding_rs::UTF_8,
+        encoding_rs::UTF_16LE,
+        encoding_rs::UTF_16BE,
+    );
+    let text = if let Some(b) = b.strip_prefix(b"\xfe\xff") {
+        utf16be.decode_without_bom_handling(b).0
+    } else if let Some(b) = b.strip_prefix(b"\xff\xfe") {
+        utf16le.decode_without_bom_handling(b).0
+    } else {
+        let read = |e: &'static encoding_rs::Encoding| {
+            e.decode_without_bom_handling_and_without_replacement(b)
+        };
+        read(utf8)
+            .or_else(|| read(encoding_rs::EUC_KR))
+            .unwrap_or_else(|| {
+                let char = |&c: &u8| match c {
+                    0x84 | 0x85 | 0x8a | 0xad => '-',
+                    c => char::from(c),
+                };
+                b.iter().map(char).collect::<String>().into()
+            })
+    };
+    let text = text.replace('\r', "\n");
+    plain_hyphens(text.replace([CELL, '\u{1E}', '\u{FEFF}'], " "))
+}
+
+/// The text between the tags of XML, each piece in a line of its own.
+fn between_tags(xml: &str) -> String {
+    let mut out = String::new();
+    for piece in xml.split('<') {
+        let text = piece.split_once('>').map_or("", |p| p.1);
+        if !text.trim().is_empty() {
+            out.push_str(text);
+            out.push('\n');
+        }
+    }
+    normalize_text(&out, true)
+}
+
 // ---- the document ----
 
 // Bounds on the PDF structures walked.
@@ -925,6 +979,8 @@ impl<'d> Place<'d> {
 const MAX_TREE_DEPTH: usize = 64;
 /// Page tree nodes.
 const MAX_NODES: usize = 1 << 17;
+/// Fields of a form.
+const MAX_FIELDS: usize = 1 << 20;
 /// Form XObjects drawn inside each other.
 const MAX_FORM_DEPTH: usize = 12;
 /// See [`Font::cost`].
@@ -947,6 +1003,11 @@ pub(super) fn read(doc: &Doc<'_>, m: &mut Meter, out: &mut dyn Output) -> Res<()
         forms: HashSet::new(),
         steps: MAX_STEPS,
         nodes: 0,
+        notes: HashSet::new(),
+        fields: HashSet::new(),
+        dr: Value::null(),
+        unread: false,
+        broken: false,
         cycle: false,
         too_deep: false,
     };
@@ -954,7 +1015,13 @@ pub(super) fn read(doc: &Doc<'_>, m: &mut Meter, out: &mut dyn Output) -> Res<()
     if res.is_ok() && w.cycle {
         w.m.problem("PDF 페이지 트리 순환 참조 (반복 부분 무시)");
     }
+    if res.is_ok() && w.unread {
+        w.m.problem("PDF 주석·양식 필드 해석 실패 (일부 미검사)");
+    }
     w.w.close();
+    if w.broken {
+        return res.and(Err(Fail::Bad("a page or an annotation")));
+    }
     res
 }
 
@@ -972,6 +1039,15 @@ struct Walk<'d, 'o> {
     /// Left for the parser's decoding of character maps.
     steps: i64,
     nodes: usize,
+    /// Annotations and lists of them, and form fields already read.
+    notes: HashSet<Ptr>,
+    fields: HashSet<Ptr>,
+    /// The resources of the form for fields without their own.
+    dr: Value<'d>,
+    /// Text of a comment or a field could not be read.
+    unread: bool,
+    /// Nor a page, or what an annotation looks like: poppler gets the file.
+    broken: bool,
     /// A /Kids or /Parent reference pointed back.
     cycle: bool,
     /// A nesting limit was reported.
@@ -987,9 +1063,248 @@ impl<'d> Walk<'d, '_> {
     }
 
     fn document(&mut self, doc: &'d Doc<'d>) -> Res<()> {
-        let root = doc.trailer().key("Root")?.key("Pages")?;
+        let catalog = doc.trailer().key("Root")?;
+        let root = catalog.key("Pages")?;
+        if root.kind() != Kind::Dict {
+            return Err(Fail::Bad("no pages"));
+        }
+        let form = catalog.key("AcroForm").or_else(|e| self.failed(e))?;
+        self.dr = form.key("DR").or_else(|e| self.failed(e))?;
         let mut visited = HashSet::from([root.ptr]);
-        self.pages(&root, 0, &mut visited)
+        self.pages(&root, 0, &mut visited)?;
+        self.form_fields(&form)
+    }
+
+    /// Goes on without a part of a page: poppler gets the file.
+    fn or_broken(&mut self, res: Res<Value<'d>>) -> Res<Value<'d>> {
+        if let Err(Fail::Bad(_)) = res {
+            self.broken = true;
+            return Ok(Value::null());
+        }
+        res
+    }
+
+    /// Goes on without the text of a comment or a field.
+    fn failed(&mut self, e: Fail) -> Res<Value<'d>> {
+        match e {
+            Fail::Bad(_) => self.unread = true,
+            e => return Err(e),
+        }
+        Ok(Value::null())
+    }
+
+    /// The entry `key` of a comment or a field.
+    fn part(&mut self, of: &Value<'d>, key: &str) -> Res<Value<'d>> {
+        of.key(key).or_else(|e| self.failed(e))
+    }
+
+    fn element(&mut self, of: &Value<'d>, i: usize) -> Res<Value<'d>> {
+        of.index(i).or_else(|e| self.failed(e))
+    }
+
+    /// Reads the annotations of a page: what they look like, comments, and the
+    /// values of form fields. A value is mostly there several times (in the
+    /// field, and as it is drawn); equal ones count once, as they are found
+    /// in one file.
+    fn annotations(&mut self, page: &Value<'d>, res: &Value<'d>) -> Res<()> {
+        let list = self.part(page, "Annots")?;
+        if list.ptr != page.ptr && !self.notes.insert(list.ptr) {
+            return Ok(());
+        }
+        for i in 0..list.len() {
+            if list.reference(i).is_some_and(|p| !self.notes.insert(p)) {
+                continue;
+            }
+            let a = self.element(&list, i)?;
+            if a.kind() != Kind::Dict {
+                continue;
+            }
+            let look = self.part(&a, "AP")?;
+            let look = self.part(&look, "N")?;
+            if look.kind() == Kind::Dict {
+                // One for each state, such as that of a check box.
+                for state in look.keys() {
+                    let v = look.key_of(&state).or_else(|e| self.failed(e))?;
+                    self.look(&v, res)?;
+                }
+            }
+            self.look(&look, res)?;
+            for key in ["Subj", "Contents"] {
+                self.value(&a, key, "")?;
+            }
+            self.rich(&a, "RC")?;
+            // What a field does not say its parents do.
+            self.fields.extend(list.reference(i));
+            let mut field = a;
+            for _ in 0..MAX_TREE_DEPTH {
+                self.field(&field)?;
+                let parent = self.part(&field, "Parent")?;
+                if parent.kind() != Kind::Dict
+                    || parent.ptr != field.ptr && !self.fields.insert(parent.ptr)
+                {
+                    break;
+                }
+                field = parent;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads what an annotation looks like.
+    fn look(&mut self, xo: &Value<'d>, page: &Value<'d>) -> Res<()> {
+        if xo.kind() != Kind::Stream {
+            return Ok(());
+        }
+        let own = xo.key("Resources");
+        let res = own.and_then(|own| {
+            let of = [&own, &self.dr, page];
+            let res = of.into_iter().find(|r| r.kind() == Kind::Dict);
+            let res = res.unwrap_or(page).clone();
+            if !self.forms.insert((xo.ptr, res.ptr)) {
+                return Ok(());
+            }
+            self.content(xo, &res, 1)
+        });
+        match res {
+            Err(Fail::Bad(_)) => self.broken = true,
+            res => return res,
+        }
+        Ok(())
+    }
+
+    /// Reads the fields of a form, also those on no page, and the data of an
+    /// XFA form.
+    fn form_fields(&mut self, form: &Value<'d>) -> Res<()> {
+        let list = self.part(form, "Fields")?;
+        let mut left = vec![(list, 0)];
+        let (mut seen, mut n) = (HashSet::new(), 0);
+        while let Some((list, depth)) = left.pop() {
+            for i in 0..list.len() {
+                n += 1;
+                if n > MAX_FIELDS || depth > MAX_TREE_DEPTH {
+                    self.limit("PDF 양식 필드 수·중첩 한도 초과 (일부 미검사)");
+                    return Ok(());
+                }
+                let own = list.reference(i);
+                if own.is_some_and(|p| !seen.insert(p)) {
+                    continue;
+                }
+                let f = self.element(&list, i)?;
+                if f.kind() != Kind::Dict {
+                    continue;
+                }
+                if own.is_none_or(|p| self.fields.insert(p)) {
+                    self.field(&f)?;
+                }
+                let kids = self.part(&f, "Kids")?;
+                if kids.kind() == Kind::Array {
+                    left.push((kids, depth + 1));
+                }
+            }
+        }
+        let xfa = self.part(form, "XFA")?;
+        let mut xml = Vec::new();
+        if xfa.kind() == Kind::Array {
+            // Pairs of a name and a part of the document.
+            for i in 0..xfa.len() {
+                let part = self.element(&xfa, i)?;
+                xml.extend(self.stream_text(&part)?);
+            }
+        } else {
+            xml = self.stream_text(&xfa)?;
+        }
+        // (The rest is the layout and its scripts.)
+        let xml = String::from_utf8_lossy(&xml);
+        if let Some(at) = xml.find("<xfa:datasets") {
+            let data = &xml[at..];
+            let end = data.find("</xfa:datasets").unwrap_or(data.len());
+            self.w.note(self.m, &between_tags(&data[..end]))?;
+        }
+        Ok(())
+    }
+
+    /// Writes the values of one field, after its name: that may be all that
+    /// says what they are.
+    fn field(&mut self, f: &Value<'d>) -> Res<()> {
+        let mut label = String::new();
+        for key in ["TU", "T"] {
+            let name = self.part(f, key)?;
+            if name.kind() == Kind::Str {
+                label += &format!("{} ", text_string(&name.string()).trim());
+            }
+        }
+        let label = match label.trim() {
+            "" => String::new(),
+            l => format!("{l}: "),
+        };
+        for key in ["V", "DV", "Opt"] {
+            self.value(f, key, &label)?;
+        }
+        self.rich(f, "RV")
+    }
+
+    /// Writes a text: a string, a stream, or a list of them (or of pairs).
+    fn value(&mut self, of: &Value<'d>, key: &str, label: &str) -> Res<()> {
+        let v = self.part(of, key)?;
+        let mut left = vec![(v, 0)];
+        while let Some((v, depth)) = left.pop() {
+            let text = match v.kind() {
+                Kind::Str => text_string(&v.string()),
+                Kind::Name => match &*v.name() {
+                    b"Off" | b"Yes" | b"On" => continue,
+                    n => text_string(n),
+                },
+                Kind::Int => v.int().to_string(),
+                Kind::Stream => text_string(&self.stream_text(&v)?),
+                Kind::Array if depth < 2 => {
+                    for i in (0..v.len()).rev() {
+                        left.push((self.element(&v, i)?, depth + 1));
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            if !text.trim().is_empty() {
+                self.w.note(self.m, &format!("{label}{text}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes formatted text (XHTML).
+    fn rich(&mut self, of: &Value<'d>, key: &str) -> Res<()> {
+        let v = self.part(of, key)?;
+        let xml = match v.kind() {
+            Kind::Str => text_string(&v.string()),
+            _ => text_string(&self.stream_text(&v)?),
+        };
+        if xml.trim().is_empty() {
+            return Ok(());
+        }
+        self.w.note(self.m, &normalize_text(&xml, true))
+    }
+
+    /// The data of a stream (nothing for anything else), charged to the
+    /// budget.
+    fn stream_text(&mut self, v: &Value<'d>) -> Res<Vec<u8>> {
+        let mut out = Vec::new();
+        if v.kind() != Kind::Stream {
+            return Ok(out);
+        }
+        if self.m.exhausted() {
+            return Err(Fail::Stop);
+        }
+        let most = self.m.budget as u64 + 1;
+        let res = v
+            .reader()
+            .and_then(|r| Ok(r.take(most).read_to_end(&mut out)?));
+        if let Err(e) = res {
+            self.failed(e)?;
+        }
+        if !self.m.charge(out.len() as i64) {
+            return Err(Fail::Stop);
+        }
+        Ok(out)
     }
 
     /// Walks the page tree below `node` in document order.
@@ -1004,12 +1319,19 @@ impl<'d> Walk<'d, '_> {
         }
         let (kids, kind) = (node.key("Kids")?, node.key("Type")?);
         if kind.is_name("Page") || !kind.is_name("Pages") && kids.kind() != Kind::Array {
-            let resources = self.inherited(node, "Resources")?;
-            return self.content(&node.key("Contents")?, &resources, 0);
+            let res = self.inherited(node, "Resources");
+            let resources = self.or_broken(res)?;
+            // (The other pages are read, for their comments: poppler does not.)
+            let res = node.key("Contents");
+            let res = res.and_then(|c| self.content(&c, &resources, 0));
+            self.or_broken(res.map(|()| Value::null()))?;
+            return self.annotations(node, &resources);
         }
         for i in 0..kids.len() {
-            let kid = kids.index(i)?;
+            let kid = kids.index(i);
+            let kid = self.or_broken(kid)?;
             if kid.kind() != Kind::Dict {
+                self.broken = true;
                 continue;
             }
             // A kid read through a reference is visited once (a reference
@@ -1181,12 +1503,50 @@ impl<'d> Walk<'d, '_> {
                         at.spaced = self.w.spaced;
                     }
                 }
+                b"EI" => self.inline_image(&args),
                 _ => at.op(op, &args),
             }
             Ok(())
         });
         self.w.break_text();
         done
+    }
+
+    /// Keeps a picture that is part of a content stream (keys and values, then
+    /// its data), unless it is an icon.
+    fn inline_image(&mut self, args: &[Value<'d>]) {
+        let Some((data, dict)) = args.split_last() else {
+            return;
+        };
+        let (mut size, mut head) = ([0; 2], Vec::new());
+        for pair in dict.chunks_exact(2) {
+            let name = pair[0].name();
+            let long: &[u8] = match &*name {
+                b"W" | b"Width" => {
+                    size[0] = pair[1].int();
+                    b"Width"
+                }
+                b"H" | b"Height" => {
+                    size[1] = pair[1].int();
+                    b"Height"
+                }
+                b"BPC" => b"BitsPerComponent",
+                b"F" => b"Filter",
+                b"IM" => b"ImageMask",
+                // (Its entries are looked for by name.)
+                b"DP" | b"DecodeParms" => b"",
+                n => n,
+            };
+            head.extend(if long.is_empty() { &b""[..] } else { b"/" });
+            head.extend(long);
+            head.push(b' ');
+            pair[1].write_short(&mut head);
+            head.push(b' ');
+        }
+        let size = size.map(|n| usize::try_from(n).unwrap_or(0).min(1 << 30));
+        if !super::image::is_icon(self.m, size[0], size[1]) {
+            self.m.inline.push((head, data.string()));
+        }
     }
 
     fn show(&mut self, at: &mut Place<'d>, raw: &[u8]) -> Res<()> {
