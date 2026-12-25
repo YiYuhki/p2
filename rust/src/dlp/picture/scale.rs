@@ -212,8 +212,15 @@ fn histogram(g: &Gray) -> [usize; 256] {
     h
 }
 
+/// Intensities closer than this are not paper and ink, but one of them with
+/// its noise.
+const MIN_CONTRAST: usize = 64;
+
 /// Rescales intensities between the 2nd and 98th percentile to 0-255, lifting
-/// faint photos without blowing up noise.
+/// faint photos without blowing up noise. Where the writing covers less than
+/// that, both are the paper of a scan (or the dark background of a
+/// screenshot), whose noise would become black and white: then everything but
+/// a few pixels stays in range.
 fn stretch(mut g: Gray) -> Gray {
     let hist = histogram(&g);
     let percentile = |p: f64| {
@@ -225,9 +232,12 @@ fn stretch(mut g: Gray) -> Gray {
         });
         at.unwrap_or(255)
     };
-    let (lo, hi) = (percentile(0.02), percentile(0.98));
+    let (mut lo, mut hi) = (percentile(0.02), percentile(0.98));
     if hi <= lo {
         return g;
+    }
+    if hi - lo < MIN_CONTRAST {
+        (lo, hi) = (percentile(0.0002), percentile(0.9998));
     }
     let scale = 255.0 / (hi - lo) as f64;
     for v in &mut g.pixels {
@@ -362,4 +372,52 @@ fn sample(g: &Gray, x: f64, y: f64) -> u8 {
     let top = p(x0, y0) * (1.0 - ax) + p(x1, y0) * ax;
     let bottom = p(x0, y1) * (1.0 - ax) + p(x1, y1) * ax;
     (top * (1.0 - ay) + bottom * ay) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `ink` on 1 pixel in `every`, on paper of `paper` give or take `noise`.
+    fn page(paper: u8, noise: usize, ink: u8, every: usize) -> Vec<u8> {
+        let g = Gray {
+            width: 1000,
+            height: 1000,
+            pixels: (0..1_000_000)
+                .map(|i| match i % every {
+                    0 => ink,
+                    _ => paper - noise as u8 + (i * 7919 % 1013 % (2 * noise + 1)) as u8,
+                })
+                .collect(),
+        };
+        stretch(g).pixels
+    }
+
+    #[test]
+    fn paper_stays_paper_however_little_is_written() {
+        for (paper, noise, ink) in [(248, 6, 30), (240, 14, 60), (245, 5, 190), (40, 6, 220)] {
+            for every in [8, 40, 200, 1500] {
+                let out = page(paper, noise, ink, every);
+                let mut rest: Vec<u8> = Vec::new();
+                rest.extend(out.iter().enumerate().filter_map(|(i, &v)| {
+                    let paper = i % every != 0;
+                    paper.then_some(v)
+                }));
+                let (min, max) = (*rest.iter().min().unwrap(), *rest.iter().max().unwrap());
+                let far = if ink < paper {
+                    i32::from(min) - i32::from(out[0])
+                } else {
+                    i32::from(out[0]) - i32::from(max)
+                };
+                let noise = i32::from(max - min);
+                assert!(
+                    far > 100 && far > 2 * noise,
+                    "{paper} {ink} {every}: {far} {noise}"
+                );
+            }
+        }
+        // Nothing but paper, and a clean screenshot.
+        assert_eq!(page(255, 0, 0, 100)[..2], [0, 255]);
+        assert_eq!(page(200, 0, 200, 100)[..2], [200, 200]);
+    }
 }
