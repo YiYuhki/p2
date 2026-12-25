@@ -2,12 +2,14 @@
 //! always objects of their own, so looking for "obj ... stream" is enough and
 //! works on damaged files too.
 
+use std::borrow::Cow;
 use std::io::Read;
 use std::sync::LazyLock;
 
 use png::ColorType;
 use regex::bytes::Regex;
 
+use super::object::{Doc, Ptr};
 use super::{Meter, Output};
 use crate::dlp::inflate::Zlib;
 use crate::dlp::picture::{self, fax};
@@ -22,11 +24,17 @@ pub(in crate::dlp) const MAX_IMAGES: usize = 200;
 /// They have a budget of their own: pixels never take from that for text, and
 /// running out only leaves the other pictures unread, which is no sign of
 /// evasion. Without text recognition nothing is decoded: pictures of a size to
-/// hold text are counted.
-pub(super) fn read(data: &[u8], m: &mut Meter, out: &mut dyn Output) -> Option<String> {
+/// hold text are counted. `doc` decrypts them.
+pub(super) fn read(
+    data: &[u8],
+    doc: Option<&Doc<'_>>,
+    m: &mut Meter,
+    out: &mut dyn Output,
+) -> Option<String> {
     let (mut n, mut counted, mut unsupported) = (0, 0, 0);
     let min = m.min_pixels;
-    let icon = |w: usize, h: usize| w * h < min || w < 40 || h < 16;
+    let icon = |w, h| is_small(min, w, h);
+    let mut inline = std::mem::take(&mut m.inline).into_iter();
     let mut scan = Scan {
         data,
         at: 0,
@@ -34,12 +42,19 @@ pub(super) fn read(data: &[u8], m: &mut Meter, out: &mut dyn Output) -> Option<S
         work: 64 * data.len() as i64 + (64 << 20),
     };
     loop {
-        let Some((dict, raw)) = scan.next() else {
-            if scan.work < 0 {
-                m.limit("PDF 이미지 탐색 한도 초과 (일부 미검사)");
-            }
-            break;
+        // Those that are objects, then those in the pages.
+        let own;
+        let (ptr, dict, raw) = match scan.next() {
+            Some((ptr, dict, raw)) => (Some(ptr), dict, raw),
+            None => match inline.next() {
+                Some(i) => {
+                    own = i;
+                    (None, Cow::from(&own.0[..]), &own.1[..])
+                }
+                None => break,
+            },
         };
+        let dict = &dict[..];
         n += 1;
         if !m.ocr {
             let size = (int(dict, &WIDTH), int(dict, &HEIGHT));
@@ -56,7 +71,11 @@ pub(super) fn read(data: &[u8], m: &mut Meter, out: &mut dyn Output) -> Option<S
             break;
         }
         let mut left = m.image_budget.max(0);
-        let image = decode(dict, raw, &mut left);
+        let raw = match (doc, ptr) {
+            (Some(d), Some(ptr)) if !is_plain(dict) => d.decrypt(ptr, raw),
+            _ => raw.into(),
+        };
+        let image = decode(dict, &raw, &mut left);
         m.image_budget = left;
         if left < 0 {
             m.problem("이미지 일부 미검사 (이미지 압축 해제 한도 초과)");
@@ -72,6 +91,9 @@ pub(super) fn read(data: &[u8], m: &mut Meter, out: &mut dyn Output) -> Option<S
         m.images += 1;
         out.image(n, &image);
     }
+    if scan.work < 0 {
+        m.limit("PDF 이미지 탐색 한도 초과 (일부 미검사)");
+    }
     if counted > 0 {
         m.problem(format!("이미지 {counted}개 (OCR 비활성화로 검사 불가)"));
     }
@@ -79,6 +101,34 @@ pub(super) fn read(data: &[u8], m: &mut Meter, out: &mut dyn Output) -> Option<S
         format!("이미지 {unsupported}개가 JBIG2/JPEG2000 등 형식 (렌더링 도구 없음, 검사 불가)")
     })
 }
+
+fn is_small(min: usize, w: usize, h: usize) -> bool {
+    w * h < min || w < 40 || h < 16
+}
+
+/// A picture of this size holds no text.
+pub(super) fn is_icon(m: &Meter, w: usize, h: usize) -> bool {
+    is_small(m.min_pixels, w, h)
+}
+
+/// It says that it is not encrypted, whatever the rest of the file is.
+fn is_plain(dict: &[u8]) -> bool {
+    let c = FILTER.captures(dict);
+    c.is_some_and(|c| c[1].windows(6).any(|w| w == b"/Crypt"))
+}
+
+/// The number of the object that starts with the end of `b` ("7 0", without
+/// the " obj" after it).
+fn number(b: &[u8]) -> Ptr {
+    let mut words = b.rsplit(|c| !c.is_ascii_digit());
+    let mut next = || std::str::from_utf8(words.next()?).ok();
+    let gen = next().and_then(|w| w.parse().ok()).unwrap_or(0);
+    let id = next().and_then(|w| w.parse().ok()).unwrap_or(0);
+    Ptr { id, gen }
+}
+
+/// The number, the dictionary and the data of a picture.
+type Found<'a> = (Ptr, Cow<'a, [u8]>, &'a [u8]);
 
 /// Finds the picture streams of a file.
 struct Scan<'a> {
@@ -117,8 +167,9 @@ re! {
 }
 
 impl<'a> Scan<'a> {
-    /// The dictionary of the next picture and its (still encoded) data.
-    fn next(&mut self) -> Option<(&'a [u8], &'a [u8])> {
+    /// The number and the dictionary of the next picture, and its (still
+    /// encoded) data.
+    fn next(&mut self) -> Option<Found<'a>> {
         let data = self.data;
         while self.work >= 0 {
             let start = STREAM.find_at(data, self.at)?.start();
@@ -126,14 +177,20 @@ impl<'a> Scan<'a> {
             if data[..start].ends_with(b"end") {
                 continue;
             }
-            let before = &data[start.saturating_sub(4096)..start];
-            self.work -= before.len() as i64 / 4; // faster than the patterns
-            let Some(dict) = before.windows(4).rposition(|w| w == b" obj") else {
+            // (The word is mostly in a text or in data, unless this is the end
+            // of a dictionary.)
+            let is_dict = data[..start].trim_ascii_end().ends_with(b">>");
+            let most = if is_dict { 64 << 10 } else { 4096 };
+            let before = &data[start.saturating_sub(most)..start];
+            let is_obj = |w: &[u8]| &w[1..] == b"obj" && w[0].is_ascii_whitespace();
+            let Some(at) = before.windows(4).rposition(is_obj) else {
+                self.work -= before.len() as i64 / 4; // faster than the patterns
                 continue;
             };
-            let dict = &before[dict..];
+            let (head, dict) = before.split_at(at);
             self.work -= dict.len() as i64;
-            if !IS_IMAGE.is_match(dict) {
+            let dict = plain_names(dict);
+            if !IS_IMAGE.is_match(&dict) {
                 continue;
             }
             self.work -= 2 * dict.len() as i64;
@@ -145,24 +202,51 @@ impl<'a> Scan<'a> {
                 body += 1;
             }
             // (A length that is another object's: up to the end mark.)
-            let length = LENGTH.captures(dict).filter(|c| c.get(2).is_none());
-            let length = length.and(int(dict, &LENGTH)).map(|n| body + n);
+            let length = LENGTH.captures(&dict).filter(|c| c.get(2).is_none());
+            let length = length.and(int(&dict, &LENGTH)).map(|n| body + n);
             let end = match length.filter(|&e| e > body && e <= data.len()) {
                 Some(e) => e,
-                None if self.no_end => continue,
-                None => match END_STREAM.find_at(data, body.min(data.len())) {
-                    Some(e) => e.start(),
-                    None => {
-                        self.no_end = true;
-                        continue;
+                None => {
+                    let from = body.min(data.len());
+                    let e = (!self.no_end).then(|| END_STREAM.find_at(data, from));
+                    match e.flatten() {
+                        Some(e) => e.start(),
+                        // Cut off, or without the mark: others may follow.
+                        None => {
+                            self.no_end = true;
+                            self.work -= (data.len() - from) as i64;
+                            return Some((number(head), dict, &data[from..]));
+                        }
                     }
-                },
+                }
             };
             self.at = end;
-            return Some((dict, &data[body.min(end)..end]));
+            return Some((number(head), dict, &data[body.min(end)..end]));
         }
         None
     }
+}
+
+/// A dictionary without escapes in its names ("/Subtype/#49mage").
+fn plain_names(dict: &[u8]) -> Cow<'_, [u8]> {
+    if !dict.contains(&b'#') {
+        return dict.into();
+    }
+    let hex = |c: u8| char::from(c).to_digit(16);
+    let (mut out, mut at) = (Vec::with_capacity(dict.len()), 0);
+    while at < dict.len() {
+        match dict[at..] {
+            [b'#', a, b, ..] if hex(a).is_some() && hex(b).is_some() => {
+                out.push((hex(a).unwrap_or(0) * 16 + hex(b).unwrap_or(0)) as u8);
+                at += 3;
+            }
+            _ => {
+                out.push(dict[at]);
+                at += 1;
+            }
+        }
+    }
+    out.into()
 }
 
 /// The first number of a pattern, at most 2^30 (the product of any two fits).
@@ -204,7 +288,11 @@ fn decode(dict: &[u8], raw: &[u8], left: &mut i64) -> Option<Vec<u8>> {
                 }
                 data = out.into();
             }
-            b"DCTDecode" | b"DCT" => return last.then(|| data.into_owned()),
+            b"DCTDecode" | b"DCT" => {
+                let whole = last && data.starts_with(b"\xff\xd8");
+                return whole.then(|| data.into_owned());
+            }
+            b"Crypt" => {}
             b"CCITTFaxDecode" | b"CCF" if last => {
                 let (w, h, page) = fax_page(dict, &data)?;
                 return picture::encode(&page, w, h, ColorType::Grayscale).ok();

@@ -16,6 +16,11 @@ Ghostscript, pdfTeX, R, Pillow, tar and 7-Zip. All personal data is made up. The
 Kreen <markokr@gmail.com>).
 They are the seeds of src/dlp/fuzz.rs as well.
 
+`encrypted` has the same small file (a page, a picture, a form field) in every
+kind of encryption that needs no password to open, and `password.pdf`, which
+does. Made with pikepdf for src/dlp/pdf/tests.rs. (Go gave AES-256 to poppler,
+and showed encrypted pictures to text recognition as they were.)
+
 `zstd` is made with zstandard for src/dlp/tests.rs; the Go version read none of
 these.
 

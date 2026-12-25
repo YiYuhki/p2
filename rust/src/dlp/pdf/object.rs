@@ -8,13 +8,17 @@
 //! [`MAX_NESTING`], and every object is looked up through [`Doc::read_at`],
 //! which ends loops ([`Fail::Stop`]).
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufReader, Read};
 use std::rc::Rc;
+use std::sync::LazyLock;
 
-use aes::cipher::{BlockDecrypt, KeyInit};
-use md5::{Digest, Md5};
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use md5::Md5;
+use regex::bytes::Regex;
+use sha2::{Digest, Sha256, Sha384, Sha512};
 
 use crate::dlp::inflate::Zlib;
 
@@ -39,11 +43,21 @@ const MAX_NESTING: usize = 1000;
 const MAX_LOOKUPS: usize = 32;
 
 /// The allowance for reading a file: far more than reading every object many
-/// times over. Each read is charged at least [`READ_MIN`] bytes (the size of a
-/// buffer), so a loop over a tiny section runs out too.
+/// times over. Each read is charged what it returns and [`READ_COST`] on top,
+/// so a loop over a tiny section runs out too. Files of a hundred thousand
+/// small objects, each looked up several times, take 11 to 18 times their
+/// size.
 const READ_FACTOR: i64 = 64;
-const READ_FLOOR: i64 = 512 << 20;
-const READ_MIN: i64 = 4 << 10;
+const READ_FLOOR: i64 = 64 << 20;
+const READ_COST: i64 = 256;
+
+/// Object streams kept decompressed: every object in one is looked up by
+/// itself. Of what is larger, or more than fits, each lookup reads the stream
+/// again.
+const MAX_KEPT_STREAM: usize = 4 << 20;
+const MAX_KEPT: usize = 32 << 20;
+/// What an object listed in one takes of that.
+const KEPT_ENTRY: usize = 32;
 
 /// A size no memory has: asking for it is an error of the file.
 const ABSURD: i64 = 1 << 42;
@@ -78,7 +92,7 @@ pub(super) type Dict = BTreeMap<Rc<[u8]>, Obj>;
 #[derive(Clone)]
 pub(super) enum Obj {
     Null,
-    Bool,
+    Bool(bool),
     Int(i64),
     Real(f64),
     Str(Rc<[u8]>),
@@ -161,11 +175,26 @@ pub(super) struct Doc<'a> {
     data: &'a [u8],
     left: Cell<i64>,
     lookups: Cell<usize>,
+    kept: RefCell<Kept>,
     xref: Vec<Xref>,
     trailer: Obj,
     trailer_ptr: Ptr,
-    /// The key of an encrypted file, and whether it is for AES.
-    key: Option<(Vec<u8>, bool)>,
+    /// The key of an encrypted file.
+    key: Option<Key>,
+}
+
+/// The object streams kept (see [`MAX_KEPT`]); None: read it each time.
+#[derive(Default)]
+struct Kept {
+    streams: HashMap<Ptr, Option<Rc<ObjStream>>>,
+    size: usize,
+}
+
+/// A decompressed object stream.
+struct ObjStream {
+    data: Rc<[u8]>,
+    /// Where each object is.
+    index: HashMap<u32, i64>,
 }
 
 /// Part of the file.
@@ -190,11 +219,15 @@ impl Read for Section<'_> {
 // ---- tokens and objects ----
 
 const BUF: usize = 4096;
+/// What is read first where an object is looked up: most are shorter.
+const FIRST: usize = 256;
 
 struct Buffer<'d> {
     r: Box<dyn Read + 'd>,
     buf: Vec<u8>,
     pos: usize,
+    /// The size of the next read.
+    step: usize,
     /// The offset of the end of `buf`.
     offset: i64,
     unread: Vec<Obj>,
@@ -202,7 +235,7 @@ struct Buffer<'d> {
     allow_ptr: bool,
     allow_stream: bool,
     eof: bool,
-    key: Option<&'d (Vec<u8>, bool)>,
+    key: Option<&'d Key>,
     /// The object being defined.
     ptr: Ptr,
     depth: usize,
@@ -241,8 +274,9 @@ impl<'d> Buffer<'d> {
     fn new(r: impl Read + 'd, offset: i64) -> Self {
         Buffer {
             r: Box::new(r),
-            buf: Vec::with_capacity(BUF),
+            buf: Vec::new(),
             pos: 0,
+            step: BUF,
             offset,
             unread: Vec::new(),
             allow_eof: false,
@@ -257,8 +291,11 @@ impl<'d> Buffer<'d> {
 
     /// Reads on; false at the end.
     fn reload(&mut self) -> Res<bool> {
-        let offset = usize::try_from(self.offset).map_err(|_| Fail::Bad("negative offset"))?;
-        self.buf.resize(BUF - offset % BUF, 0);
+        if self.offset < 0 {
+            return Err(Fail::Bad("negative offset"));
+        }
+        self.buf.resize(self.step, 0);
+        self.step = (2 * self.step).min(BUF);
         self.pos = 0;
         let res = self.r.read(&mut self.buf);
         self.buf.truncate(*res.as_ref().unwrap_or(&0));
@@ -301,6 +338,28 @@ impl<'d> Buffer<'d> {
         let pos = back.and_then(|b| self.buf.len().checked_sub(b));
         self.pos = pos.ok_or(Fail::Bad("offset in an object stream"))?;
         Ok(())
+    }
+
+    /// The data of a picture inside a content stream, up to its "EI" (which
+    /// may also occur in it, but hardly with text behind it).
+    fn inline_data(&mut self) -> Res<Vec<u8>> {
+        const AHEAD: usize = 12;
+        let mut out = Vec::new();
+        self.byte()?;
+        loop {
+            let c = self.byte()?;
+            if self.eof {
+                return Err(Fail::Bad("open picture"));
+            }
+            out.push(c);
+            let ends = is_space(c) && matches!(&out[..], [.., s, b'E', b'I', _] if is_space(*s));
+            let rest = &self.buf[self.pos..];
+            let plain = |c: &u8| is_space(*c) && *c != 0 || c.is_ascii_graphic();
+            if ends && rest.iter().take(AHEAD).all(plain) {
+                out.truncate(out.len() - 4);
+                return Ok(out);
+            }
+        }
     }
 
     fn token(&mut self) -> Res<Obj> {
@@ -447,7 +506,7 @@ impl<'d> Buffer<'d> {
             out.push(c);
         }
         if out == b"true" || out == b"false" {
-            return Ok(Obj::Bool);
+            return Ok(Obj::Bool(out == b"true"));
         }
         number(&out).unwrap_or_else(|| Ok(Obj::Keyword(out.into())))
     }
@@ -475,8 +534,8 @@ impl<'d> Buffer<'d> {
                 };
             }
             Obj::Str(s) => {
-                if let Some((key, aes)) = self.key.filter(|_| self.ptr.id != 0) {
-                    return decrypt_string(key, *aes, self.ptr, s);
+                if let Some(key) = self.key.filter(|_| self.ptr.id != 0) {
+                    return Ok(Obj::Str(key.string(self.ptr, s)?.into()));
                 }
                 return Ok(t);
             }
@@ -602,35 +661,134 @@ fn last_line(b: &[u8], s: &[u8]) -> Option<usize> {
 type Section0 = (Vec<Xref>, Ptr, DictRef);
 
 impl<'a> Doc<'a> {
-    /// Opens a file: reads its cross-reference tables, and works out the key
-    /// if it is encrypted without a password.
-    pub fn open(data: &'a [u8]) -> Res<Doc<'a>> {
-        let mut doc = Doc {
+    fn new(data: &'a [u8]) -> Doc<'a> {
+        Doc {
             data,
             left: Cell::new((READ_FACTOR * data.len() as i64).max(READ_FLOOR)),
             lookups: Cell::new(0),
+            kept: RefCell::default(),
             xref: Vec::new(),
             trailer: Obj::Null,
             trailer_ptr: Ptr::default(),
             key: None,
-        };
-        let version = data.get(..9).is_some_and(|h| {
-            h.starts_with(b"%PDF-1.")
-                && (b'0'..=b'7').contains(&h[7])
-                && matches!(h[8], b'\r' | b'\n')
-        });
-        const TAIL: usize = 100;
-        if !version || data.len() < TAIL {
-            return Err(Fail::Bad("invalid header"));
         }
-        let start = data.len() - TAIL;
-        let end = data[start..]
-            .iter()
-            .rposition(|c| !b"\r\n\t ".contains(c))
-            .map_or(0, |i| i + 1);
-        let tail = &data[start..start + end];
-        if !tail.ends_with(b"%%EOF") {
-            return Err(Fail::Bad("missing %%EOF"));
+    }
+
+    /// Opens a file whose cross-reference tables are of no use: finds the
+    /// objects by looking for them. Of several with one number the last
+    /// counts.
+    pub fn rebuild(data: &'a [u8]) -> Res<Doc<'a>> {
+        static OBJECT: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?-u)([0-9]{1,8})[\t\r\n ]+([0-9]{1,5})[\t\r\n ]+obj").expect("pattern")
+        });
+        let mut doc = Doc::new(data);
+        let most = (data.len() / 8).max(1 << 16);
+        let number = |b: &[u8]| std::str::from_utf8(b).ok()?.parse::<u32>().ok();
+        for c in OBJECT.captures_iter(data) {
+            let (Some(id), Some(gen)) = (number(&c[1]), number(&c[2])) else {
+                continue;
+            };
+            if id as usize > most {
+                continue;
+            }
+            *slot(&mut doc.xref, i64::from(id))? = Xref {
+                ptr: Ptr {
+                    id,
+                    gen: gen as u16,
+                },
+                stream: None,
+                offset: c.get(0).map_or(0, |m| m.start()) as i64,
+            };
+        }
+        // What the objects say they are. (Those that cannot be read are
+        // skipped.)
+        let (mut holders, mut trailers, mut catalog) = (Vec::new(), Vec::new(), None);
+        let kind_of = |doc: &Doc<'_>, ptr| -> Res<Option<(Obj, DictRef)>> {
+            match doc.resolve(Ptr::default(), &Obj::Ptr(ptr)) {
+                Ok(v) => Ok(v.dict().map(|d| (entry(d, "Type"), d.clone()))),
+                Err(Fail::Bad(_)) => Ok(None),
+                Err(e) => Err(e),
+            }
+        };
+        let used = |doc: &Doc<'_>| -> Vec<Ptr> {
+            let used = doc
+                .xref
+                .iter()
+                .filter(|x| x.offset > 0 || x.stream.is_some());
+            used.map(|x| x.ptr).collect()
+        };
+        for ptr in used(&doc) {
+            match kind_of(&doc, ptr)? {
+                Some((t, _)) if t.is_name("ObjStm") => holders.push(ptr),
+                Some((t, d)) if t.is_name("XRef") => trailers.push(d),
+                Some((t, _)) if t.is_name("Catalog") => catalog = Some(ptr),
+                _ => {}
+            }
+        }
+        let mut at = 0;
+        while let Some(i) = data[at..].windows(7).position(|w| w == b"trailer") {
+            at += i + 7;
+            let mut b = doc.buffer(at as i64);
+            b.allow_eof = true;
+            match b.object() {
+                Ok(Obj::Dict(d)) => trailers.push(d),
+                Ok(_) | Err(Fail::Bad(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let has = |key: &'static str| move |d: &&DictRef| !matches!(entry(d, key), Obj::Null);
+        if let Some(d) = trailers.iter().rev().find(has("Encrypt")) {
+            doc.trailer = Obj::Dict(d.clone());
+            doc.key = Some(doc.find_key()?);
+        }
+        for holder in holders {
+            // (Its table of contents is kept by the first look at it.)
+            match doc.in_stream(Ptr::default(), holder, u32::MAX) {
+                Ok(_) | Err(Fail::Bad(_)) => {}
+                Err(e) => return Err(e),
+            }
+            let kept = doc.kept.borrow().streams.get(&holder).cloned().flatten();
+            for &id in kept.iter().flat_map(|k| k.index.keys()) {
+                if id as usize > most {
+                    continue;
+                }
+                let x = slot(&mut doc.xref, i64::from(id))?;
+                if x.offset == 0 {
+                    x.ptr = Ptr { id, gen: 0 };
+                    x.stream = Some(holder);
+                }
+            }
+        }
+        let root = trailers.iter().rev().find(has("Root"));
+        if let Some(d) = root {
+            doc.trailer = Obj::Dict(d.clone());
+            return Ok(doc);
+        }
+        for ptr in used(&doc) {
+            if doc.xref[ptr.id as usize].stream.is_some()
+                && kind_of(&doc, ptr)?.is_some_and(|k| k.0.is_name("Catalog"))
+            {
+                catalog = Some(ptr);
+            }
+        }
+        let catalog = catalog.ok_or(Fail::Bad("no catalog"))?;
+        let trailer = Dict::from([(Rc::from(&b"Root"[..]), Obj::Ptr(catalog))]);
+        doc.trailer = Obj::Dict(Rc::new(RefCell::new(trailer)));
+        Ok(doc)
+    }
+
+    /// Opens a file: reads its cross-reference tables, and works out the key
+    /// if it is encrypted without a password.
+    pub fn open(data: &'a [u8]) -> Res<Doc<'a>> {
+        let mut doc = Doc::new(data);
+        // (Like other readers: something else may follow the last line.)
+        const TAIL: usize = 1024;
+        let start = data.len().saturating_sub(TAIL);
+        let tail = &data[start..];
+        let end = tail.windows(5).rposition(|w| w == b"%%EOF");
+        let (tail, rest) = tail.split_at(end.ok_or(Fail::Bad("missing %%EOF"))?);
+        if rest.windows(9).any(|w| w == b"startxref") {
+            return Err(Fail::Bad("startxref after %%EOF"));
         }
         let at = last_line(tail, b"startxref").ok_or(Fail::Bad("missing startxref"))?;
         let (xref, ptr, trailer) = doc.first_section((start + at) as i64)?;
@@ -666,16 +824,23 @@ impl<'a> Doc<'a> {
     /// Reads from the file. Every lookup of an object reads the file again,
     /// so a loop over cyclic references shows up as reading without end.
     fn read_at(&self, out: &mut [u8], at: i64) -> io::Result<usize> {
-        let left = self.left.get();
-        if left <= 0 {
-            return Err(io::Error::other(Exhausted));
-        }
-        self.left.set(left - READ_MIN.max(out.len() as i64));
+        self.charge(0)?;
         let at = usize::try_from(at).map_err(|_| io::ErrorKind::InvalidInput)?;
         let rest = self.data.get(at..).unwrap_or(&[]);
         let n = rest.len().min(out.len());
         out[..n].copy_from_slice(&rest[..n]);
+        self.left.set(self.left.get() - n as i64);
         Ok(n)
+    }
+
+    /// Takes a read of `n` bytes from the allowance.
+    fn charge(&self, n: usize) -> io::Result<()> {
+        let left = self.left.get();
+        if left <= 0 {
+            return Err(io::Error::other(Exhausted));
+        }
+        self.left.set(left - READ_COST - n as i64);
+        Ok(())
     }
 
     fn section(&self, at: i64, len: i64) -> Section<'_> {
@@ -689,7 +854,16 @@ impl<'a> Doc<'a> {
     /// The tokens of the file from offset `at` on.
     fn buffer(&self, at: i64) -> Buffer<'_> {
         let end = self.data.len() as i64;
-        Buffer::new(self.section(at, end.saturating_sub(at)), at)
+        let mut b = Buffer::new(self.section(at, end.saturating_sub(at)), at);
+        b.step = FIRST;
+        b
+    }
+
+    /// The share of the allowance that was used.
+    #[cfg(test)]
+    pub fn used(&self) -> f64 {
+        let all = (READ_FACTOR * self.data.len() as i64).max(READ_FLOOR);
+        1.0 - self.left.get() as f64 / all as f64
     }
 
     pub fn trailer(&self) -> Value<'_> {
@@ -703,6 +877,7 @@ impl<'a> Doc<'a> {
     fn xref_table(&self, mut b: Buffer<'_>) -> Res<Section0> {
         let mut table = Vec::new();
         let trailer = xref_section(&mut b, &mut table)?;
+        self.xref_more(&trailer, &mut table)?;
         let mut prev = entry(&trailer, "Prev");
         while !matches!(prev, Obj::Null) {
             let at = prev.int().ok_or(Fail::Bad("xref Prev is no integer"))?;
@@ -710,7 +885,9 @@ impl<'a> Doc<'a> {
             if !b.token()?.is_keyword("xref") {
                 return Err(Fail::Bad("xref Prev does not point to xref"));
             }
-            prev = entry(&xref_section(&mut b, &mut table)?, "Prev");
+            let older = xref_section(&mut b, &mut table)?;
+            self.xref_more(&older, &mut table)?;
+            prev = entry(&older, "Prev");
         }
         let size = entry(&trailer, "Size").int();
         let size = size.ok_or(Fail::Bad("trailer without Size"))?;
@@ -718,6 +895,22 @@ impl<'a> Doc<'a> {
             table.truncate(length(size)?);
         }
         Ok((table, Ptr::default(), trailer))
+    }
+
+    /// The objects that a table leaves to a stream, for old readers not to see
+    /// them.
+    fn xref_more(&self, trailer: &DictRef, table: &mut Vec<Xref>) -> Res<()> {
+        let Some(at) = entry(trailer, "XRefStm").int() else {
+            return Ok(());
+        };
+        let Obj::Def(_, o) = self.buffer(at).object()? else {
+            return Err(Fail::Bad("cross-reference stream not found"));
+        };
+        let Obj::Stream(s) = &*o else {
+            return Err(Fail::Bad("cross-reference stream not found"));
+        };
+        let size = entry(&s.dict, "Size").int().unwrap_or(0);
+        self.xref_data(s, table, size)
     }
 
     fn xref_stream(&self, mut b: Buffer<'_>) -> Res<Section0> {
@@ -850,17 +1043,81 @@ impl<'a> Doc<'a> {
             return Err(Fail::Loop);
         }
         self.lookups.set(self.lookups.get() + 1);
-        let res = self
-            .resolve(parent, &Obj::Ptr(holder))
-            .and_then(|s| find_in_stream(s, ptr.id));
+        let res = self.in_stream(parent, holder, ptr.id);
         self.lookups.set(self.lookups.get() - 1);
         value(ptr, res?)
     }
 
+    /// The object `id` in the object stream `holder`.
+    fn in_stream(&self, parent: Ptr, holder: Ptr, id: u32) -> Res<Obj> {
+        let known = self.kept.borrow().streams.get(&holder).cloned();
+        let kept = match known {
+            Some(k) => k,
+            None => {
+                let s = self.resolve(parent, &Obj::Ptr(holder))?;
+                let k = self.keep(&s)?.map(Rc::new);
+                self.kept.borrow_mut().streams.insert(holder, k.clone());
+                k
+            }
+        };
+        if let Some((s, &at)) = kept.as_ref().and_then(|s| Some((s, s.index.get(&id)?))) {
+            let data = usize::try_from(at).ok().and_then(|at| s.data.get(at..));
+            let data = data.ok_or(Fail::Bad("unexpected end"))?;
+            self.charge(0)?;
+            let mut b = Buffer::new(data, at);
+            b.step = FIRST;
+            b.allow_eof = true;
+            let obj = b.object();
+            self.charge(usize::try_from(b.offset - at).unwrap_or(0))?;
+            return obj;
+        }
+        // (One that extends another, or that is broken or large.)
+        let s = self.resolve(parent, &Obj::Ptr(holder))?;
+        find_in_stream(s, id)
+    }
+
+    /// Decompresses an object stream if it is whole and there is room.
+    fn keep(&self, s: &Value<'_>) -> Res<Option<ObjStream>> {
+        if s.kind() != Kind::Stream || !s.key("Type")?.is_name("ObjStm") {
+            return Ok(None);
+        }
+        let (n, first) = (s.key("N")?.int(), s.key("First")?.int());
+        let room = MAX_KEPT.saturating_sub(self.kept.borrow().size);
+        let most = room.min(MAX_KEPT_STREAM);
+        let mut data = Vec::new();
+        let read = s.reader()?.take(most as u64 + 1).read_to_end(&mut data);
+        match read.map_err(Fail::from) {
+            Err(Fail::Bad(_)) => return Ok(None),
+            Err(e) => return Err(e),
+            Ok(_) if data.len() > most || first <= 0 => return Ok(None),
+            Ok(_) => {}
+        }
+        // (The table of contents is in front of the first object.)
+        let mut index = HashMap::new();
+        let mut b = Buffer::new(&data[..], 0);
+        for _ in 0..n {
+            let (Ok(id), Ok(at)) = (b.token(), b.token()) else {
+                return Ok(None);
+            };
+            if data.len() + KEPT_ENTRY * index.len() > most {
+                return Ok(None);
+            }
+            let (id, at) = (id.int().unwrap_or(0) as u32, at.int().unwrap_or(0));
+            index.entry(id).or_insert(first.wrapping_add(at));
+        }
+        drop(b);
+        self.kept.borrow_mut().size += data.len() + KEPT_ENTRY * index.len();
+        Ok(Some(ObjStream {
+            data: data.into(),
+            index,
+        }))
+    }
+
     // ---- encryption (PDF 32000-1:2008, 7.6) ----
 
-    /// The key for the empty user password: RC4 up to 128 bits, and AES-128.
-    fn find_key(&self) -> Res<(Vec<u8>, bool)> {
+    /// The key for the empty user password: RC4 and AES-128 (revisions 2 to
+    /// 4), and AES-256 (5, and 6 of ISO 32000-2).
+    fn find_key(&self) -> Res<Key> {
         let Obj::Dict(trailer) = &self.trailer else {
             return Err(Fail::Bad("trailer"));
         };
@@ -872,16 +1129,34 @@ impl<'a> Doc<'a> {
             return Err(Fail::Bad("unsupported encryption filter"));
         }
         let int = |k: &str| entry(&enc, k).int().unwrap_or(0);
-        let bits = match int("Length") {
-            0 => 40,
-            n => n,
+        let (cipher, bits) = match int("V") {
+            1 => (Cipher::Rc4, 40),
+            2 => match int("Length") {
+                0 => (Cipher::Rc4, 40),
+                n => (Cipher::Rc4, n),
+            },
+            v @ (4 | 5) => match crypt_filter(&enc) {
+                Some(c) if (c == Cipher::Aes256) == (v == 5) => (c, 128),
+                _ => return Err(Fail::Bad("unsupported encryption filters")),
+            },
+            _ => return Err(Fail::Bad("unsupported encryption version")),
         };
         if bits % 8 != 0 || !(40..=128).contains(&bits) {
             return Err(Fail::Bad("malformed encryption key length"));
         }
-        let v = int("V");
-        if v != 1 && v != 2 && (v != 4 || !is_aes_v2(&enc)) {
-            return Err(Fail::Bad("unsupported encryption version"));
+        let r = int("R");
+        let (Obj::Str(o), Obj::Str(u)) = (entry(&enc, "O"), entry(&enc, "U")) else {
+            return Err(Fail::Bad("missing O or U"));
+        };
+        if cipher == Cipher::Aes256 {
+            let Obj::Str(ue) = entry(&enc, "UE") else {
+                return Err(Fail::Bad("missing UE"));
+            };
+            let bytes = key_of_r6(r, &u, &ue)?;
+            return Ok(Key { bytes, cipher });
+        }
+        if !(2..=4).contains(&r) {
+            return Err(Fail::Bad("unsupported encryption revision"));
         }
         let ids = entry(trailer, "ID");
         let id = match &ids {
@@ -890,13 +1165,6 @@ impl<'a> Doc<'a> {
                 _ => return Err(Fail::Bad("missing ID in trailer")),
             },
             _ => return Err(Fail::Bad("missing ID in trailer")),
-        };
-        let r = int("R");
-        if !(2..=4).contains(&r) {
-            return Err(Fail::Bad("unsupported encryption revision"));
-        }
-        let (Obj::Str(o), Obj::Str(u)) = (entry(&enc, "O"), entry(&enc, "U")) else {
-            return Err(Fail::Bad("missing O or U"));
         };
         if o.len() != 32 || u.len() != 32 {
             return Err(Fail::Bad("missing O or U"));
@@ -909,7 +1177,9 @@ impl<'a> Doc<'a> {
             h.finalize().to_vec()
         };
         let access = (int("P") as u32).to_le_bytes();
-        let mut key = hash(&[&PASSWORD_PAD, &o, &access, id]);
+        let plain_metadata = r >= 4 && matches!(entry(&enc, "EncryptMetadata"), Obj::Bool(false));
+        let more: &[u8] = if plain_metadata { &[0xff; 4] } else { &[] };
+        let mut key = hash(&[&PASSWORD_PAD, &o, &access, id, more]);
         let check = if r == 2 {
             key.truncate(5);
             let mut c = PASSWORD_PAD.to_vec();
@@ -931,7 +1201,15 @@ impl<'a> Doc<'a> {
         if !u.starts_with(&check) {
             return Err(Fail::Password);
         }
-        Ok((key, v == 4))
+        Ok(Key { bytes: key, cipher })
+    }
+
+    /// The data of a stream as it is in the file, decrypted.
+    pub fn decrypt<'b>(&self, ptr: Ptr, data: &'b [u8]) -> Cow<'b, [u8]> {
+        match &self.key {
+            Some(key) => key.data(ptr, data).into(),
+            None => data.into(),
+        }
     }
 }
 
@@ -1002,21 +1280,75 @@ fn xref_section(b: &mut Buffer<'_>, table: &mut Vec<Xref>) -> Res<DictRef> {
     }
 }
 
-/// The parameters of AES-128 are as they must be.
-fn is_aes_v2(enc: &DictRef) -> bool {
+/// The cipher the crypt filter for streams and strings names.
+fn crypt_filter(enc: &DictRef) -> Option<Cipher> {
     let (Obj::Dict(cf), Obj::Name(stream), Obj::Name(string)) =
         (entry(enc, "CF"), entry(enc, "StmF"), entry(enc, "StrF"))
     else {
-        return false;
+        return None;
     };
     let filter = cf.borrow().get(&stream).cloned();
     let Some(Obj::Dict(f)) = filter.filter(|_| stream == string) else {
-        return false;
+        return None;
     };
     let event = entry(&f, "AuthEvent");
-    (matches!(event, Obj::Null) || event.is_name("DocOpen"))
-        && matches!(entry(&f, "Length"), Obj::Null | Obj::Int(16))
-        && entry(&f, "CFM").is_name("AESV2")
+    if !matches!(event, Obj::Null) && !event.is_name("DocOpen") {
+        return None;
+    }
+    match entry(&f, "CFM") {
+        m if m.is_name("V2") => Some(Cipher::Rc4),
+        m if m.is_name("AESV2") => Some(Cipher::Aes128),
+        m if m.is_name("AESV3") => Some(Cipher::Aes256),
+        _ => None,
+    }
+}
+
+/// The key of a file of revision 5 or 6, if it needs no password.
+fn key_of_r6(r: i64, u: &[u8], ue: &[u8]) -> Res<Vec<u8>> {
+    // (Some writers pad them.)
+    let (Some(u), Some(ue)) = (u.get(..48), ue.get(..32)) else {
+        return Err(Fail::Bad("missing U or UE"));
+    };
+    let hash = match r {
+        5 => |salt: &[u8]| Sha256::digest(salt).to_vec(),
+        6 => hash_r6,
+        _ => return Err(Fail::Bad("unsupported encryption revision")),
+    };
+    if hash(&u[32..40]) != u[..32] {
+        return Err(Fail::Password);
+    }
+    let mut out = ue.to_vec();
+    Cbc::new(&hash(&u[40..48]), [0; 16]).apply(&mut out);
+    Ok(out)
+}
+
+/// The hash of revision 6 for the empty password (ISO 32000-2, 7.6.4.3.4).
+fn hash_r6(salt: &[u8]) -> Vec<u8> {
+    let mut k = Sha256::digest(salt).to_vec();
+    for round in 1.. {
+        let mut e = k.repeat(64);
+        let mut last: [u8; 16] = std::array::from_fn(|i| k[16 + i]);
+        let key: [u8; 16] = std::array::from_fn(|i| k[i]);
+        let aes = aes::Aes128::new(&key.into());
+        for b in e.chunks_exact_mut(16) {
+            for (c, l) in b.iter_mut().zip(last) {
+                *c ^= l;
+            }
+            aes.encrypt_block((&mut *b).into());
+            last.copy_from_slice(b);
+        }
+        let sum: u32 = e[..16].iter().map(|&b| u32::from(b)).sum();
+        k = match sum % 3 {
+            0 => Sha256::digest(&e).to_vec(),
+            1 => Sha384::digest(&e).to_vec(),
+            _ => Sha512::digest(&e).to_vec(),
+        };
+        if round >= 64 && i32::from(last[15]) <= round - 32 {
+            break;
+        }
+    }
+    k.truncate(32);
+    k
 }
 
 const PASSWORD_PAD: [u8; 32] = [
@@ -1052,63 +1384,113 @@ impl Rc4 {
     }
 }
 
-/// The key of one object.
-fn object_key(key: &[u8], aes: bool, ptr: Ptr) -> [u8; 16] {
-    let mut h = Md5::new();
-    h.update(key);
-    h.update(&ptr.id.to_le_bytes()[..3]);
-    h.update(ptr.gen.to_le_bytes());
-    if aes {
-        h.update(b"sAlT");
-    }
-    h.finalize().into()
+#[derive(Clone, Copy, PartialEq)]
+enum Cipher {
+    Rc4,
+    Aes128,
+    Aes256,
 }
 
-/// AES-128 in CBC mode; the padding stays.
+/// How a file is encrypted.
+struct Key {
+    bytes: Vec<u8>,
+    cipher: Cipher,
+}
+
+impl Key {
+    /// The key of one object.
+    fn of(&self, ptr: Ptr) -> Vec<u8> {
+        if self.cipher == Cipher::Aes256 {
+            return self.bytes.clone();
+        }
+        let mut h = Md5::new();
+        h.update(&self.bytes);
+        h.update(&ptr.id.to_le_bytes()[..3]);
+        h.update(ptr.gen.to_le_bytes());
+        if self.cipher == Cipher::Aes128 {
+            h.update(b"sAlT");
+        }
+        let mut key = h.finalize().to_vec();
+        key.truncate(self.bytes.len() + 5);
+        key
+    }
+
+    /// Decrypts data that is there as a whole; bytes beyond the last full
+    /// block are dropped, the padding stays.
+    fn data(&self, ptr: Ptr, b: &[u8]) -> Vec<u8> {
+        let key = self.of(ptr);
+        if self.cipher == Cipher::Rc4 {
+            let mut out = b.to_vec();
+            Rc4::new(&key).apply(&mut out);
+            return out;
+        }
+        let Some((iv, body)) = b.split_first_chunk::<16>() else {
+            return Vec::new();
+        };
+        let mut out = body[..body.len() / 16 * 16].to_vec();
+        Cbc::new(&key, *iv).apply(&mut out);
+        out
+    }
+
+    fn string(&self, ptr: Ptr, s: &[u8]) -> Res<Vec<u8>> {
+        if self.cipher != Cipher::Rc4 && !s.len().is_multiple_of(16) {
+            return Err(Fail::Bad("encrypted text is not full blocks"));
+        }
+        let mut out = self.data(ptr, s);
+        if self.cipher != Cipher::Rc4 {
+            let pad = out.last().map_or(0, |&n| usize::from(n));
+            if (1..=16).contains(&pad) && out.ends_with(&vec![pad as u8; pad]) {
+                out.truncate(out.len() - pad);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// AES in CBC mode; the padding stays.
 struct Cbc {
-    aes: aes::Aes128,
+    aes: Aes,
     last: [u8; 16],
 }
 
+enum Aes {
+    A128(Box<aes::Aes128>),
+    A256(Box<aes::Aes256>),
+}
+
 impl Cbc {
-    fn new(key: &[u8; 16], iv: [u8; 16]) -> Cbc {
-        Cbc {
-            aes: aes::Aes128::new(key.into()),
-            last: iv,
-        }
+    /// `key` has 16 or 32 bytes.
+    fn new(key: &[u8], iv: [u8; 16]) -> Cbc {
+        let aes = match aes::Aes256::new_from_slice(key) {
+            Ok(a) => Aes::A256(Box::new(a)),
+            Err(_) => {
+                let key: [u8; 16] = std::array::from_fn(|i| key.get(i).copied().unwrap_or(0));
+                Aes::A128(Box::new(aes::Aes128::new(&key.into())))
+            }
+        };
+        Cbc { aes, last: iv }
     }
 
     fn block(&mut self, b: &mut [u8; 16]) {
         let next = *b;
-        self.aes.decrypt_block(b.into());
+        match &self.aes {
+            Aes::A128(a) => a.decrypt_block(b.into()),
+            Aes::A256(a) => a.decrypt_block(b.into()),
+        }
         for (c, k) in b.iter_mut().zip(self.last) {
             *c ^= k;
         }
         self.last = next;
     }
-}
 
-fn decrypt_string(key: &[u8], aes: bool, ptr: Ptr, s: &[u8]) -> Res<Obj> {
-    let key = object_key(key, aes, ptr);
-    let mut out = s.to_vec();
-    if !aes {
-        Rc4::new(&key).apply(&mut out);
-        return Ok(Obj::Str(out.into()));
-    }
-    let Some((iv, body)) = out.split_first_chunk_mut::<16>() else {
-        return Err(Fail::Bad("encrypted text too short"));
-    };
-    let mut cbc = Cbc::new(&key, *iv);
-    let mut blocks = body.chunks_exact_mut(16);
-    for b in &mut blocks {
-        if let Ok(b) = b.try_into() {
-            cbc.block(b);
+    /// Decrypts the full blocks of `b`.
+    fn apply(&mut self, b: &mut [u8]) {
+        for b in b.chunks_exact_mut(16) {
+            if let Ok(b) = b.try_into() {
+                self.block(b);
+            }
         }
     }
-    if !blocks.into_remainder().is_empty() {
-        return Err(Fail::Bad("encrypted text is not full blocks"));
-    }
-    Ok(Obj::Str(out[16..].into()))
 }
 
 struct Rc4Reader<R>(Rc4, R);
@@ -1198,7 +1580,7 @@ impl<'d> Value<'d> {
 
     pub fn kind(&self) -> Kind {
         match self.obj {
-            Obj::Bool => Kind::Bool,
+            Obj::Bool(_) => Kind::Bool,
             Obj::Int(_) => Kind::Int,
             Obj::Real(_) => Kind::Real,
             Obj::Str(_) => Kind::Str,
@@ -1276,6 +1658,37 @@ impl<'d> Value<'d> {
         }
     }
 
+    /// Writes a value of a picture's dictionary as [`super::image`] looks for
+    /// it, without what it does not.
+    pub fn write_short(&self, out: &mut Vec<u8>) {
+        match &self.obj {
+            Obj::Int(n) => out.extend(n.to_string().bytes()),
+            Obj::Bool(b) => out.extend(b.to_string().bytes()),
+            Obj::Name(n) => {
+                out.push(b'/');
+                out.extend(n.iter());
+            }
+            Obj::Array(a) => {
+                out.push(b'[');
+                for o in a.iter().take(16) {
+                    Value::of(o.clone()).write_short(out);
+                    out.push(b' ');
+                }
+                out.push(b']');
+            }
+            Obj::Dict(d) => {
+                for (k, v) in d.borrow().iter().take(16) {
+                    out.push(b'/');
+                    out.extend(k.iter());
+                    out.push(b' ');
+                    Value::of(v.clone()).write_short(out);
+                    out.push(b' ');
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// The keys of a dictionary, in order.
     pub fn keys(&self) -> Vec<Rc<[u8]>> {
         let keys = self.dict().map(|d| d.borrow().keys().cloned().collect());
@@ -1297,6 +1710,17 @@ impl<'d> Value<'d> {
         }
     }
 
+    /// The object that element `i` of an array refers to, if it is one.
+    pub fn reference(&self, i: usize) -> Option<Ptr> {
+        match &self.obj {
+            Obj::Array(a) => match a.get(i) {
+                Some(Obj::Ptr(p)) => Some(*p),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The data of a stream, decrypted and decompressed as it is read.
     pub fn reader(&self) -> Res<Box<dyn Read + 'd>> {
         let (Obj::Stream(s), Some(doc)) = (&self.obj, self.doc) else {
@@ -1307,9 +1731,9 @@ impl<'d> Value<'d> {
             return Ok(Box::new(io::empty()));
         }
         let mut r: Box<dyn Read + 'd> = Box::new(doc.section(s.offset, len));
-        if let Some((key, aes)) = &doc.key {
-            let key = object_key(key, *aes, s.ptr);
-            if *aes {
+        if let Some(key) = &doc.key {
+            let (rc4, key) = (key.cipher == Cipher::Rc4, key.of(s.ptr));
+            if !rc4 {
                 let mut iv = [0; 16];
                 read_full(&mut r, &mut iv)?;
                 r = Box::new(CbcReader {
@@ -1491,7 +1915,8 @@ type Operator<'o, 'd> = &'o mut dyn FnMut(&mut Vec<Value<'d>>, &[u8]) -> Res<()>
 
 /// Reads a content stream or character map (a stream, or an array of them) as
 /// a PostScript program of a very limited kind: operands go on a stack, and
-/// `op` is called for each operator but those for dictionaries.
+/// `op` is called for each operator but those for dictionaries. The data of a
+/// picture between ID and EI is an operand of the latter.
 pub(super) fn interpret<'d>(strm: &Value<'d>, op: Operator<'_, 'd>) -> Res<()> {
     let r: Box<dyn Read + 'd> = if strm.kind() == Kind::Array {
         let mut parts = Vec::with_capacity(strm.len());
@@ -1548,6 +1973,12 @@ pub(super) fn interpret<'d>(strm: &Value<'d>, op: Operator<'_, 'd>) -> Res<()> {
                 }
                 b"pop" => {
                     stack.pop();
+                    continue;
+                }
+                b"ID" => {
+                    let data = b.inline_data()?;
+                    stack.push(Value::of(Obj::Str(data.into())));
+                    op(&mut stack, b"EI")?;
                     continue;
                 }
                 _ => {

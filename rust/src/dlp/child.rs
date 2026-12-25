@@ -151,6 +151,8 @@ pub(super) mod frame {
     pub const JOINED: u8 = b'J';
     /// A picture: its number (4 bytes), and the file.
     pub const IMAGE: u8 = b'I';
+    /// A file attached to a PDF: its name, NUL, data.
+    pub const FILE: u8 = b'F';
     /// The PDF is to be rendered: 1 if its text is needed as well, and why.
     pub const RENDER: u8 = b'P';
     /// A stream of a compound file (its key, NUL, data), or a prepared
@@ -303,18 +305,19 @@ impl Pool {
         }
     }
 
-    /// Has a child read `data`. Every frame but the last goes to `frame`,
+    /// Has a child read `data`, of a message from `sender`. Every frame but the last goes to `frame`,
     /// which may stop the child; the time it takes does not count against
     /// the child. `most` bounds what the child may send.
     pub fn call(
         &self,
+        sender: &str,
         req: &Request,
         data: &[u8],
         most: u64,
         deadline: &Deadline,
         frame: Frames<'_>,
     ) -> Result<Answer, ChildError> {
-        let Some(_slot) = self.slots.take(deadline) else {
+        let Some(_slot) = self.slots.take(sender, deadline) else {
             return Err(ChildError::Deadline);
         };
         let mut answered = false;
@@ -522,7 +525,7 @@ pub(super) fn prepare(
         return Err(PrepareError::Child(ChildError::Deadline));
     };
     let mut out = Vec::new();
-    let res = pool.call(&req, b, 64 << 20, deadline, &mut |_, b| {
+    let res = pool.call(&mem.sender(), &req, b, 64 << 20, deadline, &mut |_, b| {
         out = b;
         Ok(())
     });
@@ -618,6 +621,11 @@ impl<W: Write> pdf::Output for Sender<W> {
         self.send(frame::IMAGE, &[&(number as u32).to_be_bytes(), data]);
     }
 
+    fn file(&mut self, name: &str, data: &[u8]) {
+        let name = name.replace('\0', "");
+        self.send(frame::FILE, &[name.as_bytes(), b"\0", data]);
+    }
+
     fn render(&mut self, why: &str, need_text: bool) {
         self.send(frame::RENDER, &[&[need_text.into()], why.as_bytes()]);
     }
@@ -708,7 +716,7 @@ fn answer<W: Write>(req: &Request, data: &[u8], w: &mut Sender<W>) -> Answer {
 /// process: a fuzzer does not see into others.
 #[doc(hidden)]
 pub fn parse_here(data: &[u8]) {
-    let kind = if data.starts_with(b"%PDF") {
+    let kind = if pdf::start(data).is_some() {
         Kind::Pdf
     } else if data.starts_with(ole::MAGIC) {
         Kind::Ole

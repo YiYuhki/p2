@@ -235,6 +235,29 @@ impl std::fmt::Debug for Finding {
 }
 
 impl Finding {
+    /// Adds what a second reading of a document found: the values are mostly
+    /// those that the first one gave.
+    fn add_to(self, all: &mut Vec<Finding>) {
+        let same = |f: &&mut Finding| f.detector == self.detector && f.location == self.location;
+        let Some(f) = all.iter_mut().find(same) else {
+            return all.push(self);
+        };
+        // (Where the values were not all kept, the larger count is certain.)
+        let whole = f.values.len() == f.count && self.values.len() == self.count;
+        let known: HashSet<String> = f.values.iter().cloned().collect();
+        let new = self.values.into_iter().filter(|v| !known.contains(v));
+        f.values.extend(new);
+        f.count = f.count.max(self.count);
+        if whole {
+            f.count = f.values.len();
+        }
+        for s in self.samples {
+            if f.samples.len() < 3 && !f.samples.contains(&s) {
+                f.samples.push(s);
+            }
+        }
+    }
+
     pub fn sev(&self) -> Severity {
         if self.sev != Severity::None {
             self.sev
@@ -1245,7 +1268,9 @@ impl Scanner {
             &dl,
             &mut rep,
             &mut |rep: &mut Report, loc: &str, text: &str| {
-                rep.findings.extend(scan(loc, &normalize_text(text, false)));
+                for f in scan(loc, &normalize_text(text, false)) {
+                    f.add_to(&mut rep.findings);
+                }
             },
         );
         rep.uninspectable.extend(parsed.uninspectable);
