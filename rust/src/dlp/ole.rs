@@ -352,6 +352,16 @@ pub(super) fn strings(b: &[u8]) -> String {
     out
 }
 
+/// The stream is of a Word or PowerPoint document that needs a password. (Of
+/// Excel's see [`super::xls::is_encrypted`].)
+pub(super) fn is_encrypted(key: &str, b: &[u8]) -> bool {
+    match key {
+        "WordDocument" => b.len() > 12 && b.starts_with(&[0xec, 0xa5]) && b[11] & 1 != 0,
+        "Current User" => b.get(12..16) == Some(&[0xdf, 0xc4, 0xd1, 0xf3]),
+        _ => false,
+    }
+}
+
 // ---- HWP 5 ----
 
 /// The kind of HWP document, from the FileHeader stream.

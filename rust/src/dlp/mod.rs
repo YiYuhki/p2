@@ -34,6 +34,7 @@ mod tempdir;
 #[cfg(test)]
 mod tests;
 mod untar;
+mod xls;
 
 use std::path::Path;
 use std::time::Duration;

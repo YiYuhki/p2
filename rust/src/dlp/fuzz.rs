@@ -362,6 +362,62 @@ fn hwp_records() {
     });
 }
 
+#[test]
+fn xls_records() {
+    use super::xls::{self, tests as x};
+    let sheet = [
+        x::start(),
+        x::strings(&[
+            "성명",
+            "주민등록번호: 900101-1234567 그리고 아주 긴 설명이 이어집니다",
+        ]),
+        x::start(),
+        x::shared(0, 0, 0),
+        x::shared(0, 1, 1),
+        x::number(1, 1, 9001011234567.0),
+        x::cell(0x00BD, 2, 0, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 0]),
+        x::cell(0x0006, 3, 0, &[0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0]),
+        x::record(0x0207, b"\x03\0\0abc"),
+    ]
+    .concat();
+    let mut seeds = vec![sheet];
+    for b in files(&[".xls"]) {
+        let Ok(o) = ole::Ole::open(&b) else { continue };
+        for f in o.streams().unwrap_or_default() {
+            let mut out = Vec::new();
+            let mut add = |b: &[u8]| {
+                out.extend(b);
+                true
+            };
+            if xls::is_workbook(&f.key) && o.read(&f, &mut add).is_ok() {
+                seeds.push(out);
+            }
+        }
+    }
+    fuzz("xls records", seeds, |b| {
+        let (mut len, mut added) = (0, 0);
+        let (mut emit, mut expand) = (
+            |t: &str| {
+                len += t.len();
+                true
+            },
+            |n| {
+                added += n;
+                true
+            },
+        );
+        xls::is_encrypted(b);
+        xls::read(
+            b,
+            &mut xls::Out {
+                emit: &mut emit,
+                expand: &mut expand,
+            },
+        );
+        assert!(len <= added + 5 * b.len(), "{len} {added} {}", b.len());
+    });
+}
+
 /// Counts the text, and bounds it.
 #[derive(Default)]
 struct Count(usize, i32);

@@ -21,7 +21,7 @@ use super::scan::{decode_entities, CELL, TABLE as TABLE_MARK, TEXT_EXTS};
 
 use super::sevenzip::{self, Refused};
 use super::untar::{Tar, TarData};
-use super::{formats, ole, pdf, picture, Tools};
+use super::{formats, ole, pdf, picture, xls, Tools};
 
 /// Stands where a table or a worksheet starts or ends.
 const TABLE: &str = "\u{FDD0}";
@@ -1297,6 +1297,11 @@ impl<'a, 's> Extractor<'a, 's> {
         if let Some(header) = get("FileHeader").filter(|h| ole::is_hwp(h)) {
             return self.hwp(loc, header, &streams, depth);
         }
+        if streams.iter().any(|(key, b, _)| {
+            ole::is_encrypted(key, b) || xls::is_workbook(key) && xls::is_encrypted(b)
+        }) {
+            self.encrypted(loc, "암호가 설정된 문서");
+        }
         // Files embedded in a stream are read like any file, and the runs of
         // text pulled out of every other stream.
         self.sink.begin(loc);
@@ -1319,6 +1324,9 @@ impl<'a, 's> Extractor<'a, 's> {
                 Ok(_hold) => {
                     let text = ole::strings(b) + "\n";
                     self.sink.text(&super::scan::normalize_cells(&text));
+                    if xls::is_workbook(key) && !xls::is_encrypted(b) {
+                        self.workbook(loc, b);
+                    }
                 }
                 Err(e) => {
                     self.read_failed(loc, e);
@@ -1327,6 +1335,35 @@ impl<'a, 's> Extractor<'a, 's> {
             }
         }
         self.sink.end();
+    }
+
+    /// The cells of a workbook, whose text was read.
+    fn workbook(&mut self, loc: &str, b: &[u8]) {
+        // (The string table.)
+        let _table = match self.memory(6 * b.len()) {
+            Ok(h) => h,
+            Err(e) => return self.read_failed(loc, e),
+        };
+        // A cell with a string is 14 bytes and adds at most
+        // [`MAX_SHARED_CELL`].
+        let size = 2 * b.len() as u64;
+        let mut expand = Expansion::of(size, self.budget, self.over_budget(self.budget));
+        let (sink, deadline) = (&mut *self.sink, self.deadline);
+        xls::read(
+            b,
+            &mut xls::Out {
+                emit: &mut |t| {
+                    sink.text(&super::scan::normalize_cells(t));
+                    !deadline.expired()
+                },
+                expand: &mut |n| expand.take(n),
+            },
+        );
+        self.sink.text(TABLE);
+        self.budget -= expand.used;
+        if let Some(why) = expand.hit {
+            self.limit(loc, why);
+        }
     }
 
     /// A file embedded in a document.
@@ -1934,7 +1971,7 @@ fn xml_break(local: &str) -> Option<&'static str> {
 
 /// Text extracted from an XML part is handed on in pieces of about this
 /// many bytes.
-const XML_CHUNK: usize = 1 << 20;
+pub(super) const XML_CHUNK: usize = 1 << 20;
 
 /// Hands extracted text on in pieces, so the text of a part is never held
 /// whole.
@@ -2035,10 +2072,10 @@ impl Expansion {
 /// The longest shared string (bytes) repeated in the cells that refer to it;
 /// longer ones are scanned once, in the string table. Bounds how far a sheet
 /// can grow.
-const MAX_SHARED_CELL: usize = 64;
+pub(super) const MAX_SHARED_CELL: usize = 64;
 
 /// Bounds the empty cells added for one gap in a row.
-const MAX_PAD_CELLS: usize = 64;
+pub(super) const MAX_PAD_CELLS: usize = 64;
 
 /// The string table of a workbook, in one buffer: a part of nothing but
 /// `<si/>` must not grow into millions of allocations.

@@ -757,6 +757,65 @@ fn tools_are_timed() {
     }
 }
 
+/// An old Excel file with these records.
+fn xls(records: &[Vec<u8>]) -> Vec<u8> {
+    let b = records.concat();
+    super::ole::tests::ole_file(&[("Workbook", Some(&b))], &|_| {})
+}
+
+#[test]
+fn numbers_in_old_spreadsheets_are_read() {
+    use super::xls::tests::{number, record, shared, start, strings};
+    let found = |heads: &[&str], rows: &[[f64; 2]]| {
+        let mut b = vec![start(), strings(heads), start()];
+        b.extend((0..2).map(|i| shared(0, i, i.into())));
+        for (r, row) in (1..).zip(rows) {
+            b.extend((0..2).map(|i| number(r, i, row[usize::from(i)])));
+        }
+        let rep = scan(Options::default(), "a.xls", &xls(&b));
+        assert!(rep.uninspectable.is_empty(), "{rep:?}");
+        let of = rep.findings.into_iter().map(|f| (f.detector, f.count));
+        of.collect::<Vec<_>>()
+    };
+    let rrn = [[1.0, 9001011234568.0], [2.0, 8503152345679.0]];
+    assert_eq!(
+        found(&["번호", "주민등록번호"], &rrn[..1]),
+        [("kr_rrn".into(), 1)]
+    );
+    // The headings of the columns count, as in .xlsx.
+    assert_eq!(found(&["금액", "주문번호"], &rrn[..1]), []);
+    let phones: Vec<_> = (0..6)
+        .map(|i| [f64::from(i), 1012345678.0 + f64::from(i)])
+        .collect();
+    assert_eq!(
+        found(&["번호", "휴대폰"], &phones),
+        [("kr_mobile".into(), 6)]
+    );
+    assert_eq!(found(&["번호", "자산번호"], &phones), []);
+    // One that needs a password.
+    let rep = scan(
+        Options::default(),
+        "a.xls",
+        &xls(&[start(), record(0x2F, &[0; 6])]),
+    );
+    assert_eq!(rep.encrypted, ["첨부 a.xls: 암호가 설정된 문서"]);
+    for (stream, mut b, at) in [
+        ("WordDocument", vec![0xec, 0xa5], 11),
+        ("Current User", vec![0; 2], 12),
+    ] {
+        b.resize(64, 0);
+        let clear = super::ole::tests::ole_file(&[(stream, Some(&b))], &|_| {});
+        b[at..at + 4].copy_from_slice(&if at == 11 {
+            [1, 0, 0, 0]
+        } else {
+            [0xdf, 0xc4, 0xd1, 0xf3]
+        });
+        let locked = super::ole::tests::ole_file(&[(stream, Some(&b))], &|_| {});
+        let of = |b: &[u8]| scan(Options::default(), "a", b).encrypted.len();
+        assert_eq!((of(&clear), of(&locked)), (0, 1), "{stream}");
+    }
+}
+
 // ---- hostile files ----
 // (Those of ZIP, office documents, text and mail are in tests/dlp_cost.rs.)
 
@@ -844,6 +903,42 @@ fn hostile() -> Vec<Hostile> {
         })
     };
     let (no, yes) = (Some(false), Some(true));
+    // Old Excel files
+    {
+        use super::xls::tests::{cell, record, shared, start, strings};
+        let text = "가나다라마바사아자차카타파하가나다라마바사";
+        add(
+            "a.xls",
+            "one string everywhere, far apart",
+            60_000,
+            yes,
+            Box::new(move |n| {
+                let cells = (0..n).map(|i| shared(i as u16, 64, 0));
+                let head = [start(), strings(&[text])];
+                xls(&head.into_iter().chain(cells).collect::<Vec<_>>())
+            }),
+        );
+        add(
+            "a.xls",
+            "long numbers",
+            100,
+            no,
+            Box::new(|n| {
+                let row = cell(0x00BD, 0, 0, &b"\xd1\x5a\x33\x3f\0\0".repeat(1300));
+                xls(&[start(), row.repeat(n)])
+            }),
+        );
+        add(
+            "a.xls",
+            "empty strings",
+            1 << 20,
+            no,
+            Box::new(|n| {
+                let more = record(0x003C, &[0; 8000]).repeat(n / 8000);
+                xls(&[start(), strings(&[]), more])
+            }),
+        );
+    }
     // tar, gzip, bzip2
     add(
         "a.tar",
