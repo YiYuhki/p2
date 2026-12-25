@@ -15,12 +15,36 @@ pub(in crate::dlp) fn size(b: &[u8]) -> Option<(usize, usize)> {
         gif(b)
     } else if b.starts_with(b"BM") {
         super::bmp::Bmp::open(b).map(|p| (p.width, p.height))
-    } else if b.starts_with(b"II*\0") || b.starts_with(b"MM\0*") {
+    } else if super::is_tiff(b) {
         Tiff::open(b).map(|t| (t.width, t.height))
     } else if b.starts_with(b"RIFF") && b.get(8..15) == Some(b"WEBPVP8") {
         webp(b)
     } else {
         None
+    }
+}
+
+/// The pages of a picture.
+pub(in crate::dlp) struct Pages {
+    /// The size of each; None for one that cannot be read.
+    pub sizes: Vec<Option<(usize, usize)>>,
+    /// There are more than were looked at.
+    pub more: bool,
+}
+
+/// The pages of a TIFF file; any other picture has one.
+pub(in crate::dlp) fn pages(b: &[u8]) -> Pages {
+    if !super::is_tiff(b) {
+        return Pages {
+            sizes: vec![size(b)],
+            more: false,
+        };
+    }
+    let (at, more) = super::tiff::pages(b);
+    let size = |&at: &usize| Tiff::page(b, at).map(|t| (t.width, t.height));
+    Pages {
+        sizes: at.iter().map(size).collect(),
+        more,
     }
 }
 

@@ -1,8 +1,8 @@
-//! TIFF pictures (the first one of a file), after golang.org/x/image/tiff (BSD
+//! TIFF pictures (each page of a file), after golang.org/x/image/tiff (BSD
 //! licence, The Go Authors): fax, LZW, Deflate and PackBits data in strips or
 //! tiles, 1, 8 and 16 bits.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
 use super::fax::{self, Group};
@@ -17,6 +17,7 @@ const COMPRESSION: u16 = 259;
 const PHOTOMETRIC: u16 = 262;
 const FILL_ORDER: u16 = 266;
 const STRIP_OFFSETS: u16 = 273;
+const ORIENTATION: u16 = 274;
 const ROWS_PER_STRIP: u16 = 278;
 const STRIP_SIZES: u16 = 279;
 const T4_OPTIONS: u16 = 292;
@@ -29,6 +30,10 @@ const TILE_OFFSETS: u16 = 324;
 const TILE_SIZES: u16 = 325;
 const EXTRA_SAMPLES: u16 = 338;
 const SAMPLE_FORMAT: u16 = 339;
+
+/// Pages looked at in one file, and entries of their directories.
+const MAX_PAGES: usize = 1000;
+const MAX_ENTRIES: usize = 200_000;
 
 /// Numbers read of an entry that does not depend on the size of the picture.
 const SMALL: usize = 16;
@@ -90,12 +95,62 @@ fn numbers(b: &[u8], big: bool, entry: &[u8], most: usize) -> Option<Vec<usize>>
     Some(data.chunks_exact(size).map(|c| int(c, big)).collect())
 }
 
+/// The entries of the directory at `at`.
+fn directory(b: &[u8], at: usize) -> Option<&[u8]> {
+    let n = int(b.get(at..at + 2)?, b.starts_with(b"MM"));
+    b.get(at + 2..at + 2 + 12 * n)
+}
+
+/// The first directory.
+fn start(b: &[u8]) -> Option<usize> {
+    Some(int(b.get(4..8)?, b.starts_with(b"MM")))
+}
+
+/// Where the directory of each page is, and whether there are more pages than
+/// are looked at. A chain that comes back to a page ends there.
+pub(super) fn pages(b: &[u8]) -> (Vec<usize>, bool) {
+    let (mut out, mut entries) = (Vec::new(), 0);
+    let mut seen = HashSet::new();
+    let mut next = start(b);
+    while let Some(at) = next.filter(|&at| at != 0 && seen.insert(at)) {
+        if out.len() == MAX_PAGES || entries > MAX_ENTRIES {
+            return (out, true);
+        }
+        // (One that is not there is a page that cannot be read.)
+        out.push(at);
+        let dir = directory(b, at);
+        entries += dir.map_or(0, |d| d.len() / 12);
+        next = dir.and_then(|d| {
+            let end = at + 2 + d.len();
+            Some(int(b.get(end..end + 4)?, b.starts_with(b"MM")))
+        });
+    }
+    (out, false)
+}
+
+/// The orientation in the first directory, which is all that Exif data needs
+/// to have.
+pub(super) fn orientation(b: &[u8]) -> Option<usize> {
+    let big = b.starts_with(b"MM");
+    if !big && !b.starts_with(b"II") {
+        return None;
+    }
+    let mut dir = directory(b, start(b)?)?.chunks_exact(12);
+    let e = dir.find(|e| int(&e[..2], big) == usize::from(ORIENTATION))?;
+    let o = *numbers(b, big, e, 1)?.first()?;
+    (1..=8).contains(&o).then_some(o)
+}
+
 impl<'a> Tiff<'a> {
+    /// The first page.
     pub fn open(b: &'a [u8]) -> Option<Tiff<'a>> {
+        Tiff::page(b, start(b)?)
+    }
+
+    /// The page whose directory is at `at`.
+    pub fn page(b: &'a [u8], at: usize) -> Option<Tiff<'a>> {
         let big = b.starts_with(b"MM");
-        let at = int(b.get(4..8)?, big);
-        let n = int(b.get(at..at + 2)?, big);
-        let dir = b.get(at + 2..at + 2 + 12 * n)?;
+        let dir = directory(b, at)?;
         let mut t = Tiff {
             b,
             big,
@@ -131,6 +186,11 @@ impl<'a> Tiff<'a> {
                 }
                 SAMPLE_FORMAT if numbers(b, big, e, SMALL)?.iter().any(|&n| n != 1) => {
                     return None;
+                }
+                // (Wrong, it is none.)
+                ORIENTATION => {
+                    let v = numbers(b, big, e, 1).unwrap_or_default();
+                    t.values.insert(tag, v);
                 }
                 _ => {}
             }
@@ -182,6 +242,11 @@ impl<'a> Tiff<'a> {
             Mode::Rgba | Mode::Nrgba => 4,
             _ => 1,
         }
+    }
+
+    /// Which way up it is (see [`super::exif::turn`]).
+    pub fn orientation(&self) -> usize {
+        self.first(ORIENTATION)
     }
 
     pub fn decode(&self) -> Option<Raster> {

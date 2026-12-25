@@ -191,7 +191,16 @@ fn hostile_pictures() {
     let pool = child::Pool::new(ParserLimits::default().or_default(8 << 30));
     let mem = MemBudget::new(1 << 30).lease("");
     let dl = Deadline::after(Duration::from_secs(120));
-    let run = |b: &[u8]| child::prepare(&pool, b, 60_000_000, &mem, &dl);
+    let run = |b: &[u8]| {
+        child::prepare(
+            &pool,
+            b,
+            (0, picture::size(b).unwrap_or_default()),
+            60_000_000,
+            &mem,
+            &dl,
+        )
+    };
     let sized = |w: u32, h: u32| {
         let mut b = gray(60, 30, 9);
         b[16..20].copy_from_slice(&w.to_be_bytes());
@@ -217,6 +226,20 @@ fn hostile_pictures() {
         assert!(start.elapsed() < Duration::from_secs(30), "{what}");
     }
     assert!(!run(&gray(3000, 2000, 128)).unwrap().is_empty());
+
+    // As many pages as fit, whose directories are the largest there are and
+    // overlap: each is 12 bytes after the last one.
+    let mut b = b"II*\0\x08\0\0\0".to_vec();
+    b.resize(2 << 20, 0);
+    for i in 0..5000usize {
+        b[8 + 12 * i..][..2].copy_from_slice(&[0xff, 0xff]);
+        let next = (8 + 12 * (i as u32 + 1)).to_le_bytes();
+        b[10 + 12 * (i + 0xffff)..][..4].copy_from_slice(&next);
+    }
+    let start = Instant::now();
+    let pages = picture::pages(&b);
+    assert!(pages.more && pages.sizes.len() < 10);
+    assert!(start.elapsed() < Duration::from_secs(1));
 }
 
 #[test]
@@ -581,6 +604,85 @@ fn photos_are_converted() {
     assert_eq!(rep.uninspectable, ["첨부 a.heic: HEIC/AVIF 변환 실패"]);
 }
 
+/// A TIFF file with a page of each width, 100 high; `last` follows the last.
+fn tiff(widths: &[u32], last: Option<u32>) -> Vec<u8> {
+    let mut b = b"II*\0\x08\0\0\0".to_vec();
+    for (i, &w) in widths.iter().enumerate() {
+        let tags = [
+            (256, w),
+            (257, 100),
+            (258, 8),
+            (262, 1),
+            (273, 0),
+            (278, 100),
+            (279, 100 * w),
+        ];
+        let data = b.len() as u32 + 2 + 12 * tags.len() as u32 + 4;
+        b.extend((tags.len() as u16).to_le_bytes());
+        for (tag, v) in tags {
+            b.extend((tag as u16).to_le_bytes());
+            b.extend(b"\x04\0\x01\0\0\0");
+            b.extend(if tag == 273 { data } else { v }.to_le_bytes());
+        }
+        let next = if i + 1 < widths.len() {
+            data + 100 * w
+        } else {
+            last.unwrap_or(0)
+        };
+        b.extend(next.to_le_bytes());
+        b.resize(b.len() + 100 * w as usize, i as u8);
+    }
+    b
+}
+
+#[test]
+fn every_page_of_a_fax_is_read() {
+    let s = Script::new("cat >/dev/null; echo '주민번호 900101-1234567'");
+    let run = |b: &[u8], max_images| {
+        let mut o = with_ocr(s.command());
+        o.ocr.max_images = max_images;
+        scan(o, "a.tif", b)
+    };
+    let pages = [
+        "첨부 a.tif > 페이지 1 (OCR)",
+        "첨부 a.tif > 페이지 2 (OCR)",
+        "첨부 a.tif > 페이지 3 (OCR)",
+    ];
+    let rep = run(&tiff(&[200, 201, 202], None), 3);
+    assert_eq!(rrn_at(&rep), pages);
+    assert!(rep.uninspectable.is_empty(), "{rep:?}");
+    // One page is called as the file.
+    assert_eq!(rrn_at(&run(&tiff(&[200], None), 3)), ["첨부 a.tif (OCR)"]);
+    // More than are read.
+    let rep = run(&tiff(&[200, 201, 202], None), 2);
+    assert_eq!(rrn_at(&rep), pages[..2]);
+    assert_eq!(
+        rep.uninspectable,
+        ["이미지 3개 중 2개만 OCR 검사 (한도 초과)"]
+    );
+    // Back to the first page, and to where there is none.
+    let rep = run(&tiff(&[200, 201], Some(8)), 3);
+    assert_eq!(
+        (rrn_at(&rep), rep.uninspectable.len()),
+        (pages[..2].to_vec(), 0)
+    );
+    let rep = run(&tiff(&[200, 201], Some(1 << 30)), 3);
+    assert_eq!(rrn_at(&rep), pages[..2]);
+    assert_eq!(
+        rep.uninspectable,
+        ["첨부 a.tif: 이미지 3페이지 중 1페이지 해석 실패"]
+    );
+    // Pages of nothing but icons, and without text recognition.
+    let rep = run(&tiff(&[20; 1500], None), 3);
+    assert_eq!(
+        rep.uninspectable,
+        ["첨부 a.tif: 이미지의 앞 1000페이지만 검사 (한도 초과)"]
+    );
+    for (b, n) in [(tiff(&[20, 21], None), 0), (tiff(&[20, 300], None), 1)] {
+        assert_eq!(scan(Options::default(), "a.tif", &b).uninspectable.len(), n);
+    }
+}
+
 /// With the programs of the machine, if they are installed.
 #[test]
 fn scans_are_read_with_tesseract_and_poppler() {
@@ -592,10 +694,21 @@ fn scans_are_read_with_tesseract_and_poppler() {
         ("rrn-ccitt.pdf", "첨부 rrn-ccitt.pdf > 이미지 1 (OCR)"),
         ("rrn-bilevel.pdf", "첨부 rrn-bilevel.pdf > 이미지 1 (OCR)"),
         ("rrn-jpx.pdf", "첨부 rrn-jpx.pdf > 페이지 1 (OCR)"),
+        // The camera was held on its side.
+        ("rrn-turned.jpg", "첨부 rrn-turned.jpg (OCR)"),
+        ("rrn-turned.webp", "첨부 rrn-turned.webp (OCR)"),
+        ("rrn-page3.tif", "첨부 rrn-page3.tif > 페이지 3 (OCR)"),
     ] {
         let rep = scan(with_ocr(String::new()), f, &file(f));
         assert_eq!(rrn_at(&rep), [want], "{rep:?}");
         assert!(rep.uninspectable.is_empty(), "{rep:?}");
+    }
+    if find_program("heif-convert").is_some() {
+        // (Turned by the program, not once more here.)
+        let mut o = with_ocr(String::new());
+        o.ocr.convert.heif_command = String::new();
+        let rep = scan(o, "a.heic", &file("rrn-turned.heic"));
+        assert_eq!(rrn_at(&rep), ["첨부 a.heic (OCR)"], "{rep:?}");
     }
     let mut o = with_ocr(String::new());
     o.ocr.convert.pdf_render_command = "none".into();

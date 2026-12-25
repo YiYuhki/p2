@@ -112,7 +112,7 @@ fn hash(b: &[u8]) -> String {
 /// The size of a picture and of what is prepared of it, and its pixels.
 fn prepared(b: &[u8]) -> (Vec<usize>, String, Vec<i32>) {
     let size = picture::size(b).map_or(vec![], |(w, h)| vec![w, h]);
-    let Ok(p) = picture::prepare(b, 60_000_000) else {
+    let Ok(p) = picture::prepare(b, 0, 60_000_000) else {
         return (size, String::new(), vec![]);
     };
     let mut r = png::Decoder::new(std::io::Cursor::new(p))

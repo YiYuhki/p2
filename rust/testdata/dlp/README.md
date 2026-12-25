@@ -16,6 +16,11 @@ Ghostscript, pdfTeX, R, Pillow, tar and 7-Zip. All personal data is made up. The
 Kreen <markokr@gmail.com>).
 They are the seeds of src/dlp/fuzz.rs as well.
 
+`rrn-turned.*` (photos stored on their side, with the orientation in the Exif
+data) and `rrn-page3.tif` (a fax whose third page has the number) are read by
+src/dlp/tests.rs. They have no line in `go.jsonl`: the Go version found nothing in
+them.
+
 `zstd` is made with zstandard for src/dlp/tests.rs; the Go version read none of
 these.
 

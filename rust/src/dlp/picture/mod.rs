@@ -5,13 +5,15 @@
 //! child ([`super::child`]); the gateway itself only reads headers ([`size`]).
 
 mod bmp;
+mod exif;
 pub(super) mod fax;
 mod fax_codes;
 mod scale;
 mod size;
 mod tiff;
 
-pub(super) use size::size;
+pub(super) use exif::upright;
+pub(super) use size::{pages, size};
 
 use std::io::Cursor;
 
@@ -46,9 +48,12 @@ pub(super) fn magic(b: &[u8]) -> bool {
         || b.starts_with(&[0xff, 0xd8, 0xff])
         || b.starts_with(b"GIF8")
         || b.starts_with(b"BM") && b.len() > 26
-        || b.starts_with(b"II*\0")
-        || b.starts_with(b"MM\0*")
+        || is_tiff(b)
         || b.len() > 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WEBP"
+}
+
+fn is_tiff(b: &[u8]) -> bool {
+    b.starts_with(b"II*\0") || b.starts_with(b"MM\0*")
 }
 
 /// A picture: a known start, and a header that makes sense.
@@ -72,15 +77,28 @@ pub(super) fn too_many_pixels(w: usize, h: usize, most: usize) -> bool {
 /// The picture has too many pixels.
 pub(super) const TOO_LARGE: &str = "image too large";
 
-/// Decodes a picture and returns it as a gray PNG of a size text recognition
-/// likes: very small ones are enlarged, very large ones reduced, faint ones
-/// get more contrast, and tilted ones are straightened.
-pub(super) fn prepare(b: &[u8], max_pixels: usize) -> Result<Vec<u8>, String> {
-    let (w, h) = size(b).ok_or("unknown format")?;
-    if too_many_pixels(w, h, max_pixels) {
-        return Err(TOO_LARGE.into());
-    }
-    let src = decode(b, max_pixels)?;
+/// Decodes a page of a picture (0 for the first) and returns it as a gray PNG
+/// of a size text recognition likes: very small ones are enlarged, very large
+/// ones reduced, those that lie on their side turned upright, faint ones get
+/// more contrast, and tilted ones are straightened.
+pub(super) fn prepare(b: &[u8], page: usize, max_pixels: usize) -> Result<Vec<u8>, String> {
+    let too_large = |w, h| match too_many_pixels(w, h, max_pixels) {
+        true => Err(TOO_LARGE.to_string()),
+        false => Ok(()),
+    };
+    let (src, w, h, orientation) = if is_tiff(b) {
+        let at = tiff::pages(b).0.get(page).copied();
+        let t = at.and_then(|at| tiff::Tiff::page(b, at));
+        let t = t.ok_or("unsupported TIFF page")?;
+        too_large(t.width, t.height)?;
+        let src = t.decode().ok_or("damaged or unsupported TIFF")?;
+        (checked(src)?, t.width, t.height, t.orientation())
+    } else {
+        let (w, h) = size(b).ok_or("unknown format")?;
+        too_large(w, h)?;
+        let src = checked(decode(b, max_pixels)?)?;
+        (src, w, h, exif::orientation(b))
+    };
     let long = w.max(h) as f64;
     let factor = if long < 800.0 {
         2.0
@@ -95,7 +113,7 @@ pub(super) fn prepare(b: &[u8], max_pixels: usize) -> Result<Vec<u8>, String> {
     }
     let gray = scale::to_gray(&src, w, h);
     drop(src);
-    let gray = scale::improve(gray);
+    let gray = scale::improve(exif::turn(gray, orientation));
     encode(
         &gray.pixels,
         gray.width,
@@ -124,21 +142,22 @@ pub(super) fn encode(
 }
 
 fn decode(b: &[u8], max_pixels: usize) -> Result<Raster, String> {
-    let r = if b.starts_with(b"\x89PNG") {
-        decode_png(b)?
+    if b.starts_with(b"\x89PNG") {
+        decode_png(b)
     } else if b.starts_with(b"\xff\xd8") {
-        decode_jpeg(b)?
+        decode_jpeg(b)
     } else if b.starts_with(b"GIF8") {
-        decode_gif(b)?
+        decode_gif(b)
     } else if b.starts_with(b"BM") {
         let p = bmp::Bmp::open(b).and_then(|p| p.decode());
-        p.ok_or("damaged BMP")?
-    } else if b.starts_with(b"RIFF") {
-        decode_webp(b, max_pixels)?
+        Ok(p.ok_or("damaged BMP")?)
     } else {
-        let p = tiff::Tiff::open(b).and_then(|p| p.decode());
-        p.ok_or("damaged or unsupported TIFF")?
-    };
+        decode_webp(b, max_pixels)
+    }
+}
+
+/// A picture with all its pixels.
+fn checked(r: Raster) -> Result<Raster, String> {
     let channels = match &r.pixels {
         Pixels::Gray8(_) | Pixels::Gray16(_) => 1,
         Pixels::Rgb8(_) | Pixels::Rgb16(_) | Pixels::YCbCr(_) => 3,

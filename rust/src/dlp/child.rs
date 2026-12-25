@@ -115,6 +115,8 @@ pub(super) struct Request {
     pub decoded: usize,
     pub images: usize,
     pub max_pixels: usize,
+    /// Of a picture with several pages.
+    pub page: usize,
     /// The largest stream of a compound file that is read.
     pub max_stream: u64,
 }
@@ -491,17 +493,18 @@ impl Proc {
     }
 }
 
-/// Prepares a picture for text recognition (see [`picture::prepare`]) in a
+/// Prepares a page of a picture for text recognition (see [`picture::prepare`]) in a
 /// child whose memory fits it.
 pub(super) fn prepare(
     pool: &Pool,
     b: &[u8],
+    (page, size): (usize, (usize, usize)),
     max_pixels: usize,
     mem: &super::memory::Lease,
     deadline: &Deadline,
 ) -> Result<Vec<u8>, PrepareError> {
     let bad = |e: &str| PrepareError::Picture(e.to_string());
-    let (w, h) = picture::size(b).ok_or_else(|| bad("unknown format"))?;
+    let (w, h) = size;
     if picture::too_many_pixels(w, h, max_pixels) {
         return Err(bad(picture::TOO_LARGE));
     }
@@ -514,6 +517,7 @@ pub(super) fn prepare(
         kind: Kind::Picture,
         memory_mb: (need * 5 / 4).clamp(256, MAX_MEMORY_MB),
         max_pixels,
+        page,
         ..Default::default()
     };
     // (Small ones are within what every child may take.)
@@ -687,7 +691,7 @@ fn answer<W: Write>(req: &Request, data: &[u8], w: &mut Sender<W>) -> Answer {
                 error = Some("손상된 문서".to_string());
             }
         }
-        Kind::Picture => match picture::prepare(data, req.max_pixels) {
+        Kind::Picture => match picture::prepare(data, req.page, req.max_pixels) {
             Ok(b) => w.send(frame::STREAM, &[&b]),
             Err(e) => error = Some(e),
         },

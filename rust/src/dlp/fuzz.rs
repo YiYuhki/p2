@@ -535,9 +535,12 @@ fn pictures() {
     );
     fuzz("pictures", seeds, |b| {
         if picture::is_picture(b) {
-            let out = picture::prepare(b, 4_000_000);
-            assert!(out.map_or(true, |o| !o.is_empty()));
+            for i in 0..picture::pages(b).sizes.len().min(4) {
+                let out = picture::prepare(b, i, 4_000_000);
+                assert!(out.map_or(true, |o| !o.is_empty()));
+            }
         }
+        picture::upright(b.to_vec());
         picture::is_heif(b);
     });
 }

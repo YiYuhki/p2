@@ -107,6 +107,7 @@
 | 본문에 삽입된 이미지 | `본문 삽입 이미지 (OCR)` |
 | 문서에 붙여 넣은 그림 (docx/xlsx/pptx `media/`, hwpx `BinData/`, **hwp BinData**, odt `Pictures/`) | `첨부 가이드.docx > word/media/image1.png (OCR)` |
 | **스캔 PDF** 페이지 이미지 | `첨부 scan.pdf > 이미지 1 (OCR)` 또는 `> 페이지 1 (OCR)` |
+| **여러 페이지 TIFF** (팩스, 복합기 스캔) | `첨부 fax.tif > 페이지 3 (OCR)` |
 | **HEIC/AVIF** 사진 (아이폰 기본 형식) | `첨부 IMG_2231.heic (OCR)` |
 | zip 안의 위 파일들 | `첨부 a.zip > 신분증.jpg (OCR)` |
 
@@ -116,7 +117,7 @@
 
 | 형식 | 처리 |
 |---|---|
-| PNG, JPEG, GIF, BMP, TIFF(팩스 G3/G4 포함), WebP | 직접 디코딩 |
+| PNG, JPEG, GIF, BMP, TIFF(팩스 G3/G4 포함), WebP | 직접 디코딩. TIFF는 페이지마다 이미지 한 장으로 셉니다(`max_images`까지, 파일당 1,000페이지까지 살펴보고 넘으면 검사 불가로 보고). 움직이는 GIF·WebP·PNG는 첫 장면만 읽습니다 |
 | PDF 이미지: DCT(JPEG), Flate 8비트·**1비트**, ASCII85/ASCIIHex 체인, PNG predictor, **CCITT G4 / G3 1D** | 직접 디코딩 |
 | **HEIC / AVIF** | libheif `heif-dec`(또는 `heif-convert`)로 PNG 변환 |
 | PDF 이미지: **JBIG2**, **JPEG2000**, CCITT G3 2D | poppler `pdftoppm`으로 **페이지 전체를 렌더링** (최대 `pdf_max_pages`쪽, 긴 변 `pdf_scale_to`px) |
@@ -132,6 +133,7 @@
   - 추가로 격리하려면 게이트웨이를 seccomp·read-only 파일시스템 컨테이너로 실행하세요.
 
 ### OCR 전처리
+- 휴대폰·카메라가 옆으로 저장한 사진은 **방향 정보**(JPEG·PNG·WebP의 Exif, TIFF의 Orientation)대로 돌려서 읽습니다. HEIC/AVIF는 변환 도구가 이미 돌려 줍니다. 방향 정보 없이 옆으로 누운 이미지는 다른 각도로 다시 읽어 보지 않으므로 놓칠 수 있습니다.
 - OCR 전에 흑백 변환, 작은 이미지 확대·큰 이미지 축소, **대비 정규화**, **기울기 보정(deskew, ±8°)** 을 적용합니다. 비뚤게 찍은 사진이나 스캔의 인식률이 올라갑니다. 글자가 몇 줄뿐인 스캔에서는 종이의 잡티가 글자처럼 진해지지 않도록, 밝기가 모인 범위가 좁으면 전체 밝기를 그대로 씁니다. 한쪽으로 점점 어두워지는 사진(그림자)에서는 글자를 놓칠 수 있습니다. 흑백 반전된 팩스 이미지는 자동으로 뒤집습니다.
 - 글자 사이가 벌어진 한글(`주 민 등 록 번 호`)을 붙여서, '여권'·'카드' 같은 문맥 단어 검사가 동작하게 합니다.
 - OCR이 자주 헷갈리는 글자를 **숫자 덩어리 안에서만** 보정합니다 (`O→0`, `l/I/|→1`, `900101 - 1234567`의 공백 제거). 일반 단어는 건드리지 않습니다.

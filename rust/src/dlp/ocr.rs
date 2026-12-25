@@ -171,18 +171,19 @@ impl Engine {
         }
     }
 
-    /// The text of a picture file.
+    /// The text of a page (its number and size) of a picture file.
     fn recognize(
         &self,
         t: &Tools,
         b: &[u8],
+        page: (usize, (usize, usize)),
         mem: &Lease,
         deadline: &Deadline,
     ) -> Result<String, OcrError> {
         let o = &t.ocr;
         // (Before the slot: this waits for memory and a parser child.)
         let start = std::time::Instant::now();
-        let png = child::prepare(&t.parsers, b, o.max_pixels, mem, deadline);
+        let png = child::prepare(&t.parsers, b, page, o.max_pixels, mem, deadline);
         t.time("parser_image", start.elapsed());
         let png = png.map_err(|e| match e {
             PrepareError::Child(ChildError::Failed(why)) => OcrError::Child(why),
@@ -209,7 +210,7 @@ fn is_icon(o: &OcrOptions, w: usize, h: usize) -> bool {
     w.saturating_mul(h) < o.min_pixels || w < 40 || h < 16
 }
 
-/// Reads the text of the distinct pictures of a message that are large enough
+/// Reads the text of the distinct pictures (each page of them) of a message that are large enough
 /// to hold some, within the limits, and hands it to `scan` with its location.
 /// What is skipped because of a limit or an error is reported.
 pub(super) fn read_images<'a>(
@@ -228,7 +229,8 @@ pub(super) fn read_images<'a>(
     let images = convert(t, images, mem, deadline, rep, scan);
     if !o.enabled {
         for im in images {
-            if picture::size(&im.data).is_some_and(|(w, h)| is_icon(o, w, h)) {
+            let icon = |s: &Option<(usize, usize)>| s.is_some_and(|(w, h)| is_icon(o, w, h));
+            if picture::pages(&im.data).sizes.iter().all(icon) {
                 continue;
             }
             let why = format!("{}: 이미지 (OCR 비활성화로 검사 불가)", im.location);
@@ -237,21 +239,41 @@ pub(super) fn read_images<'a>(
         return;
     }
     let mut seen = HashSet::new();
+    // The pages to read: of which picture, with the location, number and size.
     let mut todo = Vec::new();
-    for im in images {
+    for im in &images {
         // (Logos in signatures, repeated screenshots.)
         if !seen.insert(Sha256::digest(&im.data)) {
             continue;
         }
-        match picture::size(&im.data) {
-            None => rep
-                .uninspectable
-                .push(format!("{}: 이미지 해석 실패", im.location)),
-            Some((w, h)) if is_icon(o, w, h) => {}
-            Some((w, h)) if picture::too_many_pixels(w, h, o.max_pixels) => rep
-                .uninspectable
-                .push(format!("{}: 이미지가 너무 큼 (OCR 생략)", im.location)),
-            Some(_) => todo.push(im),
+        let loc = &im.location;
+        let pages = picture::pages(&im.data);
+        let n = pages.sizes.len();
+        let mut unknown = 0;
+        for (i, size) in pages.sizes.into_iter().enumerate() {
+            let loc = match n {
+                1 => loc.clone(),
+                _ => format!("{loc} > 페이지 {}", i + 1),
+            };
+            match size {
+                None => unknown += 1,
+                Some((w, h)) if is_icon(o, w, h) => {}
+                Some((w, h)) if picture::too_many_pixels(w, h, o.max_pixels) => rep
+                    .uninspectable
+                    .push(format!("{loc}: 이미지가 너무 큼 (OCR 생략)")),
+                Some(size) => todo.push((im, loc, (i, size))),
+            }
+        }
+        if unknown > 0 || n == 0 {
+            let why = match n {
+                0 | 1 => "이미지 해석 실패".into(),
+                _ => format!("이미지 {n}페이지 중 {unknown}페이지 해석 실패"),
+            };
+            rep.uninspectable.push(format!("{loc}: {why}"));
+        }
+        if pages.more {
+            rep.uninspectable
+                .push(format!("{loc}: 이미지의 앞 {n}페이지만 검사 (한도 초과)"));
         }
     }
     if todo.len() > o.max_images {
@@ -271,23 +293,23 @@ pub(super) fn read_images<'a>(
         for _ in 0..o.concurrency.min(todo.len()) {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
-                let (Some(im), Some(res)) = (todo.get(i), results.get(i)) else {
+                let (Some((im, _, page)), Some(res)) = (todo.get(i), results.get(i)) else {
                     return;
                 };
                 let own = deadline.within(o.timeout);
-                let text = t.engine.recognize(t, &im.data, mem, &own);
+                let text = t.engine.recognize(t, &im.data, *page, mem, &own);
                 *res.lock().unwrap_or_else(|e| e.into_inner()) = text;
             });
         }
     });
-    for (im, res) in todo.iter().zip(results) {
+    for ((_, loc, _), res) in todo.iter().zip(results) {
         match res.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            Ok(text) => scan(rep, &format!("{} (OCR)", im.location), &repair(&text)),
+            Ok(text) => scan(rep, &format!("{loc} (OCR)"), &repair(&text)),
             Err(e) => {
-                let mut why = format!("{}: OCR 실패", im.location);
+                let mut why = format!("{loc}: OCR 실패");
                 match e {
                     OcrError::Failed => {}
-                    OcrError::Timeout => why = format!("{}: OCR 시간 한도 초과", im.location),
+                    OcrError::Timeout => why = format!("{loc}: OCR 시간 한도 초과"),
                     // Not a picture that cannot be read, but one that took too
                     // much.
                     OcrError::Child(dead) => {
@@ -357,7 +379,9 @@ fn convert<'a>(
                     continue;
                 }
                 let files = conv.heif(&im.data, &deadline.within(o.timeout), &time);
-                let files = files.unwrap_or_default();
+                // (The program has turned them already.)
+                let files = files.unwrap_or_default().into_iter();
+                let files: Vec<_> = files.map(picture::upright).collect();
                 let many = files.len() > 1;
                 let name = |i| {
                     if many {
