@@ -432,6 +432,13 @@ fn same_as_go() {
     if !formats.is_ok_and(able) {
         all.retain(|g| !g.file.ends_with(".rar"));
     }
+    // Those of Ubuntu 24.04 (23.01) crash on some solid ones.
+    let crashes = |g: &Dump| {
+        let mut c = std::process::Command::new("7z");
+        c.args(["t", "-p"]).arg(format!("{DIR}{}", g.file));
+        c.output().is_ok_and(|o| o.status.code().is_none())
+    };
+    all.retain(|g| !g.file.ends_with(".rar") || !crashes(g));
     let failed: Vec<String> = std::thread::scope(|t| {
         let parts = (0..4).map(|k| {
             let (all, check) = (&all, &check);

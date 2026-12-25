@@ -4665,7 +4665,7 @@ Content-Disposition: attachment; filename=a.csv\r\nContent-Transfer-Encoding: ba
     #[test]
     fn many_ampersands_without_semicolons_are_linear() {
         let html = "R&D ".repeat(250_000); // 1 MB, no ';'
-        let t = std::time::Instant::now();
+        let t = crate::cputime::Cpu::now();
         let out = html_to_text(&html);
         assert!(out.contains("R&D"));
         let lim = if cfg!(debug_assertions) { 20 } else { 2 };

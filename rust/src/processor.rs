@@ -1924,7 +1924,7 @@ mod r3_tests {
 mod r4_tests {
     use super::*;
     use crate::dns::Static;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// Generous wall-clock bound for work that must stay linear (the
     /// quadratic versions took seconds to hours on these inputs).
@@ -1994,7 +1994,7 @@ mod r4_tests {
                 .collect::<Vec<_>>()
                 .join(sep)
         };
-        let t = Instant::now();
+        let t = crate::cputime::Cpu::now();
         // 150k domains (~2.1 MB) in one value: too long.
         assert_eq!(
             from_field_domains(&[from_field(list(150_000, ", "))]),
@@ -2033,7 +2033,7 @@ mod r4_tests {
             msg.extend_from_slice(format!("a@d{i}.example, ").as_bytes());
         }
         msg.extend_from_slice(b"x@site.net\r\nSubject: s\r\n\r\nhi\r\n");
-        let t = Instant::now();
+        let t = crate::cputime::Cpu::now();
         assert!(matches!(
             processor(true).process(&env(), &msg).await,
             Err(ProcessError::Reject(_))
@@ -2088,13 +2088,13 @@ mod r4_tests {
             msg.extend_from_slice(b"X-Junk: a\r\n");
         }
         msg.extend_from_slice(b"X-SecMail-Processed: forged\r\nX-Tail: z");
-        let t = Instant::now();
+        let t = crate::cputime::Cpu::now();
         assert_eq!(dmarc_from_domains(&msg), Err("too many header fields"));
         let scan = scan_header_fields(&msg);
         assert!(scan.truncated && scan.fields.len() <= crate::mimetree::MAX_FIELDS);
         assert!(t.elapsed() < bound(50), "scan {:?}", t.elapsed());
 
-        let t = Instant::now();
+        let t = crate::cputime::Cpu::now();
         let out = strip_header_fields_opt(&msg, |n, _| n.starts_with("x-secmail-"))
             .expect("forged marker stripped");
         assert!(t.elapsed() < bound(1500), "strip {:?}", t.elapsed());

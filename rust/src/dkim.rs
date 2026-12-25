@@ -1386,7 +1386,7 @@ mod r2_tests {
                 msg.push_str("Y: z\r\n");
             }
             msg.push_str("From: a@attacker.net\r\n\r\nhi\r\n");
-            let t = std::time::Instant::now();
+            let t = crate::cputime::Cpu::now();
             let res = verify(msg.as_bytes(), &r).await;
             eprintln!(
                 "R2PERF dkim h={nh} fields={nf} ({} KB): {:?}",
@@ -1489,7 +1489,7 @@ mod r3_tests {
             v.push_str(&format!("; t{k}=x"));
         }
         let msg = format!("{v}\r\nFrom: a@x\r\n\r\nb\r\n");
-        let t = std::time::Instant::now();
+        let t = crate::cputime::Cpu::now();
         let p = prepare(msg.as_bytes());
         assert!(
             t.elapsed() < std::time::Duration::from_millis(500),

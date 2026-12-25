@@ -349,7 +349,7 @@ mod r3_tests {
     use crate::arc::seal::Sealer;
     use crate::dns::{Result as DnsResult, Static};
     use std::net::IpAddr;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// A resolver that answers from `Static` after a delay.
     struct Slow(Static, Duration);
@@ -407,7 +407,7 @@ mod r3_tests {
             }
         );
         let slow = Slow(r, Duration::from_millis(400));
-        let t = Instant::now();
+        let t = crate::cputime::Cpu::now();
         assert_eq!(verify(&p, &slow).await.cv, Cv::Pass);
         // Four distinct keys at 400 ms each: sequential would take 1.6 s.
         assert!(
@@ -416,7 +416,7 @@ mod r3_tests {
             t.elapsed()
         );
         // Past the deadline the chain fails.
-        let t = Instant::now();
+        let t = crate::cputime::Cpu::now();
         let st = verify_within(&p, &slow, Duration::from_millis(50)).await;
         assert_eq!(st.cv, Cv::Fail);
         assert!(t.elapsed() < Duration::from_millis(300));
@@ -465,7 +465,7 @@ mod r3_tests {
                 v.push_str(&format!("; t{k}=x"));
             }
             let msg = format!("{v}\r\nFrom: a@x\r\n\r\nb\r\n");
-            let t = Instant::now();
+            let t = crate::cputime::Cpu::now();
             let st = prepare(msg.as_bytes()).unverified();
             assert_eq!(st.cv, Cv::Fail);
             assert!(

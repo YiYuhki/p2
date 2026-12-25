@@ -895,7 +895,7 @@ mod tests {
     #[test]
     fn hostile_fields_are_bounded() {
         for s in ["name(", "name*", "name(name)", "name=", "name\"", "name\\("] {
-            let t = std::time::Instant::now();
+            let t = crate::cputime::Cpu::now();
             let l = Limits::new(0);
             assert!(
                 name_readings(s.repeat(200_000).as_bytes(), &l).is_none(),

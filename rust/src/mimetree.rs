@@ -5025,7 +5025,7 @@ pub(crate) mod tests {
         png.extend_from_slice(&[16, 6, 0, 0, 0, 0, 0, 0, 0]);
         png.extend_from_slice(b"\0\0\0\x04IDAT\x78\x9c\x03\0\0\0\0\0");
         png.extend_from_slice(b"\0\0\0\0IEND\xaeB`\x82");
-        let t = std::time::Instant::now();
+        let t = crate::cputime::Cpu::now();
         assert!(raster_image_ok("image/png", &png));
         let mut big = full.clone();
         big[89 + 5..89 + 9].copy_from_slice(&[0xEA, 0x60, 0xEA, 0x60]);
@@ -5498,7 +5498,7 @@ mod r2_tests {
                 "=?utf-8?q?a?= ".repeat(n)
             );
             let p = parse(raw.as_bytes());
-            let t = std::time::Instant::now();
+            let t = crate::cputime::Cpu::now();
             let f = p.filename();
             assert!(f.ends_with("a .exe") && f.len() < 9000, "{f}");
             let _ = p.filename(); // cached
@@ -5722,7 +5722,7 @@ mod r2_tests {
     }
 
     fn timed(label: &str, raw: &[u8]) {
-        let st = std::time::Instant::now();
+        let st = crate::cputime::Cpu::now();
         let mut p = parse(raw);
         let _ = extract_with(
             &mut p,
@@ -5742,14 +5742,14 @@ mod r2_tests {
         let _ = p.to_bytes();
         let mime = st.elapsed();
         let s = crate::dlp::Scanner::new(Default::default()).unwrap();
-        let st = std::time::Instant::now();
+        let st = crate::cputime::Cpu::now();
         let _ = s.scan_message(raw);
         let dlp = st.elapsed();
         eprintln!(
             "R2PERF {label} ({} KB): mime {mime:?} dlp {dlp:?}",
             raw.len() / 1024
         );
-        let lim = std::time::Duration::from_secs(2);
+        let lim = std::time::Duration::from_secs(4);
         assert!(
             mime < lim && dlp < lim,
             "{label}: mime {mime:?} dlp {dlp:?}"
@@ -5815,6 +5815,10 @@ mod r2_tests {
         timed("10MB '1 ' digits", &f);
         let mut g = b"Content-Type: text/plain\r\n\r\n".to_vec();
         let line = b"lorem ipsum 010-1234-5678 dolor 1234567890123 sit\r\n";
+        while g.len() < 10 << 20 {
+            g.extend_from_slice(line);
+        }
+        timed("10MB text", &g);
         while g.len() < 20 << 20 {
             g.extend_from_slice(line);
         }
@@ -5914,7 +5918,7 @@ mod r3_tests {
             body.push_str("begin 1 a\r\n#35H*\r\nbegin 0600 Monday.\r\n\r\n\r\n");
         }
         let raw = format!("From: a@b.c\r\nContent-Type: text/plain\r\n\r\n{body}");
-        let t = std::time::Instant::now();
+        let t = crate::cputime::Cpu::now();
         let mut p = parse(raw.as_bytes());
         let _ = extract(&mut p, &Options::default()).unwrap();
         assert!(

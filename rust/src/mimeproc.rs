@@ -1682,7 +1682,7 @@ JVBERi0xLjQK\r\n--B--\r\n";
     #[test]
     fn sanitize_is_linear_and_keeps_extension() {
         let name = "a".repeat(40_000) + ".pdf";
-        let t = std::time::Instant::now();
+        let t = crate::cputime::Cpu::now();
         let out = sanitize_filename(&name);
         assert!(t.elapsed() < std::time::Duration::from_secs(1));
         assert_eq!(out.chars().count(), 200);
@@ -1798,7 +1798,7 @@ JVBERi0xLjQK\r\n--B--\r\n";
             "=?".repeat(1_000_000),
             format!("=?utf-8?q?{}", "a".repeat(2_000_000)),
         ] {
-            let t = std::time::Instant::now();
+            let t = crate::cputime::Cpu::now();
             let _ = decode_header(&v);
             assert!(
                 t.elapsed() < std::time::Duration::from_secs(2),

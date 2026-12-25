@@ -4,6 +4,8 @@ pub mod arc;
 pub mod authres;
 pub mod cacerts;
 pub mod config;
+#[cfg(test)]
+mod cputime;
 pub mod dkim;
 pub mod dlp;
 pub mod dmarc;
