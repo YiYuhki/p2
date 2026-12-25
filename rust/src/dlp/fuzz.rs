@@ -358,7 +358,7 @@ fn hwp_records() {
     para.extend("가나다".encode_utf16().flat_map(u16::to_le_bytes));
     let long = [&[0x43, 0, 0xf0, 0xff][..], &[0xff; 4], b"\x02abcdefgh"].concat();
     fuzz("hwp records", vec![para, long], |b| {
-        assert!(ole::hwp_text(b).len() <= 3 * b.len() + 8);
+        assert!(ole::hwp_text(b).0.len() <= 3 * b.len() + 8);
     });
 }
 

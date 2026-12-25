@@ -206,6 +206,13 @@ impl Engine {
 }
 
 /// A picture without text, by its size.
+/// Pages of a picture that are all without text, by their size.
+pub(super) fn is_blank(o: &OcrOptions, b: &[u8]) -> bool {
+    let sizes = picture::pages(b).sizes;
+    let icon = |s: &Option<(usize, usize)>| s.is_some_and(|(w, h)| is_icon(o, w, h));
+    !sizes.is_empty() && sizes.iter().all(icon)
+}
+
 fn is_icon(o: &OcrOptions, w: usize, h: usize) -> bool {
     w.saturating_mul(h) < o.min_pixels || w < 40 || h < 16
 }
@@ -372,7 +379,9 @@ fn convert<'a>(
             }
             ImageKind::Heif => {
                 if !o.enabled {
-                    continue; // photos only matter for text recognition
+                    let why = format!("{loc}: 이미지 (OCR 비활성화로 검사 불가)");
+                    rep.uninspectable.push(why);
+                    continue;
                 }
                 if conv.heif.is_none() {
                     rep.uninspectable.push(format!("{loc}: {}", im.reason));

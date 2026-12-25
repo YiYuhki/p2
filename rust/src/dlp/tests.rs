@@ -816,6 +816,89 @@ fn numbers_in_old_spreadsheets_are_read() {
     }
 }
 
+#[test]
+fn what_is_left_out_is_reported() {
+    let problems = |o, name: &str, b: &[u8]| {
+        let rep = scan(o, name, b);
+        (rep.findings.len(), rep.uninspectable)
+    };
+    let rrn = "주민등록번호: 900101-1234568\n".repeat(3000);
+    let plain = |name, b: &[u8]| problems(Options::default(), name, b);
+    // A damaged file is read up to there; zeros that fill a block are not
+    // damage.
+    let z = miniz(rrn.as_bytes(), true);
+    let cut = "첨부 a.txt.gz > a.txt: 압축 해제 실패 (일부 검사 불가)";
+    assert_eq!(plain("a.txt.gz", &z), (1, vec![]));
+    assert_eq!(
+        plain("a.txt.gz", &[&z[..], &[0; 700]].concat()),
+        (1, vec![])
+    );
+    assert_eq!(plain("a.txt.gz", &z[..z.len() - 20]), (1, vec![cut.into()]));
+    assert_eq!(
+        plain("a.txt.gz", &[&z[..], b"rest"].concat()),
+        (1, vec![cut.into()])
+    );
+    // Files of a kind nobody knows are files, and a second archive is seen.
+    let tar = tar_of(1, &|_| "a.txt".into(), rrn.as_bytes());
+    let of_kind = |kind| {
+        let mut b = tar.clone();
+        b[156] = kind;
+        b[148..156].fill(b' ');
+        let sum: u32 = b[..512].iter().map(|&b| u32::from(b)).sum();
+        b[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+        plain("a.tar", &b)
+    };
+    assert_eq!((of_kind(b'0'), of_kind(b'7')), ((1, vec![]), (1, vec![])));
+    assert_eq!((of_kind(b'Q'), of_kind(b'V')), ((1, vec![]), (0, vec![])));
+    let two = [&tar_of(1, &|_| "b.txt".into(), b"b")[..], &tar].concat();
+    let (_, said) = plain("a.tar", &two);
+    assert_eq!(
+        said,
+        ["첨부 a.tar: tar 파일 끝 뒤에 다른 데이터가 있음 (검사 불가)"]
+    );
+    let (_, said) = plain("a.hwp", &hwp(&hwp_para(100)));
+    assert_eq!(said, ["첨부 a.hwp: 손상된 HWP 본문 (일부 검사 불가)"]);
+    // Photos, without text recognition.
+    let heic = b"\0\0\0\x18ftypheic\0\0\0\0heicmif1";
+    let (_, said) = plain("a.heic", heic);
+    assert_eq!(said, ["첨부 a.heic: 이미지 (OCR 비활성화로 검사 불가)"]);
+}
+
+#[test]
+fn icons_do_not_crowd_out_pictures() {
+    let bmp = |w: u32, h: u32, c: u32| {
+        let mut b = b"BM\0\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0".to_vec();
+        for n in [w, h, 1 | 24 << 16, 0, 0, 0, 0, 0, 0] {
+            b.extend(n.to_le_bytes());
+        }
+        b.resize(
+            b.len() + (w * 3).next_multiple_of(4) as usize * h as usize,
+            0xff,
+        );
+        b[54..58].copy_from_slice(&c.to_le_bytes());
+        b
+    };
+    let files = |icons: u32, same: u32, own: u32| {
+        let icons = (0..icons).map(|i| bmp(16, 16, i));
+        let same = (0..same).map(|_| bmp(200, 100, 0));
+        let all = icons.chain(same).chain((1..=own).map(|i| bmp(200, 100, i)));
+        let all: Vec<_> = all.collect();
+        let mut tar = Vec::new();
+        for (i, b) in all.iter().enumerate() {
+            let one = tar_of(1, &|_| format!("{i}.bmp"), b);
+            tar.extend(&one[..one.len() - 1024]);
+        }
+        tar.resize(tar.len() + 1024, 0);
+        scan(Options::default(), "a.tar", &tar).uninspectable
+    };
+    // (Without text recognition, each picture that would be read is listed.)
+    assert_eq!(files(250, 250, 5).len(), 1 + 5);
+    let many = files(10, 10, 250);
+    let last = "첨부 a.tar > 219.bmp: 첨부당 이미지 200개 초과 (이 이미지부터 미검사)";
+    assert_eq!(many.len(), 200 + 1);
+    assert!(many.contains(&last.to_string()), "{many:?}");
+}
+
 // ---- hostile files ----
 // (Those of ZIP, office documents, text and mail are in tests/dlp_cost.rs.)
 

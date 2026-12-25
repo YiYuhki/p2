@@ -388,8 +388,9 @@ impl Hwp {
     }
 }
 
-/// The text of the paragraphs in the records of a section.
-pub(super) fn hwp_text(mut b: &[u8]) -> String {
+/// The text of the paragraphs in the records of a section, and whether they
+/// could all be read.
+pub(super) fn hwp_text(mut b: &[u8]) -> (String, bool) {
     const PARA_TEXT: u32 = 0x10 + 51;
     let mut out = String::new();
     while b.len() >= 4 {
@@ -398,13 +399,13 @@ pub(super) fn hwp_text(mut b: &[u8]) -> String {
         let mut size = h as usize >> 20;
         if size == 0xfff {
             if b.len() < 4 {
-                break;
+                return (out, false);
             }
             size = le32(b) as usize;
             b = &b[4..];
         }
         let Some(rec) = b.get(..size) else {
-            break;
+            return (out, false);
         };
         if h & 0x3ff == PARA_TEXT {
             paragraph(&mut out, rec);
@@ -412,7 +413,7 @@ pub(super) fn hwp_text(mut b: &[u8]) -> String {
         }
         b = &b[size..];
     }
-    out
+    (out, true)
 }
 
 /// UTF-16LE text; inline and extended control characters take 8 units.
@@ -573,10 +574,10 @@ pub(crate) mod tests {
             .collect();
         rec.extend((text.len() as u32).to_le_bytes());
         rec.extend(&text);
-        assert_eq!(hwp_text(&rec), " 가나\n9\n");
+        assert_eq!(hwp_text(&rec), (" 가나\n9\n".into(), true));
         rec.extend(0xfff0_0043u32.to_le_bytes());
         rec.extend(u32::MAX.to_le_bytes());
-        assert_eq!(hwp_text(&rec), " 가나\n9\n");
+        assert_eq!(hwp_text(&rec), (" 가나\n9\n".into(), false));
         let mut s: Vec<u8> = "가나다라x"
             .encode_utf16()
             .flat_map(u16::to_le_bytes)

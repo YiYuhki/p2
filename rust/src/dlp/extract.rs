@@ -10,7 +10,10 @@
 //! so hitting one is itself a sign of evasion: nesting depth, entry count,
 //! the message's inflate budget or the scan deadline make the part incomplete, which the policy escalates to its strictest action.
 
+use std::collections::HashSet;
 use std::io::{Cursor, Read};
+
+use sha2::{Digest, Sha256};
 
 use super::bunzip::Bunzip;
 use super::child::{frame, Answer, ChildError, Kind, Request, BAD_ANSWER, TOO_MUCH};
@@ -283,6 +286,12 @@ struct Extractor<'a, 's> {
     out: Extracted,
     /// Pictures for text recognition, and PDFs to render.
     images: Vec<Image<'a>>,
+    /// Once there are too many of them: the hashes of those kept.
+    full: Option<HashSet<[u8; 32]>>,
+    /// Some were not kept, which was reported.
+    crowded: bool,
+    /// The last file read was only read up to an error.
+    cut: bool,
     /// Bytes left to decompress for the pictures of PDFs, and how many of
     /// them were decoded.
     image_budget: i64,
@@ -452,6 +461,9 @@ impl<'a, 's> Extractor<'a, 's> {
             decoded: 0,
             over: false,
             unlisted: 0,
+            full: None,
+            crowded: false,
+            cut: false,
             unread: Unread::default(),
         }
     }
@@ -532,6 +544,7 @@ impl<'a, 's> Extractor<'a, 's> {
     fn read(&mut self, src: &mut dyn Source) -> Result<Entry<'a>, ReadErr> {
         let allowed = self.allowed()?;
         let (size, salvage) = (src.size(), src.salvage());
+        self.cut = false;
         let mut f = src.open()?.take(allowed + 1);
         let mut hold = self.memory(0)?;
         let mut data = Vec::new();
@@ -548,7 +561,10 @@ impl<'a, 's> Extractor<'a, 's> {
             }
             data.reserve_exact(more as usize);
             let n = match (&mut f).take(more).read_to_end(&mut data) {
-                Err(_) if salvage && !data.is_empty() => break,
+                Err(_) if salvage && !data.is_empty() => {
+                    self.cut = true;
+                    break;
+                }
                 Err(_) if salvage => return Err(ReadErr::Broken("압축 해제 실패".into())),
                 Err(_) => return Err(ReadErr::Broken("압축 해제 실패".into())),
                 Ok(n) => n,
@@ -572,6 +588,13 @@ impl<'a, 's> Extractor<'a, 's> {
             self.deadline.expired();
             ReadErr::Limit(MEMORY_MSG.into())
         })
+    }
+
+    /// Reports that the file just read was damaged.
+    fn report_cut(&mut self, loc: &str) {
+        if std::mem::take(&mut self.cut) {
+            self.problem(loc, "압축 해제 실패 (일부 검사 불가)");
+        }
     }
 
     /// How many bytes may be inflated of a file.
@@ -823,6 +846,7 @@ impl<'a, 's> Extractor<'a, 's> {
         };
         match read {
             Ok(b) => {
+                self.report_cut(loc);
                 if !self.file(loc, name, &b, depth + 1, true) {
                     self.unread(loc, name, &b, b.len() as u64);
                 }
@@ -956,8 +980,34 @@ impl<'a, 's> Extractor<'a, 's> {
 
     /// Keeps a picture for text recognition, or a PDF to render.
     fn image(&mut self, loc: &str, data: &[u8], kind: ImageKind, reason: &str) {
-        if kind == ImageKind::Raster && self.images.len() >= pdf::MAX_IMAGES {
-            return;
+        if kind == ImageKind::Raster
+            && (self.full.is_some() || self.images.len() >= pdf::MAX_IMAGES)
+        {
+            // Icons and repeated pictures, which are not read, make room.
+            let o = &self.tools.ocr;
+            let full = self.full.get_or_insert_with(|| {
+                let mut seen = HashSet::new();
+                self.images.retain(|i| {
+                    i.kind != ImageKind::Raster
+                        || !super::ocr::is_blank(o, &i.data)
+                            && seen.insert(Sha256::digest(&i.data).into())
+                });
+                seen
+            });
+            if super::ocr::is_blank(o, data) || full.contains(&Sha256::digest(data)[..]) {
+                return;
+            }
+            if self.images.len() >= pdf::MAX_IMAGES {
+                if !std::mem::replace(&mut self.crowded, true) {
+                    let why = format!(
+                        "첨부당 이미지 {}개 초과 (이 이미지부터 미검사)",
+                        pdf::MAX_IMAGES
+                    );
+                    self.problem(loc, &why);
+                }
+                return;
+            }
+            full.insert(Sha256::digest(data).into());
         }
         match self.memory(data.len()) {
             Ok(hold) => self.images.push(Image {
@@ -1015,7 +1065,10 @@ impl<'a, 's> Extractor<'a, 's> {
             return;
         }
         match self.read(src) {
-            Ok(b) => self.archive(|x| x.tar(&sub, &b, depth + 1)),
+            Ok(b) => {
+                self.report_cut(&sub);
+                self.archive(|x| x.tar(&sub, &b, depth + 1));
+            }
             Err(e) => self.read_failed(&sub, e),
         }
     }
@@ -1032,6 +1085,9 @@ impl<'a, 's> Extractor<'a, 's> {
             }
             let f = match tar.next() {
                 Ok(Some(f)) => f,
+                Ok(None) if tar.rest().iter().any(|&b| b != 0) => {
+                    return self.problem(loc, "tar 파일 끝 뒤에 다른 데이터가 있음 (검사 불가)");
+                }
                 Ok(None) => return,
                 Err(_) => return self.problem(loc, "손상된 tar 파일"),
             };
@@ -1064,6 +1120,7 @@ impl<'a, 's> Extractor<'a, 's> {
                     let mut open = || once.take().ok_or_else(gone);
                     match self.read(&mut Stream(&mut open)) {
                         Ok(b) => {
+                            self.report_cut(&sub);
                             if !self.file(&sub, &name, &b, depth + 1, true) {
                                 self.unread(&sub, &name, &b, b.len() as u64);
                             }
@@ -1413,7 +1470,10 @@ impl<'a, 's> Extractor<'a, 's> {
             };
             match self.memory(3 * body.len()) {
                 Ok(_hold) => {
-                    let text = ole::hwp_text(&body);
+                    let (text, whole) = ole::hwp_text(&body);
+                    if !whole {
+                        self.problem(loc, "손상된 HWP 본문 (일부 검사 불가)");
+                    }
                     self.sink.text(&super::scan::normalize_cells(&text));
                 }
                 Err(e) => {

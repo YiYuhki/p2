@@ -216,7 +216,8 @@ impl Read for Gzip<'_> {
                 self.end = true;
                 return Err(bad("gzip: invalid checksum"));
             }
-            if rest.len() == 8 {
+            // (Some programs fill up the last block of a tape with zeros.)
+            if rest[8..].iter().all(|&b| b == 0) {
                 self.end = true;
                 break;
             }

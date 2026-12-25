@@ -359,7 +359,12 @@ impl<'a> Bunzip<'a> {
                         return Err(bad("file checksum mismatch"));
                     }
                     self.r.have = 0; // to the next byte
-                    if self.r.at >= self.r.b.len() {
+                    if self
+                        .r
+                        .b
+                        .get(self.r.at..)
+                        .is_none_or(|b| b.iter().all(|&c| c == 0))
+                    {
                         self.done = true;
                         return Ok(0);
                     }

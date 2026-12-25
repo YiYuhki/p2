@@ -196,6 +196,11 @@ impl<'a> Tar<'a> {
         Tar { b, skip: (0, 0) }
     }
 
+    /// What follows the end of the archive.
+    pub fn rest(&self) -> &'a [u8] {
+        self.b
+    }
+
     fn block(&mut self) -> Res<Option<&'a [u8]>> {
         if self.b.is_empty() {
             return Ok(None);
@@ -332,7 +337,11 @@ impl<'a> Tar<'a> {
             }
             let marked = pax.keys().any(|k| k.starts_with("GNU.sparse."));
             pax.clear();
-            if !matches!(kind, b'0' | b'S') || size == 0 {
+            // Kinds nobody knows are unpacked like files. (Links and devices have no
+            // data; the others are headers, labels and lists of names.)
+            let other =
+                header_only(kind) || matches!(kind, b'A' | b'D' | b'E' | b'I' | b'N' | b'V' | b'X');
+            if other || size == 0 {
                 continue;
             }
             let data = self.body();
