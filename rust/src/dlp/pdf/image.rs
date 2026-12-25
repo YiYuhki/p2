@@ -127,6 +127,9 @@ fn number(b: &[u8]) -> Ptr {
     Ptr { id, gen }
 }
 
+/// The number, the dictionary and the data of a picture.
+type Found<'a> = (Ptr, Cow<'a, [u8]>, &'a [u8]);
+
 /// Finds the picture streams of a file.
 struct Scan<'a> {
     data: &'a [u8],
@@ -166,7 +169,7 @@ re! {
 impl<'a> Scan<'a> {
     /// The number and the dictionary of the next picture, and its (still
     /// encoded) data.
-    fn next(&mut self) -> Option<(Ptr, Cow<'a, [u8]>, &'a [u8])> {
+    fn next(&mut self) -> Option<Found<'a>> {
         let data = self.data;
         while self.work >= 0 {
             let start = STREAM.find_at(data, self.at)?.start();

@@ -1363,3 +1363,13 @@ fn too_many_pictures_are_reported() {
     assert_eq!(many(300, 200), ["이미지 200개만 검사 (메일당 한도)"]);
     assert!(many(20, 10).is_empty());
 }
+
+/// A value of a form is in the field, and in what the field looks like.
+#[test]
+fn a_value_of_a_form_counts_once() {
+    for b in &pdf::tests::notes()[..2] {
+        let rep = scan(Options::default(), "a.pdf", b);
+        let found: Vec<_> = rep.findings.iter().map(|f| f.count).collect();
+        assert_eq!((rrn_at(&rep).len(), found), (1, vec![1]), "{rep:?}");
+    }
+}

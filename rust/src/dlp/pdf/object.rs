@@ -1433,7 +1433,7 @@ impl Key {
     }
 
     fn string(&self, ptr: Ptr, s: &[u8]) -> Res<Vec<u8>> {
-        if self.cipher != Cipher::Rc4 && s.len() % 16 != 0 {
+        if self.cipher != Cipher::Rc4 && !s.len().is_multiple_of(16) {
             return Err(Fail::Bad("encrypted text is not full blocks"));
         }
         let mut out = self.data(ptr, s);
